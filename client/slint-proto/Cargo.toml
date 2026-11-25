@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rdi-renderer", "crates/rdi-release"]
+members = ["crates/rdi-renderer", "crates/rdi-release", "crates/rdi-icon-font"]
 resolver = "3"
 
 [package]
@@ -96,6 +96,8 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 slint-build = "=1.18.1"
 # J6a: exe icon and version information; the same version as client/installer and client/updater.
 embed-resource = "=3.0.11"
+# ICON-FONT-PLAN.md: the icon font cut to the code points the UI uses.
+rdi-icon-font = { path = "crates/rdi-icon-font" }
 
 # Everyday builds and tests: line numbers for our own code, no debug info for dependencies.
 [profile.dev]

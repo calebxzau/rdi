@@ -1,6 +1,12 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 const DXC_DLL: &str = "third_party/dxc/x64/dxcompiler.dll";
+/// The full Symbols Nerd Font; `ui/app.slint` imports the copy in OUT_DIR by the name below.
+const ICON_FONT: &str = "assets/fonts/symbolsnerdfont.ttf";
+const ICON_FONT_IMPORT: &str = "symbols-icons.ttf";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let versions = "../ui/gradle/libs.versions.toml";
@@ -15,7 +21,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.is_empty())
         .ok_or("app version missing")?;
     println!("cargo:rustc-env=RDI_APP_VERSION={version}");
-    slint_build::compile("ui/app.slint")?;
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    write_icon_font(&out_dir)?;
+    slint_build::compile_with_config(
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new().with_include_paths(vec![out_dir]),
+    )?;
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         embed_windows_resources(&version)?;
     }
@@ -31,6 +42,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("OUT_DIR has an unexpected layout")?;
         fs::copy(DXC_DLL, profile_dir.join("dxcompiler.dll"))?;
     }
+    Ok(())
+}
+
+/// ICON-FONT-PLAN.md: the release layout ships only the icons that `ui` and `src` use (86 of
+/// 10410 glyphs on 2026-11-25), so the exe does not carry the whole 2.4MB font. Other builds (dev,
+/// `cargo preview-run`, tests) copy the whole font, so a Rust edit does not rerun this script and
+/// the Slint compile. The Slint include path finds either file.
+fn write_icon_font(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed={ICON_FONT}");
+    let target = out_dir.join(ICON_FONT_IMPORT);
+    if env::var_os("CARGO_FEATURE_RELEASE_LAYOUT").is_none() {
+        fs::copy(ICON_FONT, target)?;
+        return Ok(());
+    }
+    // Cargo watches every file under a directory given here.
+    for dir in ["ui", "src"] {
+        println!("cargo:rerun-if-changed={dir}");
+    }
+    let uses = rdi_icon_font::collect(&[Path::new("ui"), Path::new("src")])?;
+    let font = rdi_icon_font::subset(&fs::read(ICON_FONT)?, &uses)?;
+    fs::write(target, font)?;
     Ok(())
 }
 

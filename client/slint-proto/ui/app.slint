@@ -1,5 +1,7 @@
 import "../assets/fonts/1oppo.ttf";
-import "../assets/fonts/symbolsnerdfont.ttf";
+// Symbols Nerd Font from build.rs in OUT_DIR (on the include path); the release layout cuts it to
+// the icons in use.
+import "symbols-icons.ttf";
 import { LoginScreen, LoginAccount } from "login.slint";
 import { LocalModpackInstall, ModpackLocalAdvanceOption, LocalPlay, CandidateRow, OptionDraft } from "packs.slint";
 import { GlassSurface } from "components/surfaces.slint";
