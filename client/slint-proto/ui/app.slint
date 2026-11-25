@@ -234,7 +234,10 @@ export component AppWindow inherits Window {
     callback proof-images();
     callback proof-wheel(float);
     callback proof-start();
-    title: "RDI Slint Prototype";
+    // J6a: the shipped launcher sets "RDI <version>" like Compose; old measurement scripts in
+    // tools/ find the dev window by this default title.
+    in property <string> window-title: "RDI Slint Prototype";
+    title: root.window-title;
     icon: @image-url("../assets/icon.png");
     preferred-width: 1280px; preferred-height: 720px; min-width: 800px; min-height: 600px;
     no-frame: true; background: transparent;

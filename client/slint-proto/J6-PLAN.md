@@ -1,0 +1,217 @@
+# J6 plan: Slint launcher install and update
+
+Written 2026-11-25 for an agent with no prior context. **The owner approved the design on
+2026-11-25** (decisions below). Draft v1 was reviewed by a second agent session the same day
+(1 blocker, 3 high, 5 medium, 1 low); every finding is taken in here.
+
+Read first: `JVM-REMOVAL-PLAN.md`, section "Phase J6: release layout" (single exe shipped as
+`start.exe`, self-update, no Compose fallback, zstd `--patch-from` deltas). This file is the
+detailed design and the step list. The owner reviews at every gate.
+
+## 1. Owner decisions (2026-11-25)
+
+| # | Decision |
+|---|---|
+| D1 | Fresh installs keep `rdi-installer.exe` (`client/installer`): pick a folder, choose desktop / start menu shortcuts, extract the embedded `client.tar.zst`. Only the package contents change. |
+| D2 | A new route tree `/update2` on the master. `/update` stays untouched, so Compose updates are not affected. |
+| D3 | Slint files live in a new top-level folder `runtime/`, not in `lib/`. |
+| D4 | Every file may be patched. Per slot, patches from the last 3 distinct sha1s; a patch is kept only if it is under 80% of the full `.zst`. This replaces "patch only the launcher exe and `mod_catalog.db`". |
+| D5 | Existing Compose players move by replacing what `/update/updater` serves; the Slint exe fills `runtime/` on its first start. |
+| D6 | The design in sections 3-6, including all review fixes. |
+
+Not in J6: macOS and Linux updates (signed `.app`, `rdi.sh`), code signing against antivirus
+false positives, `local_credentials.json` import into `data.db` (Slint already reads the file),
+uninstall entry, download resume, zstd-jni as a library jar (`ZSTD-LIB-PLAN.md`, deferred).
+
+## 2. Code facts (checked 2026-11-25)
+
+- `client/installer` (Rust): default folder = largest non-C fixed SSD `<X>:\mc\rdi`, else
+  `Documents\rdi`; folder picker; Y/N for shortcuts; streams the embedded `client.tar.zst` into a
+  staging folder, requires `start.exe`, merges over the install folder (`installer.rs:80-110`),
+  creates `.lnk` files for `start.exe`. Decoder: `zstd::stream::read::Decoder::new`.
+- Today the package comes from `makeShipPackZst` / `makeShipInstaller` in
+  `client/ui/build.gradle.kts` (about line 848), from `Documents/rdi5ship`.
+- Master update routes: `server/master/.../service/UpdateService.kt` and `UiReleaseStore.kt`,
+  registered outside `authenticate("auth-jwt")` (`RDI.kt:389` vs `:409`):
+  - `/update/ui/*`: Compose jars for Windows (`client-libs/ui/{version}/release.zip`).
+  - `/update/ui/p/{platform}/*`, `/update/script/{platform}`: Linux/macOS `rdi.sh`.
+  - `/update/updater[/hash]`: `client-libs/updaters/updater.exe.zst` + sha1.
+  - `/update/mc/{ver}[/hash]`: RDI core mod, also used by Slint (`src/play/core.rs:55,65`).
+- Today's `start.exe` is `client/updater`: calls `/update/ui/*` with backup API hosts, then
+  **replaces the whole `lib/` folder** with the Compose manifest's files
+  (`ui_library_updater.rs:108-128,151`, `library_switch_recovery.rs:83-85`); sets the install
+  folder as working directory (`main.rs:110,1270`); single-instance mutex (`main.rs:111-113`);
+  accepts `--debug`, `--app-logs`, `--no-update` (`main.rs:372-376`).
+- Compose's `UpdaterUpdater.kt` replaces `start.exe` from `/update/updater` (Windows only; waits
+  up to 15s for the old `start.exe`; deletes its backup at `:98`). Reviewed: works when that
+  route serves the Slint exe.
+- Compose's data folder is the install folder. Slint dev-only defaults that must change:
+  `src/paths.rs:6` (data dir → `CARGO_MANIFEST_DIR/../ui/run`), `src/play/runtime.rs:56`
+  (game-runtime jars, built by `:ui-service:gameRuntime`), `src/catalog/mod.rs:54`
+  (`mod_catalog.db` from Compose resources). `src/gallery.rs:236` is dev-only.
+- `src/gpu_setup.rs` loads `dxcompiler.dll` only from the exe folder; without it wgpu uses FXC
+  (`crates/rdi-renderer/src/gpu.rs:115-125`).
+- `src/config.rs:77` bails on unknown arguments. `slint-proto` has no single-instance mutex.
+- Games put game-runtime jars on their class path (`runtime.rs:92-95`, `play_ui.rs:344`) and
+  outlive the launcher (`play/recovery.rs`). Windows cannot replace an open jar.
+- `runtime.rs:62,66` tell the player 「请重新安装启动器」 on a missing manifest or schema mismatch.
+- Sizes: Slint release exe 43.2MB, `dxcompiler.dll` 22.3MB, `mod_catalog.db` 12.3MB,
+  game-runtime jars about 14MB in 12 files plus `manifest.json`.
+
+## 3. Folder layout
+
+```
+start.exe                        the Slint launcher
+dxcompiler.dll, LICENSE-LLVM.txt next to the exe (gpu_setup.rs looks only there)
+runtime/game-runtime/*.jar + manifest.json
+runtime/mod_catalog.db
+runtime/LICENSE.txt              the project's GPLv3 text
+runtime/installed.json           applied update manifest: version, then path, slot, sha1 per file
+runtime/.staging/                downloads in progress
+logs/launcher.log                the launcher log (previous run: launcher.1.log)
+launcher.lock                    single-instance lock of this data folder
+```
+
+The data folder is the install folder, as with Compose: saved accounts, `config.toml`,
+`data.db`, `mc/versions` and DLC carry over. `runtime/` is never touched by an old `start.exe`,
+and the Compose `lib/` can later be archived as one folder.
+
+## 4. Master: `/update2`
+
+Registered beside `updateRoutes()`, outside auth. `route("/update")` matches whole segments, so
+`/update2` does not clash.
+
+```
+GET /update2/{platform}/latest
+    -> {version, files: [{path, slot, sha1, size, zstSize, patches: [{from, size}]}]}
+GET /update2/blob/{sha1}               full file, zstd-compressed
+GET /update2/patch/{from}-{to}         patch, zstd --patch-from
+```
+
+```
+client-libs/launcher/{platform}/latest.txt
+client-libs/launcher/{platform}/{version}.json
+client-libs/launcher/blobs/{sha1}.zst
+client-libs/launcher/patches/{from}-{to}.zst
+```
+
+- `path` is relative to the install folder and limited to `start.exe`, `dxcompiler.dll`,
+  `LICENSE-LLVM.txt` and `runtime/...`; no `..`, no absolute paths.
+- Every sha1 in a URL is checked against `^[0-9a-f]{40}$` before touching the disk.
+- Responses are immutable; files are stored once by sha1.
+- After the switch these stay: `/update/ui/p/*`, `/update/script/*`, `/update/mc/*`. From the
+  switch on, every Slint release also refreshes `/update/updater`, so a late Compose player gets
+  the current exe. **Before the switch, never touch `/update/updater`**, or Compose players move.
+
+## 5. Release script
+
+Runs on the owner's machine; output mirrors `client-libs/launcher/` for upload.
+
+1. Build the release exe; build game-runtime (`:ui-service:gameRuntime` until J6 removes the
+   service); collect `mod_catalog.db`, `dxcompiler.dll`, `LICENSE-LLVM.txt`, Slint GPL notices.
+2. Name changed jars with their sha1 (section 6) and write `game-runtime/manifest.json`.
+3. Slots: a stable name per file (`launcher`, `dxcompiler`, `mod-catalog`, `kotlin-stdlib`,
+   `ffmpeg-natives`, ...), set in the script, independent of versioned file names.
+4. Blobs: `zstd -19 --long=27` (window at most 2^27, so zstd-jni's default limit also accepts
+   the exe on `/update/updater`).
+5. Patches: per slot, from each of the last 3 distinct sha1s; keep if under 80% of the blob.
+6. Write `{version}.json`; write `latest.txt` last.
+7. Build `client.tar.zst` with the same files plus `runtime/installed.json`, then
+   `rdi-installer.exe`.
+
+## 6. Launcher update
+
+- **Single instance.** `<data>/launcher.lock` held with `File::try_lock` (every platform; the OS
+  frees it when the process ends). A second start on the same data folder shows 「RDI启动器已经在
+  运行了。」 and exits; bringing the first window forward is not done. Separate `RDI_DATA_DIR`
+  folders stay independent, so isolated test launchers still run beside the owner's.
+- **Old arguments.** Accept and ignore `--debug`, `--app-logs`, `--no-update`.
+- **Release paths.** `paths.rs`, `runtime.rs`, `catalog/mod.rs` default to the exe folder in
+  release layout. Env overrides stay. Recommended: a cargo feature `release-layout` that only
+  the release script turns on, so dev builds keep their current paths; settle this in J6a.
+- **Update before UI.** The check starts on its own thread before GPU and window init, using
+  the same API hosts and fallbacks as other server requests, so a release that fails at GPU/UI
+  init can still be replaced.
+- **Plan.** Compare the manifest with local files. The local sha1 is the truth (cached by size
+  and mtime); `installed.json` only says which file holds which slot. A local file whose sha1
+  equals a listed `from` is the patch base; otherwise download the blob.
+- **Download and decode** into `runtime/.staging/`. Patches:
+  `zstd::stream::read::Decoder::with_ref_prefix` + `window_log_max(27)`, written to a temp file,
+  never in place. A wrong base is detected only at the end, so the result's sha1 decides; any
+  mismatch or error falls back to the blob. Reviewed with zstd 0.13.3: 43.2MB exe from a 7.2MB
+  patch in 0.16s, peak RSS about 80MB.
+- **Apply order**, only after every file is staged: jars, then `game-runtime/manifest.json` by
+  atomic rename, then `mod_catalog.db`, then `installed.json`, then `dxcompiler.dll` and the exe.
+- **Never overwrite a jar.** A changed jar goes into a new folder named by its sha1,
+  `runtime/game-runtime/<sha1 prefix>/<original file name>`, so a running game keeps its open
+  files; only `manifest.json` switches. The file name stays as it is because JPMS derives
+  automatic module names from it (`zstd-jni` has no `Automatic-Module-Name`) and Forge
+  de-duplicates libraries by module name (correction found in J6a, 2026-11-25; v1 said "a new
+  name with the sha1"). `play/runtime.rs` then accepts `<hex>/<name>.jar`. Orphans are deleted
+  later, failures tolerated, only inside `runtime/`.
+- **Exe self-check.** Before the swap, run the staged exe with `--self-check` (loads config and
+  paths, creates the GPU device without a window, exits 0). Swap only on exit code 0: rename
+  `start.exe` to `start.exe.old`, move the new exe in; `dxcompiler.dll` the same way.
+- **Rollback.** After a swap, write `runtime/update-pending.json` with a start counter. Very
+  early in startup (before GPU init) the exe raises the counter; after the main window shows, it
+  deletes `.old` and the marker. If the counter reaches 3, it restores `.old` and starts it.
+- **Texts.** `runtime.rs:62,66` say an update is pending instead of 「请重新安装启动器」, and the
+  launcher starts the update.
+- **UX.** The window opens as soon as it can; progress shows as a task; after an exe update,
+  ask for a restart; game launch waits until game-runtime is complete.
+
+## 7. Steps and gates
+
+### J6a: layout, single instance, installer package
+
+Additions found while implementing (2026-11-25), all needed to ship: the release-layout Windows
+build is a GUI program (`windows_subsystem`), so it logs to `logs/launcher.log`, logs panics and
+shows fatal errors in a dialog; the exe gets an icon and version resource (`build.rs`,
+`embed-resource`) for the installer's shortcuts; the launcher is built with `+crt-static`
+because the dev release exe imports `VCRUNTIME140.dll`, and the pack tool refuses one that does;
+`client/installer/build.rs` takes another package through `RDI_INSTALLER_PACKAGE`, so the Compose
+package in `client/installer/assets` stays untouched. Tool: `crates/rdi-release` (`pack`),
+driven by `tools/release-pack.ps1`, output in `target/ship/out`.
+
+1. Release paths (section 6) with the `release-layout` feature; dev builds unchanged.
+2. Old arguments; single-instance mutex.
+3. Pack script part: release exe + runtime files + `installed.json` → `client.tar.zst` →
+   `rdi-installer.exe` (installer code unchanged).
+4. Tests: path selection with and without the feature; argument parsing.
+
+**Gate GJ6a.** On Windows: fresh install through the installer (shortcuts, login, local pack and
+room game launch); install over an existing Compose folder keeps accounts, `config.toml`,
+`mc/versions`; old shortcut arguments start the launcher; a second start does not open a second
+launcher. Report package and installer sizes.
+
+### J6b: master routes and release script
+
+1. Kotlin store and routes for `/update2` in `server/master`, with `*Test.kt` tests: manifest
+   parse, path and sha1 validation (traversal), missing blob or patch.
+2. Release script sections 5.1-5.6 (publishing output), including the patch rule.
+
+### J6c: launcher update
+
+1. `src/update/`: plan, download, patch decode, staging, apply order, jar naming, orphan cleanup.
+2. Self-check argument, exe and DLL swap, rollback counter.
+3. Task UI, restart prompt, game launch wait, new texts.
+4. Unit tests with temp folders: plan from local files, wrong base → blob, interrupted apply,
+   orphan cleanup limited to `runtime/`.
+
+**Gate GJ6bc** on a local master: publish version A, then B. The launcher on A updates to B
+through patches (report bytes downloaded vs full). Fault cases: corrupt patch → blob; download
+killed halfway → next start completes; staged exe that fails `--self-check` → no swap; exe that
+crashes at GPU init after a swap → restored after 3 starts; a game running during the update
+keeps running and the next launch uses the new jars.
+
+### J6d: switch rehearsal
+
+On a local master: a Compose install, then put the Slint exe at `/update/updater`. Compose
+replaces `start.exe`; the Slint exe fills `runtime/` through `/update2`, uses FXC until
+`dxcompiler.dll` arrives, keeps the player's data, and starts a room game.
+
+**Gate GJ6d**, then GU5 (`UI-PORT-PLAN.md` section 8): nothing reaches players before the owner
+approves the switch.
+
+Not yet checked on a real Windows machine: renaming the running exe and DLL, antivirus reaction
+to a self-replacing exe. Check both in GJ6bc.

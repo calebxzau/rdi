@@ -1,3 +1,5 @@
+// J6a: the shipped Windows launcher is a GUI program, so a double-click opens no console.
+#![cfg_attr(all(windows, feature = "release-layout"), windows_subsystem = "windows")]
 mod anim;
 mod api;
 mod app;
@@ -11,6 +13,7 @@ mod settings_ui;
 mod rdipack2;
 mod rdipack2_ui;
 mod paths;
+mod startup;
 mod credentials;
 mod msa_sessions;
 mod msa_play;
@@ -81,13 +84,32 @@ slint::include_modules!();
 #[global_allocator]
 static ALLOCATION_PROBE: rdi_slint_proto::allocation_probe::Counting =
     rdi_slint_proto::allocation_probe::Counting;
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            startup::report_fatal(&error);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     let started = Instant::now();
     let config = config::Config::read()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(&config.log))
-        .with_target(false)
-        .init();
+    paths::init()?;
+    let data = paths::data_dir();
+    let _instance = startup::lock_instance(&data)?;
+    startup::init_logging(&config.log, &data)?;
+    tracing::info!(
+        version = env!("RDI_APP_VERSION"),
+        data = %data.display(),
+        release_layout = cfg!(feature = "release-layout"),
+        "Launcher starting"
+    );
+    if !config.ignored.is_empty() {
+        tracing::info!(arguments = ?config.ignored, "Ignoring arguments of the old start.exe");
+    }
     let log_stage = |stage: &str| {
         tracing::info!(
             stage,
@@ -105,6 +127,9 @@ fn main() -> anyhow::Result<()> {
     selector.select()?;
     log_stage("backend-selected");
     let ui = AppWindow::new()?;
+    if cfg!(feature = "release-layout") {
+        ui.set_window_title(concat!("RDI ", env!("RDI_APP_VERSION")).into());
+    }
     log_stage("window-created");
     if let Some(scale) = config.scale {
         ui.window()

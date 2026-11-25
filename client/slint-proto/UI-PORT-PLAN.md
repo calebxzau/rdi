@@ -408,11 +408,12 @@ Modpack changes that touch server-side logic must run `modpackServiceTest` from 
 
 ## 8. U5: switch
 
-- Parity checklist across all screens, signed off by the owner, listing the cut features.
+- ~~Parity checklist across all screens~~ Dropped by the owner 2026-11-25: no screen-by-screen comparison with Compose before the switch.
 - Real-Mac and real-GPU Linux tests, including IME and game launch.
-- Packaging: native binary, `dxcompiler.dll` and `LICENSE-LLVM.txt`, Slint GPL notices, Kotlin service jars per platform in the existing manifests. The updater starts the new launcher.
-- Keep a fallback to the Compose launcher for at least one release.
-- Only after that does the owner decide what happens to the Compose code. Archive, never delete.
+- Packaging: native binary, `dxcompiler.dll` and `LICENSE-LLVM.txt`, Slint GPL notices, game runtime jars per platform. **Changed 2026-11-25:** no separate bootstrapper; the Slint launcher ships as `start.exe` and updates itself. See "Release layout" under J6 in `JVM-REMOVAL-PLAN.md`.
+- **No Compose fallback (owner, 2026-11-25).** Once the switch ships, the Compose launcher is no longer supported or offered.
+- **Launcher MCP is a release gate (owner, 2026-11-25).** Modpack upload has no Slint screen, so the switch waits for M4 of `LAUNCHER-MCP-PLAN.md` (upload through the launcher MCP).
+- After the switch the owner decides what happens to the Compose code. Archive, never delete.
 
 Packaging details get their own plan at this point. **Stop at GU5** before anything reaches players.
 

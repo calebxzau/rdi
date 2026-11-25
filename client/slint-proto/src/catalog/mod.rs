@@ -50,8 +50,10 @@ impl Catalog {
         let mut catalog = Self::with_transport(
             tr,
             http,
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../ui/mod-catalog/src/main/resources/mod_catalog.db"),
+            // J6a: `<install>/runtime/mod_catalog.db` in the release layout.
+            crate::paths::choose(None, crate::paths::runtime_dir().map(|dir| dir.join("mod_catalog.db")), || {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/mod-catalog/src/main/resources/mod_catalog.db")
+            }),
         );
         catalog.disk = match disk::ProjectDiskCache::open(&disk::path(data)) {
             Ok(cache) => Some(cache),

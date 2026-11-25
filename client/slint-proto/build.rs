@@ -16,6 +16,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("app version missing")?;
     println!("cargo:rustc-env=RDI_APP_VERSION={version}");
     slint_build::compile("ui/app.slint")?;
+    if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
+        embed_windows_resources(&version)?;
+    }
     println!("cargo:rerun-if-changed={DXC_DLL}");
     if env::var("CARGO_CFG_TARGET_OS")? == "windows"
         && env::var("CARGO_CFG_TARGET_ARCH")? == "x86_64"
@@ -29,4 +32,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::copy(DXC_DLL, profile_dir.join("dxcompiler.dll"))?;
     }
     Ok(())
+}
+
+/// J6a: the exe icon, which the installer's shortcuts show, and the version shown in Explorer.
+fn embed_windows_resources(version: &str) -> Result<(), Box<dyn std::error::Error>> {
+    const ICON: &str = "../ui/assets/src/main/resources/icon.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    let icon = fs::canonicalize(ICON)?;
+    // Windows paths from canonicalize carry a `\\?\` prefix, which rc.exe does not read.
+    let icon = icon.to_string_lossy();
+    let icon = icon.strip_prefix(r"\\?\").unwrap_or(&icon).replace('\\', "\\\\");
+    let numbers = version_numbers(version);
+    let rc = format!(
+        r#"1 ICON "{icon}"
+
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "calebxzau\0"
+            VALUE "FileDescription", "RDI Launcher\0"
+            VALUE "FileVersion", "{version}\0"
+            VALUE "InternalName", "rdi-launcher\0"
+            VALUE "OriginalFilename", "start.exe\0"
+            VALUE "ProductName", "rdi\0"
+            VALUE "ProductVersion", "{version}\0"
+            VALUE "LegalCopyright", "calebxzau, GPLv3\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
+    let path = PathBuf::from(env::var("OUT_DIR")?).join("launcher.rc");
+    fs::write(&path, rc)?;
+    embed_resource::compile(&path, embed_resource::NONE)
+        .manifest_optional()
+        .map_err(|result| format!("编译Windows资源失败: {result}"))?;
+    Ok(())
+}
+
+/// `6.7.15` → `6,7,15,0`; parts that are not numbers count as 0.
+fn version_numbers(version: &str) -> String {
+    let mut parts: Vec<u16> = version
+        .split(['.', '-'])
+        .take(4)
+        .map(|part| part.parse().unwrap_or(0))
+        .collect();
+    parts.resize(4, 0);
+    parts.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
 }

@@ -34,7 +34,6 @@ pub struct GameRuntime {
     pub forgeguard: Option<PathBuf>,
 }
 
-/// `RDI_GAME_RUNTIME_DIR`, else the development build output beside the service.
 /// Which runtimes a room game gets: `RdiRuntimeSelection` (GTNH has Kotlin through Forgelin),
 /// `needsForgeRuntime` (no Kotlin for Fabric) and `resolveMediaRuntime` (1.20.1 and 1.21.1 only).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,10 +50,14 @@ impl Selection {
     }
 }
 
+/// `RDI_GAME_RUNTIME_DIR`, else `<install>/runtime/game-runtime` in the release layout, else the
+/// development build output beside the service.
 pub fn default_dir() -> PathBuf {
-    std::env::var_os("RDI_GAME_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/ui-service/build/game-runtime")
-    })
+    crate::paths::choose(
+        std::env::var_os("RDI_GAME_RUNTIME_DIR").map(PathBuf::from),
+        crate::paths::runtime_dir().map(|dir| dir.join("game-runtime")),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/ui-service/build/game-runtime"),
+    )
 }
 
 impl GameRuntime {

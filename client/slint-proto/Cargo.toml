@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rdi-renderer"]
+members = ["crates/rdi-renderer", "crates/rdi-release"]
 resolver = "3"
 
 [package]
@@ -9,6 +9,9 @@ edition = "2024"
 
 [features]
 allocation-probe = ["rdi-renderer/allocation-probe"]
+# J6a: the shipped layout. Data and runtime files sit next to the exe, the Windows build has no
+# console and logs to a file. Only the release pack script turns it on; dev builds keep their paths.
+release-layout = []
 
 [dependencies]
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
@@ -91,6 +94,8 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 
 [build-dependencies]
 slint-build = "=1.18.1"
+# J6a: exe icon and version information; the same version as client/installer and client/updater.
+embed-resource = "=3.0.11"
 
 # Everyday builds and tests: line numbers for our own code, no debug info for dependencies.
 [profile.dev]

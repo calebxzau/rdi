@@ -19,11 +19,11 @@ The Slint launcher currently runs a headless Kotlin process, `ui-service`, for a
 | J3 | Start the JVM on demand, only for install and game launch | `src/api/mod.rs` | **Done; owner accepted GJ3 2026-11-10** |
 | J4 | Tasks, downloads, local pack import | `tasks.*`, `installer.*`, `mod-catalog`, `client-store` | Design approved 2026-11-10; handoff `J4-PLAN.md`; GJ4a passed 2026-11-10; J4b partial implementation and validation recorded; parity work remains; GJ4b not passed |
 | J5 | Game launch, local game proxy, Microsoft login, node routing | `mclaunch`, `host.start`, `game.*`, `packPlay.*`, `NodeRefreshCoordinator` | Not designed |
-| J6 | Remove `ui-service`, package and switch | Updater and release manifests | Not designed |
+| J6 | Remove `ui-service`, package and switch | Updater and release manifests | Install and update design approved 2026-11-25; plan `J6-PLAN.md` (J6a-J6d); not started |
 
 J3 gives the first large memory gain: the service used about 250MiB working set in earlier measurements (GU3). Whether `mediaproc` and `anvilrw` are reachable from the Slint flow, and whether the local game proxy can reuse existing Rust code, is not yet checked. Answer both when designing J4 and J5.
 
-**J6 to-do: saved account storage (owner agreed 2026-11-09).** Keep `local_credentials.json` until the Compose launcher is retired, because Compose reads it and Kotlin rejects a `data.db` schema version above its own. After the switch, import it once into `data.db`, passwords included. The owner decided not to use the OS credential manager, so passwords stay readable by anything that can read the data directory, as they are today. Rename the old file only after the import succeeds; if the import fails, keep the file and log the error.
+**J6 to-do: saved account storage (owner agreed 2026-11-09).** Keep `local_credentials.json` until the Compose launcher is retired, because Compose reads it and Kotlin rejects a `data.db` schema version above its own. After the switch, import it once into `data.db`, passwords included. (2026-11-25: there is no Compose fallback, so the switch is the retirement.) The owner decided not to use the OS credential manager, so passwords stay readable by anything that can read the data directory, as they are today. Rename the old file only after the import succeeds; if the import fails, keep the file and log the error.
 
 ### Relation to the UI port
 
@@ -522,3 +522,44 @@ starts in game; Compose lists it and reuses the cache.
 
 - 2026-11-10: J4b Rust downloader/cache/catalog/archive implementation and protocol v5 cleanup added. Validation and remaining acceptance gaps are recorded in `evidence/jvm-removal/j4b/`. GJ4b is not passed; no commit and no J5.
 - 2026-11-22: J4c (room pack install in Rust, `J4C-PLAN.md`) implemented; automated checks pass; isolated live run installed four real packs and entered a room game. Fixed the J4b downloader JSON content-type check. Stop at GJ4c: `evidence/jvm-removal/j4c/`. No commit.
+
+
+## Phase J6: release layout (owner decisions 2026-11-25)
+
+The install and update design was approved later on 2026-11-25; details and steps are in
+`J6-PLAN.md`. Where this section and `J6-PLAN.md` differ, `J6-PLAN.md` wins.
+
+- **One executable, no bootstrapper.** `client/updater` (`start.exe`) existed because the
+  Compose launcher could not be opened by double-click. The Slint launcher can, so it is not
+  put behind another program. Splitting the Rust code into several `rdi_*.dll` files was
+  rejected: Rust has no stable ABI, and Slint and the renderer share one wgpu device.
+- **The Slint launcher ships as `start.exe`.** The installer requires `start.exe` and creates
+  its shortcuts for it (`client/installer/src/installer.rs`). Compose already replaces
+  `start.exe` on every start (`UpdaterUpdater.kt`: sha1 check, `.pending` file, backup,
+  atomic move), so pointing the server's updater entry at the Slint executable moves existing
+  players to the new launcher with no migration program.
+- **Self-update.** Windows allows renaming a running executable: download, check sha1, rename
+  `start.exe` to `start.exe.old`, move the new file in place, ask for a restart. The next start
+  deletes `.old`; if the new version fails to start, restore `.old`. `dxcompiler.dll` is loaded
+  at startup and is replaced the same way.
+- **Duties taken over from `client/updater`:** updating files from a manifest
+  (`game-runtime` jars and `mod_catalog.db` under `runtime/`, not `lib/`; `dxcompiler.dll`); Java 25 discovery and install
+  (already in `src/java_runtime.rs`); the backup API and IPv4 route choice for update checks;
+  a single-instance mutex. The uninstall menu moves to settings or is dropped; the solid window
+  and JVM argument options are dropped.
+- **No Compose fallback.** After the switch the Compose launcher is not supported or offered.
+- **Binary delta updates (owner, 2026-11-25).** Large files are updated with
+  `zstd --patch-from` patches built from earlier releases, with the full compressed file as the
+  fallback. The client applies a patch only when its file's sha1 matches the patch's base,
+  checks the result's sha1, and downloads the full file on any mismatch or error. The `zstd`
+  crate is already a dependency; patches over 128MiB windows need `--long` on both sides.
+  Measured 2026-11-25 (a worst case, three weeks of work apart): launcher 32.1MB → 41.7MB,
+  full `-19 --long=27` 14.6MB, patch 8.3MB (57%). Adjacent releases still need a measurement.
+  ~~Patched files: the launcher executable and `mod_catalog.db` only.~~ **Replaced later on
+  2026-11-25: every file may be patched**; per slot, patches from the last 3 distinct sha1s,
+  kept only under 80% of the full file (kotlin-stdlib 2.4.10 → 2.4.21: 33%; FFmpeg natives
+  rdi1 → rdi2: 81%). Routes: `/update2`, see `J6-PLAN.md`.
+- **Open:** macOS and Linux updates (today `rdi.sh` updates itself; a signed `.app` breaks when
+  its binary is replaced) and code signing against antivirus false positives on a
+  self-replacing executable. What `/update/*` serves after the switch is settled in `J6-PLAN.md`
+  section 4.

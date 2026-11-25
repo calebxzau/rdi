@@ -18,6 +18,9 @@ pub struct Config {
     pub scale: Option<f32>,
     pub log: String,
     pub server: String,
+    /// J6a: arguments of the old `start.exe` (`client/updater`), accepted and ignored so old
+    /// shortcuts and scripts keep working; logged once logging is up.
+    pub ignored: Vec<String>,
 }
 /// The RDI server address: `RDI_PROTO_SERVER` for development, else the production one.
 pub fn primary_server() -> String {
@@ -26,6 +29,10 @@ pub fn primary_server() -> String {
 
 impl Config {
     pub fn read() -> Result<Self> {
+        Self::parse(std::env::args().skip(1))
+    }
+
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut c = Self {
             gallery: false,
             ui_proof: false,
@@ -41,9 +48,14 @@ impl Config {
             scale: None,
             log: "info".into(),
             server: primary_server(),
+            ignored: Vec::new(),
         };
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter();
         while let Some(a) = args.next() {
+            if is_old_updater_argument(&a) {
+                c.ignored.push(a);
+                continue;
+            }
             match a.as_str() {
                 "--gallery" => c.gallery = true,
                 "--ui-proof" => c.ui_proof = true,
@@ -85,5 +97,36 @@ impl Config {
             std::env::var("RDI_PROTO_USR").context("请设置RDI_PROTO_USR和RDI_PROTO_PWD后重试")?,
             std::env::var("RDI_PROTO_PWD").context("请设置RDI_PROTO_USR和RDI_PROTO_PWD后重试")?,
         ))
+    }
+}
+
+/// `client/updater` `parse_launch_options`: `--debug`, `--app-logs`, `--no-update` and
+/// `--jvmArg=...`, compared without case as there.
+fn is_old_updater_argument(argument: &str) -> bool {
+    const JVM_ARGUMENT_PREFIX: &str = "--jvmarg=";
+    ["--debug", "--app-logs", "--no-update"].iter().any(|old| argument.eq_ignore_ascii_case(old))
+        || argument.get(..JVM_ARGUMENT_PREFIX.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(JVM_ARGUMENT_PREFIX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Config> {
+        Config::parse(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn old_start_exe_arguments_are_ignored() {
+        let c = parse(&["--debug", "--APP-LOGS", "--no-update", "--jvmArg=-Xmx4G -Dx=1", "--log", "debug"]).unwrap();
+        assert_eq!(c.ignored, ["--debug", "--APP-LOGS", "--no-update", "--jvmArg=-Xmx4G -Dx=1"]);
+        assert_eq!(c.log, "debug");
+    }
+
+    #[test]
+    fn unknown_arguments_still_fail() {
+        assert!(parse(&["--updat"]).is_err());
+        assert!(parse(&["--jvm"]).is_err());
+        assert!(parse(&[]).unwrap().ignored.is_empty());
     }
 }
