@@ -6,7 +6,7 @@ publish = false
 description = "Build-time subset of the launcher's icon font to the code points the UI uses (ICON-FONT-PLAN.md)."
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # Google fontations' subsetter (formerly klippa). 0.x with frequent breaking releases: pinned.
 skera = "=0.10.0"
 # The read-fonts version skera 0.10.0 uses, so `FontRef` and `IntSet` are the same types.

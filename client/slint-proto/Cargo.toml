@@ -20,10 +20,10 @@ sha1 = "=0.10.7"
 # J5a: offline player UUIDs are MD5 name UUIDs, as Java UUID.nameUUIDFromBytes.
 md-5 = "=0.10.6"
 # J5a: Mojang rules match os.version with a regular expression; already in the lock file.
-regex = "=1.13.1"
+regex = "=1.13.2"
 sha2 = "=0.10.9"
-encoding_rs = "=0.8.41"
-uuid = { version = "=1.29.0", features = ["v7"] }
+encoding_rs = "=0.8.44"
+uuid = { version = "=1.29.3", features = ["v7"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 # J4c: client pack archives are tar.zst; the zstd C library builds through zigbuild.
 tar = { version = "=0.4.46", default-features = false }
@@ -41,26 +41,26 @@ rdi-local-proxy = { path = "../local-proxy-rs" }
 rdi-session-resume = { path = "../../common/session-resume-rs" }
 # A3: save import (导入存档): strict save reading and player UUID remapping.
 rdi-anvilrw = { path = "../../common/anvilrw-rs" }
-glam = "=0.34.1"
+glam = "=0.34.3"
 half = "=2.7.1"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 pollster = "=0.4.0"
-slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "unstable-wgpu-30", "unstable-winit-030"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "unstable-wgpu-30", "unstable-winit-030"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "form", "gzip", "deflate", "system-proxy"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 base64 = "0.23.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-lru = "0.19.0"
+lru = "0.19.2"
 rfd = "=0.17.2"
-webbrowser = "=1.2.5"
-anyhow = "1.0.104"
+webbrowser = "=1.2.7"
+anyhow = "1.0.105"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Launcher MCP: a small local HTTP server; these versions were already locked through reqwest.
-hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 # Launcher MCP token: 32 bytes from the OS random source; already in the lock file.
@@ -78,13 +78,13 @@ trash = "=5.4.0"
 # Image disk cache: RFC 9111 freshness and revalidation rules (IMAGE-CACHE-PLAN.md D5).
 http-cache-semantics = { version = "=3.0.0", default-features = false, features = ["serde", "reqwest"] }
 toml = "=0.9.12"
-sysinfo = "=0.40.1"
+sysinfo = "=0.40.4"
 # Compiles SQLite from source, so data.db needs no system library (J2 D2).
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 
 # Load fontconfig at run time, so cross-compiling for Linux needs no pkg-config or sysroot.
 [target.'cfg(target_os = "linux")'.dependencies]
-fontique = { version = "=0.11.1", features = ["fontconfig-dlopen"] }
+fontique = { version = "=0.12.0", features = ["fontconfig-dlopen"] }
 
 [target.'cfg(windows)'.dependencies]
 wmi = "=0.18.4"
@@ -93,12 +93,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 
 [dev-dependencies]
-naga = { version = "30.0.1", features = ["wgsl-in"] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 
 [build-dependencies]
-slint-build = "=1.18.1"
+slint-build = "=1.19.1"
 # J6a: exe icon and version information; the same version as client/installer and client/updater.
-embed-resource = "=3.0.11"
+embed-resource = "=3.0.12"
 # ICON-FONT-PLAN.md: the icon font cut to the code points the UI uses.
 rdi-icon-font = { path = "crates/rdi-icon-font" }
 

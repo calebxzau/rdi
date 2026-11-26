@@ -6,11 +6,11 @@ description = "Strict save reading and player UUID remapping for importing Minec
 
 # Versions match client/slint-proto so the launcher builds one copy of each.
 [dependencies]
-flate2 = "=1.1.10"
-crc32fast = "=1.5.3"
+flate2 = "=1.1.11"
+crc32fast = "=1.5.6"
 zstd = { version = "=0.13.3", default-features = false }
-regex = "=1.13.1"
-uuid = "=1.29.0"
+regex = "=1.13.2"
+uuid = "=1.29.3"
 md-5 = "=0.10.6"
 tempfile = "=3.27.0"
 
