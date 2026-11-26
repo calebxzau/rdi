@@ -34,16 +34,26 @@ struct Loaded {
     packs: Vec<crate::packs::InstalledPack>,
 }
 struct Art {
-    icon: Option<image::RgbaImage>,
     owner: Option<image::RgbaImage>,
     heads: Vec<image::RgbaImage>,
 }
+/// A tile's owner head and online player heads. Pack icons are cached apart from them, so a
+/// player joining a room does not reload its icon.
 #[derive(Clone)]
-struct CachedArt {
-    icon: slint::Image,
-    has_icon: bool,
+struct People {
     owner: slint::Image,
     heads: ModelRc<slint::Image>,
+}
+/// Pack icon by `icon_key`; `None` is an icon that failed, shown as the name letter.
+type IconCache = lru::LruCache<String, Option<slint::Image>>;
+type PeopleCache = lru::LruCache<String, People>;
+/// Never fewer entries than this; `grow` raises it to twice what one screen needs, so loading an
+/// icon can never push out another one still on screen (that made icons flash).
+const ART_CACHE_MIN: usize = 60;
+const ART_JOBS: usize = 8;
+enum ArtJob {
+    Icon(String),
+    People(ArtSource),
 }
 enum Event {
     Loaded(u64, Result<Loaded>),
@@ -56,6 +66,7 @@ enum Event {
     Page(u64, Result<Vec<HostBrief>>),
     Online(u64, Result<Vec<String>>),
     Art(u64, String, Art),
+    Icon(u64, String, Option<image::RgbaImage>),
     /// U4c1: `/host/my` again after a room was created, deleted or left.
     Mine(u64, Result<Vec<HostBrief>>),
     /// U4e2: the account's new skin and cape after 确认使用 or 导入正版皮肤.
@@ -129,29 +140,72 @@ impl OnlineCrowd {
     }
 }
 impl ArtSource {
-    fn key(&self, size: u32) -> String {
+    fn icon_key(url: &str, size: u32) -> String {
+        format!("i|{size}|{url}")
+    }
+    fn people_key(&self, size: u32) -> String {
         format!(
-            "{}|{}|{size}|{}|{}",
+            "p|{}|{size}|{}|{}",
             self.id,
-            self.url.as_deref().unwrap_or(""),
             self.owner.as_deref().unwrap_or(""),
             self.heads.join(",")
         )
     }
 }
+/// What a tile shows now. Each part is `None` while it loads; the tile then keeps what it showed
+/// before (`Shown::keep`) instead of falling back to the letter.
+struct ArtLookup {
+    icon: Option<Option<slint::Image>>,
+    people: Option<People>,
+}
+/// Looks up a visible tile's icon and heads, queueing jobs for what is missing.
+fn lookup_art(
+    icons: &mut IconCache,
+    people: &mut PeopleCache,
+    source: &ArtSource,
+    size: u32,
+    fallback: &slint::Image,
+    wanted: &mut HashSet<String>,
+    pending: &mut Vec<(String, ArtJob)>,
+) -> ArtLookup {
+    let icon = match source.url.as_deref().filter(|url| !url.is_empty()) {
+        None => Some(None),
+        Some(url) => {
+            let key = ArtSource::icon_key(url, size);
+            wanted.insert(key.clone());
+            let cached = icons.get(&key).cloned();
+            if cached.is_none() {
+                pending.push((key, ArtJob::Icon(url.to_owned())));
+            }
+            cached
+        }
+    };
+    let people = if source.owner.is_none() && source.heads.is_empty() {
+        // No placeholder heads: a fresh model per refresh would make every row compare unequal.
+        Some(People { owner: fallback.clone(), heads: ModelRc::default() })
+    } else {
+        let key = source.people_key(size);
+        wanted.insert(key.clone());
+        let cached = people.get(&key).cloned();
+        if cached.is_none() {
+            pending.push((key, ArtJob::People(source.clone())));
+        }
+        cached
+    };
+    ArtLookup { icon, people }
+}
+/// Raises the capacity to twice the entries one refresh wants; it never shrinks.
+fn grow<V>(cache: &mut lru::LruCache<String, V>, wanted: usize) {
+    let capacity = (wanted * 2).max(ART_CACHE_MIN);
+    if capacity > cache.cap().get() {
+        cache.resize(NonZeroUsize::new(capacity).expect("capacity is at least ART_CACHE_MIN"));
+    }
+}
 impl Entry {
-    fn tile(&self, art: Option<CachedArt>, fallback: &slint::Image) -> TileData {
-        let (icon, has_icon, owner, heads) = art
-            .map(|a| (a.icon, a.has_icon, a.owner, a.heads))
-            .unwrap_or_else(|| {
-                // No placeholder heads: a fresh model per refresh would make every row compare unequal.
-                (
-                    slint::Image::default(),
-                    false,
-                    fallback.clone(),
-                    ModelRc::default(),
-                )
-            });
+    /// The tile without its art; `refresh` fills in the icon and heads of visible tiles.
+    fn tile(&self, fallback: &slint::Image) -> TileData {
+        let (icon, has_icon, owner, heads) =
+            (slint::Image::default(), false, fallback.clone(), ModelRc::default());
         TileData {
             id: self.art.id.clone().into(),
             name: self.name.clone().into(),
@@ -223,7 +277,8 @@ pub struct App {
     closet_ui: Rc<RefCell<crate::closet_ui::ClosetUi>>,
     mcp_ui: Rc<RefCell<crate::mcp_ui::McpUi>>,
     heads: HeadCache,
-    cache: lru::LruCache<String, CachedArt>,
+    icons: IconCache,
+    people: PeopleCache,
     jobs: HashMap<String, JoinHandle<()>>,
     page_job: Option<JoinHandle<()>>,
     login_job: Option<JoinHandle<()>>,
@@ -315,7 +370,8 @@ impl App {
             login_ui,
             play_revision: 0,
             heads: HeadCache::default(),
-            cache: lru::LruCache::new(NonZeroUsize::new(60).unwrap()),
+            icons: lru::LruCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap()),
+            people: lru::LruCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap()),
             jobs: HashMap::new(),
             page_job: None,
             login_job: None,
@@ -621,7 +677,8 @@ impl App {
         ui.set_page_error("".into());
         ui.set_loading_more(false);
         self.packs.clear();
-        self.cache.clear();
+        self.icons.clear();
+        self.people.clear();
         for model in &self.tiles {
             model.clear();
         }
@@ -692,7 +749,8 @@ impl App {
         self.packs.clear();
         self.pack_ui.borrow_mut().connect(None);
         self.api = None;
-        self.cache.clear();
+        self.icons.clear();
+        self.people.clear();
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -881,6 +939,8 @@ impl App {
         if ui.get_host_list_visible() {
             let visible =
                 ui.get_host_list_first_room() as usize..ui.get_host_list_end_room() as usize;
+            // What each room showed, kept while its new art loads.
+            let shown: HashMap<_, _> = self.host_list_rows.iter().map(|row| (row.id.clone(), row)).collect();
             let rows = self
                 .hosts
                 .shown(true)
@@ -900,24 +960,41 @@ impl App {
                         ..Default::default()
                     };
                     if visible.contains(&index) {
-                        let url = host.icon_url.as_ref().filter(|url| !url.is_empty());
-                        if url.is_none() && host.online_player_ids.is_empty() {
-                            return row;
-                        }
                         let source = ArtSource {
                             id: host.id.clone(),
-                            url: url.cloned(),
+                            url: host.icon_url.clone(),
                             owner: None,
                             heads: host.online_player_ids.iter().take(5).cloned().collect(),
                         };
-                        let key = source.key(size);
-                        wanted.insert(key.clone());
-                        if let Some(art) = self.cache.get(&key) {
-                            row.icon = art.icon.clone();
-                            row.has_icon = art.has_icon;
-                            row.heads = art.heads.clone();
-                        } else {
-                            pending.push((key, source));
+                        let art = lookup_art(
+                            &mut self.icons,
+                            &mut self.people,
+                            &source,
+                            size,
+                            &self.fallback,
+                            &mut wanted,
+                            &mut pending,
+                        );
+                        let before = shown.get(&row.id);
+                        match art.icon {
+                            Some(icon) => {
+                                row.has_icon = icon.is_some();
+                                row.icon = icon.unwrap_or_default();
+                            }
+                            None => {
+                                if let Some(before) = before.filter(|b| b.has_icon) {
+                                    row.icon = before.icon.clone();
+                                    row.has_icon = true;
+                                }
+                            }
+                        }
+                        match art.people {
+                            Some(people) => row.heads = people.heads,
+                            None => {
+                                if let Some(before) = before {
+                                    row.heads = before.heads.clone();
+                                }
+                            }
                         }
                     }
                     row
@@ -942,29 +1019,59 @@ impl App {
                 pitch,
                 entries.len().div_ceil(columns),
             );
+            let shown: HashMap<_, _> = self.tiles[tab].iter().map(|tile| (tile.id.clone(), tile)).collect();
             let model: Vec<_> = entries
                 .iter()
                 .enumerate()
                 .map(|(index, e)| {
-                    let key = e.art.key(size);
                     let visible = rows.contains(&(index / columns))
                         && (self.selected == tab
                             || (ui.get_tab_position() > 0.0 && ui.get_tab_position() < 1.0));
-                    let art = if visible {
-                        wanted.insert(key.clone());
-                        let cached = self.cache.get(&key).cloned();
-                        if cached.is_none() {
-                            pending.push((key, e.art.clone()));
+                    let mut tile = e.tile(&self.fallback);
+                    if visible {
+                        let art = lookup_art(
+                            &mut self.icons,
+                            &mut self.people,
+                            &e.art,
+                            size,
+                            &self.fallback,
+                            &mut wanted,
+                            &mut pending,
+                        );
+                        let before = shown.get(&tile.id);
+                        match art.icon {
+                            Some(icon) => {
+                                tile.has_icon = icon.is_some();
+                                tile.icon = icon.unwrap_or_default();
+                            }
+                            None => {
+                                if let Some(before) = before.filter(|b| b.has_icon) {
+                                    tile.icon = before.icon.clone();
+                                    tile.has_icon = true;
+                                }
+                            }
                         }
-                        cached
-                    } else {
-                        None
-                    };
-                    e.tile(art, &self.fallback)
+                        match art.people {
+                            Some(people) => {
+                                tile.owner = people.owner;
+                                tile.heads = people.heads;
+                            }
+                            None => {
+                                if let Some(before) = before {
+                                    tile.owner = before.owner.clone();
+                                    tile.heads = before.heads.clone();
+                                }
+                            }
+                        }
+                    }
+                    tile
                 })
                 .collect();
             sync_rows(&self.tiles[tab], model);
         }
+        let icon_count = wanted.iter().filter(|key| key.starts_with("i|")).count();
+        grow(&mut self.icons, icon_count);
+        grow(&mut self.people, wanted.len() - icon_count);
         self.jobs.retain(|key, job| {
             if wanted.contains(key) {
                 true
@@ -976,68 +1083,66 @@ impl App {
         let Some(api) = self.api.clone() else {
             return;
         };
-        for (key, source) in pending {
-            if self.jobs.len() >= 6 {
+        for (key, job) in pending {
+            if self.jobs.len() >= ART_JOBS {
                 break;
             }
             if self.jobs.contains_key(&key) {
                 continue;
             }
-            let api = api.clone();
-            let heads = self.heads.clone();
             let tx = self.tx.clone();
             let epoch = self.epoch;
             let jobkey = key.clone();
-            let fallback = images::steve();
-            let job = self.runtime.spawn(async move {
-                let icon = if let Some(url) = source.url.filter(|u| !u.is_empty()) {
-                    match images::icon(&api.http, &url, size).await {
-                        Ok(i) => Some(i),
-                        Err(error) => {
-                            let host = reqwest::Url::parse(&url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_owned));
-                            tracing::warn!(?host,id=%source.id,error=?error,"Icon fallback");
+            let handle = match job {
+                ArtJob::Icon(url) => {
+                    let http = api.http.clone();
+                    self.runtime.spawn(async move {
+                        let icon = match images::icon(&http, &url, size).await {
+                            Ok(icon) => Some(icon),
+                            Err(error) => {
+                                let host = reqwest::Url::parse(&url)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_owned));
+                                tracing::warn!(?host, error = ?error, "Icon fallback");
+                                None
+                            }
+                        };
+                        let _ = tx.send(Event::Icon(epoch, jobkey, icon));
+                    })
+                }
+                ArtJob::People(source) => {
+                    let api = api.clone();
+                    let heads = self.heads.clone();
+                    let fallback = images::steve();
+                    self.runtime.spawn(async move {
+                        let owner = if let Some(uid) = source.owner {
+                            match heads.get(&api, &uid).await {
+                                Ok(h) => Some(h),
+                                Err(error) => {
+                                    tracing::warn!(error=?error,"Owner head fallback");
+                                    None
+                                }
+                            }
+                        } else {
                             None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let owner = if let Some(uid) = source.owner {
-                    match heads.get(&api, &uid).await {
-                        Ok(h) => Some(h),
-                        Err(error) => {
-                            tracing::warn!(error=?error,"Owner head fallback");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let mut online = vec![];
-                for uid in source.heads {
-                    match heads.get(&api, &uid).await {
-                        Ok(h) => online.push(h),
-                        Err(error) => {
-                            tracing::warn!(error=?error,"Player head fallback");
-                            if let Ok(h) = &fallback {
-                                online.push(h.clone());
+                        };
+                        let mut online = vec![];
+                        for uid in source.heads {
+                            match heads.get(&api, &uid).await {
+                                Ok(h) => online.push(h),
+                                Err(error) => {
+                                    tracing::warn!(error=?error,"Player head fallback");
+                                    if let Ok(h) = &fallback {
+                                        online.push(h.clone());
+                                    }
+                                }
                             }
                         }
-                    }
+                        let _ = tx.send(Event::Art(epoch, jobkey, Art { owner, heads: online }));
+                    })
                 }
-                let _ = tx.send(Event::Art(
-                    epoch,
-                    jobkey,
-                    Art {
-                        icon,
-                        owner,
-                        heads: online,
-                    },
-                ));
-            });
-            self.jobs.insert(key, job);
+            };
+            self.jobs.insert(key, handle);
         }
     }
     /// The task list, for work that runs outside a task (J6c launcher update).
@@ -1302,11 +1407,9 @@ impl App {
                 Event::Art(epoch, key, art)
                     if epoch == self.epoch && self.jobs.remove(&key).is_some() =>
                 {
-                    self.cache.put(
+                    self.people.put(
                         key,
-                        CachedArt {
-                            has_icon: art.icon.is_some(),
-                            icon: art.icon.as_ref().map(images::to_slint).unwrap_or_default(),
+                        People {
                             owner: art
                                 .owner
                                 .as_ref()
@@ -1317,6 +1420,12 @@ impl App {
                             )),
                         },
                     );
+                    dirty = true;
+                }
+                Event::Icon(epoch, key, icon)
+                    if epoch == self.epoch && self.jobs.remove(&key).is_some() =>
+                {
+                    self.icons.put(key, icon.as_ref().map(images::to_slint));
                     dirty = true;
                 }
                 _ => {}
@@ -1446,6 +1555,67 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn room(id: &str, url: Option<&str>, heads: &[&str]) -> ArtSource {
+        ArtSource {
+            id: id.into(),
+            url: url.map(str::to_owned),
+            owner: None,
+            heads: heads.iter().map(|h| (*h).to_owned()).collect(),
+        }
+    }
+
+    fn lookup(
+        icons: &mut IconCache,
+        people: &mut PeopleCache,
+        source: &ArtSource,
+        wanted: &mut HashSet<String>,
+    ) -> (ArtLookup, Vec<String>) {
+        let mut pending = vec![];
+        let art = lookup_art(icons, people, source, 216, &slint::Image::default(), wanted, &mut pending);
+        (art, pending.into_iter().map(|(key, _)| key).collect())
+    }
+
+    #[test]
+    fn icon_is_shared_and_survives_online_player_changes() {
+        let mut icons = IconCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap());
+        let mut people = PeopleCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap());
+        let mut wanted = HashSet::new();
+        let (art, pending) = lookup(&mut icons, &mut people, &room("a", Some("u"), &["p1"]), &mut wanted);
+        assert!(art.icon.is_none() && art.people.is_none());
+        assert_eq!(pending, ["i|216|u", "p|a|216||p1"]);
+        icons.put("i|216|u".into(), Some(slint::Image::default()));
+        // Another player joins: the heads reload, the icon stays.
+        let (art, pending) = lookup(&mut icons, &mut people, &room("a", Some("u"), &["p1", "p2"]), &mut wanted);
+        assert!(matches!(art.icon, Some(Some(_))));
+        assert_eq!(pending, ["p|a|216||p1,p2"]);
+        // A room without icon and players needs no job.
+        let (art, pending) = lookup(&mut icons, &mut people, &room("b", None, &[]), &mut wanted);
+        assert!(matches!(art.icon, Some(None)) && art.people.is_some() && pending.is_empty());
+    }
+
+    #[test]
+    fn capacity_keeps_every_wanted_icon() {
+        let mut icons = IconCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap());
+        let mut people = PeopleCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap());
+        let mut wanted = HashSet::new();
+        let rooms: Vec<_> = (0..100).map(|i| room(&format!("r{i}"), Some(&format!("u{i}")), &[])).collect();
+        for source in &rooms {
+            lookup(&mut icons, &mut people, source, &mut wanted);
+        }
+        grow(&mut icons, wanted.len());
+        assert_eq!(icons.cap().get(), 200);
+        for i in 0..100 {
+            icons.put(format!("i|216|u{i}"), None);
+        }
+        let mut wanted = HashSet::new();
+        for source in &rooms {
+            let (art, pending) = lookup(&mut icons, &mut people, source, &mut wanted);
+            assert!(art.icon.is_some() && pending.is_empty());
+        }
+        grow(&mut icons, 10);
+        assert_eq!(icons.cap().get(), 200, "the capacity never shrinks");
+    }
 
     #[test]
     fn online_crowd_tracks_all_distinct_players_and_discards_offline_skins() {
