@@ -134,3 +134,39 @@ object UpdateService {
         return jarFile
     }
 }
+
+// J6b: Slint launcher updates (client/slint-proto/J6-PLAN.md section 4). /update stays as it is.
+private val launcherReleaseStore = LauncherReleaseStore(CLIENT_LIBS_DIR.resolve("launcher"))
+
+fun Route.launcherUpdateRoutes(store: LauncherReleaseStore = launcherReleaseStore) = route("/update2") {
+    get("/{platform}/latest") {
+        call.response.header(HttpHeaders.CacheControl, "no-cache")
+        response(data = store.latest(param("platform")))
+    }
+    // Downloads answer with real status codes, so an error text is never saved as a file.
+    get("/blob/{sha1}") {
+        val sha1 = call.parameters["sha1"].orEmpty()
+        if (!LauncherReleaseStore.isSha1(sha1)) {
+            call.respondText("非法sha1", status = HttpStatusCode.BadRequest)
+            return@get
+        }
+        respondImmutable(store.blob(sha1))
+    }
+    get("/patch/{pair}") {
+        val (from, to) = call.parameters["pair"].orEmpty().split('-').takeIf { it.size == 2 } ?: listOf("", "")
+        if (!LauncherReleaseStore.isSha1(from) || !LauncherReleaseStore.isSha1(to)) {
+            call.respondText("非法sha1", status = HttpStatusCode.BadRequest)
+            return@get
+        }
+        respondImmutable(store.patch(from, to))
+    }
+}
+
+private suspend fun RoutingContext.respondImmutable(file: File?) {
+    if (file == null) {
+        call.respondText("无此文件", status = HttpStatusCode.NotFound)
+        return
+    }
+    call.response.header(HttpHeaders.CacheControl, "public, max-age=31536000, immutable")
+    call.respondFile(file)
+}

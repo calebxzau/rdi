@@ -4356,6 +4356,7 @@ name = "rdi-release"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rdi-update-format",
  "serde",
  "serde_json",
  "sha1",
@@ -4392,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "rdi-slint-proto"
-version = "0.1.0"
+version = "6.8.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4422,6 +4423,7 @@ dependencies = [
  "rdi-local-proxy",
  "rdi-renderer",
  "rdi-session-resume",
+ "rdi-update-format",
  "regex",
  "reqwest",
  "rfd",
@@ -4445,6 +4447,17 @@ dependencies = [
  "windows-sys 0.61.2",
  "wmi",
  "zip",
+ "zstd",
+]
+
+[[package]]
+name = "rdi-update-format"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha1",
  "zstd",
 ]
 

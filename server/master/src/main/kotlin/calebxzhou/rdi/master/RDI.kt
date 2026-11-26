@@ -387,6 +387,7 @@ private fun Application.configureServer() {
     routing {
         playerRoutes()
         updateRoutes()
+        launcherUpdateRoutes()
         receiptRoutes()
         yggdrasilRoutes()
         gameNodeRoutes()

@@ -1040,6 +1040,10 @@ impl App {
             self.jobs.insert(key, job);
         }
     }
+    /// The task list, for work that runs outside a task (J6c launcher update).
+    pub fn tasks(&self) -> crate::tasks::Manager {
+        self.pack_ui.borrow().tasks()
+    }
     pub fn shutdown_tasks(&self) {
         // The exit dialog says running games end with the launcher.
         self.pack_ui.borrow().play.stop_all(true);

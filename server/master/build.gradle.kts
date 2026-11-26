@@ -139,6 +139,17 @@ tasks.register<Test>("modpackServiceTest") {
     useJUnitPlatform()
 }
 
+tasks.register<Test>("launcherUpdateTest") {
+    group = "verification"
+    description = "Runs the Slint launcher update store and /update2 route tests (J6b)."
+    dependsOn(tasks.named("testClasses"))
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    include("**/calebxzhou/rdi/master/service/LauncherReleaseStoreTest.class")
+    include("**/calebxzhou/rdi/master/service/UiReleaseStoreTest.class")
+    useJUnitPlatform()
+}
+
 tasks.register<Test>("hostMemberTest") {
     group = "verification"
     description = "Runs focused host member admission and removal tests."

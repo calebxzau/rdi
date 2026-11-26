@@ -1,0 +1,228 @@
+use super::*;
+use crate::pack::{Item, Source, write_package};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("rdi-publish-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("测试临时目录清理失败 {}: {error}", self.0.display());
+        }
+    }
+}
+
+/// Bytes zstd cannot shrink, so a patch is far smaller than the blob only when the base helps.
+fn noise(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+/// The launcher of build `n`: the same noise with a few changed bytes.
+fn launcher(n: u8) -> Vec<u8> {
+    let mut bytes = noise(7, 200_000);
+    bytes[5000..5010].fill(n);
+    bytes.extend_from_slice(&[n; 16]);
+    bytes
+}
+
+fn package(dir: &Path, version: &str, exe: Vec<u8>, catalog: &[u8]) -> PathBuf {
+    let items = vec![
+        Item { path: "runtime/mod_catalog.db".into(), slot: "mod-catalog".into(), source: Source::Bytes(catalog.to_vec()) },
+        Item { path: "start.exe".into(), slot: "launcher".into(), source: Source::Bytes(exe) },
+    ];
+    let out = dir.join(format!("pkg/{version}/client.tar.zst"));
+    write_package(&items, version, &out).unwrap();
+    out
+}
+
+fn read_manifest(mirror: &Path, version: &str) -> Manifest {
+    serde_json::from_slice(&std::fs::read(mirror.join(format!("windows-x64/{version}.json"))).unwrap()).unwrap()
+}
+
+fn file<'a>(manifest: &'a Manifest, path: &str) -> &'a ManifestFile {
+    manifest.files.iter().find(|f| f.path == path).unwrap()
+}
+
+#[test]
+fn first_release_has_blobs_and_no_patches() {
+    let dir = TempDir::new("first");
+    let mirror = dir.0.join("launcher");
+    let report = publish(&package(&dir.0, "6.8.0", launcher(1), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    assert_eq!(report.new_blobs.len(), 2);
+    assert!(report.patches.is_empty() && report.archived.is_empty());
+    assert_eq!(std::fs::read_to_string(mirror.join("windows-x64/latest.txt")).unwrap(), "6.8.0\n");
+    let manifest = read_manifest(&mirror, "6.8.0");
+    assert_eq!(manifest, report.manifest);
+    for f in &manifest.files {
+        let blob = mirror.join(format!("blobs/{}.zst", f.sha1));
+        assert_eq!(std::fs::metadata(&blob).unwrap().len(), f.zst_size);
+        let mut out = HashingWriter::new(std::io::sink());
+        decode_blob(File::open(&blob).unwrap(), &mut out).unwrap();
+        assert_eq!(out.finish().1, f.sha1);
+    }
+    let leftovers: Vec<_> = walk(&mirror).into_iter().filter(|p| p.to_string_lossy().ends_with(".partial")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn next_release_patches_changed_files_and_reuses_unchanged_blobs() {
+    let dir = TempDir::new("next");
+    let mirror = dir.0.join("launcher");
+    publish(&package(&dir.0, "6.8.0", launcher(1), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    let report = publish(&package(&dir.0, "6.8.1", launcher(2), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    assert_eq!(report.new_blobs, ["start.exe"]);
+    let old = file(&read_manifest(&mirror, "6.8.0"), "start.exe").clone();
+    let manifest = read_manifest(&mirror, "6.8.1");
+    let exe = file(&manifest, "start.exe");
+    assert_eq!(exe.patches.len(), 1);
+    assert_eq!(exe.patches[0].from, old.sha1);
+    assert!(exe.patches[0].size * 10 < exe.zst_size, "{} vs {}", exe.patches[0].size, exe.zst_size);
+    assert!(file(&manifest, "runtime/mod_catalog.db").patches.is_empty());
+
+    let patch = mirror.join(format!("patches/{}-{}.zst", old.sha1, exe.sha1));
+    let mut out = Vec::new();
+    decode_patch(&launcher(1), File::open(patch).unwrap(), &mut out).unwrap();
+    assert_eq!(out, launcher(2));
+    assert_eq!(std::fs::read_to_string(mirror.join("windows-x64/latest.txt")).unwrap(), "6.8.1\n");
+}
+
+#[test]
+fn versions_must_grow() {
+    let dir = TempDir::new("grow");
+    let mirror = dir.0.join("launcher");
+    publish(&package(&dir.0, "6.8.1", launcher(1), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    for version in ["6.8.1", "6.8.0"] {
+        let error = publish(&package(&dir.0, version, launcher(2), b"catalog"), &mirror, KEEP_VERSIONS).unwrap_err();
+        assert!(format!("{error:#}").contains("不高于"), "{error:#}");
+    }
+    assert_eq!(std::fs::read_to_string(mirror.join("windows-x64/latest.txt")).unwrap(), "6.8.1\n");
+}
+
+#[test]
+fn a_patch_not_under_80_percent_is_dropped() {
+    let dir = TempDir::new("large");
+    let mirror = dir.0.join("launcher");
+    publish(&package(&dir.0, "6.8.0", noise(1, 100_000), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    let report = publish(&package(&dir.0, "6.8.1", noise(2, 100_000), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    assert!(matches!(report.patches[0].outcome, PatchOutcome::TooLarge { .. }));
+    assert!(file(&read_manifest(&mirror, "6.8.1"), "start.exe").patches.is_empty());
+    assert!(!mirror.join("patches").exists() || std::fs::read_dir(mirror.join("patches")).unwrap().next().is_none());
+}
+
+#[test]
+fn patches_come_from_the_last_three_contents_of_the_slot() {
+    let dir = TempDir::new("bases");
+    let mirror = dir.0.join("launcher");
+    // 6.8.2 repeats 6.8.1's launcher, so the bases of 6.8.4 are 3, 2 and 1, not 0.
+    for (version, n) in [("6.8.0", 0), ("6.8.1", 1), ("6.8.2", 1), ("6.8.3", 2), ("6.8.4", 3), ("6.8.5", 4)] {
+        publish(&package(&dir.0, version, launcher(n), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    }
+    let sha1 = |n| sha1_hex(&launcher(n));
+    let froms: Vec<String> = file(&read_manifest(&mirror, "6.8.5"), "start.exe").patches.iter().map(|p| p.from.clone()).collect();
+    assert_eq!(froms, [sha1(3), sha1(2), sha1(1)]);
+    // An unchanged launcher still names the patch from the build before, for players on 6.8.0.
+    let same: Vec<String> = file(&read_manifest(&mirror, "6.8.2"), "start.exe").patches.iter().map(|p| p.from.clone()).collect();
+    assert_eq!(same, [sha1(0)]);
+}
+
+#[test]
+fn retention_archives_old_versions_and_unreferenced_files() {
+    let dir = TempDir::new("retain");
+    let mirror = dir.0.join("launcher");
+    for (version, n) in [("6.8.0", 0), ("6.8.1", 1), ("6.8.2", 2)] {
+        publish(&package(&dir.0, version, launcher(n), b"catalog"), &mirror, 2).unwrap();
+    }
+    let report = publish(&package(&dir.0, "6.8.3", launcher(3), b"catalog"), &mirror, 2).unwrap();
+    let archive = dir.0.join("launcher-archive/6.8.3");
+    let sha1 = |n| sha1_hex(&launcher(n));
+    // 6.8.1 leaves with its blob and its patch from 6.8.0. 6.8.2 stays, so its patches from 6.8.0
+    // and 6.8.1 stay too, although those bases' blobs are gone.
+    let mut expected = vec![
+        archive.join("windows-x64/6.8.1.json"),
+        archive.join(format!("blobs/{}.zst", sha1(1))),
+        archive.join(format!("patches/{}-{}.zst", sha1(0), sha1(1))),
+    ];
+    // 6.8.0 left at 6.8.2 already; its blob too, since no kept manifest named it.
+    assert!(dir.0.join("launcher-archive/6.8.2/windows-x64/6.8.0.json").is_file());
+    assert!(dir.0.join(format!("launcher-archive/6.8.2/blobs/{}.zst", sha1(0))).is_file());
+    assert!(mirror.join(format!("patches/{}-{}.zst", sha1(0), sha1(2))).is_file());
+    // 6.8.0 is no longer a base for 6.8.3.
+    let froms: Vec<String> = file(&read_manifest(&mirror, "6.8.3"), "start.exe").patches.iter().map(|p| p.from.clone()).collect();
+    assert_eq!(froms, [sha1(2), sha1(1)]);
+    let mut archived = report.archived.clone();
+    archived.sort();
+    expected.sort();
+    assert_eq!(archived, expected);
+    for path in &expected {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    // What stays still serves 6.8.2 and 6.8.3 whole, and every patch they name.
+    for version in ["6.8.2", "6.8.3"] {
+        for f in &read_manifest(&mirror, version).files {
+            assert!(mirror.join(format!("blobs/{}.zst", f.sha1)).is_file());
+        }
+    }
+    for patch in &file(&read_manifest(&mirror, "6.8.3"), "start.exe").patches {
+        assert!(mirror.join(format!("patches/{}-{}.zst", patch.from, sha1(3))).is_file());
+    }
+}
+
+#[test]
+fn retention_keeps_the_version_latest_txt_names() {
+    let dir = TempDir::new("rollback");
+    let mirror = dir.0.join("launcher");
+    for (version, n) in [("6.8.0", 0), ("6.8.1", 1), ("6.8.2", 2)] {
+        publish(&package(&dir.0, version, launcher(n), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    }
+    // The owner rolled players back to 6.8.0 by hand.
+    std::fs::write(mirror.join("windows-x64/latest.txt"), "6.8.0\n").unwrap();
+    let archived = retain(&mirror, "test", 1).unwrap();
+    assert!(mirror.join("windows-x64/6.8.0.json").is_file());
+    assert!(mirror.join("windows-x64/6.8.2.json").is_file());
+    assert!(!mirror.join("windows-x64/6.8.1.json").exists());
+    assert!(archived.contains(&dir.0.join("launcher-archive/test/windows-x64/6.8.1.json")));
+    assert!(mirror.join(format!("blobs/{}.zst", sha1_hex(&launcher(0)))).is_file());
+}
+
+#[test]
+fn archiving_never_overwrites() {
+    let dir = TempDir::new("unique");
+    let from = dir.0.join("a.txt");
+    let to = dir.0.join("archive/a.txt");
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(&to, "old").unwrap();
+    std::fs::write(&from, "new").unwrap();
+    let moved = move_unique(&from, &to).unwrap();
+    assert_eq!(moved, dir.0.join("archive/a.txt.1"));
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), "new");
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}

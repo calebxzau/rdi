@@ -3,7 +3,7 @@ name = "rdi-release"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "J6: builds the Slint launcher's install package (and, from J6b, its update files)."
+description = "J6: builds the Slint launcher's install package and publishes its update files."
 
 [dependencies]
 # The same versions as the launcher, so the lock file gains nothing new.
@@ -14,3 +14,4 @@ sha1 = "=0.10.7"
 tar = { version = "=0.4.46", default-features = false }
 zstd = { version = "=0.13.3", default-features = false }
 toml = "=0.9.12"
+rdi-update-format = { path = "../rdi-update-format" }

@@ -1,25 +1,30 @@
 //! `rdi-release pack ...`: builds `client.tar.zst` for `client/installer` (J6a).
-//! `tools/release-pack.ps1` builds the inputs and calls this; see `J6-PLAN.md`.
+//! `rdi-release publish ...`: turns that package into update files in a local mirror of the
+//! master's `client-libs/launcher/` (J6b).
+//! `tools/release-pack.ps1` builds the inputs and calls both; see `J6-PLAN.md`.
 mod pack;
+mod publish;
 
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
-const USAGE: &str = "rdi-release pack --app-versions <libs.versions.toml> --launcher <exe> \
+const USAGE: &str = "rdi-release pack --cargo-toml <launcher Cargo.toml> --launcher <exe> \
 --dxcompiler <dll> --dxc-license <txt> --license <txt> --game-runtime <dir> --mod-catalog <db> \
---out <client.tar.zst>";
+--out <client.tar.zst>
+       rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher>";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("pack") => run_pack(args),
+        Some("publish") => run_publish(args),
         _ => bail!("用法: {USAGE}"),
     }
 }
 
 fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
     let mut options = Options::parse(args)?;
-    let version = pack::app_version(&options.take("--app-versions")?)?;
+    let version = pack::launcher_version(&options.take("--cargo-toml")?)?;
     let inputs = pack::Inputs {
         version,
         launcher: options.take("--launcher")?,
@@ -50,6 +55,49 @@ fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
         started.elapsed().as_secs_f64(),
         out.display()
     );
+    Ok(())
+}
+
+fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut options = Options::parse(args)?;
+    let package = options.take("--package")?;
+    let mirror = options.take("--mirror")?;
+    options.finish()?;
+    let started = std::time::Instant::now();
+    let report = publish::publish(&package, &mirror, publish::KEEP_VERSIONS)?;
+    let manifest = &report.manifest;
+    let mut full = 0;
+    for file in &manifest.files {
+        full += file.zst_size;
+        let new = if report.new_blobs.contains(&file.path) { "new" } else { "   " };
+        println!("{:>12} {new} {}  {:<24} {}", file.zst_size, &file.sha1[..12], file.slot, file.path);
+    }
+    for note in &report.patches {
+        let outcome = match &note.outcome {
+            publish::PatchOutcome::Made(size) => format!("{size} bytes"),
+            publish::PatchOutcome::Reused(size) => format!("{size} bytes (已有)"),
+            publish::PatchOutcome::TooLarge { patch, blob } => {
+                format!("不保留: {patch} bytes，是完整文件的{:.0}%", *patch as f64 * 100.0 / *blob as f64)
+            }
+            publish::PatchOutcome::BaseMissing => "不保留: 旧文件已归档".to_owned(),
+        };
+        println!("  patch {} from {}: {outcome}", note.path, &note.from[..12]);
+    }
+    for path in &report.archived {
+        println!("  归档 {}", path.display());
+    }
+    println!(
+        "{} {} published: {} files, {} bytes whole ({:.1}s) -> {}",
+        manifest.platform,
+        manifest.version,
+        manifest.files.len(),
+        full,
+        started.elapsed().as_secs_f64(),
+        std::path::absolute(&mirror)?.display()
+    );
+    if !report.archived.is_empty() {
+        println!("服务器上的client-libs/launcher也请把上面归档的文件移走（不移也能用，只是多占空间）。");
+    }
     Ok(())
 }
 

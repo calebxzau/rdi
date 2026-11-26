@@ -1,10 +1,11 @@
 [workspace]
-members = ["crates/rdi-renderer", "crates/rdi-release", "crates/rdi-icon-font"]
+members = ["crates/rdi-renderer", "crates/rdi-release", "crates/rdi-icon-font", "crates/rdi-update-format"]
 resolver = "3"
 
 [package]
 name = "rdi-slint-proto"
-version = "0.1.0"
+# Decision D8 (J6-PLAN.md): the Slint launcher has its own version, from 6.8.0.
+version = "6.8.0"
 edition = "2024"
 
 [features]
@@ -33,6 +34,8 @@ rav1d-safe = { version = "=0.6.0", default-features = false, features = ["bitdep
 avif-parse = "=2.1.0"
 
 rdi-renderer = { path = "crates/rdi-renderer" }
+# J6c: installed.json, update manifests, blobs and patches, shared with rdi-release.
+rdi-update-format = { path = "crates/rdi-update-format" }
 # J5b: the room connection runs inside the launcher (J5 decision D3), no native library to load.
 rdi-local-proxy = { path = "../local-proxy-rs" }
 rdi-session-resume = { path = "../../common/session-resume-rs" }

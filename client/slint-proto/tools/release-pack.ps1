@@ -1,11 +1,17 @@
-# J6a: builds the Slint launcher's installer (J6-PLAN.md sections 3 and 5).
+# J6a/J6b: builds the Slint launcher's installer and, with -Mirror, its update files
+# (J6-PLAN.md sections 3 to 5).
 #   start.exe     the launcher with the release layout and a static CRT
-#   runtime\      game runtime jars, mod_catalog.db, licence, installed.json
+#   runtime\      game runtime jars (in sha1 folders), mod_catalog.db, licence, installed.json
 #   -> client.tar.zst -> rdi-installer.exe
+#   -Mirror <dir> also publishes that package into a local mirror of the master's
+#                 client-libs\launcher (blobs, patches, <version>.json, latest.txt last), which is
+#                 then synced to the server. The version is [package] version in Cargo.toml and
+#                 must be higher than every published one.
 # Output in target\ship\out unless -Out is given. Dev builds (target\debug, target\release) and the
 # Compose installer package in client\installer\assets are not touched.
 param(
     [string]$Out = "",
+    [string]$Mirror = "",
     # Reuse client\ui\ui-service\build\game-runtime instead of running Gradle.
     [switch]$SkipGameRuntime
 )
@@ -58,7 +64,7 @@ Push-Location $proto
 try {
     Invoke-Step 'package' {
         cargo run --release --locked -p rdi-release --target-dir $ship -- pack `
-            --app-versions (Join-Path $client 'ui\gradle\libs.versions.toml') `
+            --cargo-toml (Join-Path $proto 'Cargo.toml') `
             --launcher $launcher `
             --dxcompiler (Join-Path $proto 'third_party\dxc\x64\dxcompiler.dll') `
             --dxc-license (Join-Path $proto 'third_party\dxc\LICENSE-LLVM.txt') `
@@ -85,6 +91,18 @@ try {
 }
 $installer = Join-Path $Out 'rdi-installer.exe'
 Copy-Item (Join-Path $ship 'installer\release\rdi-installer.exe') $installer -Force
+
+# 5. Update files, only when asked for: publishing changes what players get once synced.
+if ($Mirror) {
+    Push-Location $proto
+    try {
+        Invoke-Step 'publish' {
+            cargo run --release --locked -p rdi-release --target-dir $ship -- publish --package $package --mirror $Mirror
+        }
+    } finally {
+        Pop-Location
+    }
+}
 
 Write-Host "== done"
 Get-Item $launcher, $package, $installer | ForEach-Object { '{0,14:N0}  {1}' -f $_.Length, $_.FullName }

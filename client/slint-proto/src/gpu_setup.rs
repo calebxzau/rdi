@@ -39,18 +39,7 @@ pub fn configuration(mode: Mode) -> WGPUConfiguration {
     if mode == Mode::Automatic {
         return WGPUConfiguration::Automatic(settings);
     }
-    let input = rdi_renderer::gpu::GpuSettings {
-        backends: settings.backends,
-        instance_flags: settings.instance_flags,
-        backend_options: settings.backend_options.clone(),
-        instance_memory_budget_thresholds: settings.instance_memory_budget_thresholds,
-        power_preference: settings.power_preference,
-        device_label: settings.device_label.as_deref().map(str::to_owned),
-        device_required_features: settings.device_required_features,
-        device_required_limits: settings.device_required_limits.clone(),
-        device_experimental_features: settings.device_experimental_features,
-        device_memory_hints: settings.device_memory_hints.clone(),
-    };
+    let input = manual_input(&settings);
     match rdi_renderer::gpu::create(&input, bundled_dxc().as_deref()) {
         Ok(context) => {
             // Slint's global platform keeps its copy until thread-local destructors after Windows
@@ -74,6 +63,35 @@ pub fn configuration(mode: Mode) -> WGPUConfiguration {
             WGPUConfiguration::Automatic(settings)
         }
     }
+}
+
+fn manual_input(settings: &WGPUSettings) -> rdi_renderer::gpu::GpuSettings {
+    rdi_renderer::gpu::GpuSettings {
+        backends: settings.backends,
+        instance_flags: settings.instance_flags,
+        backend_options: settings.backend_options.clone(),
+        instance_memory_budget_thresholds: settings.instance_memory_budget_thresholds,
+        power_preference: settings.power_preference,
+        device_label: settings.device_label.as_deref().map(str::to_owned),
+        device_required_features: settings.device_required_features,
+        device_required_limits: settings.device_required_limits.clone(),
+        device_experimental_features: settings.device_experimental_features,
+        device_memory_hints: settings.device_memory_hints.clone(),
+    }
+}
+
+/// J6c `--self-check`: the device a start would create, without a window. A staged launcher runs
+/// this before it replaces the running one; a GPU or driver crash then keeps the old launcher.
+pub fn self_check() -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let mut settings = WGPUSettings::default();
+    settings.backends = wgpu::Backends::DX12;
+    let context = rdi_renderer::gpu::create(&manual_input(&settings), bundled_dxc().as_deref())?;
+    // Same reason as in `configuration`: never destroy the device.
+    std::mem::forget(context);
+    Ok(())
 }
 
 /// Only our own copy is used, so a `dxcompiler.dll` elsewhere on the search path is never picked up.

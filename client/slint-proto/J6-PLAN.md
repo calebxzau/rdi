@@ -19,6 +19,19 @@ detailed design and the step list. The owner reviews at every gate.
 | D5 | Existing Compose players move by replacing what `/update/updater` serves; the Slint exe fills `runtime/` on its first start. |
 | D6 | The design in sections 3-6, including all review fixes. |
 
+Later the same day, before J6b started:
+
+| # | Decision |
+|---|---|
+| D7 | Patch history lives in a local mirror of `client-libs/launcher/` on the owner's machine. `rdi-release publish` reads and writes it; publishing is syncing the folder to the server, `latest.txt` last. |
+| D8 | The Slint launcher has its own version, starting at **6.8.0**, in `client/slint-proto/Cargo.toml`. It is no longer read from `client/ui/gradle/libs.versions.toml` (Compose was 6.7.15). |
+| D9 | `:ui-service:gameRuntime` keeps building the game-runtime jars until after the switch; removing it is not part of J6b-J6d. |
+| D10 | `publish` keeps the 20 newest versions per platform. Older `{version}.json` files move to `client-libs/launcher-archive/<published version>/`, with every blob and patch that no kept manifest of any platform still names. Nothing is deleted, and `publish` prints the moved paths so the server copy can follow. |
+
+Added to the steps with the owner's agreement: a spike on renaming the running exe and the loaded
+DLL before J6c; J6c tests for a start with an empty `runtime/` and for an update check that fails
+(it must never block startup).
+
 Not in J6: macOS and Linux updates (signed `.app`, `rdi.sh`), code signing against antivirus
 false positives, `local_credentials.json` import into `data.db` (Slint already reads the file),
 uninstall entry, download resume, zstd-jni as a library jar (`ZSTD-LIB-PLAN.md`, deferred).
@@ -155,6 +168,9 @@ Runs on the owner's machine; output mirrors `client-libs/launcher/` for upload.
 - **Rollback.** After a swap, write `runtime/update-pending.json` with a start counter. Very
   early in startup (before GPU init) the exe raises the counter; after the main window shows, it
   deletes `.old` and the marker. If the counter reaches 3, it restores `.old` and starts it.
+- **Self-check failure.** A release whose new launcher fails `--self-check` (exit code, or no
+  answer within 60s) is written to `runtime/update-skip.json` and skipped like a rolled-back one,
+  so it is not downloaded and checked at every start (owner, 2026-11-26).
 - **Texts.** `runtime.rs:62,66` say an update is pending instead of 「请重新安装启动器」, and the
   launcher starts the update.
 - **UX.** The window opens as soon as it can; progress shows as a task; after an exe update,
@@ -213,5 +229,64 @@ replaces `start.exe`; the Slint exe fills `runtime/` through `/update2`, uses FX
 **Gate GJ6d**, then GU5 (`UI-PORT-PLAN.md` section 8): nothing reaches players before the owner
 approves the switch.
 
-Not yet checked on a real Windows machine: renaming the running exe and DLL, antivirus reaction
-to a self-replacing exe. Check both in GJ6bc.
+Checked on Windows 2026-11-25 (spike before J6c, a copied `pwsh.exe` that loaded
+`dxcompiler.dll`): a running exe and a loaded DLL cannot be deleted but can be renamed; new files
+then move in under the old names, the new exe starts and loads the new DLL while the old process
+keeps running; `*.old` can be deleted only after the old process exits, and renaming another file
+over it fails too, so the swap must fall back to a unique name when `*.old` is still held.
+Defender reported nothing. Still open for GJ6bc: antivirus on the real self-replacing launcher.
+
+## 8. Progress
+
+- 2026-11-25 J6b done (no gate of its own; GJ6bc follows J6c):
+  - Master: `LauncherReleaseStore.kt` + `launcherUpdateRoutes()` in `UpdateService.kt`, registered
+    beside `updateRoutes()` outside auth. `/latest` answers in the usual `{code,msg,data}` envelope;
+    blob and patch downloads answer 400/404 with real status codes and `immutable` caching. A
+    release with a missing blob is refused; a missing patch is left out. Test task
+    `launcherUpdateTest` (8 new tests + `UiReleaseStoreTest`, 18 pass). The running local master
+    needs a restart to serve `/update2`.
+  - `crates/rdi-update-format`: `Installed`, `Manifest`, path/sha1/slot rules (same as the
+    master), version order, blob and patch encode/decode. Used by `rdi-release` and the launcher.
+  - `rdi-release pack` reads the version from the launcher `Cargo.toml` (D8, now 6.8.0; `build.rs`
+    sets `RDI_APP_VERSION` from it); jars go to `runtime/game-runtime/<10 hex of sha1>/<name>`
+    with a rewritten `manifest.json`; `play/runtime.rs` accepts that form.
+  - `rdi-release publish --package --mirror` (D7, D10), `release-pack.ps1 -Mirror <dir>`.
+
+- 2026-11-25 measured with real packages (J6a build at 6.7.15 → this build at 6.8.0): launcher patch
+  2,161,432 bytes vs 18,895,913 whole (11%); unchanged jars, DLL and catalog reuse their blobs;
+  `publish` took 40s. Package 44.1MB, installer 44.7MB.
+- 2026-11-26 J6c implemented in `src/update/` (`local`, `plan`, `fetch`, `stage`, `apply`,
+  `pending`, `tests`) and `src/update_ui.rs`; 11 unit tests with temp folders and an in-process
+  `/update2` server. Differences from section 6, found while implementing:
+  - Every file is staged first and `runtime/.staging/ready.json` records the release; a file
+    that cannot be replaced stays staged and is applied at the next start, before the catalog
+    opens. (Written for `mod_catalog.db`, which SQLite holds open; GJ6bc showed that on NTFS
+    Rust's `std::fs::rename` replaces it anyway with POSIX semantics, so this path is for other
+    file systems.)
+  - `installed.json` is written after the files moved, from what is actually in place (a waiting
+    file keeps its old entry), instead of before the DLL and the exe.
+  - A file whose content is already on disk under another path (the `installed.json` entry of
+    its slot) is copied instead of downloaded. Needed for 6.7.15 → 6.8.0, where every jar moved
+    into its sha1 folder unchanged (about 14MB otherwise).
+  - A rollback skips the release by version, not by launcher sha1, so a release with the same
+    exe and a fixed `dxcompiler.dll` is not skipped too.
+  - No sha1 cache by size and mtime: the check hashes the release's files on its own thread
+    (about 105MB). Add the cache if GJ6bc shows the check is slow.
+  - The restart question (「立即重启」) appears only when no game and no task runs; otherwise a
+    toast says the update takes effect at the next start. Restart starts `start.exe` after the
+    instance lock is released.
+  - `tasks::Manager::begin` adds a task whose work runs elsewhere, so the update does not hold
+    one of the two blocking threads for the whole download.
+  - Game launch texts: 「缺少游戏运行库，启动器正在联网下载，请稍后再试」 and
+    「游戏运行库版本不匹配，启动器会自动更新，请稍后再试」.
+  - Patches use `LdmMinMatch(16)`: level 19's own long-distance settings made a 3.3MB patch for
+    a launcher that differed by 4KB (zstd CLI 11.7KB, now 10.6KB).
+- 2026-11-26 live run on Windows against static `/update2` files: see
+  `evidence/jvm-removal/j6bc/gate-summary.md`. Stopped at GJ6bc; J6d not started.
+- 2026-11-26 second run against the real local master (owner allowed the restart): A → B by
+  patch (12.6% of the whole exe), self-check failure skipped through `runtime/update-skip.json`
+  (owner decision), corrupt patch → blob, a download cut halfway finished at the next start,
+  crash rollback. The run found that a start right after a killed one could not rename over
+  `update-pending.json` (`Access is denied`), so `write_atomic` retries for 1s. Owner checks
+  left: restart dialog, a room game during an update (`owner-checklist.md`).
+- 2026-11-26 the owner asked to commit J6b+J6c and start J6d.

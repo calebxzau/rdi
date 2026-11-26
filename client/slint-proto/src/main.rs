@@ -66,6 +66,8 @@ mod test_dir;
 mod mcp;
 mod upload;
 mod mcp_ui;
+mod update;
+mod update_ui;
 use rdi_slint_proto::scene;
 mod runtime_probe;
 mod window;
@@ -85,6 +87,17 @@ slint::include_modules!();
 static ALLOCATION_PROBE: rdi_slint_proto::allocation_probe::Counting =
     rdi_slint_proto::allocation_probe::Counting;
 fn main() -> std::process::ExitCode {
+    // J6c: a staged launcher proves it can create its GPU device before it replaces this one.
+    // Nothing else runs: no data folder, lock or log, since it starts from the staging folder.
+    if std::env::args().nth(1).as_deref() == Some(update::SELF_CHECK_ARG) {
+        return match gpu_setup::self_check() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -99,7 +112,7 @@ fn run() -> anyhow::Result<()> {
     let config = config::Config::read()?;
     paths::init()?;
     let data = paths::data_dir();
-    let _instance = startup::lock_instance(&data)?;
+    let instance = startup::lock_instance(&data)?;
     startup::init_logging(&config.log, &data)?;
     tracing::info!(
         version = env!("RDI_APP_VERSION"),
@@ -110,6 +123,25 @@ fn run() -> anyhow::Result<()> {
     if !config.ignored.is_empty() {
         tracing::info!(arguments = ?config.ignored, "Ignoring arguments of the old start.exe");
     }
+    // J6c: the release layout updates itself; before the GPU, so a broken UI can be replaced.
+    let install = paths::install_dir().filter(|_| update::PLATFORM.is_some()).map(update::Install::new);
+    if let Some(launcher) = install.as_ref().and_then(update::at_start) {
+        tracing::warn!("Restored the previous launcher; starting it");
+        drop(instance);
+        update::relaunch(&launcher);
+        return Ok(());
+    }
+    let update_status = match &install {
+        Some(install) => match api::server::ServerApi::from_dir(config.server.clone(), &data) {
+            Ok(api) => update::start(install.clone(), route::Endpoint::new(&config.server), api.http),
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "Launcher update not started");
+                update::Status::disabled()
+            }
+        },
+        None => update::Status::disabled(),
+    };
+    let restart = Rc::new(std::cell::Cell::new(false));
     let log_stage = |stage: &str| {
         tracing::info!(
             stage,
@@ -184,7 +216,9 @@ fn run() -> anyhow::Result<()> {
     let mut scene_epoch = 0;
     let shell = shell::Shell::new(&ui, config.gallery, runtime.handle().clone());
     let app = app::App::new(&ui, config, runtime.handle().clone(), paused.clone())?;
+    let _update_ui = update_ui::wire(&ui, update_status, app.borrow().tasks(), restart.clone());
     log_stage("app-created");
+    let confirm_install = install.clone();
     let weak = ui.as_weak();
     let state = Rc::downgrade(&app);
     let mut renderer = None;
@@ -393,6 +427,10 @@ fn run() -> anyhow::Result<()> {
                         "First frame"
                     );
                     first = false;
+                    // J6c: this launcher opened its window, so the update that brought it stays.
+                    if let Some(install) = &confirm_install {
+                        update::pending::confirm(install);
+                    }
                 }
             }
             slint::RenderingState::RenderingTeardown => {
@@ -496,6 +534,13 @@ fn run() -> anyhow::Result<()> {
     app.borrow().shutdown_tasks();
     drop(app);
     runtime.shutdown_timeout(Duration::from_secs(2));
+    if restart.get()
+        && let Some(install) = &install
+    {
+        tracing::info!("Restarting the updated launcher");
+        drop(instance);
+        update::relaunch(&install.root.join("start.exe"));
+    }
     Ok(())
 }
 use slint::winit_030::WinitWindowAccessor;

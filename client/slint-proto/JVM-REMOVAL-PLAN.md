@@ -19,7 +19,7 @@ The Slint launcher currently runs a headless Kotlin process, `ui-service`, for a
 | J3 | Start the JVM on demand, only for install and game launch | `src/api/mod.rs` | **Done; owner accepted GJ3 2026-11-10** |
 | J4 | Tasks, downloads, local pack import | `tasks.*`, `installer.*`, `mod-catalog`, `client-store` | Design approved 2026-11-10; handoff `J4-PLAN.md`; GJ4a passed 2026-11-10; J4b partial implementation and validation recorded; parity work remains; GJ4b not passed |
 | J5 | Game launch, local game proxy, Microsoft login, node routing | `mclaunch`, `host.start`, `game.*`, `packPlay.*`, `NodeRefreshCoordinator` | Not designed |
-| J6 | Remove `ui-service`, package and switch | Updater and release manifests | Install and update design approved 2026-11-25; plan `J6-PLAN.md` (J6a-J6d); not started |
+| J6 | Remove `ui-service`, package and switch | Updater and release manifests | Design approved 2026-11-25, plan `J6-PLAN.md`; J6a committed a859d0d2 (GJ6a passed); J6b+J6c committed 2026-11-26 (GJ6bc agent runs passed); J6d switch rehearsal next |
 
 J3 gives the first large memory gain: the service used about 250MiB working set in earlier measurements (GU3). Whether `mediaproc` and `anvilrw` are reachable from the Slint flow, and whether the local game proxy can reuse existing Rust code, is not yet checked. Answer both when designing J4 and J5.
 

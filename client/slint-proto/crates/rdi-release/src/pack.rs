@@ -4,8 +4,15 @@
 //! install folder; the game runtime jars, `mod_catalog.db`, the project licence and
 //! `installed.json` under `runtime/`. `installed.json` records each file's slot and sha1, so the
 //! J6c updater knows which local file is the base for a patch.
+//!
+//! Game runtime jars sit in a folder named by their sha1 (`J6-PLAN.md` section 6), and the
+//! package's `game-runtime/manifest.json` is the Gradle one with those paths.
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use rdi_update_format::{
+    INSTALLED_PATH, INSTALLED_SCHEMA, Installed, InstalledFile, PLATFORM_WINDOWS_X64 as PLATFORM, ZSTD_LEVEL,
+    ZSTD_WINDOW_LOG, game_runtime_jar_path, hex,
+};
+use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -13,32 +20,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub const PLATFORM: &str = "windows-x64";
-pub const INSTALLED_SCHEMA: u32 = 1;
-pub const INSTALLED_PATH: &str = "runtime/installed.json";
 const GAME_RUNTIME_DIR: &str = "runtime/game-runtime";
-const ZSTD_LEVEL: i32 = 19;
-/// 2^27: the decoder default limit of the zstd crate (installer) and of zstd-jni.
-const ZSTD_WINDOW_LOG: u32 = 27;
-
-/// `runtime/installed.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Installed {
-    pub schema: u32,
-    pub version: String,
-    pub platform: String,
-    pub files: Vec<InstalledFile>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct InstalledFile {
-    /// Relative to the install folder, with `/`.
-    pub path: String,
-    /// A stable name across versions, independent of versioned file names.
-    pub slot: String,
-    pub sha1: String,
-    pub size: u64,
-}
 
 pub struct Inputs {
     pub version: String,
@@ -55,7 +37,24 @@ pub struct Inputs {
 pub struct Item {
     pub path: String,
     pub slot: String,
-    pub source: PathBuf,
+    pub source: Source,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    File(PathBuf),
+    /// Written by the pack step itself, such as the rewritten game runtime manifest.
+    Bytes(Vec<u8>),
+}
+
+impl Source {
+    #[cfg(test)]
+    pub fn read(&self) -> Result<Vec<u8>> {
+        match self {
+            Source::File(path) => std::fs::read(path).with_context(|| format!("读取{}失败", path.display())),
+            Source::Bytes(bytes) => Ok(bytes.clone()),
+        }
+    }
 }
 
 /// The jar lists of `game-runtime/manifest.json`, as `play/runtime.rs` reads them.
@@ -84,23 +83,25 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         item("runtime/mod_catalog.db", "mod-catalog", &inputs.mod_catalog),
     ];
     let manifest_path = inputs.game_runtime.join("manifest.json");
-    let manifest: RuntimeManifest = serde_json::from_str(
-        &std::fs::read_to_string(&manifest_path)
-            .with_context(|| format!("读取游戏运行库清单失败: {}", manifest_path.display()))?,
-    )
-    .with_context(|| format!("游戏运行库清单格式无效: {}", manifest_path.display()))?;
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("读取游戏运行库清单失败: {}", manifest_path.display()))?;
+    let manifest: RuntimeManifest = serde_json::from_str(&manifest_text)
+        .with_context(|| format!("游戏运行库清单格式无效: {}", manifest_path.display()))?;
     ensure!(manifest.schema == RUNTIME_SCHEMA, "游戏运行库清单版本{}，启动器只认{RUNTIME_SCHEMA}", manifest.schema);
-    items.push(item(&format!("{GAME_RUNTIME_DIR}/manifest.json"), "game-runtime-manifest", &manifest_path));
     let mut jars: Vec<&String> = manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).collect();
     jars.extend(manifest.forgeguard.as_ref());
     ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单的mediaNative不在media里");
     jars.sort();
     jars.dedup();
+    let mut renamed = BTreeMap::new();
     for name in jars {
         ensure!(
             !name.contains(['/', '\\']) && name.ends_with(".jar"),
             "游戏运行库清单含非法文件名: {name}"
         );
+        let source = inputs.game_runtime.join(name);
+        ensure!(source.is_file(), "缺少文件{GAME_RUNTIME_DIR}/{name}: {}", source.display());
+        let relative = game_runtime_jar_path(&sha1_file(&source)?, name)?;
         let slot = if *name == manifest.media_native {
             "ffmpeg-natives".to_owned()
         } else if Some(name) == manifest.forgeguard.as_ref() {
@@ -108,10 +109,18 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         } else {
             jar_slot(name)
         };
-        items.push(item(&format!("{GAME_RUNTIME_DIR}/{name}"), &slot, &inputs.game_runtime.join(name)));
+        items.push(item(&format!("{GAME_RUNTIME_DIR}/{relative}"), &slot, &source));
+        renamed.insert(name.clone(), relative);
     }
+    items.push(Item {
+        path: format!("{GAME_RUNTIME_DIR}/manifest.json"),
+        slot: "game-runtime-manifest".to_owned(),
+        source: Source::Bytes(rename_runtime_jars(&manifest_text, &renamed)?),
+    });
     for item in &items {
-        ensure!(item.source.is_file(), "缺少文件{}: {}", item.path, item.source.display());
+        if let Source::File(path) = &item.source {
+            ensure!(path.is_file(), "缺少文件{}: {}", item.path, path.display());
+        }
     }
     ensure_static_crt(&inputs.launcher)?;
     let mut slots = BTreeMap::new();
@@ -136,7 +145,35 @@ fn ensure_static_crt(launcher: &Path) -> Result<()> {
 }
 
 fn item(path: &str, slot: &str, source: &Path) -> Item {
-    Item { path: path.to_owned(), slot: slot.to_owned(), source: source.to_path_buf() }
+    Item { path: path.to_owned(), slot: slot.to_owned(), source: Source::File(source.to_path_buf()) }
+}
+
+/// The Gradle manifest with every jar name replaced by its `<sha1 folder>/<name>` path. Other
+/// fields, such as `mediaPlatform`, stay as they are.
+fn rename_runtime_jars(manifest: &str, renamed: &BTreeMap<String, String>) -> Result<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_str(manifest)?;
+    let rename = |name: &mut serde_json::Value| -> Result<()> {
+        let old = name.as_str().context("游戏运行库清单的jar名不是字符串")?;
+        *name = serde_json::Value::String(renamed.get(old).with_context(|| format!("没有打包{old}"))?.clone());
+        Ok(())
+    };
+    for list in ["kotlin", "zstd", "media"] {
+        for name in value[list].as_array_mut().with_context(|| format!("游戏运行库清单缺少{list}"))? {
+            rename(name)?;
+        }
+    }
+    rename(&mut value["mediaNative"])?;
+    if !value["forgeguard"].is_null() {
+        rename(&mut value["forgeguard"])?;
+    }
+    Ok(serde_json::to_vec(&value)?)
+}
+
+fn sha1_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("打开{}失败", path.display()))?;
+    let mut hasher = Sha1::new();
+    std::io::copy(&mut file, &mut HashWriter(&mut hasher))?;
+    Ok(hex(&hasher.finalize()))
 }
 
 /// The jar name up to its version: `kotlin-stdlib-2.4.21.jar` → `kotlin-stdlib`,
@@ -181,19 +218,26 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
     encoder.window_log(ZSTD_WINDOW_LOG)?;
     let mut tar = tar::Builder::new(encoder);
     let mut files = Vec::with_capacity(items.len());
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     for item in items {
-        let source = File::open(&item.source).with_context(|| format!("打开{}失败", item.source.display()))?;
-        let metadata = source.metadata()?;
-        let mtime = metadata.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (source, len, mtime): (Box<dyn Read>, u64, u64) = match &item.source {
+            Source::File(path) => {
+                let file = File::open(path).with_context(|| format!("打开{}失败", path.display()))?;
+                let metadata = file.metadata()?;
+                let mtime = metadata.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                (Box::new(file), metadata.len(), mtime)
+            }
+            Source::Bytes(bytes) => (Box::new(bytes.as_slice()), bytes.len() as u64, now),
+        };
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(metadata.len());
+        header.set_size(len);
         header.set_mode(if item.path.ends_with(".exe") { 0o755 } else { 0o644 });
         header.set_mtime(mtime);
         let mut hashing = Hashing { inner: source, hasher: Sha1::new(), read: 0 };
         tar.append_data(&mut header, &item.path, &mut hashing)
             .with_context(|| format!("写入{}失败", item.path))?;
-        ensure!(hashing.read == metadata.len(), "{}在打包时被改动", item.source.display());
+        ensure!(hashing.read == len, "{}在打包时被改动", item.path);
         files.push(InstalledFile {
             path: item.path.clone(),
             slot: item.slot.clone(),
@@ -212,7 +256,7 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
     header.set_entry_type(tar::EntryType::Regular);
     header.set_size(json.len() as u64);
     header.set_mode(0o644);
-    header.set_mtime(std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    header.set_mtime(now);
     tar.append_data(&mut header, INSTALLED_PATH, json.as_slice())?;
     let encoder = tar.into_inner()?;
     let mut writer = encoder.finish()?;
@@ -256,6 +300,7 @@ pub fn verify(path: &Path) -> Result<Installed> {
         ensure!(*sha1 == file.sha1 && *size == file.size, "{}与installed.json不符", file.path);
     }
     ensure!(entries.contains_key("start.exe"), "安装包缺少start.exe");
+    installed.validate().context("installed.json无效")?;
     Ok(installed)
 }
 
@@ -286,22 +331,17 @@ impl Write for HashWriter<'_> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// `[versions] app` of `client/ui/gradle/libs.versions.toml`, which the launcher's `build.rs`
-/// also reads.
-pub fn app_version(versions_toml: &Path) -> Result<String> {
-    let text = std::fs::read_to_string(versions_toml)
-        .with_context(|| format!("读取{}失败", versions_toml.display()))?;
-    let value: toml::Table = text.parse().with_context(|| format!("{}格式无效", versions_toml.display()))?;
+/// `[package] version` of the launcher's `Cargo.toml` (decision D8: the Slint launcher has its
+/// own version, from 6.8.0). The launcher's `build.rs` reads the same through Cargo.
+pub fn launcher_version(cargo_toml: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(cargo_toml).with_context(|| format!("读取{}失败", cargo_toml.display()))?;
+    let value: toml::Table = text.parse().with_context(|| format!("{}格式无效", cargo_toml.display()))?;
     let version = value
-        .get("versions")
-        .and_then(|v| v.get("app"))
+        .get("package")
+        .and_then(|v| v.get("version"))
         .and_then(|v| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-        .with_context(|| format!("{}缺少[versions] app", versions_toml.display()))?;
+        .with_context(|| format!("{}缺少[package] version", cargo_toml.display()))?;
+    rdi_update_format::compare_versions(version, version)?;
     Ok(version.to_owned())
 }
 
@@ -344,7 +384,7 @@ mod tests {
         }
         write("game-runtime/stale-0.1.jar", "not in the manifest");
         Inputs {
-            version: "6.7.15".into(),
+            version: "6.8.0".into(),
             launcher: write("rdi-slint-proto.exe", "exe"),
             dxcompiler: write("dxcompiler.dll", "dll"),
             dxc_license: write("LICENSE-LLVM.txt", "llvm"),
@@ -372,11 +412,34 @@ mod tests {
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("stale")));
         assert_eq!(items.len(), 6 + 7);
-        let slot = |path: &str| items.iter().find(|i| i.path == path).unwrap().slot.as_str();
+        let slot = |path: &str| items.iter().find(|i| i.path.ends_with(path)).unwrap().slot.as_str();
         assert_eq!(slot("start.exe"), "launcher");
-        assert_eq!(slot("runtime/game-runtime/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "ffmpeg-natives");
-        assert_eq!(slot("runtime/game-runtime/ffmpeg-8.0.1-1.5.13.jar"), "ffmpeg");
-        assert_eq!(slot("runtime/game-runtime/forgeguard.jar"), "forgeguard");
+        assert_eq!(slot("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "ffmpeg-natives");
+        assert_eq!(slot("/ffmpeg-8.0.1-1.5.13.jar"), "ffmpeg");
+        assert_eq!(slot("/forgeguard.jar"), "forgeguard");
+    }
+
+    #[test]
+    fn jars_sit_in_sha1_folders_named_by_the_rewritten_manifest() {
+        let dir = TempDir::new("jar-folders");
+        let items = plan(&fixture(&dir.0)).unwrap();
+        // The fixture jar's content is its own name.
+        let stdlib = items.iter().find(|i| i.path.ends_with("/kotlin-stdlib-2.4.21.jar")).unwrap();
+        let folder = &rdi_update_format::sha1_hex(b"kotlin-stdlib-2.4.21.jar")[..10];
+        assert_eq!(stdlib.path, format!("runtime/game-runtime/{folder}/kotlin-stdlib-2.4.21.jar"));
+        let manifest = items.iter().find(|i| i.path == "runtime/game-runtime/manifest.json").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&manifest.source.read().unwrap()).unwrap();
+        assert_eq!(value["kotlin"][0], format!("{folder}/kotlin-stdlib-2.4.21.jar"));
+        assert_eq!(value["mediaPlatform"], "windows-x86_64-gpl");
+        let native = value["mediaNative"].as_str().unwrap();
+        assert!(native.ends_with("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "{native}");
+        assert!(value["media"].as_array().unwrap().iter().any(|m| m == native));
+        for list in ["kotlin", "zstd", "media"] {
+            for name in value[list].as_array().unwrap() {
+                let path = format!("runtime/game-runtime/{}", name.as_str().unwrap());
+                assert!(items.iter().any(|i| i.path == path), "{path}");
+            }
+        }
     }
 
     #[test]
@@ -419,7 +482,7 @@ mod tests {
         assert!(!out.with_extension("zst.partial").exists());
         let read = verify(&out).unwrap();
         assert_eq!(read, written);
-        assert_eq!(read.version, "6.7.15");
+        assert_eq!(read.version, "6.8.0");
         let launcher = read.files.iter().find(|f| f.path == "start.exe").unwrap();
         assert_eq!(launcher.sha1, "d659d96d15c7a1206f44eb36ed72495563140859"); // sha1("exe")
         assert_eq!(launcher.size, 3);
@@ -427,12 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn version_comes_from_the_gradle_catalog() {
+    fn version_comes_from_the_launcher_cargo_toml() {
         let dir = TempDir::new("version");
-        let path = dir.0.join("libs.versions.toml");
-        std::fs::write(&path, "[versions]\nkotlin = \"2.4.21\"\napp = \"6.7.15\"\n").unwrap();
-        assert_eq!(app_version(&path).unwrap(), "6.7.15");
-        std::fs::write(&path, "[versions]\nkotlin = \"2.4.21\"\n").unwrap();
-        assert!(app_version(&path).is_err());
+        let path = dir.0.join("Cargo.toml");
+        std::fs::write(&path, "[workspace]\nmembers = []\n\n[package]\nname = \"x\"\nversion = \"6.8.0\"\n").unwrap();
+        assert_eq!(launcher_version(&path).unwrap(), "6.8.0");
+        std::fs::write(&path, "[package]\nversion = \"6.8.0-beta\"\n").unwrap();
+        assert!(launcher_version(&path).is_err());
+        std::fs::write(&path, "[package]\nname = \"x\"\n").unwrap();
+        assert!(launcher_version(&path).is_err());
+        // The real launcher.
+        let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        assert!(rdi_update_format::compare_versions(&launcher_version(&real).unwrap(), "6.8.0").unwrap().is_ge());
     }
 }

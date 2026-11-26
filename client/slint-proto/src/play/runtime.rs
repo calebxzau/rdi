@@ -9,6 +9,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: u32 = 1;
+/// J6c: the launcher downloads missing runtime files itself (a player who came from the Compose
+/// launcher starts with none), so the player waits instead of reinstalling.
+const MISSING: &str = "缺少游戏运行库，启动器正在联网下载，请稍后再试";
 const READY_MARKER: &str = ".complete";
 
 #[derive(Deserialize)]
@@ -66,16 +69,16 @@ impl GameRuntime {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 tracing::error!(dir = %dir.display(), "缺少游戏运行库；开发环境请在client/ui运行 gradlew :ui-service:gameRuntime");
-                bail!("缺少游戏运行库，请重新安装启动器");
+                bail!("{MISSING}");
             }
             Err(error) => return Err(error).context("读取游戏运行库清单失败"),
         };
         let manifest: Manifest = serde_json::from_str(&text).context("游戏运行库清单格式无效")?;
-        ensure!(manifest.schema == SCHEMA, "游戏运行库版本不匹配，请重新安装启动器");
+        ensure!(manifest.schema == SCHEMA, "游戏运行库版本不匹配，启动器会自动更新，请稍后再试");
         ensure!(manifest.kotlin.len() == 5, "游戏运行库清单无效: Kotlin运行库应有5个");
         ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单无效: 缺少FFmpeg原生库");
         let file = |name: &String| -> Result<PathBuf> {
-            ensure!(!name.contains(['/', '\\']) && name.ends_with(".jar"), "游戏运行库清单无效: {name}");
+            ensure!(is_jar_name(name), "游戏运行库清单无效: {name}");
             let path = dir.join(name);
             ensure!(path.is_file(), "游戏运行库缺少文件: {name}");
             Ok(path)
@@ -101,6 +104,19 @@ impl GameRuntime {
     pub fn prepare_media_natives(&self, tools: &Path) -> Result<PathBuf> {
         prepare_natives(&self.media_native, &tools.join("mediaproc-natives"), &self.media_platform)
     }
+}
+
+/// `<name>.jar` from the Gradle output, or `<sha1 folder>/<name>.jar` in the release layout,
+/// where a changed jar gets a new folder (J6-PLAN.md section 6).
+fn is_jar_name(name: &str) -> bool {
+    let (folder, file) = match name.split_once('/') {
+        Some((folder, file)) => (Some(folder), file),
+        None => (None, name),
+    };
+    let hex_folder = |folder: &str| {
+        folder.len() == rdi_update_format::JAR_DIR_HEX && folder.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    folder.is_none_or(hex_folder) && !file.contains(['/', '\\']) && file.len() > ".jar".len() && file.ends_with(".jar")
 }
 
 fn avutil_library(platform: &str) -> &'static str {
@@ -236,9 +252,38 @@ mod tests {
     }
 
     #[test]
+    fn release_layout_jars_sit_in_sha1_folders() {
+        let dir = tempfile_dir::Dir::new();
+        let names: Vec<String> = NAMES.iter().enumerate().map(|(i, name)| format!("{i:0>10}/{name}")).collect();
+        for name in &names {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"jar").unwrap();
+        }
+        let manifest = serde_json::json!({
+            "schema": 1, "kotlin": &names[0..5], "zstd": &names[5..6], "media": &names[6..8],
+            "mediaNative": names[7], "mediaPlatform": "windows-x86_64-gpl", "forgeguard": null,
+        });
+        std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
+        let runtime = GameRuntime::load(dir.path()).unwrap();
+        assert_eq!(runtime.kotlin[0], dir.path().join("0000000000/k1.jar"));
+        assert_eq!(runtime.media_native, dir.path().join("0000000007/ffmpeg-windows-x86_64-gpl.jar"));
+    }
+
+    #[test]
+    fn jar_names_allow_one_sha1_folder() {
+        for ok in ["k.jar", "0a1b2c3d4e/kotlin-stdlib-2.4.21.jar"] {
+            assert!(is_jar_name(ok), "{ok}");
+        }
+        for bad in ["k.zip", ".jar", "../k.jar", "0a1b2c3d4e/../k.jar", "0A1B2C3D4E/k.jar", "0a1b/k.jar", "0a1b2c3d4e/x/k.jar", "0a1b2c3d4e\\k.jar", "/k.jar"] {
+            assert!(!is_jar_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn missing_folder_file_or_schema_is_refused() {
         let empty = tempfile_dir::Dir::new();
-        assert_eq!(GameRuntime::load(empty.path()).unwrap_err().to_string(), "缺少游戏运行库，请重新安装启动器");
+        assert_eq!(GameRuntime::load(empty.path()).unwrap_err().to_string(), MISSING);
         let dir = folder(&NAMES, false);
         std::fs::remove_file(dir.path().join("k3.jar")).unwrap();
         assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: k3.jar");

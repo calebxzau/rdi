@@ -1,0 +1,306 @@
+//! J6b: `rdi-release publish` turns an install package into update files in a local mirror of the
+//! master's `client-libs/launcher/` (`J6-PLAN.md` section 5, decisions D7 and D10):
+//!
+//! ```text
+//! <mirror>/<platform>/<version>.json, latest.txt
+//! <mirror>/blobs/<sha1>.zst
+//! <mirror>/patches/<from>-<to>.zst
+//! <mirror>/../launcher-archive/<published version>/...    what retention moved out
+//! ```
+//!
+//! Every file is written to a temporary name and renamed; `latest.txt` comes last, so a mirror
+//! synced halfway never offers a release whose files are missing. Nothing is ever deleted.
+use crate::pack;
+use anyhow::{Context, Result, bail, ensure};
+use rdi_update_format::{
+    HashingWriter, INSTALLED_PATH, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
+    PATCH_KEEP_RATIO, Patch, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, sha1_hex,
+};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Decision D10: the newest 20 versions of each platform stay in the mirror.
+pub const KEEP_VERSIONS: usize = 20;
+pub const BLOBS_DIR: &str = "blobs";
+pub const PATCHES_DIR: &str = "patches";
+pub const LATEST_FILE: &str = "latest.txt";
+pub const ARCHIVE_DIR: &str = "launcher-archive";
+
+#[derive(Debug)]
+pub struct Report {
+    pub manifest: Manifest,
+    pub new_blobs: Vec<String>,
+    pub patches: Vec<PatchNote>,
+    /// Where retention moved files to.
+    pub archived: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct PatchNote {
+    pub path: String,
+    pub from: String,
+    pub outcome: PatchOutcome,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PatchOutcome {
+    Made(u64),
+    Reused(u64),
+    /// Not under 80% of the blob, so not kept.
+    TooLarge { patch: u64, blob: u64 },
+    /// The base's blob was archived.
+    BaseMissing,
+}
+
+pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
+    let installed = pack::verify(package).context("安装包校验失败")?;
+    let mirror = std::path::absolute(mirror)?;
+    let platform_dir = mirror.join(&installed.platform);
+    let previous = read_manifests(&platform_dir, &installed.platform)?;
+    if let Some(newest) = previous.first() {
+        ensure!(
+            compare_versions(&installed.version, &newest.version)? == Ordering::Greater,
+            "版本{}不高于已发布的{}，请先改client/slint-proto/Cargo.toml的version",
+            installed.version,
+            newest.version
+        );
+    }
+
+    let mut report = Report { manifest: empty_manifest(&installed), new_blobs: vec![], patches: vec![], archived: vec![] };
+    let mut files = Vec::with_capacity(installed.files.len());
+    let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(File::open(package)?)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.to_string_lossy().replace('\\', "/");
+        if name == INSTALLED_PATH {
+            continue;
+        }
+        let file = installed.files.iter().find(|f| f.path == name).with_context(|| format!("installed.json缺少{name}"))?;
+        let mut bytes = Vec::with_capacity(file.size as usize);
+        entry.read_to_end(&mut bytes)?;
+        ensure!(sha1_hex(&bytes) == file.sha1, "{name}与installed.json不符");
+
+        let blob = mirror.join(BLOBS_DIR).join(format!("{}.zst", file.sha1));
+        if !blob.is_file() {
+            write_atomic(&blob, |out| encode_blob(bytes.as_slice(), out).map(drop))?;
+            report.new_blobs.push(file.path.clone());
+        }
+        let zst_size = std::fs::metadata(&blob)?.len();
+        let patches = make_patches(&mirror, &previous, file, &bytes, zst_size, &mut report.patches)?;
+        files.push(ManifestFile {
+            path: file.path.clone(),
+            slot: file.slot.clone(),
+            sha1: file.sha1.clone(),
+            size: file.size,
+            zst_size,
+            patches,
+        });
+    }
+    ensure!(files.len() == installed.files.len(), "安装包有{}个文件，installed.json有{}个", files.len(), installed.files.len());
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let manifest = Manifest { files, ..empty_manifest(&installed) };
+    manifest.validate(&installed.platform)?;
+
+    let json = serde_json::to_vec_pretty(&manifest)?;
+    write_atomic(&platform_dir.join(format!("{}.json", manifest.version)), |out| out.write_all(&json))?;
+    write_atomic(&platform_dir.join(LATEST_FILE), |out| out.write_all(format!("{}\n", manifest.version).as_bytes()))?;
+    report.manifest = manifest;
+    report.archived = retain(&mirror, &report.manifest.version, keep)?;
+    Ok(report)
+}
+
+fn empty_manifest(installed: &rdi_update_format::Installed) -> Manifest {
+    Manifest {
+        schema: MANIFEST_SCHEMA,
+        version: installed.version.clone(),
+        platform: installed.platform.clone(),
+        files: vec![],
+    }
+}
+
+/// Patches against the last [`PATCH_BASES`] distinct contents of the file's slot, newest first.
+fn make_patches(
+    mirror: &Path,
+    previous: &[Manifest],
+    file: &InstalledFile,
+    target: &[u8],
+    zst_size: u64,
+    notes: &mut Vec<PatchNote>,
+) -> Result<Vec<Patch>> {
+    let mut bases: Vec<&str> = vec![];
+    for manifest in previous {
+        if let Some(old) = manifest.files.iter().find(|f| f.slot == file.slot)
+            && old.sha1 != file.sha1
+            && !bases.contains(&old.sha1.as_str())
+        {
+            bases.push(&old.sha1);
+            if bases.len() == PATCH_BASES {
+                break;
+            }
+        }
+    }
+    let limit = (zst_size as f64 * PATCH_KEEP_RATIO) as u64;
+    let mut patches = vec![];
+    for base in bases {
+        let mut note = |outcome| notes.push(PatchNote { path: file.path.clone(), from: base.to_owned(), outcome });
+        let path = mirror.join(PATCHES_DIR).join(format!("{base}-{}.zst", file.sha1));
+        if path.is_file() {
+            let size = std::fs::metadata(&path)?.len();
+            if size < limit {
+                patches.push(Patch { from: base.to_owned(), size });
+                note(PatchOutcome::Reused(size));
+            } else {
+                note(PatchOutcome::TooLarge { patch: size, blob: zst_size });
+            }
+            continue;
+        }
+        let base_blob = mirror.join(BLOBS_DIR).join(format!("{base}.zst"));
+        if !base_blob.is_file() {
+            note(PatchOutcome::BaseMissing);
+            continue;
+        }
+        let mut base_bytes = Vec::new();
+        decode_blob(File::open(&base_blob)?, &mut base_bytes).with_context(|| format!("解压{}失败", base_blob.display()))?;
+        ensure!(sha1_hex(&base_bytes) == base, "{}的内容与文件名不符", base_blob.display());
+        let patch = encode_patch(&base_bytes, target, Vec::new())?;
+        let size = patch.len() as u64;
+        if size >= limit {
+            note(PatchOutcome::TooLarge { patch: size, blob: zst_size });
+            continue;
+        }
+        // Decode it as the launcher will before it is kept.
+        let mut check = HashingWriter::new(std::io::sink());
+        decode_patch(&base_bytes, patch.as_slice(), &mut check)?;
+        let (_, sha1, _) = check.finish();
+        ensure!(sha1 == file.sha1, "{}的补丁解出的内容不对", file.path);
+        write_atomic(&path, |out| out.write_all(&patch))?;
+        patches.push(Patch { from: base.to_owned(), size });
+        note(PatchOutcome::Made(size));
+    }
+    Ok(patches)
+}
+
+/// Every `<version>.json` of a platform folder, newest first.
+fn read_manifests(platform_dir: &Path, platform: &str) -> Result<Vec<Manifest>> {
+    let mut manifests = vec![];
+    let entries = match std::fs::read_dir(platform_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(manifests),
+        Err(error) => return Err(error).with_context(|| format!("读取{}失败", platform_dir.display())),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some(version) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        let manifest: Manifest = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("版本清单格式无效: {}", path.display()))?;
+        ensure!(manifest.version == version, "{}里的版本是{}", path.display(), manifest.version);
+        manifest.validate(platform).with_context(|| format!("版本清单无效: {}", path.display()))?;
+        manifests.push(manifest);
+    }
+    let mut failed = None;
+    manifests.sort_by(|a, b| {
+        compare_versions(&b.version, &a.version).unwrap_or_else(|error| {
+            failed.get_or_insert(error);
+            Ordering::Equal
+        })
+    });
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok(manifests)
+}
+
+/// Decision D10: keeps the newest `keep` versions of every platform, and the one `latest.txt`
+/// names. Older manifests, and every blob and patch no kept manifest names, move to
+/// `<mirror>/../launcher-archive/<published>/` with their relative paths.
+pub fn retain(mirror: &Path, published: &str, keep: usize) -> Result<Vec<PathBuf>> {
+    let archive = mirror.parent().context("镜像目录没有上级目录")?.join(ARCHIVE_DIR).join(published);
+    let mut moved = vec![];
+    let mut blobs = HashSet::new();
+    let mut patches = HashSet::new();
+    for entry in std::fs::read_dir(mirror)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() || name == BLOBS_DIR || name == PATCHES_DIR {
+            continue;
+        }
+        let latest = match std::fs::read_to_string(entry.path().join(LATEST_FILE)) {
+            Ok(text) => Some(text.trim().to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("读取latest.txt失败"),
+        };
+        for (index, manifest) in read_manifests(&entry.path(), &name)?.into_iter().enumerate() {
+            if index < keep || latest.as_deref() == Some(manifest.version.as_str()) {
+                for file in &manifest.files {
+                    blobs.insert(format!("{}.zst", file.sha1));
+                    for patch in &file.patches {
+                        patches.insert(format!("{}-{}.zst", patch.from, file.sha1));
+                    }
+                }
+            } else {
+                let file = format!("{}.json", manifest.version);
+                moved.push(move_unique(&entry.path().join(&file), &archive.join(&name).join(&file))?);
+            }
+        }
+    }
+    for (dir, referenced) in [(BLOBS_DIR, &blobs), (PATCHES_DIR, &patches)] {
+        let entries = match std::fs::read_dir(mirror.join(dir)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !referenced.contains(&name) {
+                moved.push(move_unique(&entry.path(), &archive.join(dir).join(&name))?);
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// Moves `from` to `to`, or to `to.1`, `to.2`, ... when `to` exists. Never overwrites.
+fn move_unique(from: &Path, to: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(to.parent().context("归档路径没有上级目录")?)?;
+    let mut target = to.to_path_buf();
+    let mut n = 0;
+    while target.exists() {
+        n += 1;
+        target = PathBuf::from(format!("{}.{n}", to.display()));
+    }
+    std::fs::rename(from, &target).with_context(|| format!("归档{}失败", from.display()))?;
+    Ok(target)
+}
+
+/// Writes `path` through `.<name>.partial` beside it and a rename.
+fn write_atomic(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<File>) -> std::io::Result<()>) -> Result<()> {
+    let dir = path.parent().context("没有上级目录")?;
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().context("没有文件名")?.to_string_lossy();
+    let temp = dir.join(format!(".{name}.partial"));
+    let result = (|| -> Result<()> {
+        let mut out = std::io::BufWriter::new(File::create(&temp)?);
+        write(&mut out)?;
+        out.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = std::fs::remove_file(&temp)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("清理临时文件失败 {}: {cleanup}", temp.display());
+        }
+        bail!("写入{}失败: {error:#}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

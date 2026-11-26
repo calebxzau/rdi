@@ -109,6 +109,38 @@ impl Context {
             e.rows[0].fraction = Some(index as f32 / (e.rows.len() - 1) as f32);
         }
     }
+    fn set_running(&self) {
+        let mut entries = self.manager.0.lock().unwrap();
+        if let Some(e) = entries.iter_mut().find(|e| e.id == self.id) {
+            e.status = 1;
+        }
+    }
+    /// Ends the task with the work's result.
+    pub fn complete(&self, result: Result<()>) {
+        let mut entries = self.manager.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(e) = entries.iter_mut().find(|e| e.id == self.id) else { return };
+        match result {
+            Ok(()) => {
+                e.status = 2;
+                e.fraction = Some(1.);
+                e.message = e.done_message.take().unwrap_or_else(|| "安装完成".into());
+                for row in &mut e.rows {
+                    row.done = true;
+                }
+            }
+            Err(_) if e.cancel.cancelled() => {
+                e.status = 4;
+                e.message = "任务已取消".into();
+                e.error = e.message.clone();
+            }
+            Err(error) => {
+                tracing::error!(error=%format!("{error:#}"),title=%e.title,"整合包任务失败");
+                e.status = 3;
+                e.error = error.root_cause().to_string();
+                e.message = "任务失败".into();
+            }
+        }
+    }
 }
 impl Manager {
     pub fn submit(
@@ -129,9 +161,36 @@ impl Manager {
         steps: &[&str],
         work: impl FnOnce(Context) -> Result<()> + Send + 'static,
     ) -> String {
+        let context = match self.register(title, dedupe, steps) {
+            Ok(context) => context,
+            Err(running) => return running,
+        };
+        let id = context.id.clone();
+        runtime.spawn_blocking(move || {
+            context.set_running();
+            // A panicking worker must still end its task, or logout and exit stay blocked.
+            let worker = context.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                worker.cancel.check().and_then(|()| work(worker.clone()))
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("任务意外中断")));
+            context.complete(result);
+        });
+        id
+    }
+    /// A task whose work runs elsewhere (J6c: the launcher update on its own thread): the caller
+    /// reports progress through the context and ends it with [`Context::complete`]. `None` when
+    /// a task with this dedupe key still runs.
+    pub fn begin(&self, title: String, dedupe: String) -> Option<Context> {
+        let context = self.register(title, dedupe, &[]).ok()?;
+        context.set_running();
+        Some(context)
+    }
+    /// Adds the entry; `Err` holds the id of a task with the same dedupe key that still runs.
+    fn register(&self, title: String, dedupe: String, steps: &[&str]) -> Result<Context, String> {
         let mut entries = self.0.lock().unwrap();
         if let Some(e) = entries.iter().find(|e| e.dedupe == dedupe && e.status < 2) {
-            return e.id.clone();
+            return Err(e.id.clone());
         }
         let id = uuid::Uuid::now_v7().to_string();
         let cancel = Cancellation::default();
@@ -173,55 +232,11 @@ impl Manager {
             cancel: cancel.clone(),
         });
         drop(entries);
-        let context = Context {
+        Ok(Context {
             manager: self.clone(),
-            id: id.clone(),
+            id,
             cancel,
-        };
-        runtime.spawn_blocking(move || {
-            {
-                let mut entries = context.manager.0.lock().unwrap();
-                entries
-                    .iter_mut()
-                    .find(|e| e.id == context.id)
-                    .unwrap()
-                    .status = 1;
-            }
-            // A panicking worker must still end its task, or logout and exit stay blocked.
-            let worker = context.clone();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                worker.cancel.check().and_then(|()| work(worker.clone()))
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("任务意外中断")));
-            let mut entries = context
-                .manager
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let e = entries.iter_mut().find(|e| e.id == context.id).unwrap();
-            match result {
-                Ok(()) => {
-                    e.status = 2;
-                    e.fraction = Some(1.);
-                    e.message = e.done_message.take().unwrap_or_else(|| "安装完成".into());
-                    for row in &mut e.rows {
-                        row.done = true;
-                    }
-                }
-                Err(_) if e.cancel.cancelled() => {
-                    e.status = 4;
-                    e.message = "任务已取消".into();
-                    e.error = e.message.clone();
-                }
-                Err(error) => {
-                    tracing::error!(error=%format!("{error:#}"),title=%e.title,"整合包任务失败");
-                    e.status = 3;
-                    e.error = error.root_cause().to_string();
-                    e.message = "任务失败".into();
-                }
-            }
-        });
-        id
+        })
     }
     pub fn cancel(&self, id: &str) {
         if let Some(e) = self

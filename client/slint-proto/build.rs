@@ -9,17 +9,9 @@ const ICON_FONT: &str = "assets/fonts/symbolsnerdfont.ttf";
 const ICON_FONT_IMPORT: &str = "symbols-icons.ttf";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let versions = "../ui/gradle/libs.versions.toml";
-    println!("cargo:rerun-if-changed={versions}");
-    let text = fs::read_to_string(versions)?;
-    let version = text
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "app").then(|| value.trim().trim_matches('"').to_owned())
-        })
-        .filter(|value| !value.is_empty())
-        .ok_or("app version missing")?;
+    // Decision D8 (J6-PLAN.md): the launcher's own version in Cargo.toml, no longer the Compose
+    // version in client/ui/gradle/libs.versions.toml.
+    let version = env::var("CARGO_PKG_VERSION")?;
     println!("cargo:rustc-env=RDI_APP_VERSION={version}");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     write_icon_font(&out_dir)?;
