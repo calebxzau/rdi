@@ -214,6 +214,64 @@ fn archiving_never_overwrites() {
     assert_eq!(std::fs::read_to_string(&moved).unwrap(), "new");
 }
 
+/// What Compose's `UpdaterUpdater` does with the pair: zstd-jni with its default window limit.
+fn served_updater(dir: &Path) -> (Vec<u8>, String) {
+    let mut exe = Vec::new();
+    std::io::copy(&mut zstd::stream::read::Decoder::new(File::open(dir.join(UPDATER_ZST)).unwrap()).unwrap(), &mut exe)
+        .unwrap();
+    (exe, std::fs::read_to_string(dir.join(UPDATER_SHA1)).unwrap())
+}
+
+#[test]
+fn the_updater_pair_is_the_launcher_and_its_sha1() {
+    let dir = TempDir::new("updater");
+    let mirror = dir.0.join("launcher");
+    let updaters = dir.0.join("updaters");
+    let report = publish(&package(&dir.0, "6.8.0", launcher(1), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    let written = write_updater(&mirror, &report.manifest, &updaters).unwrap();
+    assert_eq!(written, UpdaterReport { sha1: sha1_hex(&launcher(1)), archived: None });
+    let (exe, sha1) = served_updater(&updaters);
+    assert_eq!(exe, launcher(1));
+    assert_eq!(sha1, sha1_hex(&launcher(1)));
+    let leftovers: Vec<_> = walk(&updaters).into_iter().filter(|p| p.to_string_lossy().ends_with(".partial")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn the_updater_pair_it_replaces_is_kept() {
+    let dir = TempDir::new("updater-keep");
+    let mirror = dir.0.join("launcher");
+    let updaters = dir.0.join("updaters");
+    // The Compose-era start.exe, as the master has it today.
+    let compose = b"old start.exe".to_vec();
+    std::fs::create_dir_all(&updaters).unwrap();
+    std::fs::write(updaters.join(UPDATER_ZST), zstd::encode_all(compose.as_slice(), 3).unwrap()).unwrap();
+    std::fs::write(updaters.join(UPDATER_SHA1), format!("{}\n", sha1_hex(&compose).to_uppercase())).unwrap();
+    let old_zst = std::fs::read(updaters.join(UPDATER_ZST)).unwrap();
+
+    let first = publish(&package(&dir.0, "6.8.0", launcher(1), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    let written = write_updater(&mirror, &first.manifest, &updaters).unwrap();
+    let kept = updaters.join(UPDATER_ARCHIVE_DIR).join(sha1_hex(&compose));
+    assert_eq!(written.archived.as_deref(), Some(kept.as_path()));
+    assert_eq!(std::fs::read(kept.join(UPDATER_ZST)).unwrap(), old_zst);
+    assert_eq!(std::fs::read_to_string(kept.join(UPDATER_SHA1)).unwrap(), sha1_hex(&compose));
+    assert_eq!(served_updater(&updaters).0, launcher(1));
+
+    // The same release again keeps nothing new; the next one keeps 6.8.0's launcher.
+    assert_eq!(write_updater(&mirror, &first.manifest, &updaters).unwrap().archived, None);
+    let second = publish(&package(&dir.0, "6.8.1", launcher(2), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
+    write_updater(&mirror, &second.manifest, &updaters).unwrap();
+    assert_eq!(served_updater(&updaters), (launcher(2), sha1_hex(&launcher(2))));
+    let mut archived: Vec<_> = std::fs::read_dir(updaters.join(UPDATER_ARCHIVE_DIR))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    archived.sort();
+    let mut expected = vec![sha1_hex(&compose), sha1_hex(&launcher(1))];
+    expected.sort();
+    assert_eq!(archived, expected);
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     for entry in std::fs::read_dir(dir).unwrap() {

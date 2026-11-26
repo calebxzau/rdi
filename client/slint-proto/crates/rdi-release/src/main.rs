@@ -1,6 +1,7 @@
 //! `rdi-release pack ...`: builds `client.tar.zst` for `client/installer` (J6a).
 //! `rdi-release publish ...`: turns that package into update files in a local mirror of the
-//! master's `client-libs/launcher/` (J6b).
+//! master's `client-libs/launcher/` (J6b); with `--updater`, also the master's
+//! `client-libs/updaters/` files that move Compose players to this launcher (J6d).
 //! `tools/release-pack.ps1` builds the inputs and calls both; see `J6-PLAN.md`.
 mod pack;
 mod publish;
@@ -11,7 +12,8 @@ use std::path::PathBuf;
 const USAGE: &str = "rdi-release pack --cargo-toml <launcher Cargo.toml> --launcher <exe> \
 --dxcompiler <dll> --dxc-license <txt> --license <txt> --game-runtime <dir> --mod-catalog <db> \
 --out <client.tar.zst>
-       rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher>";
+       rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher> \
+[--updater <client-libs/updaters>]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -62,6 +64,7 @@ fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
     let mut options = Options::parse(args)?;
     let package = options.take("--package")?;
     let mirror = options.take("--mirror")?;
+    let updater = options.take_optional("--updater");
     options.finish()?;
     let started = std::time::Instant::now();
     let report = publish::publish(&package, &mirror, publish::KEEP_VERSIONS)?;
@@ -98,6 +101,17 @@ fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
     if !report.archived.is_empty() {
         println!("服务器上的client-libs/launcher也请把上面归档的文件移走（不移也能用，只是多占空间）。");
     }
+    if let Some(dir) = updater {
+        let written = publish::write_updater(&mirror, manifest, &dir)?;
+        if let Some(path) = &written.archived {
+            println!("  原来的启动程序已复制到 {}", path.display());
+        }
+        println!(
+            "/update/updater -> start.exe {} ({}): Compose玩家下次打开Compose时会换成这个启动器",
+            &written.sha1[..12],
+            std::path::absolute(&dir)?.display()
+        );
+    }
     Ok(())
 }
 
@@ -124,6 +138,11 @@ impl Options {
     fn take(&mut self, name: &str) -> Result<PathBuf> {
         let index = self.0.iter().position(|(n, _)| n == name).with_context(|| format!("缺少{name}\n用法: {USAGE}"))?;
         Ok(PathBuf::from(self.0.remove(index).1))
+    }
+
+    fn take_optional(&mut self, name: &str) -> Option<PathBuf> {
+        let index = self.0.iter().position(|(n, _)| n == name)?;
+        Some(PathBuf::from(self.0.remove(index).1))
     }
 
     fn finish(self) -> Result<()> {

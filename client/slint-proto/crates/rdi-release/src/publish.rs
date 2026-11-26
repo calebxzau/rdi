@@ -6,6 +6,7 @@
 //! <mirror>/blobs/<sha1>.zst
 //! <mirror>/patches/<from>-<to>.zst
 //! <mirror>/../launcher-archive/<published version>/...    what retention moved out
+//! <updater dir>/updater.exe.zst, updater.exe.sha1         with --updater, from the switch on
 //! ```
 //!
 //! Every file is written to a temporary name and renamed; `latest.txt` comes last, so a mirror
@@ -14,7 +15,8 @@ use crate::pack;
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::{
     HashingWriter, INSTALLED_PATH, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
-    PATCH_KEEP_RATIO, Patch, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, sha1_hex,
+    PATCH_KEEP_RATIO, Patch, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, is_sha1,
+    sha1_hex,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -28,6 +30,10 @@ pub const BLOBS_DIR: &str = "blobs";
 pub const PATCHES_DIR: &str = "patches";
 pub const LATEST_FILE: &str = "latest.txt";
 pub const ARCHIVE_DIR: &str = "launcher-archive";
+/// The master's `client-libs/updaters/` files behind `/update/updater` and `/update/updater/hash`.
+pub const UPDATER_ZST: &str = "updater.exe.zst";
+pub const UPDATER_SHA1: &str = "updater.exe.sha1";
+pub const UPDATER_ARCHIVE_DIR: &str = "archive";
 
 #[derive(Debug)]
 pub struct Report {
@@ -110,6 +116,57 @@ pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
     report.manifest = manifest;
     report.archived = retain(&mirror, &report.manifest.version, keep)?;
     Ok(report)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct UpdaterReport {
+    pub sha1: String,
+    /// Where the pair it replaced was copied; `None` when there was none or it held this launcher.
+    pub archived: Option<PathBuf>,
+}
+
+/// J6d C1: `/update/updater` serves `updater.exe.zst` and its sha1 to Compose's `UpdaterUpdater`,
+/// which replaces `start.exe` with it; from the switch on every release puts its launcher there.
+/// The `.zst` is written first and the sha1 last: a Compose launcher that read the old sha1 and
+/// then gets the new file fails its check and tries again at its next start.
+pub fn write_updater(mirror: &Path, manifest: &Manifest, dir: &Path) -> Result<UpdaterReport> {
+    let launcher = manifest.files.iter().find(|f| f.path == "start.exe").context("版本清单里没有start.exe")?;
+    let blob = std::path::absolute(mirror)?.join(BLOBS_DIR).join(format!("{}.zst", launcher.sha1));
+    // Compose unpacks with zstd-jni's default window limit (2^27), which is this decoder's default too.
+    let mut check = HashingWriter::new(std::io::sink());
+    std::io::copy(&mut zstd::stream::read::Decoder::new(File::open(&blob)?)?, &mut check)
+        .with_context(|| format!("用默认窗口上限解压{}失败", blob.display()))?;
+    let (_, sha1, _) = check.finish();
+    ensure!(sha1 == launcher.sha1, "{}的内容与文件名不符", blob.display());
+
+    let zst = dir.join(UPDATER_ZST);
+    let sha1_file = dir.join(UPDATER_SHA1);
+    let archived = archive_updater(dir, &zst, &sha1_file, &launcher.sha1)?;
+    write_atomic(&zst, |out| std::io::copy(&mut File::open(&blob)?, out).map(drop))?;
+    write_atomic(&sha1_file, |out| out.write_all(launcher.sha1.as_bytes()))?;
+    Ok(UpdaterReport { sha1: launcher.sha1.clone(), archived })
+}
+
+/// Copies the pair served now to `<dir>/archive/<its sha1>/`, so the Compose-era `start.exe`
+/// stays for a rollback. Copied, not moved, so `/update/updater` never lacks a file in between.
+fn archive_updater(dir: &Path, zst: &Path, sha1_file: &Path, new_sha1: &str) -> Result<Option<PathBuf>> {
+    let old = match std::fs::read_to_string(sha1_file) {
+        Ok(text) => text.trim().to_ascii_lowercase(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("读取{}失败", sha1_file.display())),
+    };
+    if old == new_sha1 {
+        return Ok(None);
+    }
+    ensure!(is_sha1(&old), "{}里不是sha1: {old}", sha1_file.display());
+    ensure!(zst.is_file(), "有{}却没有{}", sha1_file.display(), zst.display());
+    let target = dir.join(UPDATER_ARCHIVE_DIR).join(&old);
+    // The sha1 names the exe inside, so an archived pair under this name already holds it.
+    if !target.join(UPDATER_SHA1).is_file() {
+        write_atomic(&target.join(UPDATER_ZST), |out| std::io::copy(&mut File::open(zst)?, out).map(drop))?;
+        write_atomic(&target.join(UPDATER_SHA1), |out| out.write_all(old.as_bytes()))?;
+    }
+    Ok(Some(target))
 }
 
 fn empty_manifest(installed: &rdi_update_format::Installed) -> Manifest {

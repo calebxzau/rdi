@@ -229,6 +229,77 @@ replaces `start.exe`; the Slint exe fills `runtime/` through `/update2`, uses FX
 **Gate GJ6d**, then GU5 (`UI-PORT-PLAN.md` section 8): nothing reaches players before the owner
 approves the switch.
 
+Detailed J6d plan, approved by the owner 2026-11-26. Facts checked first: the old `start.exe
+--debug` uses `http://127.0.0.1:65231` for `/update/ui/*` and starts Compose with
+`-Drdi.debug=true`, so Compose asks the local master for `/update/updater/hash`; Compose unpacks
+the `.zst` with zstd-jni (default window limit 2^27, our blobs use window log 27), waits up to 15s
+for the old `start.exe` (it exits once Compose runs stably) and renames the new file over
+`start.exe`. The Slint exe ignores `--debug`, so the rehearsal sets `RDI_PROTO_SERVER`.
+
+Code:
+
+- **C1.** `rdi-release publish --updater <dir>` (`release-pack.ps1 -Updater <dir>`, needs
+  `-Mirror`): after `latest.txt`, copies the release's `start.exe` blob to
+  `<dir>/updater.exe.zst`, checks that it decodes with a 2^27 window to the manifest's sha1, then
+  writes `<dir>/updater.exe.sha1`. The pair it replaces is copied first to
+  `<dir>/archive/<old sha1>/`, so the Compose-era `start.exe` stays for a rollback. Off by default:
+  before the switch `/update/updater` is never touched.
+- **C2.** When the release version equals the running launcher's version (a Compose player's first
+  start fills `runtime/`), the restart question says 「游戏运行库已下载完成，重启启动器后生效。现在
+  重启吗？」 instead of 「启动器已更新到…」.
+
+Rehearsal, isolated in `%TEMP%\rdi-j6d`:
+
+1. Local master: move the GJ6bc test releases (`run/client-libs/launcher`, 6.9.0-6.9.6) to `DEL/`;
+   copy `run/client-libs/updaters/updater.exe.{zst,sha1}` (the old `start.exe`) to `DEL/` too.
+2. `release-pack.ps1 -Mirror <new mirror>` builds and publishes 6.8.0; sync to the master;
+   check `/update2/windows-x64/latest`.
+3. A Compose install from the owner's package (`client/installer/assets/client.tar.zst`, read
+   only) with test player data; record the data files' sha1.
+4. `publish --updater` writes 6.8.0 into the master's `updaters/`; `start.exe --debug` updates
+   Compose to 6.7.15 and Compose replaces `start.exe`; check its sha1; close Compose and restore
+   the old updater files at once (any Compose on this machine started with `--debug` would move
+   while they are served).
+5. First Slint start: window opens, FXC in the log, `runtime/` filled from blobs, data files and
+   `lib/` unchanged, restart question with the C2 text.
+6. Second start: DXC, up to date, accounts kept.
+7. A 1.20.1 Forge or 1.21.1 NeoForge room game (launcher MCP; else owner checklist).
+8. Faults: `/update2` unreachable at the first start (window opens, game launch says the runtime
+   is missing, the next start fills it); Compose still open when the new `start.exe` is started
+   (record only).
+9. `evidence/jvm-removal/j6d/` and the switch runbook below.
+
+### Switch runbook (production, after GJ6d and GU5)
+
+Written from the J6d rehearsal (2026-11-26). Nothing here runs before the owner approves the
+switch.
+
+1. **Master.** Deploy a master with J6b. Check `GET /update2/windows-x64/latest` (answers
+   「该平台暂无启动器版本」 while nothing is published) and that `/update/updater/hash` still gives
+   the Compose-era sha1.
+2. **Local mirrors.** On the owner's machine: `<m>\launcher` (the D7 mirror) and `<m>\updaters`, a
+   copy of the server's `client-libs/updaters` pair, so `publish --updater` archives the
+   Compose-era `start.exe` in `<m>\updaters\archive\<sha1>\`.
+3. **Publish.** `tools\release-pack.ps1 -Mirror <m>\launcher -Updater <m>\updaters`. This writes
+   only the local mirrors.
+4. **`/update2` first.** Sync `<m>\launcher` to the server's `client-libs/launcher`: blobs and
+   patches, then `<version>.json`, `latest.txt` last. Check with a Slint install (the new
+   `rdi-installer.exe` in a test folder): up to date; a folder with only `start.exe` fills
+   `runtime/`.
+5. **Then `/update/updater`.** Sync `<m>\updaters` to the server's `client-libs/updaters`:
+   `updater.exe.zst` first, `updater.exe.sha1` last. From now on every Compose player that opens
+   Compose (Windows) downloads the Slint exe (18.1MB) as `start.exe`; the next start runs Slint,
+   which downloads the other 16 files whole (25.2MB). So each moving player costs about 43MB of
+   server traffic, since no patch base exists on a Compose install.
+6. **Fresh installs.** Replace the downloadable installer with `target\ship\out\rdi-installer.exe`.
+7. **Every later release.** Same command; sync `launcher` before `updaters`, so late Compose players
+   always get the current exe.
+
+**Rollback.** Copy `<m>\updaters\archive\<Compose sha1>\updater.exe.zst`, then `updater.exe.sha1`,
+back to the server. Compose players stop moving. Players already on Slint stay on Slint, as
+decided (no Compose fallback). A Compose that is open at that moment and still has the old
+`start.exe` keeps it.
+
 Checked on Windows 2026-11-25 (spike before J6c, a copied `pwsh.exe` that loaded
 `dxcompiler.dll`): a running exe and a loaded DLL cannot be deleted but can be renamed; new files
 then move in under the old names, the new exe starts and loads the new DLL while the old process
@@ -290,3 +361,11 @@ Defender reported nothing. Still open for GJ6bc: antivirus on the real self-repl
   `update-pending.json` (`Access is denied`), so `write_atomic` retries for 1s. Owner checks
   left: restart dialog, a room game during an update (`owner-checklist.md`).
 - 2026-11-26 the owner asked to commit J6b+J6c and start J6d.
+- 2026-11-26 J6d: C1 and C2 implemented (tests: `rdi-release` + `rdi-update-format` 24/24, launcher
+  `update` 22/22); rehearsal on the local master, see `evidence/jvm-removal/j6d/gate-summary.md`.
+  Compose 6.7.15 replaced `start.exe` from `/update/updater`; the first Slint start filled
+  `runtime/` with FXC, the second used DXC; player data and `lib/` unchanged. Found: the old
+  `start.exe --debug` makes Compose use https 65331, so an http-only local master needs
+  `--jvmArg=-Drdi.noHttps=true`; after a failed update check the game launch text still says the
+  launcher is downloading (F1). Owner 2026-11-26: F1 text acceptable as it is, F2 (Compose and
+  Slint side by side on one folder) accepted; committed.

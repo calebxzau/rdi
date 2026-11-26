@@ -46,16 +46,17 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
             }
             State::Updated { version, restart } => {
                 settled.set(true);
+                let texts = Texts::new(&version, env!("RDI_APP_VERSION"), restart);
                 if let Some(task) = task.borrow_mut().take() {
-                    task.finish(if restart { format!("已更新到{version}，重启后生效") } else { format!("已更新到{version}") });
+                    task.finish(texts.task);
                     task.complete(Ok(()));
                 }
                 if restart {
                     // A restart now would end running games and tasks, so only offer it when idle.
                     if ui.get_game_running() || tasks.running() {
-                        ui.invoke_notify(format!("启动器已更新到{version}，下次启动时生效").into());
+                        ui.invoke_notify(texts.notice.into());
                     } else {
-                        ui.set_update_restart(version.into());
+                        ui.set_update_restart(texts.question.into());
                     }
                 }
             }
@@ -71,6 +72,57 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
     UpdateUi { _timer: timer }
 }
 
+/// What the player reads once an update is installed.
+#[derive(Debug, PartialEq)]
+struct Texts {
+    task: String,
+    /// The restart question when nothing runs.
+    question: String,
+    /// The toast when a game or task runs.
+    notice: String,
+}
+
+impl Texts {
+    /// `running`: this launcher's version. The same as the release when only files were missing,
+    /// as at a Compose player's first start, which fills `runtime/` (J6d C2).
+    fn new(version: &str, running: &str, restart: bool) -> Self {
+        if version == running {
+            return Self {
+                task: if restart { "下载完成，重启后生效".into() } else { "下载完成".into() },
+                question: "游戏运行库已下载完成，重启启动器后生效。现在重启吗？".into(),
+                notice: "游戏运行库已下载完成，重启启动器后生效".into(),
+            };
+        }
+        Self {
+            task: if restart { format!("已更新到{version}，重启后生效") } else { format!("已更新到{version}") },
+            question: format!("启动器已更新到{version}，重启后生效。现在重启吗？"),
+            notice: format!("启动器已更新到{version}，下次启动时生效"),
+        }
+    }
+}
+
 fn size(bytes: u64) -> String {
     format!("{:.1}MB", bytes as f64 / 1024.0 / 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Texts;
+
+    #[test]
+    fn a_new_version_says_the_launcher_was_updated() {
+        let texts = Texts::new("6.8.1", "6.8.0", true);
+        assert_eq!(texts.question, "启动器已更新到6.8.1，重启后生效。现在重启吗？");
+        assert_eq!(texts.notice, "启动器已更新到6.8.1，下次启动时生效");
+        assert_eq!(texts.task, "已更新到6.8.1，重启后生效");
+        assert_eq!(Texts::new("6.8.1", "6.8.0", false).task, "已更新到6.8.1");
+    }
+
+    #[test]
+    fn filling_the_running_version_says_the_files_were_downloaded() {
+        let texts = Texts::new("6.8.0", "6.8.0", true);
+        assert_eq!(texts.question, "游戏运行库已下载完成，重启启动器后生效。现在重启吗？");
+        assert_eq!(texts.notice, "游戏运行库已下载完成，重启启动器后生效");
+        assert_eq!(texts.task, "下载完成，重启后生效");
+    }
 }

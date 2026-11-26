@@ -7,16 +7,22 @@
 #                 client-libs\launcher (blobs, patches, <version>.json, latest.txt last), which is
 #                 then synced to the server. The version is [package] version in Cargo.toml and
 #                 must be higher than every published one.
+#   -Updater <dir> with -Mirror: also writes this launcher to a copy of the master's
+#                 client-libs\updaters (/update/updater), which moves Compose players to it.
+#                 Only from the switch on (J6-PLAN.md section 4); the replaced pair is kept in
+#                 <dir>\archive\<sha1>.
 # Output in target\ship\out unless -Out is given. Dev builds (target\debug, target\release) and the
 # Compose installer package in client\installer\assets are not touched.
 param(
     [string]$Out = "",
     [string]$Mirror = "",
+    [string]$Updater = "",
     # Reuse client\ui\ui-service\build\game-runtime instead of running Gradle.
     [switch]$SkipGameRuntime
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($Updater -and -not $Mirror) { throw '-Updater needs -Mirror' }
 
 $proto = Split-Path -Parent $PSScriptRoot
 $client = Split-Path -Parent $proto
@@ -94,10 +100,14 @@ Copy-Item (Join-Path $ship 'installer\release\rdi-installer.exe') $installer -Fo
 
 # 5. Update files, only when asked for: publishing changes what players get once synced.
 if ($Mirror) {
+    $publishArgs = @('--package', $package, '--mirror', $Mirror)
+    if ($Updater) {
+        $publishArgs += @('--updater', $Updater)
+    }
     Push-Location $proto
     try {
         Invoke-Step 'publish' {
-            cargo run --release --locked -p rdi-release --target-dir $ship -- publish --package $package --mirror $Mirror
+            cargo run --release --locked -p rdi-release --target-dir $ship -- publish @publishArgs
         }
     } finally {
         Pop-Location
