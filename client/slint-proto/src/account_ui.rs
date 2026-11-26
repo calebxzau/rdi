@@ -204,6 +204,8 @@ impl AccountUi {
                 self.clear(&ui);
                 self.show_me(&ui);
             }
+            // The title bar's back leaves 个人信息 itself; drop any sign-in still running.
+            "info-close" => self.stop(),
             "back-nav" => {
                 if g.get_page() != 0 {
                     self.close_page(&ui);

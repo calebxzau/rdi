@@ -85,9 +85,6 @@ export global Content {
 component Title inherits HorizontalLayout {
     in property <string> text;
     spacing: 10px;
-    VerticalLayout { alignment: center;
-        CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Content.action("back-nav", ""); } }
-    }
     Text { text: root.text; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
     @children
 }
@@ -175,9 +172,6 @@ component MoreButton inherits HorizontalLayout {
 component SearchTitle inherits HorizontalLayout {
     in property <string> text;
     spacing: 10px;
-    VerticalLayout { alignment: center;
-        CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Content.action("back-nav", ""); } }
-    }
     Text { text: root.text; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
     VerticalLayout { alignment: center;
         TextField { width: 240px; hint: "搜索" + Content.list-title; reserve-error: false; text <=> Content.query;

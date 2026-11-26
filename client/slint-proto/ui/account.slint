@@ -181,9 +181,6 @@ export component PlayerInfoPage inherits Rectangle {
     border-radius: 24px;
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
         HorizontalLayout { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
-            VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Account.action("back-nav", ""); } }
-            }
             Text { text: "个人信息"; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
         }
         HorizontalLayout { x: 32px; y: 76px; width: parent.width - 64px; height: parent.height - 96px; spacing: 40px;

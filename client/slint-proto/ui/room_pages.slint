@@ -102,9 +102,6 @@ export component PageCard inherits Rectangle {
 component PageTitle inherits HorizontalLayout {
     in property <string> text;
     spacing: 10px;
-    VerticalLayout { alignment: center;
-        CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { RoomPages.action("back-nav", ""); } }
-    }
     Text { text: root.text; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
     @children
 }

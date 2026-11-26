@@ -60,8 +60,6 @@ export component AppWindow inherits Window {
     out property <[GlassShape]> pack-panels: [install-view.shape, options-view.shape];
     in property <int> pack-screen;
     in property <[PlazaCard]> plaza-cards;
-    in property <[string]> plaza-categories;
-    in property <[string]> plaza-minecraft;
     in property <[string]> plaza-sorts;
     in property <bool> plaza-loading;
     in property <bool> plaza-more;
@@ -472,7 +470,7 @@ export component AppWindow inherits Window {
         x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
         visible: root.pack-screen == 3 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
-        cards: root.plaza-cards; categories: root.plaza-categories; minecraft: root.plaza-minecraft; sorts: root.plaza-sorts;
+        cards: root.plaza-cards; sorts: root.plaza-sorts;
         loading: root.plaza-loading; more: root.plaza-more; error: root.plaza-error;
         keyword <=> root.plaza-query; filters <=> root.plaza-filters; scroll <=> root.plaza-scroll; base-worlds: root.plaza-base-worlds;
         action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
@@ -613,7 +611,6 @@ export component AppWindow inherits Window {
         visible: root.wardrobe-visible && !root.login-visible;
         enabled: !root.modal-open && root.activity-panel == 0;
         items: root.wardrobe-items; loading: root.wardrobe-loading; error: root.wardrobe-error;
-        back => {root.navigate("back");}
         search(query, cape) => {root.wardrobe-search(query, cape);}
         retry => {root.wardrobe-retry();}
     }

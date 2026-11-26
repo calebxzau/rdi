@@ -26,14 +26,12 @@ use tokio::{
 };
 
 const PAGE_SIZE: usize = 60;
-const MINECRAFT: [&str; 4] = ["全部MC版本", "1.21.1", "1.20.1", "1.7.10"];
 const SORTS: [(&str, &str); 3] = [
     ("最近更新", "UPDATED"),
     ("最多游玩", "POPULAR"),
     ("相关", "RELEVANCE"),
 ];
-const CATEGORIES: [(&str, &str); 21] = [
-    ("全部分类", ""),
+const CATEGORIES: [(&str, &str); 20] = [
     ("大型", "LARGE"),
     ("中型", "MEDIUM"),
     ("小型", "SMALL"),
@@ -66,18 +64,6 @@ fn query(keyword: &str, filters: &PlazaFilters, offset: usize) -> Vec<(&'static 
     }
     if filters.mine {
         query.push(("mine", "true".into()));
-    }
-    if let Some(version) = MINECRAFT
-        .get(filters.minecraft as usize)
-        .filter(|_| filters.minecraft > 0)
-    {
-        query.push(("mcVer", (*version).into()));
-    }
-    if let Some((_, category)) = CATEGORIES
-        .get(filters.category as usize)
-        .filter(|_| filters.category > 0)
-    {
-        query.push(("category", (*category).into()));
     }
     let sort = SORTS.get(filters.sort as usize).unwrap_or(&SORTS[0]).1;
     if sort != "RELEVANCE" {
@@ -362,10 +348,6 @@ impl Plaza {
         let (tx, rx) = mpsc::channel();
         let cards = Rc::new(VecModel::default());
         ui.set_plaza_cards(cards.clone().into());
-        ui.set_plaza_categories(VecModel::from_slice(
-            &CATEGORIES.map(|(label, _)| SharedString::from(label)),
-        ));
-        ui.set_plaza_minecraft(VecModel::from_slice(&MINECRAFT.map(SharedString::from)));
         ui.set_plaza_sorts(VecModel::from_slice(
             &SORTS.map(|(label, _)| SharedString::from(label)),
         ));
@@ -958,8 +940,6 @@ mod tests {
         let actual = query(
             "魔法&空岛",
             &PlazaFilters {
-                minecraft: 2,
-                category: 7,
                 sort: 2,
                 mine: true,
             },
@@ -972,8 +952,6 @@ mod tests {
                 ("limit", "60".into()),
                 ("q", "魔法&空岛".into()),
                 ("mine", "true".into()),
-                ("mcVer", "1.20.1".into()),
-                ("category", "VANILLA".into()),
             ]
         );
         assert_eq!(

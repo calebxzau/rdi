@@ -33,7 +33,6 @@ export component LocalModpackInstall inherits FocusScope {
     callback filter(string,int,bool);
 
     HorizontalLayout { x: 24px; y: 16px; width: parent.width - 48px; height: 40px; spacing: 12px;
-        CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => {root.action("back", "");} }
         Text { text: root.source == "empty" ? "创建整合包" : "导入整合包"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
         Text { visible: root.editor; text: root.size-text; color: #667064; vertical-alignment: center; }
         GlassButton { visible: root.editor; enabled: root.can-submit; label: root.source == "empty" ? "创建" : "导入"; glyph: "\u{f019}"; clicked => {root.action("install", "");} }
@@ -105,7 +104,6 @@ export component ModpackLocalAdvanceOption inherits FocusScope {
     callback action(string,string);
 
     HorizontalLayout { x: 24px; y: 16px; width: parent.width - 48px; height: 40px; spacing: 12px;
-        CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => {root.action("back", "");} }
         Text { text: root.title + "·设置"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         CircleIconButton { enabled: root.enabled-controls; glyph: "\u{f021}"; accessible-label: "恢复默认"; clicked => {root.action("reset", "");} }
         CircleIconButton { enabled: root.enabled-controls; glyph: "\u{f0c7}"; accessible-label: "保存"; clicked => {root.action("save", "");} }

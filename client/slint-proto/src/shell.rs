@@ -110,6 +110,10 @@ impl Shell {
                     "back" | "home" if ui.get_pack_screen() == 2 && ui.get_options_dirty() => { ui.set_discard_options(true); return; }
                     "back" if ui.get_pack_screen() == 1 && ui.get_install_editor() => {ui.invoke_pack_action("installer.back".into(), "".into()); return;}
                     "back" if ui.get_activity_panel() != 0 => ui.set_activity_panel(0),
+                    "back" if s.navigation.current() == Screen::PlayerInfo => {
+                        ui.global::<crate::Account>().invoke_action("info-close".into(), "".into());
+                        s.navigation.back();
+                    }
                     "back" => {
                         if ui.get_pack_screen() == 1 { ui.invoke_pack_action("installer.close".into(), "".into()); }
                         if ui.get_pack_screen() == 2 { ui.invoke_pack_action("options.close".into(), "".into()); }

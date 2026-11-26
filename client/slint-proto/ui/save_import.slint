@@ -2,7 +2,7 @@
 // Rust drives it through the `SaveImport` global (src/save_import_ui.rs); the logic is in
 // src/save_import/flow.rs.
 import { TextField } from "components/fields.slint";
-import { GlassButton, CircleIconButton } from "components/glass_button.slint";
+import { GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { PageCard, Busy, DialogCard, DialogTitle } from "room_pages.slint";
@@ -147,9 +147,6 @@ export component SaveImportPage inherits PageCard {
     private property <bool> busy: SaveImport.busy != "";
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
         HorizontalLayout { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
-            VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { SaveImport.action("back-nav", ""); } }
-            }
             Text { text: SaveImport.title; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         }
         if SaveImport.loading: LoadingState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px; }

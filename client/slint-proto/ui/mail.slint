@@ -53,9 +53,6 @@ export component MailPage inherits Rectangle {
     border-radius: 24px;
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
         HorizontalLayout { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
-            VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Inbox.action("back-nav", ""); } }
-            }
             Text { text: "信箱"; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
             if Inbox.notice != "": Text { text: Inbox.notice; color: #ba3434; vertical-alignment: center; overflow: elide; max-width: 320px; }
             VerticalLayout { alignment: center;
