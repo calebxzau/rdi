@@ -105,6 +105,8 @@ rdi-icon-font = { path = "crates/rdi-icon-font" }
 # Everyday builds and tests: line numbers for our own code, no debug info for dependencies.
 [profile.dev]
 debug = "line-tables-only"
+# The incremental cache is never collected: target/debug/incremental reached 83GB in four days.
+incremental = false
 
 [profile.dev.package."*"]
 debug = false
