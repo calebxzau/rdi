@@ -21,8 +21,26 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
+/// The decode thread's stack. rav1d's loop restoration (`lr_filter_direct`, `lr_filter_dispatch`)
+/// takes about 250KB of stack per frame each; without LTO (the preview profile) that overflowed
+/// the 1MB Windows main thread at startup (0xc00000fd, owner, 2026-11-28).
+const DECODE_STACK: usize = 16 * 1024 * 1024;
+
 /// Decodes the primary image; `max_dimension` is checked from the sequence header first.
+/// Runs on its own thread with [`DECODE_STACK`], whatever the caller's thread and the build profile.
 pub fn decode(bytes: &[u8], max_dimension: u32) -> Result<Rgba> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("avif-decode".into())
+            .stack_size(DECODE_STACK)
+            .spawn_scoped(scope, || decode_here(bytes, max_dimension))
+            .context("AVIF解码线程启动失败")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("AVIF解码线程崩溃"))?
+    })
+}
+
+fn decode_here(bytes: &[u8], max_dimension: u32) -> Result<Rgba> {
     ensure!(bytes.len() <= MAX_INPUT_BYTES, "AVIF图片超过64MiB");
     let data = avif_parse::read_avif(&mut &bytes[..]).context("AVIF容器解析失败")?;
     let meta = data.primary_item_metadata().context("AV1序列头解析失败")?;
