@@ -1294,7 +1294,7 @@ impl PackUi {
             }
         }
     }
-    /// Screenshot fixtures only (`tools/u4a-visuals.ps1`); real options come from `pack_options`.
+    /// Screenshot fixtures only (the `pack-fixture` probe command); real options come from `pack_options`.
     fn options_proof(&mut self, v: &Value) {
         let Some(ui) = self.ui.upgrade() else {
             return;
