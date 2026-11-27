@@ -92,7 +92,7 @@ impl MailUi {
     }
 
     fn render(&self, ui: &AppWindow) {
-        let (offset, now) = (mail::local_offset(), chrono::Utc::now().timestamp());
+        let (offset, now) = (mail::local_offset(), chrono::Utc::now().timestamp_millis());
         let rows: Vec<MailRow> = self
             .mails
             .iter()
@@ -101,7 +101,7 @@ impl MailUi {
                 title: m.title.clone().into(),
                 intro: m.intro.replace(['\r', '\n'], " ").into(),
                 sender: m.sender_name.clone().into(),
-                time: mail::friendly(mail::id_seconds(&m.id), now, offset).into(),
+                time: crate::human_time::relative(mail::id_seconds(&m.id) * 1000, now, offset).into(),
                 unread: m.unread,
                 selected: self.selected.contains(&m.id),
             })

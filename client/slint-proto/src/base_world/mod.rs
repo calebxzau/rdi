@@ -137,11 +137,20 @@ pub fn generated_task_key(owner_id: &str, name: &str, level_type: &str, generato
     format!("baseworld-generated:{}:{}", owner_id.trim(), hex_sha1(joined.as_bytes()))
 }
 
-/// `formatBaseWorldUploadTime`: the UUIDv7 timestamp as 「yyyy年MM月dd日 HH:mm:ss」 local time.
+/// The UUIDv7 timestamp in Unix milliseconds.
+fn upload_millis(id: &str) -> Option<i64> {
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    Some(uuid.as_bytes()[..6].iter().fold(0i64, |acc, b| (acc << 8) | i64::from(*b)))
+}
+
+/// The upload time relative to now for the list (3天前); "" for a bad id.
+pub fn upload_relative(id: &str) -> String {
+    upload_millis(id).map(crate::human_time::relative_now).unwrap_or_default()
+}
+
+/// `formatBaseWorldUploadTime`: the UUIDv7 timestamp as 「yyyy年MM月dd日 HH:mm:ss」 local time, for the details dialog.
 pub fn upload_time(id: &str) -> String {
-    let Ok(uuid) = uuid::Uuid::parse_str(id) else { return String::new() };
-    let bytes = uuid.as_bytes();
-    let millis = bytes[..6].iter().fold(0i64, |acc, b| (acc << 8) | i64::from(*b));
+    let Some(millis) = upload_millis(id) else { return String::new() };
     chrono::DateTime::from_timestamp_millis(millis)
         .map(|t| t.with_timezone(&chrono::Local).format("%Y年%m月%d日 %H:%M:%S").to_string())
         .unwrap_or_default()

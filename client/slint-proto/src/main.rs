@@ -7,6 +7,7 @@ mod login;
 mod account;
 mod account_ui;
 mod mail;
+mod human_time;
 mod mail_ui;
 mod settings;
 mod settings_ui;

@@ -94,7 +94,7 @@ fn shown(error: &anyhow::Error, what: &str) -> String {
 }
 
 fn time_text(time: SystemTime) -> String {
-    chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M").to_string()
+    crate::human_time::relative_now(chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis())
 }
 
 fn marking() -> MarkingService {
@@ -804,7 +804,7 @@ impl SaveImportUi {
     fn map_row(&self, flow: &Flow, row: &flow::Row) -> SaveMapRow {
         let mut details = vec![];
         if let Some(time) = row.player.last_played {
-            details.push(format!("最后游玩{}", time_text(time)));
+            details.push(format!("最后游玩于{}", time_text(time)));
         }
         if let Some(hours) = flow::play_time_text(row.player.play_time_ticks) {
             details.push(format!("游戏时长{hours}"));

@@ -207,13 +207,9 @@ fn status_state(status: &str) -> i32 {
     }
 }
 
-/// `millisToHumanDateTime` (`yyyy-MM-dd HH:mm:ss`, local time).
+/// Relative upload time such as 3小时前; "" when out of range.
 fn date_time(millis: u64) -> String {
-    i64::try_from(millis)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_default()
+    i64::try_from(millis).map(crate::human_time::relative_now).unwrap_or_default()
 }
 
 fn status_text(status: &str) -> &str {
@@ -241,13 +237,15 @@ impl Version {
         }
     }
 
-    /// 「上传 time · size」 before the uploader on the version page.
+    /// 「time上传 · size」 before the uploader on the version page.
+    /// An unknown time or size is left out.
     fn uploaded(&self) -> String {
-        let mut text = format!("上传 {}", date_time(self.time));
-        if let Some(size) = self.total_size.filter(|size| *size > 0) {
-            text.push_str(&format!(" · {}", human_file_size(size)));
-        }
-        text
+        let time = date_time(self.time);
+        let parts = [
+            (!time.is_empty()).then(|| format!("{time}上传")),
+            self.total_size.filter(|size| *size > 0).map(human_file_size),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 
     /// The client extras by kind, e.g. 「资源包：a、b · 光影：c」; empty without any.
@@ -1010,7 +1008,7 @@ mod tests {
     #[test]
     fn version_page_texts_follow_compose() {
         let version: Version = serde_json::from_value(json!({
-            "name":"1.0", "status":"OK", "time":0, "totalSize":1536,
+            "name":"1.0", "status":"OK", "time":1577880000000u64, "totalSize":1536,
             "mods":[{"platform":"cf","projectId":"238222","slug":"jei","fileId":"1","hash":"h"}],
             "clientExtras":[
                 {"slug":"faithful","type":"ResPack"},
@@ -1020,8 +1018,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(version.mods.len(), 1);
-        assert!(version.uploaded().starts_with("上传 19"), "{}", version.uploaded());
-        assert!(version.uploaded().ends_with(" · 1.5KB"), "{}", version.uploaded());
+        // 2020-01-01 12:00 UTC is the same day in every time zone the test runs in.
+        assert_eq!(version.uploaded(), "2020年1月1日上传 · 1.5KB");
+        let unknown: Version = serde_json::from_value(json!({"name":"1.0", "status":"OK", "time":0})).unwrap();
+        assert_eq!(unknown.uploaded(), "");
         assert_eq!(version.extras(), "资源包：faithful、stay-true · 光影：bsl");
         assert_eq!(version.summary().state, 0);
         assert_eq!(

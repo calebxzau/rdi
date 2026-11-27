@@ -829,8 +829,8 @@ impl App {
                     name: m.name.clone(),
                     initial: name_placeholder(&m.name),
                     detail: match (m.local, m.install_time()) {
-                        (true, Some(time)) => format!("本地导入 · 安装于{}", time.format("%Y-%m-%d %H:%M")),
-                        (false, Some(time)) => format!("安装于{}", time.format("%Y-%m-%d %H:%M")),
+                        (true, Some(time)) => format!("本地导入 · {}安装", crate::human_time::relative_now(time.timestamp_millis())),
+                        (false, Some(time)) => format!("{}安装", crate::human_time::relative_now(time.timestamp_millis())),
                         (true, None) => "本地导入".into(),
                         (false, None) => String::new(),
                     },

@@ -181,7 +181,7 @@ impl BaseWorldUi {
             .map(|w| WorldCard {
                 id: w.id.as_str().into(),
                 name: w.name.as_str().into(),
-                detail: format!("{} · {}", human_file_size(w.size), base_world::upload_time(&w.id)).into(),
+                detail: format!("{} · {}上传", human_file_size(w.size), base_world::upload_relative(&w.id)).into(),
                 ..Default::default()
             })
             .collect();

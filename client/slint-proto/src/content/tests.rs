@@ -79,7 +79,7 @@ fn counts_dates_and_names() {
     assert_eq!(compact_cn(12000), "1.20万");
     assert_eq!(compact_cn(345_000_000), "3.45亿");
     assert_eq!(display_date("not a date"), "not a date");
-    assert_eq!(display_date("2025-03-01T00:00:00Z").len(), 10);
+    assert_eq!(display_date("2025-03-01T12:00:00Z"), "2025年3月1日");
     let m = catalog_mod("mcmod:2489", "AANobbMI");
     assert_eq!(display_name(&m), "物品管理器");
     assert_eq!(mcmod_id(&m), Some("2489"));

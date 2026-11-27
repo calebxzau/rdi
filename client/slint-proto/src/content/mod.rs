@@ -166,10 +166,10 @@ pub fn compact_cn(n: u64) -> String {
     }
 }
 
-/// `Instant.displayDate()`: the publish day in the local time zone.
+/// The publish time relative to now (3天前, 9月27日); unparsable text is shown up to its first 10 characters.
 pub fn display_date(published: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(published)
-        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .map(|t| crate::human_time::relative_now(t.timestamp_millis()))
         .unwrap_or_else(|_| published.get(..10).unwrap_or(published).to_owned())
 }
 
