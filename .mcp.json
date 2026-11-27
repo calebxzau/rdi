@@ -10,7 +10,7 @@
       ]
     },
     "rustrover": {
-      
+
   "type": "sse",
   "url": "http://127.0.0.1:64522/sse",
   "headers": {
@@ -20,7 +20,7 @@
     },
     "slint-ui": {
       "type": "http",
-      "url": "http://127.0.0.1:55566/mcp"
+      "url": "http://127.0.0.1:5566/mcp"
     }
   }
 }

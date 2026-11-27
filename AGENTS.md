@@ -14,23 +14,7 @@ For example:
 Before making code changes Explain the proposed changes and provide a concrete implementation plan.
 ---
 
-## 2. File and Directory Safety
-
-Never permanently delete project files or directories.
-
-If a file or directory should be removed:
-
-- Move it into `DEL/<unique-archive-directory>/<original-relative-path>` under
-  the repository root, not the filesystem root.
-- Preserve its contents and original relative path.
-- Choose a new archive directory for each removal operation; never overwrite an
-  existing archived file.
-
-Do not use destructive deletion commands for project files.
-
----
-
-## 3. Project Structure
+## 2. Project Structure
 
 There is no root `gradlew` for the entire repository.
 
@@ -98,7 +82,7 @@ src/test/kotlin
 
 ---
 
-## 4. UI Guidelines
+## 3. UI Guidelines
 
 ### Material
 
@@ -134,7 +118,7 @@ User-facing text should describe what the feature means to a Minecraft player ra
 
 ---
 
-## 5. Kotlin Style and Naming
+## 4. Kotlin Style and Naming
 
 Use:
 
@@ -163,7 +147,7 @@ Compose naming:
 
 ---
 
-## 6. Kotlin Package Names
+## 5. Kotlin Package Names
 
 Only newly created packages should use the prefix:
 
@@ -177,7 +161,7 @@ as part of this rule.
 
 ---
 
-## 7. UUIDs
+## 6. UUIDs
 
 When introducing a model that requires a UUID, use UUIDv7.
 
@@ -185,7 +169,7 @@ Do not introduce UUIDv4 for new model identifiers unless there is a specific com
 
 ---
 
-## 8. Kotlin String Templates
+## 7. Kotlin String Templates
 
 When a Kotlin string template variable directly touches surrounding text, always use braces.
 
@@ -205,7 +189,7 @@ Simple unambiguous templates separated by whitespace may remain unbraced.
 
 ---
 
-## 9. Fallible Kotlin Operations
+## 8. Fallible Kotlin Operations
 
 Functions that can reasonably fail should normally expose that failure explicitly.
 
@@ -264,14 +248,14 @@ Do not silently swallow meaningful failures.
 
 ---
 
-## 10. Line Endings
+## 9. Line Endings
 
 All text files use LF, except `*.bat` and `*.cmd`, which use CRLF.
 The root `.gitattributes` enforces this. Do not commit line-ending-only changes.
 
 ---
 
-## 11. WSL and Windows
+## 10. WSL and Windows
 
 When running inside WSL:
 
@@ -283,20 +267,11 @@ Do not inspect the WSL `~/.gradle` cache as the authoritative project cache.
 
 ### Running Gradle
 
-1. First run Gradle through IntelliJ MCP on the Windows host.
-2. If MCP is unavailable, the tool call fails, or it cannot start the command,
-   fall back to Windows `pwsh.exe` and the module-local `gradlew.bat`.
-3. In either case, run from the corresponding Windows module/project directory.
-   There is no repository-wide root `gradlew`.
-
-A Gradle compile/test failure after the command starts is a validation result,
-not an MCP failure. Diagnose it instead of rerunning through another entry point.
-
-Do not run project Gradle tasks using the WSL Gradle environment.
+Run Gradle through Windows `pwsh.exe` and the module-local `gradlew.bat`. There is no repository-wide root `gradlew`.
 
 ---
 
-## 12. Chinese Text Formatting
+## 11. Chinese Text Formatting
 
 Do not add unnecessary spaces between Chinese characters and numbers or Latin letters.
 
@@ -316,7 +291,7 @@ Follow the same convention for user-facing Chinese text unless spacing is requir
 
 ---
 
-## 13. Minecraft Source Code References
+## 12. Minecraft Source Code References
 
 Minecraft/loader source code is available locally and may be inspected when implementation behavior needs to be verified.
 
@@ -340,7 +315,7 @@ Prefer consulting these sources when behavior depends on Minecraft, Forge, or Ne
 
 ---
 
-## 14. Testing
+## 13. Testing
 
 Testing stack:
 
@@ -371,8 +346,8 @@ Avoid network-dependent tests unless external dependencies are mocked.
 ### Modpack Changes
 
 Whenever an agent changes Modpack server-side logic, run the focused
-`modpackServiceTest` task from `server/master`. Use IntelliJ MCP first and Windows
-`pwsh.exe` only as the fallback described above, with the module-local wrapper:
+`modpackServiceTest` task from `server/master` through Windows `pwsh.exe` and the
+module-local wrapper:
 
 ```powershell
 .\gradlew.bat modpackServiceTest --no-daemon -x :net:compileTestKotlin
@@ -382,7 +357,7 @@ If the task cannot run, report the exact blocker and do not claim that
 ModpackService validation passed.
 
 
-## 15. Change Priorities
+## 14. Change Priorities
 
 When implementing a feature that touches multiple modules, generally use this order:
 
