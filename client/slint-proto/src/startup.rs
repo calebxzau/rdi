@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 const LOCK_FILE: &str = "launcher.lock";
 const LOG_DIR: &str = "logs";
-const LOG_FILE: &str = "launcher.log";
+pub(crate) const LOG_FILE: &str = "launcher.log";
 const PREVIOUS_LOG_FILE: &str = "launcher.1.log";
 
 /// Holds the data folder's lock for the life of the process; the OS releases it on exit or crash.
@@ -66,7 +66,33 @@ pub fn init_logging(filter: &str, data: &Path) -> Result<()> {
     if let Err(error) = rotation {
         tracing::warn!(error = %format!("{error:#}"), "Previous launcher log was not kept");
     }
+    #[cfg(windows)]
+    if let Err(error) = redirect_stderr(&data.join(LOG_DIR)) {
+        tracing::warn!(error = %format!("{error:#}"), "Launcher stderr is not kept");
+    }
     install_panic_log();
+    Ok(())
+}
+
+/// The log folder the crash dialog reads: only the release layout logs to files.
+pub fn log_dir(data: &Path) -> Option<PathBuf> {
+    cfg!(feature = "release-layout").then(|| data.join(LOG_DIR))
+}
+
+/// The Windows release build has no console: Rust's own messages (a stack overflow, the panic
+/// location) go to `logs/launcher-stderr.log` for the crash dialog (`crash_watch`).
+#[cfg(windows)]
+fn redirect_stderr(dir: &Path) -> Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+    let path = dir.join(crate::crash_watch::STDERR_FILE);
+    let file = File::create(&path).with_context(|| format!("创建错误输出文件失败: {}", path.display()))?;
+    // Never closed: it stays the process's stderr until exit.
+    let handle = file.into_raw_handle();
+    // SAFETY: `handle` is an open file handle owned by nobody else from here on.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle as _) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("设置错误输出失败");
+    }
     Ok(())
 }
 
@@ -93,9 +119,10 @@ fn install_panic_log() {
     }));
 }
 
-/// Reports an error that ends the launcher: the log, then stderr in dev builds or a dialog in
-/// the release layout, which has no console on Windows.
-pub fn report_fatal(error: &anyhow::Error) {
+/// Reports an error that ends the launcher: the log, stderr in dev builds, and the crash dialog
+/// (`crash_watch`, on in the release layout, which has no console on Windows). Returns whether
+/// the dialog was shown, so the crash watcher does not show a second one.
+pub fn report_fatal(error: &anyhow::Error) -> bool {
     if let Some(running) = error.downcast_ref::<AlreadyRunning>() {
         tracing::warn!(data = %running.data.display(), "Another launcher runs on this data folder");
         if cfg!(feature = "release-layout") {
@@ -103,14 +130,17 @@ pub fn report_fatal(error: &anyhow::Error) {
         } else {
             eprintln!("{running}");
         }
-        return;
+        return false;
     }
     tracing::error!(error = %format!("{error:#}"), "Launcher failed");
-    if cfg!(feature = "release-layout") {
-        show_dialog(rfd::MessageLevel::Error, &format!("启动器出错：{error:#}"));
-    } else {
+    if !cfg!(feature = "release-layout") {
         eprintln!("Error: {error:?}");
     }
+    if crate::crash_watch::enabled() {
+        crate::crash_watch::show(&crate::crash_watch::fatal_message(error));
+        return true;
+    }
+    false
 }
 
 fn show_dialog(level: rfd::MessageLevel, text: &str) {

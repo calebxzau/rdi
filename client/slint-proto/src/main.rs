@@ -62,6 +62,7 @@ mod base_world_ui;
 mod closet;
 mod closet_ui;
 mod member_figures;
+mod crash_watch;
 mod route;
 #[cfg(test)]
 mod test_dir;
@@ -89,6 +90,10 @@ slint::include_modules!();
 static ALLOCATION_PROBE: rdi_slint_proto::allocation_probe::Counting =
     rdi_slint_proto::allocation_probe::Counting;
 fn main() -> std::process::ExitCode {
+    // 2026-11-28: the crash watcher (`crash_watch`) runs nothing else.
+    if std::env::args().nth(1).as_deref() == Some(crash_watch::WATCH_ARG) {
+        return crash_watch::watch(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     // J6c: a staged launcher proves it can create its GPU device before it replaces this one.
     // Nothing else runs: no data folder, lock or log, since it starts from the staging folder.
     if std::env::args().nth(1).as_deref() == Some(update::SELF_CHECK_ARG) {
@@ -101,9 +106,14 @@ fn main() -> std::process::ExitCode {
         };
     }
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            crash_watch::finish(crash_watch::End::Normal);
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
-            startup::report_fatal(&error);
+            if startup::report_fatal(&error) {
+                crash_watch::finish(crash_watch::End::Reported);
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -116,6 +126,9 @@ fn run() -> anyhow::Result<()> {
     let data = paths::data_dir();
     let instance = startup::lock_instance(&data)?;
     startup::init_logging(&config.log, &data)?;
+    crash_watch::start(startup::log_dir(&data).as_deref());
+    #[cfg(not(feature = "release-layout"))]
+    crash_watch::self_test()?;
     tracing::info!(
         version = env!("RDI_APP_VERSION"),
         data = %data.display(),
@@ -161,9 +174,8 @@ fn run() -> anyhow::Result<()> {
     selector.select()?;
     log_stage("backend-selected");
     let ui = AppWindow::new()?;
-    if cfg!(feature = "release-layout") {
-        ui.set_window_title(concat!("RDI ", env!("RDI_APP_VERSION")).into());
-    }
+    // 「RDI 6.8.0」 in every build (owner, 2026-11-28), as the task manager shows it.
+    ui.set_window_title(concat!("RDI ", env!("RDI_APP_VERSION")).into());
     log_stage("window-created");
     if let Some(scale) = config.scale {
         ui.window()
