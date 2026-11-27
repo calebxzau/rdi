@@ -7,3 +7,13 @@ preview-run = [
     "--config", 'env.SLINT_EMIT_DEBUG_INFO="1"',
     "--config", 'env.SLINT_MCP_PORT="5566"',
 ]
+# preview-run with the owner's test data folder (the shipped install's data) instead of client/ui/run.
+preview-ship = [
+    "run",
+    "--release",
+    "--features", "slint/live-preview,slint/mcp",
+    "--config", 'env.SLINT_LIVE_PREVIEW="1"',
+    "--config", 'env.SLINT_EMIT_DEBUG_INFO="1"',
+    "--config", 'env.SLINT_MCP_PORT="5566"',
+    "--config", 'env.RDI_DATA_DIR="C:/Users/calebxzhou/Documents/rdi5ship"',
+]
