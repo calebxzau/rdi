@@ -5,6 +5,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState } from "components/shared.slint";
+import { Spinner } from "components/spinner.slint";
 import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
@@ -260,7 +261,7 @@ export component RoomForm inherits Rectangle {
         HorizontalLayout {
             x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
             Text { text: root.form.title; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-            if root.form.loading: Text { text: "◌"; color: #446c49; font-size: 18px; vertical-alignment: center; }
+            if root.form.loading: VerticalLayout { alignment: center; Spinner {} }
             if root.form.edit: VerticalLayout { alignment: center;
                 GlassButton { glyph: "\u{f03d5}"; label: "更新整合包"; busy: root.form.updating; clicked => { Rooms.action("update-pack", ""); } }
             }

@@ -1,0 +1,22 @@
+import { Theme } from "../theme.slint";
+
+// The loading indicator: a half-circle arc turning once every 900ms (owner, 2026-11-27).
+// It redraws every frame while visible, so only show it while something is loading.
+export component Spinner inherits Rectangle {
+    in property <length> size: 18px;
+    in property <color> ink: Theme.accent;
+    width: root.size; height: root.size;
+    accessible-role: progress-indicator;
+    accessible-label: "加载中";
+    Path {
+        width: root.size; height: root.size;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: transparent;
+        stroke: root.ink;
+        stroke-width: max(1.5px, root.size / 8);
+        stroke-line-cap: round;
+        // The top half of a circle of radius 9 around the view box centre.
+        commands: "M 3 12 A 9 9 0 0 1 21 12";
+        transform-rotation: mod(animation-tick(), 900ms) / 900ms * 360deg;
+    }
+}

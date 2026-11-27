@@ -4,6 +4,7 @@
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
+import { Spinner } from "components/spinner.slint";
 import { PageCard, DialogCard, DialogTitle } from "room_pages.slint";
 import { Theme } from "theme.slint";
 
@@ -257,7 +258,7 @@ export component ContentModDetailPage inherits PageCard {
     in property <bool> enabled: true;
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
         Title { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; text: Content.title;
-            if Content.busy: Text { text: "◌"; color: #446c49; font-size: 18px; vertical-alignment: center; }
+            if Content.busy: VerticalLayout { alignment: center; Spinner {} }
             VerticalLayout { alignment: center;
                 GlassButton { label: "显示内测版"; glyph: Content.include-alpha ? "\u{f00c}" : ""; checked: Content.include-alpha;
                     enabled: !Content.detail-loading && Content.detail-error == ""; clicked => { Content.action("alpha", ""); } }
@@ -292,7 +293,7 @@ export component ContentModDetailPage inherits PageCard {
                             Rectangle { horizontal-stretch: 1; }
                         }
                         Text { text: Content.latest.detail; color: #667064; font-size: 13px; }
-                        if Content.latest-loading: Text { text: "◌  加载依赖和更新说明..."; color: #446c49; font-size: 13px; }
+                        if Content.latest-loading: LoadingState { height: 20px; alignment: start; font-size: 13px; label: "加载依赖和更新说明…"; }
                         // Two equal columns; a wrapping text in a HorizontalLayout would claim the whole row.
                         if !Content.latest-loading && Content.latest-has-details: latest-cols := Rectangle {
                             height: max(log-col.preferred-height, dep-col.preferred-height);
@@ -386,7 +387,7 @@ export component ContentResourceDetailPage inherits PageCard {
                 accessible-label: "查看大图";
                 accessible-action-default => { Content.action("gallery", item.key); }
                 if item.loaded: Image { width: parent.width; height: parent.height; source: item.image; image-fit: fill; }
-                if !item.loaded: Text { text: "◌"; color: #446c49; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                if !item.loaded: Spinner { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                 TouchArea { mouse-cursor: pointer; clicked => { Content.action("gallery", item.key); } }
             }
         }
@@ -421,7 +422,7 @@ export component ContentDialogs inherits Rectangle {
             info := Flickable { height: min(320px, info-body.preferred-height); content-height: info-body.preferred-height;
                 info-body := VerticalLayout { width: info.width; height: self.preferred-height; spacing: 10px;
                     if Content.install-error != "": Text { text: Content.install-error; color: #ba3434; wrap: word-wrap; }
-                    if Content.install-loading: Text { text: "◌  正在加载…"; color: #446c49; }
+                    if Content.install-loading: LoadingState { height: 24px; alignment: start; font-size: 14px; }
                     if !Content.install-loading && Content.install-dep-summary != "": Text { text: Content.install-dep-summary; color: #667064; }
                     if !Content.install-loading: VerticalLayout { spacing: 8px;
                         for dep in Content.install-deps: ModCard { compact: true; height: 56px; item: dep; clicked => { Content.action("dep", dep.key); } }
@@ -452,8 +453,7 @@ export component ContentDialogs inherits Rectangle {
                 hint: "浏览器打开"; }
             CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; destructive: true; clicked => { Content.action("preview-close", ""); } }
         }
-        if !Content.preview-loaded: Text { x: 14px; y: 62px; width: parent.width - 28px; height: parent.height - 76px; text: "◌  正在加载…";
-            color: #446c49; horizontal-alignment: center; vertical-alignment: center; }
+        if !Content.preview-loaded: LoadingState { x: 14px; y: 62px; width: parent.width - 28px; height: parent.height - 76px; }
         if Content.preview-loaded: Image { x: 14px; y: 62px; width: parent.width - 28px; height: parent.height - 76px; source: Content.preview-image; image-fit: contain; }
     }
 }

@@ -5,6 +5,7 @@ import { ListView } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, LogRow, RScrollbar } from "components/shared.slint";
+import { Spinner } from "components/spinner.slint";
 import { Console } from "components/activity.slint";
 import { Theme } from "theme.slint";
 
@@ -123,7 +124,7 @@ export component LabeledButton inherits VerticalLayout {
 export component Busy inherits HorizontalLayout {
     in property <string> text;
     spacing: 8px; alignment: center;
-    Text { text: "◌"; color: #446c49; font-size: 18px; vertical-alignment: center; }
+    VerticalLayout { alignment: center; Spinner {} }
     Text { text: root.text; color: Theme.ink; font-size: 14px; vertical-alignment: center; }
 }
 

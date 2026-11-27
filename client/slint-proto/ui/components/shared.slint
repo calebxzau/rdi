@@ -4,13 +4,20 @@ import { GlassButton, CircleIconButton } from "glass_button.slint";
 import { GlassSurface } from "surfaces.slint";
 import { TextField } from "fields.slint";
 import { PlayerHead } from "player_head.slint";
+import { Spinner } from "spinner.slint";
 // selection: 0=none, 1=optional selected, 2=optional unselected, 3=required (fixed), as Compose ContentSelectionState.
 export struct ContentRow { name: string, version: string, detail: string, icon: image, image-state: int, kind: string, selection: int }
 export struct TaskRow { title: string, detail: string, depth: int, group: bool, expanded: bool, status: int, progress: float }
 export struct LogRow { text: string, level: int }
 export component LoadingState inherits Rectangle {
     in property <string> label: "正在加载…";
-    Text { text: "◌  " + root.label; color: #446c49; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+    // start for a line inside a form, center for a whole page or panel.
+    in property <LayoutAlignment> alignment: center;
+    in property <length> font-size: 16px;
+    HorizontalLayout { alignment: root.alignment; spacing: 8px;
+        VerticalLayout { alignment: center; Spinner { size: root.font-size + 2px; } }
+        if root.label != "": Text { text: root.label; color: Theme.accent; font-size: root.font-size; vertical-alignment: center; }
+    }
 }
 export component EmptyState inherits Rectangle {
     in property <string> label: "没有可展示的内容";
@@ -32,7 +39,8 @@ export component HttpImage inherits Rectangle {
     in property <string> fallback: "图片";
     background: #e2e8df; border-radius: 12px;
     if root.image-state == 1: Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: root.source; image-fit: contain; }
-    if root.image-state != 1: Text { text: root.image-state == 0 ? "◌" : root.image-state == 3 ? "加载失败" : root.fallback; wrap: word-wrap; color: root.image-state == 3 ? #ba3434 : #667064; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    if root.image-state == 0: Spinner { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; size: min(18px, parent.width / 2); }
+    if root.image-state >= 2: Text { text: root.image-state == 3 ? "加载失败" : root.fallback; wrap: word-wrap; color: root.image-state == 3 ? #ba3434 : #667064; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
 }
 export component HeadButton inherits Rectangle {
     in property <image> source;

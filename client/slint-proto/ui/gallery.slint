@@ -4,6 +4,7 @@ import { GlassButton, CircleIconButton, ToggleButton } from "components/glass_bu
 import { TextField, PasswordField } from "components/fields.slint";
 import { GlassSurface, GlassShape } from "components/surfaces.slint";
 import { ContentGrid, ContentRow, RScrollbar, HttpImage, HeadButton, LoadingState, EmptyState, ErrorState, TaskRow, LogRow } from "components/shared.slint";
+import { Spinner } from "components/spinner.slint";
 import { Console, TaskProgress } from "components/activity.slint";
 export component ComponentGallery inherits FocusScope {
     in-out property <bool> password-revealed;
@@ -63,6 +64,11 @@ export component ComponentGallery inherits FocusScope {
                 GlassButton { label: "显示提示"; clicked => {root.notify("房间已准备好，与朋友一起开始冒险吧");} }
             }
             LoadingState { height: 40px; }
+            HorizontalLayout { spacing: 16px; alignment: start; height: 48px;
+                for size in [14px, 18px, 24px, 32px, 48px]: VerticalLayout { alignment: center; Spinner { size: size; } }
+                Rectangle { width: 48px; height: 48px; border-radius: 24px; background: #446c49;
+                    Spinner { x: 13px; y: 13px; size: 22px; ink: white; } }
+            }
             EmptyState { height: 40px; label: "暂无房间，等待朋友邀请"; }
             ErrorState { height: 96px; message: "连接失败，请检查网络后重试"; retry => {root.notify("已重试（画廊样例）");} }
         }

@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { GlassShape } from "surfaces.slint";
 import { Hint } from "hint.slint";
+import { Spinner } from "spinner.slint";
 export component GlassButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
@@ -35,7 +36,8 @@ export component GlassButton inherits Rectangle {
     border-color: #446c49;
     background: !root.enabled ? #313b3115 : root.pressed ? #446c4960 : root.checked || root.filled ? #446c49 : root.hovered ? (root.destructive ? #e8112380 : #ffffff70) : transparent;
     HorizontalLayout { alignment: center; padding-left: root.circle ? 0px : 12px; padding-right: root.circle ? 0px : 16px; spacing: 8px;
-        if root.glyph != "" || root.busy: Text { text: root.busy ? "◌" : root.glyph; font-family: root.busy ? "OPPO Sans 4.0" : Theme.symbols; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+        if root.busy: VerticalLayout { alignment: center; Spinner { ink: root.filled || root.checked ? white : Theme.accent; } }
+        if root.glyph != "" && !root.busy: Text { text: root.glyph; font-family: Theme.symbols; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
         if root.label != "": Text { text: root.label; overflow: elide; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 14px; vertical-alignment: center; }
     }
     changed hovered => {

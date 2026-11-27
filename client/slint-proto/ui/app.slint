@@ -8,7 +8,7 @@ import { GlassSurface } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
 import { ComponentGallery } from "gallery.slint";
 import { GlassShape } from "components/surfaces.slint";
-import { SharedDialog, Toast, ContentRow, LogRow, TaskRow } from "components/shared.slint";
+import { SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingState } from "components/shared.slint";
 import { InstallPackDialog } from "components/install_dialog.slint";
 import { PackMenuDialog } from "components/pack_menu_dialog.slint";
 import { Hint, HintLayer } from "components/hint.slint";
@@ -374,7 +374,7 @@ export component AppWindow inherits Window {
             pressed: root.modpack-pressed; press-scale: root.modpack-scale;
             hover(i,on) => {root.tile-hover(1,i,on);} press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
         }
-        if root.loading || (root.selected == 1 && root.packs-loading): Text { text: "正在加载…"; color: Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height; }
+        if root.loading || (root.selected == 1 && root.packs-loading): LoadingState { width: parent.width; height: parent.height; font-size: 18px; }
         if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
             text: root.selected == 1 ? "还没有整合包，去整合广场看看吧" : "暂无可游玩的房间";
             color: Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height;
