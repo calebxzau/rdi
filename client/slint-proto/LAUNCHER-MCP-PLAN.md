@@ -164,6 +164,7 @@ message the agent can show the player. Not signed in: "请先在启动器登录"
 | M2 | `list_tasks`, `get_task { id }`, `cancel_task { id }` | Launcher tasks and progress |
 | M2 | `get_game_log { session?, tail? }` | Last lines of a game's console; default 100, maximum 500 |
 | M2 | `stop_game { session, force? }` | Stops a game |
+| later (2026-11-27) | `restart_game { session }` | Closes a running or ended game and starts it the same way again (host, RDI pack alone, local pack offline or 正版); returns the new session id. Not for recovered games or save import marking games |
 | M3 | `game_tools`, `game_call` | See above |
 | M4 | upload tools | See section 6, M4 |
 

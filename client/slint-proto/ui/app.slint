@@ -19,6 +19,7 @@ import { TileData, Theme } from "theme.slint";
 import { TitleBar } from "title_bar.slint";
 import { AccountMenu } from "account_menu.slint";
 import { McpMenu } from "mcp_menu.slint";
+import { GameMenu, GameRow } from "game_menu.slint";
 import { TileGrid } from "components/tile_grid.slint";
 import { CardHint } from "components/card_hint.slint";
 import { NameInitial } from "components/name_initial_icon.slint";
@@ -209,7 +210,7 @@ export component AppWindow inherits Window {
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
-    out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.gallery-dialog || root.local-play || root.pack-menu || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
+    out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
     out property <[GlassShape]> menu-grids: [host-grid.shape, pack-grid.shape];
     out property <[GlassShape]> menu-pills: [tabs.shape, tabs.selected-shape, first-shortcut.shape, second-shortcut.shape, third-shortcut.shape];
     out property <[GlassShape]> glass-panels: [gallery-view.surfaces[0], gallery-view.surfaces[1], dialog.shape];
@@ -220,12 +221,27 @@ export component AppWindow inherits Window {
     in-out property <bool> java-missing;
     in property <bool> game-running;
     in property <bool> tasks-running;
-    in property <string> game-status;
+    /// The 游戏 menu under the title bar's gamepad (src/app.rs `render_games`).
+    in property <[GameRow]> games;
+    in property <int> games-alive;
+    /// 0 no game alive, 1 one is starting, 2 one runs.
+    in property <int> game-dot;
+    in-out property <bool> game-menu;
+    /// `restart`, `stop`, `remove` with a game id, or `stop-all`.
+    callback game-action(string, string);
+    /// 结束游戏, 重新启动 and 全部结束 wait for the player's yes: the action, the game's id and title.
+    in-out property <string> game-confirm;
+    in-out property <string> game-confirm-id;
+    in-out property <string> game-confirm-title;
+    private property <string> game-confirm-heading: root.game-confirm == "stop" ? "确认结束游戏" : root.game-confirm == "restart" ? "确认重新启动" : "确认全部结束";
+    private property <string> game-confirm-text: root.game-confirm == "stop" ? "确定结束「" + root.game-confirm-title + "」吗？未保存的进度可能丢失。"
+        : root.game-confirm == "restart" ? "确定重新启动「" + root.game-confirm-title + "」吗？游戏会先关闭，未保存的进度可能丢失。"
+        : "确定结束全部" + root.games-alive + "个游戏吗？未保存的进度可能丢失。";
+    private property <string> game-confirm-label: root.game-confirm == "stop" ? "结束游戏" : root.game-confirm == "restart" ? "重新启动" : "全部结束";
     in-out property <bool> confirm-exit;
     // J6c: the restart question after an update installed while idle (text from update_ui.rs).
     in-out property <string> update-restart;
     callback restart-launcher();
-    callback stop-games();
     in property <bool> ui-proof;
     in property <[ProofRow]> proof-rows;
     in property <bool> proof-busy;
@@ -340,6 +356,7 @@ export component AppWindow inherits Window {
         key-pressed(e) => {
             if e.text == Key.Escape && root.account-menu {root.account-menu = false; return accept;}
             if e.text == Key.Escape && root.mcp-menu {root.mcp-menu = false; return accept;}
+            if e.text == Key.Escape && root.game-menu {root.game-menu = false; return accept;}
             if e.text == Key.Escape {root.navigate("back"); return accept;}
             if e.modifiers.alt && e.text == Key.LeftArrow {root.navigate("back"); return accept;}
             return reject;
@@ -347,6 +364,8 @@ export component AppWindow inherits Window {
     Image { width: parent.width; height: parent.height; source: root.backdrop-revision >= 0 ? root.backdrop : root.backdrop; image-fit: fill; }
     title-bar := TitleBar { y: 0px; width: parent.width; player-name: root.player-name; head: root.player-head; account => {if !root.login-visible {root.account-menu = !root.account-menu;}} action(a) => {root.window-action(a);} can-back: root.can-back; host-list-visible: root.host-list-visible; gallery-enabled: root.gallery-enabled; navigate(s) => {root.navigate(s);}
         mcp-state: root.mcp-state;
+        game-dot: root.game-dot; games-alive: root.games-alive;
+        games => {root.game-menu = !root.game-menu;}
         mcp-agent: root.mcp-agent; mcp-agent-icon: root.mcp-agent-icon; mcp-agent-has-icon: root.mcp-agent-has-icon;
         mcp => {
             if root.mcp-state == 1 { root.mcp-menu = !root.mcp-menu; }
@@ -475,7 +494,7 @@ export component AppWindow inherits Window {
         action(a,v) => {if a == "back" {root.navigate("back");} else {root.pack-action("options." + a,v);} }
     }
     ModpackPlaza {
-        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - 16px;
         visible: root.pack-screen == 3 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
         cards: root.plaza-cards; sorts: root.plaza-sorts;
@@ -485,7 +504,7 @@ export component AppWindow inherits Window {
     }
     ModpackDetails {
         x: (root.width - self.width) / 2; y: 56px; width: min(920px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: (root.pack-screen == 4 || root.pack-screen == 5) && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
         version-page: root.pack-screen == 5;
@@ -498,7 +517,7 @@ export component AppWindow inherits Window {
         action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
     }
     host-list-view := HostList {
-        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - 16px;
         visible: root.host-list-visible && !root.login-visible;
         enabled: !root.modal-open && root.activity-panel == 0;
         rooms: root.all-hosts; loading: root.loading-more || (root.loading && root.all-hosts.length == 0);
@@ -508,114 +527,114 @@ export component AppWindow inherits Window {
     }
     RoomDetails {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Rooms.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     RoomForm {
         x: (root.width - self.width) / 2; y: 56px; width: min(1180px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Rooms.screen == 2 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     RoomBackend {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: RoomPages.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     RoomWorldPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(640px, root.width - 48px);
-        height: min(460px, root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px));
+        height: min(460px, root.height - self.y - 16px);
         visible: RoomPages.screen == 2 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     RoomRollbackPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(820px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: RoomPages.screen == 3 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     RoomModsPage {
         x: 24px; y: 56px; width: root.width - 48px;
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: RoomPages.screen == 4 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     SaveImportPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(820px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: RoomPages.screen == 5 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     PlayerInfoPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(820px, root.width - 48px);
-        height: min(460px, root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px));
+        height: min(460px, root.height - self.y - 16px);
         visible: Account.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     MailPage {
         x: 24px; y: 56px; width: root.width - 48px;
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Inbox.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     SettingsPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(1000px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Settings.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     ContentModsPage {
         x: 24px; y: 56px; width: root.width - 48px;
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Content.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     ContentModDetailPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Content.screen == 2 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     ContentResourcesPage {
         x: 24px; y: 56px; width: root.width - 48px;
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Content.screen == 3 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     ContentResourceDetailPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Content.screen == 4 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     BaseWorldListPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Worlds.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     BaseWorldCreatePage {
         x: (root.width - self.width) / 2; y: 56px; width: min(720px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Worlds.screen == 2 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     VersionBaseWorldPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(1100px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Worlds.screen == 3 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     SkinPreviewPage {
         x: (root.width - self.width) / 2; y: 56px; width: min(900px, root.width - 48px);
-        height: root.height - self.y - (root.game-running || root.game-status != "" ? 60px : 16px);
+        height: root.height - self.y - 16px;
         visible: Closet.screen == 1 && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
     }
     wardrobe-view := WardrobeScreen {
-        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - (root.game-running ? 60px : 16px);
+        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - 16px;
         visible: root.wardrobe-visible && !root.login-visible;
         enabled: !root.modal-open && root.activity-panel == 0;
         items: root.wardrobe-items; loading: root.wardrobe-loading; error: root.wardrobe-error;
@@ -623,8 +642,6 @@ export component AppWindow inherits Window {
         retry => {root.wardrobe-retry();}
     }
     if root.selected == 1 && root.pack-screen == 0 && !root.wardrobe-visible && !root.host-list-visible && Content.screen == 0 && Worlds.screen == 0 && root.packs-error != "": GlassButton { x: 32px; y: root.height / 2; width: root.width - 64px; label: root.packs-error + " · 重试"; clicked => {root.pack-action("packs.refresh", "");} }
-    if root.game-status != "": Text { x: 180px; y: parent.height - 34px; width: parent.width - 380px; text: root.game-status; overflow: elide; color: #30353c; }
-    if root.game-running: GlassButton { x: parent.width - 180px; y: parent.height - 48px; width: 160px; label: "终止游戏"; clicked => { root.stop-games(); } }
     gallery-view := ComponentGallery {
         x: 0px; y: 40px; width: parent.width; height: parent.height - 40px; visible: root.gallery; enabled: !root.modal-open;
         page <=> root.gallery-page; head: root.gallery-image; image-state: root.gallery-image-state; items: root.gallery-items; tiles: root.gallery-tiles; logs: root.gallery-logs;
@@ -693,16 +710,28 @@ export component AppWindow inherits Window {
             else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
         }
     }
+    if root.game-menu: GameMenu {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        anchor-x: title-bar.games-x + 14px; anchor-y: 44px; games: root.games; alive: root.games-alive;
+        dismiss => {root.game-menu = false;}
+        // 查看日志 opens the console on that game; the other actions keep the menu open, so the
+        // player sees the game's new state. 移除 only drops an ended game's row; the others ask first.
+        action(kind, id, title) => {
+            if kind == "log" { root.game-menu = false; root.activity-panel = 1; root.pack-action("console.select", id); }
+            else if kind == "remove" { root.game-action(kind, id); }
+            else { root.game-confirm-id = id; root.game-confirm-title = title; root.game-confirm = kind; }
+        }
+    }
     if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; visible: root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
-        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : "与朋友一起冒险";
-        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
-        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
+        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : "与朋友一起冒险";
+        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
         cancel-visible: root.action-error == "";
-        dismissed => {root.update-restart = ""; root.confirm-exit = false; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.gallery-dialog = false;}
-        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.gallery-dialog = false;} }
+        dismissed => {root.update-restart = ""; root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.gallery-dialog = false;}
+        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.gallery-dialog = false;} }
     }
     if Rooms.modal: RoomDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if RoomPages.modal: RoomPageDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
@@ -775,7 +804,7 @@ export component AppWindow inherits Window {
         }
     }
     if Content.screen != 0 && Content.snack != "" && !root.login-visible: ContentSnack {
-        x: (parent.width - self.width) / 2; y: parent.height - (root.game-running || root.game-status != "" ? 124px : 80px); width: min(560px, parent.width - 48px);
+        x: (parent.width - self.width) / 2; y: parent.height - 80px; width: min(560px, parent.width - 48px);
     }
     if root.toast-message != "": Toast { x: (parent.width - self.width) / 2; y: parent.height - 64px; width: min(560px, parent.width - 48px); message: root.toast-message; dismissed => {root.toast-message = "";} }
     proof := UiProof {

@@ -7,6 +7,7 @@
 pub mod core;
 pub mod mods_sync;
 pub mod recovery;
+pub mod restart;
 pub mod room;
 pub mod runtime;
 pub mod thin;
@@ -47,6 +48,30 @@ struct Session {
     record: Option<recovery::Entry>,
     /// The in-game RMCP address, for the launcher MCP's game tools.
     ai: GameAi,
+    /// How to start it again; `None` for recovered games and save import marking launches.
+    relaunch: Option<Relaunch>,
+    /// Stopped for a restart that has not started the new game yet.
+    restarting: bool,
+    /// Unix milliseconds of the admission, or of the recovered process start.
+    started_at: i64,
+}
+
+/// How a game was started, so that the 游戏 menu and the launcher MCP can start it again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Relaunch {
+    Room { host_id: String },
+    /// An installed RDI pack played alone (`room::start_solo`).
+    Solo { version_id: String },
+    /// A local pack (`start_local`); `online` resolves the Microsoft identity again.
+    Local {
+        version_id: String,
+        name: String,
+        mc_version: String,
+        loader: String,
+        version_dir: PathBuf,
+        nickname: String,
+        online: bool,
+    },
 }
 
 /// Whether the launcher MCP can reach a game's own tools (RMCP).
@@ -91,6 +116,11 @@ pub struct SessionView {
     pub running: bool,
     pub exit_message: Option<String>,
     pub ai: GameAi,
+    /// It was started in a way that can be repeated, and no restart runs yet.
+    pub can_restart: bool,
+    pub restarting: bool,
+    /// Unix milliseconds.
+    pub started_at: i64,
 }
 
 #[derive(Default)]
@@ -101,6 +131,8 @@ struct Inner {
     rooms_idle: Option<Arc<dyn Fn() + Send + Sync>>,
     /// `running_games.json`; `None` keeps nothing (tests).
     journal: Option<PathBuf>,
+    /// Restarted games: the old id to the new one, so a console showing the old game follows.
+    moved: std::collections::HashMap<String, String>,
 }
 
 /// The Rust session store; cheap to clone.
@@ -150,6 +182,9 @@ impl Sessions {
                 room,
                 record: None,
                 ai: GameAi::Unsupported,
+                relaunch: None,
+                restarting: false,
+                started_at: chrono::Utc::now().timestamp_millis(),
             });
             Some(id)
         })
@@ -212,7 +247,8 @@ impl Sessions {
     fn check_rooms_idle(&self) {
         let hook = {
             let inner = self.0.lock().unwrap();
-            if inner.list.iter().any(|s| s.room && s.alive()) { None } else { inner.rooms_idle.clone() }
+            // A room game being restarted keeps the connection for the new one.
+            if inner.list.iter().any(|s| s.room && (s.alive() || s.restarting)) { None } else { inner.rooms_idle.clone() }
         };
         if let Some(hook) = hook {
             hook();
@@ -317,6 +353,9 @@ impl Sessions {
                     room: entry.room,
                     record: Some(entry.clone()),
                     ai: GameAi::Recovered,
+                    relaunch: None,
+                    restarting: false,
+                    started_at: entry.started_at.saturating_mul(1000) as i64,
                 });
             });
             tracing::info!(pid, version = %entry.version_id, room = entry.room, "已找回运行中的游戏");
@@ -417,8 +456,86 @@ impl Sessions {
                 running: s.child.is_some(),
                 exit_message: s.exit_message.clone(),
                 ai: s.ai.clone(),
+                can_restart: s.relaunch.is_some() && !s.restarting,
+                restarting: s.restarting,
+                started_at: s.started_at,
             })
             .collect()
+    }
+
+    /// Remembers how the game was started, for a restart.
+    pub fn set_relaunch(&self, id: &str, relaunch: Relaunch) {
+        self.with(|inner| {
+            if let Some(s) = inner.list.iter_mut().find(|s| s.id == id) {
+                s.relaunch = Some(relaunch);
+            }
+        });
+    }
+
+    /// Marks a game for a restart: how it was started, and whether it still has to be stopped.
+    fn begin_restart(&self, id: &str) -> Result<(Relaunch, bool)> {
+        self.with(|inner| {
+            let s = inner.list.iter_mut().find(|s| s.id == id).context("找不到这个游戏")?;
+            ensure!(!s.restarting, "这个游戏正在重新启动");
+            let relaunch = s.relaunch.clone().context("这个游戏不能重新启动")?;
+            s.restarting = true;
+            Ok((relaunch, s.alive()))
+        })
+    }
+
+    /// The child process of a running game, to wait for its exit.
+    fn child(&self, id: &str) -> Option<Arc<Mutex<std::process::Child>>> {
+        let inner = self.0.lock().unwrap();
+        match inner.list.iter().find(|s| s.id == id)?.child.as_ref()? {
+            Proc::Child(child) => Some(child.clone()),
+            Proc::Recovered { .. } => None,
+        }
+    }
+
+    /// A restart that failed: the old game stays in the list as ended.
+    fn end_restart(&self, id: &str) {
+        self.with(|inner| {
+            if let Some(s) = inner.list.iter_mut().find(|s| s.id == id) {
+                s.restarting = false;
+            }
+        });
+        self.check_rooms_idle();
+    }
+
+    /// The new game of a restart takes the old one's place in the list; the old log goes.
+    fn replace(&self, old: &str, new: &str) {
+        self.with(|inner| {
+            let Some(at) = inner.list.iter().position(|s| s.id == old) else {
+                return;
+            };
+            inner.list.remove(at);
+            if let Some(from) = inner.list.iter().position(|s| s.id == new) {
+                let session = inner.list.remove(from);
+                inner.list.insert(at.min(inner.list.len()), session);
+            }
+            for target in inner.moved.values_mut() {
+                if target == old {
+                    *target = new.to_owned();
+                }
+            }
+            inner.moved.insert(old.to_owned(), new.to_owned());
+        });
+    }
+
+    /// The game that replaced `id` in a restart.
+    pub fn successor(&self, id: &str) -> Option<String> {
+        self.0.lock().unwrap().moved.get(id).cloned()
+    }
+
+    /// Takes an ended game and its log out of the list.
+    pub fn remove(&self, id: &str) -> Result<()> {
+        self.with(|inner| {
+            let at = inner.list.iter().position(|s| s.id == id).context("找不到这个游戏")?;
+            let s = &inner.list[at];
+            ensure!(!s.alive() && !s.restarting, "游戏还在运行，请先结束游戏");
+            inner.list.remove(at);
+            Ok(())
+        })
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -591,6 +708,18 @@ pub fn start_local(deps: &Deps, mut request: LocalStart) -> Result<Admitted> {
     let Some(id) = deps.sessions.admit(&title, &request.version_id, request.allow_duplicate) else {
         return Ok(Admitted::Duplicate);
     };
+    deps.sessions.set_relaunch(
+        &id,
+        Relaunch::Local {
+            version_id: request.version_id.clone(),
+            name: request.name.clone(),
+            mc_version: request.mc_version.clone(),
+            loader: request.loader.clone(),
+            version_dir: request.version_dir.clone(),
+            nickname: request.nickname.clone(),
+            online,
+        },
+    );
     let (deps, session) = (deps.clone(), id.clone());
     deps.runtime.clone().spawn(async move {
         let sessions = deps.sessions.clone();

@@ -117,6 +117,11 @@ fn stop_game_schema() -> Value {
         "force": {"type": "boolean", "description": "Kill the game at once instead of asking it to close."}},
         "required": ["session"], "additionalProperties": false})
 }
+fn restart_game_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "session": {"type": "string", "description": "The game session id from get_status or an earlier play_host."}},
+        "required": ["session"], "additionalProperties": false})
+}
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -224,6 +229,11 @@ const TOOLS: &[Tool] = &[
         description: "Stop a running game (游戏). Unsaved progress in a single-player world can be lost; ask the player first.",
         schema: stop_game_schema,
     },
+    Tool {
+        name: "restart_game",
+        description: "Restart a game (游戏), running or ended: it is closed, then started the same way again as a new session. Unsaved progress in a single-player world can be lost; ask the player first. Games found again after a launcher restart and save import marking games cannot be restarted.",
+        schema: restart_game_schema,
+    },
 ];
 
 /// The `tools/list` result.
@@ -256,6 +266,7 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
         "cancel_task" => cancel_task(context, arguments),
         "get_game_log" => get_game_log(context, arguments),
         "stop_game" => stop_game(context, arguments),
+        "restart_game" => restart_game(context, arguments).await,
         "list_my_modpacks" => list_my_modpacks(context).await,
         "upload_modpack_check" => upload_modpack_check(context, arguments).await,
         "get_upload_draft" => get_upload_draft(context, arguments).await,
@@ -564,6 +575,23 @@ fn stop_game(context: &Context, arguments: &Value) -> Result<Value> {
     }
     context.sessions.stop(&view.id, force)?;
     Ok(json!({"result": "stopped", "session": view.id, "force": force}))
+}
+
+async fn restart_game(context: &Context, arguments: &Value) -> Result<Value> {
+    let id = string_arg(arguments, "session")?;
+    let view = pick_session(&context.sessions, Some(id), |_| true)?;
+    if view.restarting {
+        bail!("这个游戏正在重新启动");
+    }
+    if !view.can_restart {
+        bail!("这个游戏不能重新启动");
+    }
+    let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
+    // A 正版 pack whose saved login ran out opens the Microsoft sign-in page, as the 游戏 menu does.
+    let on_link = crate::play::restart::open_sign_in;
+    let session = crate::play::restart::restart(&kit.api, kit.deps, &context.sessions, &view.id, kit.window, on_link).await?;
+    Ok(json!({"result": "restarted", "session": session, "previous_session": view.id,
+        "next": "The game is starting again; it can take minutes. Follow it with get_status or get_game_log using the new session id."}))
 }
 
 const GAME_STARTING: &str = "游戏还在启动，请稍后再试";

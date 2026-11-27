@@ -15,12 +15,18 @@ export component TitleBar inherits Rectangle {
     in property <image> mcp-agent-icon;
     in property <bool> mcp-agent-has-icon;
     private property <bool> mcp-capsule: root.mcp-state == 1 && root.mcp-agent != "";
+    /// The games of this launcher: 0 none alive, 1 one is starting, 2 one runs.
+    in property <int> game-dot;
+    /// Games starting or running.
+    in property <int> games-alive;
     callback navigate(string);
     callback mcp();
+    callback games();
     callback action(int);
     callback account();
     out property <length> account-x: head.absolute-position.x;
     out property <length> mcp-x: mcp-button.absolute-position.x;
+    out property <length> games-x: games-button.absolute-position.x;
     private property <length> nav-content-x: root.can-back ? 118px : 80px;
     height: 40px;
     background: #ffffff45;
@@ -63,7 +69,15 @@ export component TitleBar inherits Rectangle {
                 }
                 if root.mcp-state == 1: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px; background: #28c840; border-width: 1px; border-color: #ffffffcc; }
             }
-            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f11b}"; accessible-label: "游戏日志"; hint: "游戏日志"; clicked => {root.navigate("console");} }
+            // The 游戏 menu; the dot shows a game starting (amber) or running (green).
+            games-button := Rectangle { width: 28px; height: 28px;
+                GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f11b}";
+                    accessible-label: root.games-alive > 0 ? "游戏（" + root.games-alive + "个运行中）" : "游戏";
+                    hint: self.accessible-label;
+                    clicked => {root.games();} }
+                if root.game-dot != 0: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px;
+                    background: root.game-dot == 2 ? #28c840 : #febc2e; border-width: 1px; border-color: #ffffffcc; }
+            }
             GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f0ae}"; accessible-label: "任务"; hint: "任务"; clicked => {root.navigate("tasks");} }
         }
         HorizontalLayout { padding-top: 2px; padding-bottom: 2px;

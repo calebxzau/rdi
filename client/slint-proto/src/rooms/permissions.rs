@@ -32,6 +32,12 @@ pub fn can_view_members(host: &HostDetail, me: Me) -> bool {
     host.owner_id == me.id || host.members.iter().any(|m| m.id == me.id) || me.is_dav
 }
 
+/// 开始游玩: members always; others when the room has no whitelist (the server's
+/// `isPlayableFor`, which also needs the room running and answers when it is not).
+pub fn can_play(host: &HostDetail, me: Me) -> bool {
+    host.owner_id == me.id || host.members.iter().any(|m| m.id == me.id) || !host.whitelist
+}
+
 /// One entry of a member's menu, in Compose's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
@@ -171,6 +177,16 @@ mod tests {
         assert!(is_owner(&room, dav) && can_manage(&room, dav) && can_view_members(&room, dav));
         let outsider_view = host("o", &[]);
         assert!(can_view_members(&outsider_view, me("o")));
+    }
+
+    #[test]
+    fn play_is_for_members_and_open_rooms() {
+        let mut room = host("o", &[("m", Role::Member)]);
+        assert!(can_play(&room, me("o")) && can_play(&room, me("m")) && can_play(&room, me("x")));
+        room.whitelist = true;
+        assert!(can_play(&room, me("o")) && can_play(&room, me("m")));
+        assert!(!can_play(&room, me("x")));
+        assert!(!can_play(&room, Me { id: "x", is_dav: true }), "the developer account is no member");
     }
 
     #[test]

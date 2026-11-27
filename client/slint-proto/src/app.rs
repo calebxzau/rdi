@@ -1,5 +1,5 @@
 use crate::{
-    AppWindow, HostListRow, NameInitial, TileData,
+    AppWindow, GameRow, HostListRow, NameInitial, TileData,
     anim::Spring,
     api::{Client, model::*},
     config::Config,
@@ -25,6 +25,8 @@ use std::{
 use tokio::task::JoinHandle;
 
 const ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the 游戏 menu's 5分钟前启动 is brought up to date while no game changes.
+const GAME_TIMES_REFRESH: Duration = Duration::from_secs(30);
 
 struct Loaded {
     api: Client,
@@ -71,6 +73,10 @@ enum Event {
     Mine(u64, Result<Vec<HostBrief>>),
     /// U4e2: the account's new skin and cape after 确认使用 or 导入正版皮肤.
     Clothes(u64, Result<Appearance>),
+    /// A restart from the 游戏 menu ended: the new game's id, or why it did not start.
+    Restarted(Result<String>),
+    /// A restarted 正版 pack opened the Microsoft sign-in page.
+    SignInPage,
 }
 #[derive(Default)]
 pub struct Interaction {
@@ -301,6 +307,9 @@ pub struct App {
     /// and femtovg then uploads every icon again (in-memory images have no shared texture cache).
     tiles: [Rc<VecModel<TileData>>; 2],
     host_list_rows: Rc<VecModel<HostListRow>>,
+    /// The 游戏 menu; redrawn when a game changes, and now and then for its start times.
+    games: Rc<VecModel<GameRow>>,
+    games_rendered: Instant,
     pub interactions: [Interaction; 2],
     pills: [Spring; 5],
     pivots: [[f32; 2]; 5],
@@ -322,6 +331,8 @@ impl App {
         ui.set_modpacks(ModelRc::from(tiles[1].clone()));
         let host_list_rows = Rc::new(VecModel::default());
         ui.set_all_hosts(ModelRc::from(host_list_rows.clone()));
+        let games = Rc::new(VecModel::default());
+        ui.set_games(ModelRc::from(games.clone()));
         let pack_ui = crate::packs::PackUi::wire(ui, runtime.clone());
         // J5b B5: games this launcher started before a crash come back into the game list.
         {
@@ -392,6 +403,8 @@ impl App {
             fallback,
             tiles,
             host_list_rows,
+            games,
+            games_rendered: Instant::now(),
             interactions: [Interaction::new(), Interaction::new()],
             pills: [Spring::default(); 5],
             pivots: [[0.0; 2]; 5],
@@ -514,11 +527,36 @@ impl App {
                 }
             }
         });
-        let stop_app = Rc::downgrade(app);
-        ui.on_stop_games(move || {
-            if let Some(app) = stop_app.upgrade() {
-                let app = app.borrow();
-                app.pack_ui.borrow().play.stop_all(true);
+        let game_app = Rc::downgrade(app);
+        ui.on_game_action(move |action, id| {
+            let Some(app) = game_app.upgrade() else {
+                return;
+            };
+            let app = app.borrow();
+            let Some(ui) = app.ui.upgrade() else {
+                return;
+            };
+            let play = app.pack_ui.borrow().play.clone();
+            // 结束游戏 kills at once, as the old 终止游戏 button did. A game that ended while the
+            // player confirmed keeps its own exit message.
+            let alive = |id: &str| play.views().iter().any(|v| v.id == id && (v.preparing || v.running));
+            let result = match action.as_str() {
+                "stop" if !alive(&id) => Ok(()),
+                "stop" => play.stop(&id, true),
+                "stop-all" => {
+                    play.stop_all(true);
+                    Ok(())
+                }
+                "remove" => play.remove(&id),
+                "restart" => {
+                    app.restart_game(&ui, &id);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(error = %format!("{error:#}"), %action, "游戏菜单操作失败");
+                ui.set_action_error(format!("{error:#}").into());
             }
         });
         let duplicate_app = Rc::downgrade(app);
@@ -883,7 +921,7 @@ impl App {
             return;
         };
         ui.set_loading(true);
-        ui.set_game_status("正在准备".into());
+        ui.global::<crate::Rooms>().set_entering(true);
         let size = ui.window().size();
         let request = crate::play::room::RoomStart {
             host_id: id.to_owned(),
@@ -1158,28 +1196,42 @@ impl App {
         self.pack_ui.borrow().play.stop_all(true);
         self.pack_ui.borrow().shutdown_tasks();
     }
-    /// The game bar, the running flag and the install guard from the Rust sessions.
+    /// The 游戏 menu, its title bar dot, the running flag and the install guard from the Rust
+    /// sessions. A game being restarted counts as alive.
     fn render_games(&mut self, ui: &AppWindow) {
+        self.games_rendered = Instant::now();
         let rust = self.pack_ui.borrow().rust_sessions();
-        ui.set_game_running(rust.iter().any(|s| s.preparing || s.running));
-        let versions = rust.iter().filter(|s| s.preparing || s.running).map(|s| s.version_id.clone()).collect();
+        let alive: Vec<&crate::play::SessionView> = rust.iter().filter(|s| s.preparing || s.running || s.restarting).collect();
+        ui.set_game_running(!alive.is_empty());
+        ui.set_games_alive(alive.len() as i32);
+        ui.set_game_dot(if alive.iter().any(|s| s.running) {
+            2
+        } else if alive.is_empty() {
+            0
+        } else {
+            1
+        });
+        let versions = alive.iter().map(|s| s.version_id.clone()).collect();
         self.pack_ui.borrow().running.update(versions);
-        let status: Vec<String> = rust
-            .iter()
-            .map(|s| {
-                let state = if s.preparing {
-                    "启动中"
-                } else if s.running {
-                    "运行中"
-                } else {
-                    s.exit_message.as_deref().unwrap_or("已结束")
-                };
-                format!("{}：{state}", s.title)
-            })
-            .collect();
-        if !rust.is_empty() {
-            ui.set_game_status(status.join("；").into());
-        }
+        sync_rows(&self.games, rust.iter().map(game_row).collect());
+    }
+    /// 重新启动 in the 游戏 menu; the result comes back as `Event::Restarted`.
+    fn restart_game(&self, ui: &AppWindow, id: &str) {
+        let builder = self.pack_ui.borrow().room_deps(&self.config.server);
+        let (Some(api), Some(builder)) = (self.api.clone(), builder) else {
+            ui.set_action_error("请先登录".into());
+            return;
+        };
+        let play = self.pack_ui.borrow().play.clone();
+        let (tx, link_tx, id, window) = (self.tx.clone(), self.tx.clone(), id.to_owned(), game_window(ui));
+        self.runtime.spawn(async move {
+            let on_link = move |link: String| {
+                crate::play::restart::open_sign_in(link);
+                let _ = link_tx.send(Event::SignInPage);
+            };
+            let result = crate::play::restart::restart(&api, builder, &play, &id, window, on_link).await;
+            let _ = tx.send(Event::Restarted(result));
+        });
     }
     pub fn tick(&mut self, dt: f32) {
         let authenticated = self.login_ui.borrow_mut().tick();
@@ -1211,6 +1263,10 @@ impl App {
         if let Some(clothes) = changed {
             self.clothes_changed(clothes);
         }
+        let play = self.rooms.borrow_mut().take_play();
+        if let Some(id) = play {
+            self.start_room(&ui, &id, false);
+        }
         if self.rooms.borrow_mut().take_hosts_changed()
             && let Some(api) = self.api.clone()
         {
@@ -1228,14 +1284,14 @@ impl App {
         if revision != self.play_revision {
             self.play_revision = revision;
             self.render_games(&ui);
+        } else if self.games.row_count() > 0 && self.games_rendered.elapsed() >= GAME_TIMES_REFRESH {
+            self.render_games(&ui);
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::NeedPack(need) => {
                     ui.set_loading(false);
-                    if !ui.get_game_running() {
-                        ui.set_game_status("".into());
-                    }
+                    ui.global::<crate::Rooms>().set_entering(false);
                     match need {
                         Ok(run) => {
                             ui.invoke_notify("整合包正在下载，请等待下载完成后再启动".into());
@@ -1249,9 +1305,7 @@ impl App {
                 }
                 Event::Started(result) => {
                     ui.set_loading(false);
-                    if !ui.get_game_running() {
-                        ui.set_game_status("".into());
-                    }
+                    ui.global::<crate::Rooms>().set_entering(false);
                     if let Some(ui) = self.ui.upgrade() {
                         match result {
                             Ok(value) if value["duplicateVersion"] == true => {
@@ -1331,6 +1385,10 @@ impl App {
                         }
                     }
                 }
+                // The console follows the new game by itself (`Sessions::successor`).
+                Event::Restarted(Ok(_)) => {}
+                Event::Restarted(Err(error)) => ui.set_action_error(format!("重新启动失败：{error:#}").into()),
+                Event::SignInPage => ui.invoke_notify("请在打开的网页完成正版登录".into()),
                 Event::Clothes(epoch, result) if epoch == self.epoch => match result {
                     Ok(appearance) => {
                         match images::head(&appearance.skin.pixels) {
@@ -1511,6 +1569,19 @@ impl App {
             self.selected,
         )
     }
+}
+/// A game in the 游戏 menu.
+fn game_row(s: &crate::play::SessionView) -> GameRow {
+    let (state, detail) = if s.restarting {
+        (3, "正在重新启动".to_owned())
+    } else if s.preparing {
+        (0, "启动中".to_owned())
+    } else if s.running {
+        (1, format!("运行中 · {}启动", crate::human_time::relative_now(s.started_at)))
+    } else {
+        (2, s.exit_message.clone().unwrap_or_else(|| "已结束".into()))
+    };
+    GameRow { id: s.id.as_str().into(), title: s.title.as_str().into(), state, detail: detail.into(), can_restart: s.can_restart }
 }
 /// The launcher window's size for a game started by the AI assistant. A minimized window reports
 /// almost nothing, so the default 1280x720 window size is used then.

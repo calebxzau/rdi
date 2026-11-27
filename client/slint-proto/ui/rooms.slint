@@ -15,6 +15,8 @@ import { RoomPages } from "room_pages.slint";
 export struct RoomInfo {
     name: string, pack-name: string, pack-version: string, pack-initial: NameInitial, pack-icon: image, has-pack-icon: bool,
     hid: string, mid: string, wid: string, can-manage: bool, is-owner: bool, can-view-members: bool, needs-name: bool,
+    // 开始游玩: members, and everyone while the room has no whitelist.
+    can-play: bool,
     // The test account; only it sees 后台 (owner, 2026-11-27).
     is-dav: bool,
 }
@@ -43,6 +45,8 @@ export global Rooms {
     in-out property <[RoomMember]> members;
     in-out property <bool> can-invite;
     in-out property <bool> deleting;
+    /// A room game is being prepared (src/app.rs `start_room`); 开始游玩 waits meanwhile.
+    in-out property <bool> entering;
     in-out property <bool> menu-open;
     in-out property <[RoomMenuEntry]> menu-entries;
     in-out property <length> menu-x;
@@ -97,10 +101,11 @@ component PageButton inherits VerticalLayout {
     in property <string> label;
     in property <bool> filled;
     in property <bool> destructive;
+    in property <bool> busy;
     callback clicked();
     spacing: 4px; alignment: start;
     HorizontalLayout { alignment: center;
-        CircleIconButton { glyph: root.glyph; accessible-label: root.label; height: 40px; filled: root.filled; destructive: root.destructive; clicked => { root.clicked(); } }
+        CircleIconButton { glyph: root.glyph; accessible-label: root.label; height: 40px; filled: root.filled; destructive: root.destructive; busy: root.busy; clicked => { root.clicked(); } }
     }
     Text { text: root.label; color: Theme.ink; font-size: 13px; horizontal-alignment: center; }
 }
@@ -253,16 +258,19 @@ export component RoomDetails inherits Rectangle {
             }
             // Compose's row under the members: 模组, 存档, 后台 (文件 is cut; 后台 only for davickk), then the runtime
             // buttons that used to sit on 后台 (owner, 2026-11-27). Same visibility as there: 启动 for members, the rest for managers.
+            // 开始游玩 enters the game as a host tile does (owner, 2026-11-27); 启动 only starts the room.
             HorizontalLayout {
                 x: 0px; y: chips.y + chips.height + 12px; height: 64px; spacing: 16px; alignment: start;
                 for page in [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f145b}", label: "存档", key: "world" }]: PageButton {
                     glyph: page.glyph; label: page.label; clicked => { RoomPages.action("open-" + page.key, root.info.hid); }
                 }
                 if root.info.is-dav: PageButton { glyph: "\u{f018d}"; label: "后台"; clicked => { RoomPages.action("open-backend", root.info.hid); } }
-                if root.info.can-view-members: VerticalLayout { alignment: start; padding-top: 4px;
+                if root.info.can-view-members || root.info.can-play: VerticalLayout { alignment: start; padding-top: 4px;
                     Rectangle { width: 1px; height: 32px; background: #d5dad2; }
                 }
-                if root.info.can-view-members: PageButton { glyph: "\u{f04b}"; label: "启动"; filled: true;
+                if root.info.can-play: PageButton { glyph: "\u{f04b}"; label: "开始游玩"; filled: true; busy: Rooms.entering;
+                    clicked => { Rooms.action("play", root.info.hid); } }
+                if root.info.can-view-members: PageButton { glyph: "\u{f011}"; label: "启动";
                     clicked => { RoomPages.action("room-runtime", root.info.hid + "|start"); } }
                 if root.info.can-manage: PageButton { glyph: "\u{f120}"; label: "发送命令";
                     clicked => { RoomPages.action("room-command", root.info.hid); } }

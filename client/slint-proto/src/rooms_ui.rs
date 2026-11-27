@@ -112,6 +112,8 @@ pub struct RoomsUi {
     last_screen: i32,
     just_opened: bool,
     hosts_changed: bool,
+    /// 开始游玩 on the room page, for `App::tick`.
+    play: Option<String>,
     /// Navigation runs from `tick`: the shell may call `dismiss` while it holds its own state.
     pending_nav: Vec<&'static str>,
 }
@@ -205,6 +207,7 @@ impl RoomsUi {
             last_screen: 0,
             just_opened: false,
             hosts_changed: false,
+            play: None,
             pending_nav: Vec::new(),
         }));
         let weak = Rc::downgrade(&state);
@@ -274,6 +277,11 @@ impl RoomsUi {
         std::mem::take(&mut self.hosts_changed)
     }
 
+    /// The room whose 开始游玩 was clicked; the app starts it as a host tile.
+    pub fn take_play(&mut self) -> Option<String> {
+        self.play.take()
+    }
+
     fn navigate(&mut self, action: &'static str) {
         self.pending_nav.push(action);
     }
@@ -299,6 +307,7 @@ impl RoomsUi {
                 g.set_guide(false);
                 self.navigate("plaza");
             }
+            "play" if hex_id(value) && self.api.is_some() && !g.get_entering() => self.play = Some(value.into()),
             "open" if hex_id(value) && self.api.is_some() => {
                 self.host = value.into();
                 self.detail = None;
@@ -496,6 +505,7 @@ impl RoomsUi {
             can_manage: permissions::can_manage(&detail, me),
             is_owner: permissions::is_owner(&detail, me),
             can_view_members: permissions::can_view_members(&detail, me),
+            can_play: permissions::can_play(&detail, me),
             needs_name: detail.version >= 2,
             is_dav: dav,
         });

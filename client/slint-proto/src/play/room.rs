@@ -286,6 +286,7 @@ pub async fn start(deps: &RoomDeps, request: RoomStart) -> Result<RoomOutcome> {
     let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate) else {
         return Ok(RoomOutcome::Admitted(Admitted::Duplicate));
     };
+    deps.play.sessions.set_relaunch(&session, super::Relaunch::Room { host_id: host.clone() });
     let prepared = Prepared {
         version_dir,
         pack: detail.modpack.clone(),
@@ -441,6 +442,7 @@ pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted>
     let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate) else {
         return Ok(Admitted::Duplicate);
     };
+    deps.play.sessions.set_relaunch(&session, super::Relaunch::Solo { version_id: request.version_id.clone() });
     let prepared = Prepared {
         version_dir: deps.install.versions.join(&request.version_id),
         pack,

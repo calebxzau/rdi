@@ -146,3 +146,82 @@ fn early_display_cleanup_and_window_arguments() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(is_window_jvm_arg("-Drdi.window.title=x") && is_window_jvm_arg("-Drdi.window.icon") && !is_window_jvm_arg("-Drdi.windows=1"));
 }
+
+#[test]
+fn restart_keeps_the_room_connection_and_the_place_in_the_list() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let s = Sessions::default();
+    let idle = Arc::new(AtomicUsize::new(0));
+    let counter = idle.clone();
+    s.set_rooms_idle(Arc::new(move || {
+        counter.fetch_add(1, SeqCst);
+    }));
+    let first = s.admit("单机 - A", "local_a", false).unwrap();
+    let room = s.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let last = s.admit("单机 - B", "local_b", false).unwrap();
+    assert!(s.views().iter().all(|v| !v.can_restart), "nothing to repeat yet");
+    assert_eq!(s.begin_restart(&room).unwrap_err().to_string(), "这个游戏不能重新启动");
+    assert_eq!(s.begin_restart("nope").unwrap_err().to_string(), "找不到这个游戏");
+    let relaunch = Relaunch::Room { host_id: "h".into() };
+    s.set_relaunch(&room, relaunch.clone());
+    assert!(s.views()[1].can_restart);
+
+    assert_eq!(s.begin_restart(&room).unwrap(), (relaunch.clone(), true));
+    assert_eq!(s.begin_restart(&room).unwrap_err().to_string(), "这个游戏正在重新启动");
+    let view = s.views()[1].clone();
+    assert!(view.restarting && !view.can_restart);
+    s.stop(&room, false).unwrap();
+    assert_eq!(idle.load(SeqCst), 0, "a room game being restarted keeps the connection");
+    assert!(s.remove(&room).is_err(), "not while it restarts");
+    // A failed restart leaves the old game ended; now no room game needs the connection.
+    s.end_restart(&room);
+    assert_eq!(idle.load(SeqCst), 1);
+    assert!(s.views()[1].can_restart && !s.views()[1].restarting);
+
+    assert_eq!(s.begin_restart(&room).unwrap(), (relaunch.clone(), false), "an ended game is not stopped again");
+    let new = s.admit_room("游玩 房间", "pack_1", false).unwrap();
+    s.set_relaunch(&new, relaunch);
+    s.replace(&room, &new);
+    let ids: Vec<String> = s.views().into_iter().map(|v| v.id).collect();
+    assert_eq!(ids, [first.clone(), new.clone(), last.clone()], "the new game takes the old place");
+    assert!(!s.contains(&room));
+    assert_eq!(s.successor(&room).as_deref(), Some(new.as_str()));
+    s.begin_restart(&new).unwrap();
+    s.stop(&new, false).unwrap();
+    let newer = s.admit_room("游玩 房间", "pack_1", false).unwrap();
+    s.replace(&new, &newer);
+    assert_eq!(s.successor(&room).as_deref(), Some(newer.as_str()), "a console on the first game follows twice");
+    assert_eq!(idle.load(SeqCst), 1);
+
+    assert_eq!(s.remove(&first).unwrap_err().to_string(), "游戏还在运行，请先结束游戏");
+    s.stop(&first, true).unwrap();
+    s.remove(&first).unwrap();
+    assert!(!s.contains(&first));
+    assert!(s.remove(&first).is_err());
+}
+
+#[test]
+fn local_starts_remember_how_to_start_again() {
+    let s = Sessions::default();
+    let id = s.admit("单机 - A", "local_a", false).unwrap();
+    let relaunch = Relaunch::Local {
+        version_id: "local_a".into(),
+        name: "A".into(),
+        mc_version: "1.21.1".into(),
+        loader: "neoforge".into(),
+        version_dir: PathBuf::from("versions/local_a"),
+        nickname: "Steve".into(),
+        online: true,
+    };
+    s.set_relaunch(&id, relaunch.clone());
+    assert!(s.views()[0].started_at > 0);
+    assert_eq!(s.begin_restart(&id).unwrap(), (relaunch, true));
+}
+
+#[test]
+fn restart_waits_for_the_old_process() {
+    let child = Mutex::new(sleeper());
+    assert!(!restart::wait_exit(&child, std::time::Duration::from_millis(300)), "still running");
+    child.lock().unwrap().kill().unwrap();
+    assert!(restart::wait_exit(&child, std::time::Duration::from_secs(5)));
+}

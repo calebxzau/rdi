@@ -370,11 +370,7 @@ impl PackUi {
         if action == "console.select" {
             self.session_id = value.into();
         }
-        if !self.play.contains(&self.session_id)
-            && let Some(last) = self.play.views().last()
-        {
-            self.session_id = last.id.clone();
-        }
+        self.settle_console_session();
         if action == "console.clear" {
             self.play.clear(&self.session_id);
         }
@@ -386,19 +382,28 @@ impl PackUi {
         let revision = self.play.revision();
         if revision != self.play_revision {
             self.play_revision = revision;
-            if self.play.contains(&self.session_id) || self.session_id.is_empty() {
-                self.render_console();
-            }
+            self.render_console();
         }
     }
 
-    pub(super) fn render_console(&mut self) {
-        let rust = self.play.views();
-        if self.session_id.is_empty()
-            && let Some(last) = rust.last()
-        {
-            self.session_id = last.id.clone();
+    /// The console's game: a restarted game is followed to its new session, and a removed one
+    /// gives way to the newest game.
+    fn settle_console_session(&mut self) {
+        if self.play.contains(&self.session_id) {
+            return;
         }
+        if let Some(next) = self.play.successor(&self.session_id)
+            && self.play.contains(&next)
+        {
+            self.session_id = next;
+            return;
+        }
+        self.session_id = self.play.views().last().map(|v| v.id.clone()).unwrap_or_default();
+    }
+
+    pub(super) fn render_console(&mut self) {
+        self.settle_console_session();
+        let rust = self.play.views();
         let rows: Vec<(String, String)> = rust.iter().map(|s| (s.id.clone(), s.title.clone())).collect();
         sync(
             &self.sessions,

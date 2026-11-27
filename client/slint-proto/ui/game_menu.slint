@@ -1,0 +1,88 @@
+import { Theme } from "theme.slint";
+import { AccountMenuItem } from "account_menu.slint";
+
+/// A game of this launcher, for the 游戏 menu (src/app.rs `render_games`).
+export struct GameRow {
+    id: string,
+    title: string,
+    /// 0 启动中, 1 运行中, 2 已结束, 3 正在重新启动.
+    state: int,
+    /// The second line: 运行中 · 5分钟前启动, or how an ended game ended.
+    detail: string,
+    can-restart: bool,
+}
+
+/// One game: its state, and its actions while it is open.
+component GameMenuEntry inherits Rectangle {
+    in property <GameRow> game;
+    in property <bool> open;
+    /// Several games: a click opens or closes this one.
+    in property <bool> foldable;
+    callback toggle();
+    callback act(string);
+    height: entry.preferred-height;
+    entry := VerticalLayout {
+        Rectangle { height: 48px;
+            accessible-role: button;
+            accessible-label: root.game.title + "，" + root.game.detail;
+            accessible-action-default => {root.toggle();}
+            Rectangle { x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px; border-radius: 8px;
+                background: touch.has-hover && root.foldable ? #0000000f : transparent; }
+            Rectangle { x: 18px; y: (parent.height - self.height) / 2; width: 10px; height: 10px; border-radius: 5px;
+                background: root.game.state == 1 ? #28c840 : root.game.state == 2 ? #9aa0a6 : #febc2e; }
+            Text { x: 40px; y: 6px; width: parent.width - self.x - (root.foldable ? 36px : 12px); height: 20px;
+                text: root.game.title; font-size: 14px; color: Theme.ink; overflow: elide; vertical-alignment: center; }
+            Text { x: 40px; y: 26px; width: parent.width - self.x - (root.foldable ? 36px : 12px); height: 16px;
+                text: root.game.detail; font-size: 12px; color: #5c6370; overflow: elide; vertical-alignment: center; }
+            if root.foldable: Text { x: parent.width - 32px; width: 20px; height: parent.height;
+                text: root.open ? "\u{f077}" : "\u{f078}"; font-family: Theme.symbols; font-size: 12px; color: #5c6370;
+                horizontal-alignment: center; vertical-alignment: center; }
+            touch := TouchArea { mouse-cursor: root.foldable ? pointer : default; clicked => {root.toggle();} }
+        }
+        if root.open: VerticalLayout { padding-left: 24px;
+            AccountMenuItem { glyph: "\u{f018d}"; label: "查看日志"; clicked => {root.act("log");} }
+            if root.game.can-restart: AccountMenuItem { glyph: "\u{f01e}"; label: "重新启动"; clicked => {root.act("restart");} }
+            if root.game.state == 0 || root.game.state == 1: AccountMenuItem { glyph: "\u{f04d}"; label: "结束游戏"; clicked => {root.act("stop");} }
+            if root.game.state == 2: AccountMenuItem { glyph: "\u{f0156}"; label: "移除"; clicked => {root.act("remove");} }
+        }
+    }
+}
+
+/// The games this launcher started, under the title bar's gamepad. A click on a game opens its
+/// actions; a single game is open at once. Covers the window so that a click outside closes it.
+export component GameMenu inherits Rectangle {
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <[GameRow]> games;
+    /// Games starting or running; from two on the menu offers 全部结束.
+    in property <int> alive;
+    callback dismiss();
+    /// `log`, `restart`, `stop`, `remove` with a game's id and title, or `stop-all`.
+    callback action(string, string, string);
+    private property <string> open-id;
+    TouchArea { clicked => {root.dismiss();} }
+    Rectangle {
+        width: 280px; height: min(items.preferred-height, root.height - root.anchor-y - 12px);
+        x: max(8px, min(root.anchor-x - self.width / 2, root.width - self.width - 8px)); y: root.anchor-y;
+        border-radius: 12px; background: #eef1f5; clip: true;
+        drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000026;
+        TouchArea {}
+        Flickable { width: parent.width; height: parent.height; content-width: self.width; content-height: items.preferred-height;
+            items := VerticalLayout { width: parent.width;
+                padding-top: 6px; padding-bottom: 6px;
+                if root.games.length == 0: Text { height: 44px; text: "还没有启动游戏"; font-size: 14px; color: #5c6370;
+                    horizontal-alignment: center; vertical-alignment: center; }
+                for game in root.games: GameMenuEntry {
+                    game: game; foldable: root.games.length > 1;
+                    open: game.id == root.open-id || root.games.length == 1;
+                    toggle => {root.open-id = self.open ? "" : game.id;}
+                    act(kind) => {root.action(kind, game.id, game.title);}
+                }
+                if root.alive >= 2: VerticalLayout {
+                    Rectangle { height: 9px; Rectangle { x: 12px; y: 4px; width: parent.width - 24px; height: 1px; background: #0000001a; } }
+                    AccountMenuItem { glyph: "\u{f04d}"; label: "全部结束"; clicked => {root.action("stop-all", "", "");} }
+                }
+            }
+        }
+    }
+}

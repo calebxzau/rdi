@@ -612,6 +612,11 @@ fn game_log_and_stop_pick_the_right_game() {
     assert_eq!((error, message), (true, json!("这个游戏已经结束")));
     let (_, log) = call(&context, &runtime, "get_game_log", json!({}));
     assert_eq!(log["session"], first.as_str(), "the only game still running");
+
+    let (error, message) = call(&context, &runtime, "restart_game", json!({"session": "nope"}));
+    assert_eq!((error, message), (true, json!("找不到这个游戏：nope")));
+    let (error, message) = call(&context, &runtime, "restart_game", json!({"session": second}));
+    assert_eq!((error, message), (true, json!("这个游戏不能重新启动")), "started without a way to repeat it");
 }
 
 #[test]
