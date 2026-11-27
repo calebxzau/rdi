@@ -5,6 +5,7 @@ import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { Spinner } from "components/spinner.slint";
+import { AutoLoad } from "components/auto_load.slint";
 import { PageCard, DialogCard, DialogTitle } from "room_pages.slint";
 import { Theme } from "theme.slint";
 
@@ -163,11 +164,10 @@ component ResourceTile inherits Rectangle {
 }
 
 component MoreButton inherits HorizontalLayout {
-    in property <bool> busy;
-    in property <string> label: "加载更多";
+    in property <string> label;
     callback clicked();
     alignment: center;
-    GlassButton { label: root.busy ? "加载中…" : root.label; busy: root.busy; clicked => { root.clicked(); } }
+    GlassButton { label: root.label; clicked => { root.clicked(); } }
 }
 
 component SearchTitle inherits HorizontalLayout {
@@ -209,8 +209,15 @@ export component ContentModsPage inherits PageCard {
                 clicked => { Content.action("open", item.key); }
             }
             if !Content.loading && Content.mods.length == 0: Text { x: 4px; y: 8px; width: list.width - 8px; text: Content.empty; color: #616c5f; wrap: word-wrap; }
-            if Content.has-more: MoreButton { x: 0px; y: list.rows * list.pitch + 6px; width: list.width; height: 40px;
-                busy: Content.loading-more; clicked => { Content.action("more", ""); } }
+            mods-auto := AutoLoad {
+                near-end: -list.content-y + list.height >= list.rows * list.pitch - 160px;
+                can-load: Content.has-more && !Content.loading && !Content.loading-more;
+                count: Content.mods.length; reset: Content.loading;
+                load => { Content.action("more", ""); }
+            }
+            if Content.loading-more: LoadingState { x: 0px; y: list.rows * list.pitch + 6px; width: list.width; height: 40px; label: "正在加载更多…"; }
+            if mods-auto.stalled: MoreButton { x: 0px; y: list.rows * list.pitch + 6px; width: list.width; height: 40px;
+                label: "加载失败，点击重试"; clicked => { Content.action("more", ""); } }
         }
         RScrollbar { x: parent.width - 20px; y: list.y; width: 6px; height: list.height; visible: list.visible;
             viewport: list.height; extent: list.content-height; position: -list.content-y;
@@ -244,8 +251,15 @@ export component ContentResourcesPage inherits PageCard {
                 clicked => { Content.action("open", item.key); }
             }
             if !Content.loading && Content.resources.length == 0: Text { x: 4px; y: 8px; width: grid.width - 8px; text: Content.empty; color: #616c5f; wrap: word-wrap; }
-            if Content.has-more: MoreButton { x: 0px; y: grid.rows * grid.pitch + 6px; width: grid.width; height: 40px;
-                busy: Content.loading-more; clicked => { Content.action("more", ""); } }
+            resources-auto := AutoLoad {
+                near-end: -grid.content-y + grid.height >= grid.rows * grid.pitch - 160px;
+                can-load: Content.has-more && !Content.loading && !Content.loading-more;
+                count: Content.resources.length; reset: Content.loading;
+                load => { Content.action("more", ""); }
+            }
+            if Content.loading-more: LoadingState { x: 0px; y: grid.rows * grid.pitch + 6px; width: grid.width; height: 40px; label: "正在加载更多…"; }
+            if resources-auto.stalled: MoreButton { x: 0px; y: grid.rows * grid.pitch + 6px; width: grid.width; height: 40px;
+                label: "加载失败，点击重试"; clicked => { Content.action("more", ""); } }
         }
         RScrollbar { x: parent.width - 20px; y: grid.y; width: 6px; height: grid.height; visible: grid.visible;
             viewport: grid.height; extent: grid.content-height; position: -grid.content-y;
@@ -321,8 +335,15 @@ export component ContentModDetailPage inherits PageCard {
             }
             if Content.other-available && !Content.show-other: MoreButton { x: 0px; y: body.grid-y; width: body.width; height: 40px;
                 label: "显示其他版本"; clicked => { Content.action("show-other", ""); } }
-            if Content.show-other && Content.files-more: MoreButton { x: 0px; y: body.grid-y + body.rows * body.pitch + 6px; width: body.width; height: 40px;
-                busy: Content.files-loading-more; clicked => { Content.action("more-files", ""); } }
+            files-auto := AutoLoad {
+                near-end: -body.content-y + body.height >= body.grid-y + body.rows * body.pitch - 160px;
+                can-load: Content.show-other && Content.files-more && !Content.busy && !Content.files-loading-more;
+                count: Content.files.length; reset: Content.detail-loading || Content.busy;
+                load => { Content.action("more-files", ""); }
+            }
+            if Content.show-other && Content.files-loading-more: LoadingState { x: 0px; y: body.grid-y + body.rows * body.pitch + 6px; width: body.width; height: 40px; label: "正在加载更多…"; }
+            if files-auto.stalled: MoreButton { x: 0px; y: body.grid-y + body.rows * body.pitch + 6px; width: body.width; height: 40px;
+                label: "加载失败，点击重试"; clicked => { Content.action("more-files", ""); } }
         }
         RScrollbar { x: parent.width - 22px; y: body.y; width: 6px; height: body.height; visible: body.visible;
             viewport: body.height; extent: body.content-height; position: -body.content-y;

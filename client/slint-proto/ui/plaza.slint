@@ -2,6 +2,7 @@ import { CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
+import { AutoLoad } from "components/auto_load.slint";
 import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
@@ -195,7 +196,14 @@ export component ModpackPlaza inherits Rectangle {
                 x: 0px; y: grid.cards-height; width: grid.width; height: 90px; message: root.error;
                 retry => { root.action("more", ""); }
             }
-            if root.more && !root.loading && root.error == "": GlassButton {
+            plaza-auto := AutoLoad {
+                near-end: -grid.content-y + grid.height >= grid.cards-height - 160px;
+                can-load: root.more && !root.loading && root.error == "";
+                count: root.cards.length; reset: root.loading && root.cards.length == 0;
+                load => { root.action("more", ""); }
+            }
+            // A page that brought nothing new: let the player ask again rather than retrying forever.
+            if plaza-auto.stalled: GlassButton {
                 x: (grid.width - self.width) / 2; y: grid.cards-height + 6px; width: 140px;
                 label: "加载更多"; border-width: 1px; border-color: self.focused ? #446c49 : #cdd7c9;
                 clicked => { root.action("more", ""); }

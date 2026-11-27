@@ -1,0 +1,22 @@
+// Loads the next page when a list is scrolled near the end of what it has, instead of a 加载更多 button
+// (owner, 2026-11-27). Put one inside the list's Flickable.
+//
+// After a load that brought nothing new (it failed), it stops and `stalled` turns true, so the list can
+// offer a retry; otherwise a list whose next page keeps failing would request it forever.
+export component AutoLoad {
+    // The viewport reaches near the bottom of the loaded items.
+    in property <bool> near-end;
+    // More pages exist and nothing is loading.
+    in property <bool> can-load;
+    // Items loaded so far.
+    in property <int> count;
+    // True while a fresh list loads (new search or a different item); clears a stop.
+    in property <bool> reset;
+    callback load();
+    out property <bool> stalled: root.can-load && root.count == root.stopped-at;
+    private property <int> stopped-at: -1;
+    private property <bool> want: root.near-end && root.can-load && root.count != root.stopped-at;
+    changed want => { if root.want { root.stopped-at = root.count; root.load(); } }
+    changed reset => { if root.reset { root.stopped-at = -1; } }
+    width: 0px; height: 0px;
+}
