@@ -308,6 +308,8 @@ fn run() -> anyhow::Result<()> {
                         let appearance=app.borrow_mut().take_player_appearance();
                         let online_players=app.borrow_mut().take_online_players();
                         let crowd_skins=app.borrow_mut().take_crowd_skins();
+                        // Pages other than the home menu cover the bottom edge; the players walk out of sight.
+                        scene.set_hidden(weak.upgrade().is_some_and(|ui| !ui.get_parade_visible()));
                         let result=(|| {
                             if let Some(appearance)=appearance { scene.set_player_appearance(appearance)?; }
                             if let Some(ids)=online_players { scene.set_online_players(ids); }

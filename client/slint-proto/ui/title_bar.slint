@@ -44,6 +44,7 @@ export component TitleBar inherits Rectangle {
             mcp-button := Rectangle { width: root.mcp-capsule ? 27px + agent-pill.width + 3px : 28px; height: 28px;
                 GlassButton { x: 0px; y: 0px; width: parent.width; height: 28px; circle: !root.mcp-capsule;
                     accessible-label: root.mcp-capsule ? "AI助手（已连接" + root.mcp-agent + "）" : root.mcp-state == 1 ? "AI助手（已开启）" : "AI助手";
+                    hint: self.accessible-label;
                     clicked => {root.mcp();} }
                 McpIcon { x: 4px; y: 4px; }
                 agent-pill := Rectangle { x: 27px; y: 3px; height: 22px; width: agent-row.preferred-width; visible: root.mcp-capsule;
@@ -57,8 +58,8 @@ export component TitleBar inherits Rectangle {
                 }
                 if root.mcp-state == 1: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px; background: #28c840; border-width: 1px; border-color: #ffffffcc; }
             }
-            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f11b}"; clicked => {root.navigate("console");} }
-            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f0ae}"; clicked => {root.navigate("tasks");} }
+            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f11b}"; accessible-label: "游戏日志"; hint: "游戏日志"; clicked => {root.navigate("console");} }
+            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f0ae}"; accessible-label: "任务"; hint: "任务"; clicked => {root.navigate("tasks");} }
         }
         HorizontalLayout { padding-top: 2px; padding-bottom: 2px;
             head := HeadButton { width: 116px; source: root.head; player-name: root.player-name; clicked => {root.account();} }

@@ -22,6 +22,15 @@ const MARGIN: f64 = 40.;
 const RUN_CYCLE_RADIANS_PER_SECOND: f64 = 11.5;
 const RUN_LEG_SWING_RADIANS: f32 = 0.9;
 const RUN_BOB_PIXELS: f32 = 4.;
+/// How far the queue sinks below the window when hidden, and how fast it moves, in logical pixels.
+const HIDE_DROP: f32 = 80.;
+const HIDE_SPEED: f32 = 320.;
+
+/// Moves the queue's downward offset toward hidden or shown over `delta` seconds.
+fn step_drop(drop: f32, hidden: bool, delta: f64) -> f32 {
+    let step = HIDE_SPEED * delta.clamp(0., 0.1) as f32;
+    if hidden { (drop + step).min(HIDE_DROP) } else { (drop - step).max(0.) }
+}
 
 /// Each identity occurs once per circuit. Extra empty slots keep small rosters from repeating
 /// simultaneously; long rosters continue offscreen until every member has passed.
@@ -109,6 +118,10 @@ pub struct Renderer {
     monitor: perf::Monitor,
     options: diagnostics::Options,
     frames: u64,
+    /// Pages other than the home menu cover the bottom, so the queue walks down out of sight.
+    hidden: bool,
+    drop: f32,
+    last_seconds: Option<f64>,
 }
 impl Renderer {
     pub fn new(
@@ -274,6 +287,9 @@ impl Renderer {
             monitor: perf::Monitor::with_threshold(options.low_performance_ms),
             options,
             frames: 0,
+            hidden: false,
+            drop: 0.,
+            last_seconds: None,
         })
     }
     fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -377,6 +393,10 @@ impl Renderer {
         }
         Ok(())
     }
+    /// Slides the players below the window (true) or back (false).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
     pub fn pause(&mut self) {
         self.discard_completion = self.in_flight;
     }
@@ -436,11 +456,15 @@ impl Renderer {
                 .rem_euclid(std::f64::consts::TAU)
                 .sin() as f32;
             let bob = RUN_BOB_PIXELS * (1. - swing * swing);
-            let y = logical_height - 8. - bob;
+            let delta = self.last_seconds.map_or(0., |last| seconds - last);
+            self.last_seconds = Some(seconds);
+            self.drop = step_drop(self.drop, self.hidden, delta);
+            let y = logical_height - 8. - bob + self.drop;
             let stride = swing * RUN_LEG_SWING_RADIANS;
             self.poses.clear();
             self.visible.clear();
-            for (index, member) in self.members.iter().enumerate() {
+            let members = if self.drop >= HIDE_DROP { &[][..] } else { &self.members[..] };
+            for (index, member) in members.iter().enumerate() {
                 let x = queue_x(index, self.members.len(), logical_width as f64, seconds);
                 if x < -MARGIN as f32 || x > logical_width + MARGIN as f32 {
                     continue;
@@ -519,6 +543,17 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hiding_sinks_the_queue_and_showing_brings_it_back() {
+        // A quarter second at 320px/s covers the whole 80px drop, in either direction.
+        assert_eq!(step_drop(0., true, 0.1), 32.);
+        assert_eq!(step_drop(64., true, 0.1), HIDE_DROP);
+        assert_eq!(step_drop(HIDE_DROP, false, 0.1), 48.);
+        assert_eq!(step_drop(10., false, 0.1), 0.);
+        // A long stall or a clock that went back moves at most one 0.1s step, never backwards.
+        assert_eq!(step_drop(0., true, 5.), 32.);
+        assert_eq!(step_drop(40., true, -1.), 40.);
+    }
     #[test]
     fn every_member_passes_once_including_rosters_larger_than_fifty() {
         for count in [1, 3, 50, 137] {

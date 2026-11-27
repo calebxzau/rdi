@@ -294,6 +294,8 @@ export component AppWindow inherits Window {
     property <length> room-grid-top: 116px;
     property <length> room-grid-space: self.height - root.room-grid-top - 86px;
     private property <length> parade-top: root.height - 56px;
+    // Read each frame by the parade renderer: the players show on the home menu and the login screen only.
+    out property <bool> parade-visible: menu.visible || root.login-visible;
     private property <length> shortcut-size: 48px;
     private property <length> menu-grid-bottom-limit: root.parade-top - root.shortcut-size - 12px;
     out property <length> menu-grid-height: min(476px, root.room-grid-space,

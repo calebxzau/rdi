@@ -232,6 +232,9 @@ fn host_placeholder(room_name: &str, pack_name: &str) -> NameInitial {
     })
 }
 
+const INITIAL_SATURATION: f32 = 0.34;
+const INITIAL_VALUE: f32 = 0.6625;
+
 pub(crate) fn name_placeholder(name: &str) -> NameInitial {
     let initial = name
         .chars()
@@ -239,14 +242,15 @@ pub(crate) fn name_placeholder(name: &str) -> NameInitial {
         .map(|character| character.to_uppercase().collect::<String>().into())
         .unwrap_or_else(|| "?".into());
 
-    // Match Compose's Java String.hashCode and HSL(45% saturation, 50% lightness).
+    // The hue follows Compose's Java String.hashCode. The colour is muted to suit the warm background
+    // (owner, 2026-11-27): HSL(25% saturation, 55% lightness), which is HSV(34%, 66.25%).
     let hash = name.encode_utf16().fold(0_i32, |hash, unit| {
         hash.wrapping_mul(31).wrapping_add(i32::from(unit))
     });
     let hue = hash.rem_euclid(360) as f32;
     NameInitial {
         text: initial,
-        background: Color::from_hsva(hue, 0.45 / 0.725, 0.725, 1.0),
+        background: Color::from_hsva(hue, INITIAL_SATURATION, INITIAL_VALUE, 1.0),
     }
 }
 
@@ -1638,13 +1642,13 @@ mod tests {
     }
 
     #[test]
-    fn name_placeholder_matches_compose_hue_and_initial() {
+    fn name_placeholder_keeps_compose_hue_and_initial() {
         // This name exercises a negative Java hash and a UTF-16 surrogate pair.
         let initial = name_placeholder("【a】冒险🐱");
         assert_eq!(initial.text, "A");
         assert_eq!(
             initial.background,
-            Color::from_hsva(43.0, 0.45 / 0.725, 0.725, 1.0),
+            Color::from_hsva(43.0, INITIAL_SATURATION, INITIAL_VALUE, 1.0),
         );
 
         assert_eq!(name_placeholder("【冒险】整合包").text, "冒");
