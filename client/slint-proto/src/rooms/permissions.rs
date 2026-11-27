@@ -32,10 +32,10 @@ pub fn can_view_members(host: &HostDetail, me: Me) -> bool {
     host.owner_id == me.id || host.members.iter().any(|m| m.id == me.id) || me.is_dav
 }
 
-/// 开始游玩: members always; others when the room has no whitelist (the server's
-/// `isPlayableFor`, which also needs the room running and answers when it is not).
+/// 开始游玩: the owner (the developer account always counts as one), members, and everyone while
+/// the room has no whitelist. The server lets the developer account start and enter any room.
 pub fn can_play(host: &HostDetail, me: Me) -> bool {
-    host.owner_id == me.id || host.members.iter().any(|m| m.id == me.id) || !host.whitelist
+    is_owner(host, me) || host.members.iter().any(|m| m.id == me.id) || !host.whitelist
 }
 
 /// One entry of a member's menu, in Compose's order.
@@ -186,7 +186,7 @@ mod tests {
         room.whitelist = true;
         assert!(can_play(&room, me("o")) && can_play(&room, me("m")));
         assert!(!can_play(&room, me("x")));
-        assert!(!can_play(&room, Me { id: "x", is_dav: true }), "the developer account is no member");
+        assert!(can_play(&room, Me { id: "x", is_dav: true }), "the developer account counts as the owner");
     }
 
     #[test]
