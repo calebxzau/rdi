@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { GlassShape } from "surfaces.slint";
+import { Hint } from "hint.slint";
 export component GlassButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
@@ -9,10 +10,12 @@ export component GlassButton inherits Rectangle {
     in property <bool> busy: false;
     in property <bool> filled: false;
     in-out property <bool> checked: false;
+    // Shown by HintLayer on hover, also while the button is disabled.
+    in property <string> hint;
     // Only the gallery uses forced-state; production uses actual pointer/focus state.
     in property <int> preview-state: 0;
     out property <bool> hovered: touch.has-hover || root.preview-state == 1;
-    out property <bool> pressed: touch.pressed || root.preview-state == 2;
+    out property <bool> pressed: (touch.pressed && root.active) || root.preview-state == 2;
     out property <bool> focused: focus.has-focus || root.preview-state == 3;
     // U4e1: whether Shift was held when the left button went down (Compose's Shift+click).
     out property <bool> shift-held;
@@ -22,6 +25,7 @@ export component GlassButton inherits Rectangle {
     callback right-clicked();
     callback press(bool,float,float);
     private property <bool> right-pressed;
+    private property <bool> active: root.enabled && !root.busy;
     forward-focus: focus;
     accessible-role: button;
     accessible-label: root.label;
@@ -34,12 +38,17 @@ export component GlassButton inherits Rectangle {
         if root.glyph != "" || root.busy: Text { text: root.busy ? "◌" : root.glyph; font-family: root.busy ? "OPPO Sans 4.0" : Theme.symbols; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
         if root.label != "": Text { text: root.label; overflow: elide; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 14px; vertical-alignment: center; }
     }
-    focus := FocusScope { enabled: root.enabled && !root.busy; x: 0px; y: 0px; width: root.width; height: root.height;
+    changed hovered => {
+        if root.hint != "" && self.hovered { Hint.show(root.hint, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+        else if root.hint != "" { Hint.hide(self.absolute-position.x, self.absolute-position.y); }
+    }
+    focus := FocusScope { enabled: root.active; x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(e) => { if (e.text == Key.Space || e.text == Key.Return) && root.enabled && !root.busy { root.clicked(); return accept; } return reject; }
     }
-    touch := TouchArea { enabled: root.enabled && !root.busy; mouse-cursor: pointer;
-        clicked => { focus.focus(); root.clicked(); }
-        pointer-event(e) => {
+    // A disabled button with a hint keeps its TouchArea for hover only.
+    touch := TouchArea { enabled: root.active || root.hint != ""; mouse-cursor: root.active ? pointer : default;
+        clicked => { Hint.clear(); if root.active { focus.focus(); root.clicked(); } }
+        pointer-event(e) => { if root.active {
             if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                 root.shift-held = e.modifiers.shift;
             }
@@ -59,7 +68,7 @@ export component GlassButton inherits Rectangle {
             if e.kind == PointerEventKind.cancel {
                 root.right-pressed = false;
             }
-        }
+        } }
     }
 }
 export component CircleIconButton inherits GlassButton { circle: true; width: self.height; }

@@ -194,7 +194,7 @@ export component PlayerInfoPage inherits Rectangle {
                         VerticalLayout { alignment: center;
                             CircleIconButton { height: 30px; glyph: "\u{f040}"; accessible-label: "修改个人信息"; enabled: !Account.busy;
                                 clicked => { Account.action("profile-open", ""); }
-                                Tooltip { text: @markdown("修改个人信息"); } }
+                                hint: "修改个人信息"; }
                         }
                     }
                     InfoRow { label: "QQ"; value: Account.me-qq; }

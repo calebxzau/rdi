@@ -10,6 +10,8 @@ import { ComponentGallery } from "gallery.slint";
 import { GlassShape } from "components/surfaces.slint";
 import { SharedDialog, Toast, ContentRow, LogRow, TaskRow } from "components/shared.slint";
 import { InstallPackDialog } from "components/install_dialog.slint";
+import { PackMenuDialog } from "components/pack_menu_dialog.slint";
+import { Hint, HintLayer } from "components/hint.slint";
 import { Console, TaskProgress } from "components/activity.slint";
 import { TileData, Theme } from "theme.slint";
 import { TitleBar } from "title_bar.slint";
@@ -143,6 +145,8 @@ export component AppWindow inherits Window {
     in property <bool> pack-has-detail;
     in-out property <bool> pack-menu;
     in property <string> pack-name;
+    // The right-clicked modpack tile, for the icon in its menu.
+    in-out property <TileData> pack-tile;
     // Name plus version name, as in the Compose options title.
     in property <string> options-title;
     in property <bool> options-loading;
@@ -320,7 +324,7 @@ export component AppWindow inherits Window {
     private property <int> room-screen: Rooms.screen * 10 + RoomPages.screen;
     changed room-screen => { if !root.modal-open {shell-focus.focus();} }
     // Room dialogs focus their own fields; Escape then reaches shell-focus, which dismisses them.
-    changed modal-open => { if root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
+    changed modal-open => { Hint.clear(); if root.pack-menu {} else if root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
     changed logical-width => {root.scroll-changed();}
     changed logical-height => {root.scroll-changed();}
     forward-focus: shell-focus;
@@ -368,7 +372,7 @@ export component AppWindow inherits Window {
             visible: !root.loading && !root.packs-loading && root.packs-error == "" && root.error == "" && root.tab-position > 0;
             tiles: root.modpacks; scroll <=> root.modpack-scroll; fade: root.tab-position;
             pressed: root.modpack-pressed; press-scale: root.modpack-scale;
-            hover(i,on) => {root.tile-hover(1,i,on);} press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {root.tile-action(1,i,r);} moved => {root.scroll-changed();}
+            hover(i,on) => {root.tile-hover(1,i,on);} press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
         }
         if root.loading || (root.selected == 1 && root.packs-loading): Text { text: "正在加载…"; color: Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height; }
         if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
@@ -400,7 +404,7 @@ export component AppWindow inherits Window {
             clicked => {root.navigate(home-shortcuts.modpacks ? "plaza" : "host-list");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             press(on,x,y) => {root.pill-press(2,on,x,y);}
-            Tooltip { text: home-shortcuts.modpacks ? @markdown("整合广场") : @markdown("房间列表"); }
+            hint: home-shortcuts.modpacks ? "整合广场" : "房间列表";
         }
         second-shortcut := CircleIconButton {
             x: home-shortcuts.step;
@@ -411,7 +415,7 @@ export component AppWindow inherits Window {
             clicked => {root.navigate(home-shortcuts.modpacks ? "install" : "wardrobe");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             press(on,x,y) => {root.pill-press(3,on,x,y);}
-            Tooltip { text: home-shortcuts.modpacks ? @markdown("整合包本地安装") : @markdown("衣柜"); }
+            hint: home-shortcuts.modpacks ? "整合包本地安装" : "衣柜";
         }
         third-shortcut := CircleIconButton {
             x: 2 * home-shortcuts.step;
@@ -422,7 +426,7 @@ export component AppWindow inherits Window {
             clicked => {if home-shortcuts.modpacks {root.rdipack2("import", "");} else {Rooms.action("guide", "");} }
             accessible-action-default => {if self.enabled {self.clicked();}}
             press(on,x,y) => {root.pill-press(4,on,x,y);}
-            Tooltip { text: home-shortcuts.modpacks ? @markdown("导入rdipack2") : @markdown("创建房间"); }
+            hint: home-shortcuts.modpacks ? "导入rdipack2" : "创建房间";
         }
     }
     if menu.enabled && !root.account-menu && (root.selected == 0
@@ -685,7 +689,7 @@ export component AppWindow inherits Window {
             else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
         }
     }
-    if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea {} }
+    if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; visible: root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
@@ -715,20 +719,18 @@ export component AppWindow inherits Window {
             GlassButton { label: "取消"; clicked => {root.login-register = false;} }
         }
     }
-    if root.pack-menu: Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: 360px; height: pack-menu-body.preferred-height; background: #f7faf0f5; border-radius: 24px;
-        pack-menu-body := VerticalLayout { padding: 24px; spacing: 12px;
-            Text { text: root.pack-name; font-size: 22px; color: Theme.ink; overflow: elide; }
-            for label[i] in ["开始游戏", "高级", "目录"]: GlassButton { label: label; clicked => {root.pack-action("menu",i);} }
-            if root.pack-has-detail: GlassButton { label: "详情"; clicked => {root.pack-action("menu", "3");} }
-            if root.pack-has-detail: GlassButton { label: "导出"; clicked => {root.pack-menu = false; root.rdipack2("export", root.pack-selected-id);} }
-            // U4e1: Compose's 模组/材质/光影 menu entries (ModpackContentType).
-            HorizontalLayout { spacing: 8px;
-                for entry in [{label: "模组", kind: "mods"}, {label: "材质", kind: "resourcepacks"}, {label: "光影", kind: "shaders"}]: GlassButton {
-                    horizontal-stretch: 1; min-width: 0px; label: entry.label;
-                    clicked => {root.pack-menu = false; Content.action("open-pack", entry.kind + "|" + root.pack-selected-id);}
-                }
-            }
-            GlassButton { label: "取消"; clicked => {root.pack-action("menu", "5");} }
+    if root.pack-menu: PackMenuDialog { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(420px, root.width - 48px);
+        pack: root.pack-tile; has-detail: root.pack-has-detail;
+        init => {self.focus-dialog();}
+        dismissed => {root.pack-menu = false;}
+        // The menu indexes and "open-pack" kinds are the ones the old button list sent.
+        action(a) => {
+            if a == "play" {root.pack-action("menu", "0");}
+            else if a == "options" {root.pack-action("menu", "1");}
+            else if a == "folder" {root.pack-action("menu", "2");}
+            else if a == "detail" {root.pack-action("menu", "3");}
+            else if a == "export" {root.pack-menu = false; root.rdipack2("export", root.pack-selected-id);}
+            else {root.pack-menu = false; Content.action("open-pack", a + "|" + root.pack-selected-id);}
         }
     }
     if root.local-play: LocalPlay { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(560px,root.width - 48px); height: min(self.preferred-height,root.height - 48px);
@@ -782,6 +784,8 @@ export component AppWindow inherits Window {
         wheel(d) => { root.proof-wheel(d); }
     }
     // A maximized window cannot be resized, and its edges belong to the title controls.
+    // Above every screen and dialog; takes no input.
+    HintLayer { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if !root.window-maximized: ResizeHandles { x: 0px; y: 0px; width: parent.width; height: parent.height; start(edge) => { root.window-resize(edge); } }
 
     }

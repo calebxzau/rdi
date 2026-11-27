@@ -1,0 +1,61 @@
+import { Theme, TileData } from "../theme.slint";
+import { NameInitialIcon } from "name_initial_icon.slint";
+import { GlassButton, CircleIconButton } from "glass_button.slint";
+
+// The right-click menu of a local modpack tile: play first, then its content, then less common actions.
+// Actions: "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail".
+export component PackMenuDialog inherits Rectangle {
+    in property <TileData> pack;
+    in property <bool> has-detail;
+    callback action(string);
+    callback dismissed();
+    public function focus-dialog() { play.focus(); }
+
+    width: 420px; height: body.preferred-height;
+    background: #f3f4ec; border-radius: 24px;
+    accessible-role: groupbox; accessible-label: root.pack.name;
+
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.dismissed(); return accept; }
+            return reject;
+        }
+        body := VerticalLayout { padding: 24px; spacing: 20px;
+            HorizontalLayout { spacing: 16px; height: 64px;
+                Rectangle { width: 64px; height: 64px; border-radius: 16px; clip: true;
+                    if root.pack.has-icon: Image { width: parent.width; height: parent.height; source: root.pack.icon; image-fit: cover; }
+                    if !root.pack.has-icon: NameInitialIcon { width: parent.width; height: parent.height; initial: root.pack.initial; font-size: 30px; }
+                }
+                Text { text: root.pack.name; font-size: 22px; font-weight: 600; color: Theme.ink; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout { alignment: start;
+                    CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; clicked => { root.dismissed(); } }
+                }
+            }
+            play := GlassButton { height: 44px; filled: true; glyph: "\u{f04b}"; label: "开始游戏"; clicked => { root.action("play"); } }
+            HorizontalLayout { spacing: 12px;
+                for entry in [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f03e}", label: "材质", key: "resourcepacks" }, { glyph: "\u{f0599}", label: "光影", key: "shaders" }]: Rectangle {
+                    horizontal-stretch: 1; height: 72px; border-radius: 16px;
+                    background: entry-touch.pressed ? #446c4930 : entry-touch.has-hover ? #e3e8dd : #eceee8;
+                    accessible-role: button; accessible-label: entry.label;
+                    accessible-action-default => { root.action(entry.key); }
+                    VerticalLayout { alignment: center; spacing: 6px;
+                        Text { text: entry.glyph; font-family: Theme.symbols; font-size: 22px; color: Theme.ink; horizontal-alignment: center; }
+                        Text { text: entry.label; font-size: 14px; color: Theme.ink; horizontal-alignment: center; }
+                    }
+                    entry-touch := TouchArea { mouse-cursor: pointer; clicked => { root.action(entry.key); } }
+                }
+            }
+            // GlassButton paints a grey disc when disabled; here an unavailable action only greys its glyph.
+            HorizontalLayout { spacing: 12px; alignment: center;
+                CircleIconButton { glyph: "\u{eaf8}"; accessible-label: "启动设置"; clicked => { root.action("options"); }
+                    hint: "启动设置"; }
+                CircleIconButton { glyph: "\u{f07c}"; accessible-label: "打开文件夹"; clicked => { root.action("folder"); }
+                    hint: "打开文件夹"; }
+                CircleIconButton { enabled: root.has-detail; background: self.pressed ? #446c4960 : self.hovered ? #ffffff70 : transparent; glyph: "\u{f093}"; accessible-label: "导出"; clicked => { root.action("export"); }
+                    hint: "导出"; }
+                CircleIconButton { enabled: root.has-detail; background: self.pressed ? #446c4960 : self.hovered ? #ffffff70 : transparent; glyph: "\u{f449}"; accessible-label: "详情"; clicked => { root.action("detail"); }
+                    hint: "详情"; }
+            }
+        }
+    }
+}

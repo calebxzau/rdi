@@ -134,7 +134,7 @@ export component SettingsPage inherits Rectangle {
                         Label { text: Settings.quota-text; color: Settings.quota-failed ? #ba3434 : Theme.ink; }
                         VerticalLayout { alignment: center;
                             CircleIconButton { glyph: "\u{f021}"; accessible-label: Settings.quota-loading ? "刷新中" : "刷新下载额度"; enabled: !Settings.quota-loading;
-                                clicked => { Settings.action("quota-refresh", ""); } Tooltip { text: @markdown("刷新下载额度"); } } }
+                                clicked => { Settings.action("quota-refresh", ""); } hint: "刷新下载额度"; } }
                     }
                     if Settings.category == 2: Row {
                         Label { text: Settings.route-line; }

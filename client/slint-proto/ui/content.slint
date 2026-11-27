@@ -263,7 +263,7 @@ export component ContentModDetailPage inherits PageCard {
                     enabled: !Content.detail-loading && Content.detail-error == ""; clicked => { Content.action("alpha", ""); } }
             }
             if Content.has-mcmod: VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f02d}"; accessible-label: "打开百科"; clicked => { Content.action("mcmod", ""); } Tooltip { text: @markdown("打开百科"); } }
+                CircleIconButton { glyph: "\u{f02d}"; accessible-label: "打开百科"; clicked => { Content.action("mcmod", ""); } hint: "打开百科"; }
             }
         }
         if Content.detail-loading: LoadingState { x: 20px; y: 70px; width: parent.width - 40px; height: parent.height - 86px; }
@@ -287,7 +287,7 @@ export component ContentModDetailPage inherits PageCard {
                             Text { text: "最新 " + Content.latest.name; color: Theme.ink; font-size: 16px; font-weight: 700; overflow: elide; vertical-alignment: center; }
                             VerticalLayout { alignment: center;
                                 CircleIconButton { glyph: "\u{f019}"; accessible-label: "安装"; filled: Content.latest.enabled; enabled: Content.latest.enabled;
-                                    clicked => { Content.action("install", Content.latest.key); } Tooltip { text: @markdown("安装"); } }
+                                    clicked => { Content.action("install", Content.latest.key); } hint: "安装"; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -447,9 +447,9 @@ export component ContentDialogs inherits Rectangle {
             Text { text: Content.preview-name; color: Theme.ink; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
             CircleIconButton { glyph: "\u{f0c5}"; accessible-label: "复制链接";
                 clicked => { clip-source.select-all(); clip-source.copy(); clip-source.clear-selection(); Content.action("preview-copied", ""); }
-                Tooltip { text: @markdown("复制链接"); } }
+                hint: "复制链接"; }
             CircleIconButton { glyph: "\u{f08e}"; accessible-label: "浏览器打开"; filled: true; clicked => { Content.action("preview-browser", ""); }
-                Tooltip { text: @markdown("浏览器打开"); } }
+                hint: "浏览器打开"; }
             CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; destructive: true; clicked => { Content.action("preview-close", ""); } }
         }
         if !Content.preview-loaded: Text { x: 14px; y: 62px; width: parent.width - 28px; height: parent.height - 76px; text: "◌  正在加载…";

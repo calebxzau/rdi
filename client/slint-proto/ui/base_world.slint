@@ -96,11 +96,11 @@ component TemplateCard inherits Rectangle {
     // `BaseWorldCard`'s menu, as three buttons on the card.
     if root.menu: HorizontalLayout { x: parent.width - 116px; y: (parent.height - 36px) / 2; width: 108px; height: 36px; spacing: 0px;
         CircleIconButton { glyph: "\u{f449}"; accessible-label: "查看详情"; height: 36px; enabled: root.enabled;
-            clicked => { Worlds.action("detail", root.item.id); } Tooltip { text: @markdown("查看详情"); } }
+            clicked => { Worlds.action("detail", root.item.id); } hint: "查看详情"; }
         CircleIconButton { glyph: "\u{f4ce}"; accessible-label: "修改名称"; height: 36px; enabled: root.enabled;
-            clicked => { Worlds.action("rename", root.item.id); } Tooltip { text: @markdown("修改名称"); } }
+            clicked => { Worlds.action("rename", root.item.id); } hint: "修改名称"; }
         CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除"; height: 36px; destructive: true; enabled: root.enabled && !Worlds.delete-busy;
-            clicked => { Worlds.action("delete", root.item.id); } Tooltip { text: @markdown("删除"); } }
+            clicked => { Worlds.action("delete", root.item.id); } hint: "删除"; }
     }
 }
 
@@ -136,7 +136,7 @@ export component BaseWorldListPage inherits PageCard {
         PageTitle { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; text: "地图模板";
             VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f067}"; accessible-label: "添加地图"; filled: true; clicked => { Worlds.action("open-create", ""); }
-                    Tooltip { text: @markdown("添加地图"); } }
+                    hint: "添加地图"; }
             }
         }
         if Worlds.notice != "": Text { x: 24px; y: 66px; width: parent.width - 48px; text: Worlds.notice; color: #ba3434; wrap: word-wrap; }

@@ -8,6 +8,7 @@ import { EmptyState, ErrorState, LoadingState } from "components/shared.slint";
 import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
+import { Hint } from "components/hint.slint";
 import { RoomPages } from "room_pages.slint";
 
 export struct RoomInfo {
@@ -92,6 +93,7 @@ component RoomCheck inherits Rectangle {
     in property <bool> checked;
     in property <string> text;
     in property <bool> enabled: true;
+    in property <string> hint;
     callback toggled();
     accessible-role: checkbox;
     accessible-checked: root.checked;
@@ -107,7 +109,13 @@ component RoomCheck inherits Rectangle {
         if root.checked: Text { text: "\u{f00c}"; font-family: Theme.symbols; color: white; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
     }
     label := Text { x: 30px; width: max(0px, parent.width - 30px); height: parent.height; text: root.text; vertical-alignment: center; color: root.enabled ? Theme.ink : #777b77; font-size: 14px; }
-    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
+    TouchArea { enabled: root.enabled || root.hint != ""; mouse-cursor: root.enabled ? pointer : default;
+        clicked => { Hint.clear(); if root.enabled { root.toggled(); } }
+        changed has-hover => {
+            if root.hint != "" && self.has-hover { Hint.show(root.hint, root.absolute-position.x, root.absolute-position.y, root.width, root.height); }
+            else if root.hint != "" { Hint.hide(root.absolute-position.x, root.absolute-position.y); }
+        }
+    }
 }
 
 // Compose TinyClickCopyText: `label value`, copied to the clipboard on click.
@@ -176,12 +184,12 @@ export component RoomDetails inherits Rectangle {
             }
             if root.ready && root.info.can-manage: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{eaf8}"; accessible-label: "设置"; clicked => { Rooms.action("settings", ""); }
-                    Tooltip { text: @markdown("设置"); } }
+                    hint: "设置"; }
             }
             if root.ready && root.info.is-owner: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除房间"; destructive: true; enabled: !Rooms.deleting;
                     clicked => { Rooms.action("delete", ""); }
-                    Tooltip { text: @markdown("删除房间"); } }
+                    hint: "删除房间"; }
             }
         }
         if Rooms.loading && root.info.hid == "": LoadingState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px; }
@@ -223,7 +231,7 @@ export component RoomDetails inherits Rectangle {
                     x: mod(Rooms.members.length, chips.columns) * (chips.chip-width + chips.gap) + 4px;
                     y: floor(Rooms.members.length / chips.columns) * 52px + 4px;
                     glyph: "\u{f067}"; accessible-label: "邀请"; clicked => { Rooms.action("invite", ""); }
-                    Tooltip { text: @markdown("邀请"); }
+                    hint: "邀请";
                 }
             }
             // Compose's row under the members: 模组, 存档, 后台; 文件 is cut.
@@ -259,7 +267,7 @@ export component RoomForm inherits Rectangle {
             VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f0a50}"; accessible-label: "提交"; filled: true; enabled: root.form.can-submit; busy: root.form.submitting;
                     clicked => { Rooms.action("submit", ""); }
-                    Tooltip { text: @markdown("提交"); } }
+                    hint: "提交"; }
             }
         }
         ScrollView {
@@ -271,7 +279,7 @@ export component RoomForm inherits Rectangle {
                     TextField { width: 260px; label: "房间名称"; reserve-error: false; text <=> Rooms.form-name; }
                     VerticalLayout { alignment: end;
                         RoomCheck { text: "不允许陌生人游玩此房间"; checked: root.form.whitelist; toggled => { Rooms.action("whitelist", ""); }
-                            Tooltip { text: @markdown("仅限受邀玩家游玩"); } }
+                            hint: "仅限受邀玩家游玩"; }
                     }
                     VerticalLayout { alignment: end;
                         RoomCheck { text: "允许作弊"; checked: root.form.cheats; toggled => { Rooms.action("cheats", ""); } }
@@ -309,7 +317,7 @@ export component RoomForm inherits Rectangle {
                             Text { text: "请至少添加一个房间成员"; color: #5b625b; font-size: 13px; vertical-alignment: center; }
                             VerticalLayout { alignment: center;
                                 CircleIconButton { glyph: "\u{f012c}"; accessible-label: "添加"; enabled: !root.form.submitting; clicked => { Rooms.action("friend", ""); }
-                                    Tooltip { text: @markdown("添加"); } }
+                                    hint: "添加"; }
                             }
                         }
                         for friend in Rooms.friends: HorizontalLayout { spacing: 8px; height: 40px;
@@ -382,9 +390,9 @@ export component RoomDialogs inherits Rectangle {
             VerticalLayout { alignment: center; CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Rooms.action("rules-close", ""); } } }
             Text { text: Rooms.rules-title; font-size: 20px; font-weight: 600; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
             VerticalLayout { alignment: center; CircleIconButton { glyph: "\u{f0450}"; accessible-label: "重置"; clicked => { Rooms.action("rules-reset", ""); }
-                Tooltip { text: @markdown("重置"); } } }
+                hint: "重置"; } }
             VerticalLayout { alignment: center; CircleIconButton { glyph: "\u{f0c7}"; accessible-label: "保存"; filled: true; enabled: Rooms.rules-valid;
-                clicked => { Rooms.action("rules-save", ""); } Tooltip { text: @markdown("保存"); } } }
+                clicked => { Rooms.action("rules-save", ""); } hint: "保存"; } }
         }
         ListView { x: 12px; y: 64px; width: parent.width - 24px; height: parent.height - 76px;
             for rule in Rooms.rules: Rectangle { height: rule.header ? 36px : row.height;
@@ -399,7 +407,7 @@ export component RoomDialogs inherits Rectangle {
             VerticalLayout { alignment: center; CircleIconButton { glyph: "\u{f060}"; accessible-label: "返回"; clicked => { Rooms.action("world-close", ""); } } }
             Text { text: "选择地图模板"; font-size: 20px; font-weight: 600; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
             VerticalLayout { alignment: center; CircleIconButton { glyph: "\u{f0a50}"; accessible-label: "确定"; filled: true; enabled: Rooms.world-can-confirm;
-                clicked => { Rooms.action("world-ok", ""); } Tooltip { text: @markdown("确定"); } } }
+                clicked => { Rooms.action("world-ok", ""); } hint: "确定"; } }
         }
         if Rooms.world-loading: LoadingState { x: 16px; y: 64px; width: parent.width - 32px; height: parent.height - 80px; }
         if !Rooms.world-loading && Rooms.world-error != "": ErrorState { x: 16px; y: 64px; width: parent.width - 32px; height: parent.height - 80px;

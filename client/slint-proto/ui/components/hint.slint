@@ -1,0 +1,36 @@
+import { Theme } from "../theme.slint";
+
+// Hover hints. Slint's built-in Tooltip waits a fixed 500ms (its delay is not settable in 1.19);
+// the owner wants hints after 50ms (2026-11-27), so controls report hover here and HintLayer draws.
+export global Hint {
+    in-out property <string> text;
+    // The hovered control in window coordinates; also identifies which control owns the hint.
+    in-out property <length> anchor-x;
+    in-out property <length> anchor-y;
+    in-out property <length> anchor-w;
+    in-out property <length> anchor-h;
+    in-out property <bool> pending;
+    in-out property <bool> shown;
+    public function show(label: string, at-x: length, at-y: length, w: length, h: length) {
+        text = label; anchor-x = at-x; anchor-y = at-y; anchor-w = w; anchor-h = h;
+        shown = false; pending = true;
+    }
+    // Leaving a control hides only its own hint, so entering the next one first does not lose it.
+    public function hide(at-x: length, at-y: length) {
+        if anchor-x == at-x && anchor-y == at-y { clear(); }
+    }
+    public function clear() { pending = false; shown = false; }
+}
+
+// Covers the window and takes no input; put it above everything that can show a hint.
+export component HintLayer inherits Rectangle {
+    Timer { interval: 50ms; running: Hint.pending; triggered => { Hint.pending = false; Hint.shown = true; } }
+    if Hint.shown: Rectangle {
+        private property <length> below: Hint.anchor-y + Hint.anchor-h + 6px;
+        width: label.preferred-width + 16px; height: label.preferred-height + 10px;
+        x: clamp(Hint.anchor-x + (Hint.anchor-w - self.width) / 2, 4px, max(4px, root.width - self.width - 4px));
+        y: self.below + self.height > root.height - 4px ? Hint.anchor-y - self.height - 6px : self.below;
+        background: #ffffff; border-width: 1px; border-color: #6f7378; border-radius: 6px;
+        label := Text { x: 8px; y: 5px; text: Hint.text; color: Theme.ink; font-size: 14px; }
+    }
+}

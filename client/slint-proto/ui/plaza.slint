@@ -167,7 +167,7 @@ export component ModpackPlaza inherits Rectangle {
             }
             if root.base-worlds: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f279}"; accessible-label: "地图模板"; clicked => { root.action("base-worlds", ""); }
-                    Tooltip { text: @markdown("地图模板"); } }
+                    hint: "地图模板"; }
             }
         }
         grid := Flickable {

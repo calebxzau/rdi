@@ -147,15 +147,15 @@ export component RoomBackend inherits PageCard {
             }
             VerticalLayout { x: parent.width - 60px; y: parent.height - self.preferred-height - 16px; width: 44px; spacing: 8px;
                 CircleIconButton { glyph: "\u{f04b}"; accessible-label: "启动"; filled: true; clicked => { RoomPages.action("runtime", "start"); }
-                    Tooltip { text: @markdown("启动"); } }
+                    hint: "启动"; }
                 if RoomPages.can-manage: CircleIconButton { glyph: "\u{f120}"; accessible-label: "发送命令"; clicked => { RoomPages.action("command", ""); }
-                    Tooltip { text: @markdown("发送命令"); } }
+                    hint: "发送命令"; }
                 if RoomPages.can-manage: CircleIconButton { glyph: "\u{f01e}"; accessible-label: "重启"; clicked => { RoomPages.action("runtime", "restart"); }
-                    Tooltip { text: @markdown("重启"); } }
+                    hint: "重启"; }
                 if RoomPages.can-manage: CircleIconButton { glyph: "\u{f04d}"; accessible-label: "停止"; destructive: true; clicked => { RoomPages.action("runtime", "stop"); }
-                    Tooltip { text: @markdown("停止"); } }
+                    hint: "停止"; }
                 if RoomPages.can-manage: CircleIconButton { glyph: "\u{f05e}"; accessible-label: "强制停止"; destructive: true; clicked => { RoomPages.action("runtime", "force-stop"); }
-                    Tooltip { text: @markdown("强制停止"); } }
+                    hint: "强制停止"; }
             }
         }
     }
@@ -204,7 +204,7 @@ export component RoomRollbackPage inherits PageCard {
         PageTitle { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; text: "回档";
             VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f021}"; accessible-label: "刷新"; enabled: !root.busy; clicked => { RoomPages.action("rollback-reload", ""); }
-                    Tooltip { text: @markdown("刷新"); } }
+                    hint: "刷新"; }
             }
         }
         VerticalLayout { x: 24px; y: 68px; width: parent.width - 48px; spacing: 6px;
@@ -298,9 +298,9 @@ component ModArea inherits Rectangle {
                 Text { x: 54px; y: 26px; width: parent.width - self.x - (root.sides ? 96px : 10px); text: row.detail; color: #667064; font-size: 12px; overflow: elide; }
                 if root.sides: HorizontalLayout { x: parent.width - 90px; y: 8px; width: 82px; height: 32px; spacing: 6px;
                     CircleIconButton { height: 32px; glyph: "\u{f108}"; checked: row.client; enabled: root.manage; accessible-label: "客户端";
-                        clicked => { RoomPages.action("mod-side", row.key + "|client"); } Tooltip { text: @markdown("客户端"); } }
+                        clicked => { RoomPages.action("mod-side", row.key + "|client"); } hint: "客户端"; }
                     CircleIconButton { height: 32px; glyph: "\u{f233}"; checked: row.server; enabled: root.manage; accessible-label: "服务端";
-                        clicked => { RoomPages.action("mod-side", row.key + "|server"); } Tooltip { text: @markdown("服务端"); } }
+                        clicked => { RoomPages.action("mod-side", row.key + "|server"); } hint: "服务端"; }
                 }
             }
         }
@@ -349,13 +349,13 @@ export component RoomModsPage inherits PageCard {
                 empty: RoomPages.mods-hydrating ? "正在载入附加Mod信息..." : "当前没有附加Mod";
                 if RoomPages.can-manage: VerticalLayout { alignment: center;
                     CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除"; destructive: true; enabled: RoomPages.extra-selected > 0 && !RoomPages.mods-busy;
-                        clicked => { RoomPages.action("mods-remove", ""); } Tooltip { text: @markdown("删除"); } }
+                        clicked => { RoomPages.action("mods-remove", ""); } hint: "删除"; }
                 }
                 if RoomPages.can-manage: VerticalLayout { alignment: center;
                     // Compose: a click opens the mod catalog, Shift+click the GitHub dialog (高级模式).
                     GlassButton { glyph: "\u{f067}"; label: "附加Mod"; enabled: !RoomPages.mods-busy;
                         clicked => { RoomPages.action(self.shift-held ? "gh-open" : "catalog-open", ""); }
-                        Tooltip { text: @markdown("按住Shift点击：从GitHub添加（高级）"); } }
+                        hint: "按住Shift点击：从GitHub添加（高级）"; }
                 }
             }
         }
