@@ -348,7 +348,7 @@ impl App {
         crate::java_runtime::start(&runtime);
         let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let login_ui = crate::login::LoginUi::wire(ui, runtime.clone(), config.server.clone());
-        let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone());
+        let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu" && !config.no_glass);
         let room_pages = crate::room_pages_ui::RoomPagesUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let save_import = crate::save_import_ui::SaveImportUi::wire(ui, runtime.clone(), pack_ui.clone(), config.server.clone());
         let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone());
@@ -612,6 +612,10 @@ impl App {
     /// The skin preview's player, drawn by the render loop.
     pub fn avatar(&self) -> crate::closet_ui::Avatar {
         self.closet_ui.borrow().avatar()
+    }
+    /// The room page's members as 3D players, drawn by the render loop.
+    pub fn member_figures(&self) -> crate::member_figures::Figures {
+        self.rooms.borrow().figures()
     }
     /// U4e2 D3: after a change of clothes, the title bar head, the account's player in the parade
     /// and the cached player cards follow (Compose updates the session and `playerInfoCache`).

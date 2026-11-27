@@ -1,13 +1,18 @@
 //! U4e2: the skin preview's player (Compose `PlayerModel` with `autoRotate`, `animateWalk` and
-//! the outer layer). Renders one player into an offscreen RGBA texture that Slint shows as an
-//! image. Two output textures alternate, so every new frame is a different image to Slint.
-use crate::scene::{
-    self,
-    player::{Appearance, Skin},
-    player_geometry as geometry,
+//! the outer layer). 2026-11-27: also the room page's members, one figure each, standing still in a
+//! three-quarter view and turning while the pointer is on them. Every figure renders into its own
+//! offscreen RGBA texture that Slint shows as an image. A moving figure alternates two output
+//! textures, so every new frame is a different image to Slint.
+use crate::{
+    scene::{
+        self,
+        player::{Appearance, Skin},
+        player_geometry as geometry,
+    },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
+use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -17,6 +22,42 @@ const TURN_RADIANS_PER_SECOND: f32 = std::f32::consts::TAU / 8.;
 const WALK_RADIANS_PER_SECOND: f32 = 5.5;
 const LEG_SWING: f32 = 0.55;
 const ARM_SWING: f32 = 0.45;
+/// A still member looks a little to the side, like the player in the inventory.
+pub const STILL_TURN: f32 = 0.45;
+/// How long a member takes to turn back to the still pose once the pointer leaves.
+pub const SETTLE_SECONDS: f64 = 0.3;
+
+/// Which way the player faces (radians about the vertical axis, 0 faces the camera) and how far
+/// the arms and legs swing (-1 to 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub turn: f32,
+    pub swing: f32,
+}
+
+impl Pose {
+    /// A member standing still.
+    pub const STILL: Pose = Pose { turn: STILL_TURN, swing: 0. };
+
+    /// Turning and walking, `seconds` after starting at `turn` with the limbs together.
+    pub fn walking(turn: f32, seconds: f64) -> Self {
+        let t = seconds as f32;
+        Self { turn: turn + t * TURN_RADIANS_PER_SECOND, swing: (t * WALK_RADIANS_PER_SECOND).sin() }
+    }
+
+    /// From `from` back to the still pose, the short way round, `seconds` after the pointer left;
+    /// the still pose from `SETTLE_SECONDS` on.
+    pub fn settling(from: Pose, seconds: f64) -> Self {
+        let progress = (seconds / SETTLE_SECONDS).clamp(0., 1.) as f32;
+        let ease = 1. - (1. - progress).powi(3);
+        let tau = std::f32::consts::TAU;
+        let delta = (STILL_TURN - from.turn + tau / 2.).rem_euclid(tau) - tau / 2.;
+        if progress >= 1. {
+            return Self::STILL;
+        }
+        Self { turn: from.turn + delta * ease, swing: from.swing * (1. - ease) }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -31,10 +72,9 @@ fn pivot(position: Vec3, pitch: f32) -> Mat4 {
     Mat4::from_translation(position) * Mat4::from_rotation_x(pitch) * Mat4::from_translation(-position)
 }
 
-/// The pose at `seconds`: turned by the rotation, limbs swinging opposite each other.
-fn params(seconds: f64, slim: bool, cape: bool, aspect: f32) -> Params {
-    let t = seconds as f32;
-    let swing = (t * WALK_RADIANS_PER_SECOND).sin();
+/// The player in `pose`: turned, limbs swinging opposite each other.
+fn params(pose: Pose, slim: bool, cape: bool, aspect: f32) -> Params {
+    let swing = pose.swing;
     let arm = if slim { 5.5 } else { 6. };
     let bones = [
         Mat4::IDENTITY,
@@ -45,7 +85,7 @@ fn params(seconds: f64, slim: bool, cape: bool, aspect: f32) -> Params {
         pivot(Vec3::new(1.9, 12., 0.), swing * LEG_SWING),
         pivot(Vec3::new(0., 24., -2.1), 0.12 + swing.abs() * 0.18),
     ];
-    let model = Mat4::from_rotation_y(t * TURN_RADIANS_PER_SECOND);
+    let model = Mat4::from_rotation_y(pose.turn);
     let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0., 20., 78.), Vec3::new(0., 16., 0.), Vec3::Y);
     let projection = glam::camera::rh::proj::directx::perspective(30f32.to_radians(), aspect, 1., 200.);
     Params {
@@ -56,17 +96,22 @@ fn params(seconds: f64, slim: bool, cape: bool, aspect: f32) -> Params {
     }
 }
 
-struct Loaded {
+struct Target {
+    output: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// One player: its mesh, textures and parameters, and its output textures.
+struct Figure {
+    uniforms: wgpu::Buffer,
     vertices: wgpu::Buffer,
     count: u32,
     group: wgpu::BindGroup,
     slim: bool,
     cape: bool,
-}
-
-struct Target {
-    output: wgpu::Texture,
-    view: wgpu::TextureView,
+    size: (u32, u32),
+    targets: Vec<Target>,
+    next: usize,
 }
 
 pub struct Renderer {
@@ -75,12 +120,9 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    uniforms: wgpu::Buffer,
-    loaded: Option<Loaded>,
-    size: (u32, u32),
-    targets: Vec<Target>,
-    depth: Option<wgpu::TextureView>,
-    next: usize,
+    figures: HashMap<String, Figure>,
+    /// Depth buffers by size; every pass clears and discards it, so figures share them.
+    depths: HashMap<(u32, u32), wgpu::TextureView>,
 }
 
 impl Renderer {
@@ -169,13 +211,7 @@ impl Renderer {
             cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("avatar params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Ok(Self { device, queue, pipeline, layout, sampler, uniforms, loaded: None, size: (0, 0), targets: vec![], depth: None, next: 0 })
+        Ok(Self { device, queue, pipeline, layout, sampler, figures: HashMap::new(), depths: HashMap::new() })
     }
 
     fn texture(&self, label: &str, image: &image::RgbaImage) -> wgpu::Texture {
@@ -197,82 +233,105 @@ impl Renderer {
         )
     }
 
-    /// Replaces the shown skin and cape; both must be normalized (`player::normalize`).
-    pub fn set_appearance(&mut self, appearance: Appearance) -> Result<()> {
+    /// Uploads the player `key` (a new one, or a new skin and cape for it); both must be
+    /// normalized (`player::normalize`).
+    pub fn set_figure(&mut self, key: &str, appearance: &Appearance) -> Result<()> {
         let Appearance { skin: Skin { pixels, slim }, cape } = appearance;
         let (width, height) = pixels.dimensions();
         ensure!(width == 64 && (height == 32 || height == 64), "Avatar skin must be normalized");
-        let skin = self.texture("avatar skin", &pixels);
+        let skin = self.texture("avatar skin", pixels);
         let has_cape = cape.is_some();
-        let cape = self.texture("avatar cape", &cape.unwrap_or_else(|| image::RgbaImage::new(64, 32)));
-        let mesh = geometry::mesh(slim, height == 32, true, has_cape);
+        let blank = image::RgbaImage::new(64, 32);
+        let cape = self.texture("avatar cape", cape.as_ref().unwrap_or(&blank));
+        let mesh = geometry::mesh(*slim, height == 32, true, has_cape);
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("avatar mesh"),
             contents: bytemuck::cast_slice(&mesh),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("avatar params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("avatar"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&skin.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cape.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.loaded = Some(Loaded { vertices, count: mesh.len() as u32, group, slim, cape: has_cape });
+        // The output textures stay: Slint may still show the last frame until the next one.
+        let (size, targets, next) = match self.figures.remove(key) {
+            Some(old) => (old.size, old.targets, old.next),
+            None => ((0, 0), Vec::new(), 0),
+        };
+        let figure = Figure { uniforms, vertices, count: mesh.len() as u32, group, slim: *slim, cape: has_cape, size, targets, next };
+        self.figures.insert(key.to_owned(), figure);
         Ok(())
     }
 
-    pub fn has_appearance(&self) -> bool {
-        self.loaded.is_some()
+    pub fn has_figure(&self, key: &str) -> bool {
+        self.figures.contains_key(key)
     }
 
-    /// Drops the player, so the next preview starts empty.
-    pub fn clear(&mut self) {
-        self.loaded = None;
+    /// Drops the player `key` and its textures.
+    pub fn remove_figure(&mut self, key: &str) {
+        self.figures.remove(key);
+        let used: Vec<(u32, u32)> = self.figures.values().map(|f| f.size).collect();
+        self.depths.retain(|size, _| used.contains(size));
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        if self.size == (width, height) && !self.targets.is_empty() {
-            return;
+    fn make_texture(&self, label: &str, (width, height): (u32, u32), format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    }
+
+    /// Draws the player `key` in `pose` and returns the texture to show; `None` for a key without
+    /// a player. A figure drawn once has one output texture; the second comes with the next frame.
+    pub fn render(&mut self, key: &str, pose: Pose, width: u32, height: u32) -> Result<Option<wgpu::Texture>> {
+        let size = (width.clamp(16, 2048), height.clamp(16, 2048));
+        if !self.figures.contains_key(key) {
+            return Ok(None);
         }
-        let make = |label, format, usage| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
+        if !self.depths.contains_key(&size) {
+            let depth = self.make_texture("avatar depth", size, wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            self.depths.insert(size, depth.create_view(&Default::default()));
+        }
+        let needs_target = {
+            let figure = self.figures.get_mut(key).context("avatar figure")?;
+            if figure.size != size {
+                figure.size = size;
+                figure.targets.clear();
+                figure.next = 0;
+            }
+            figure.next >= figure.targets.len()
         };
-        self.targets = (0..2)
-            .map(|_| {
-                let output = make("avatar output", FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
-                let view = output.create_view(&Default::default());
-                Target { output, view }
-            })
-            .collect();
-        self.depth = Some(make("avatar depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
-        self.size = (width, height);
-    }
-
-    /// Draws the player at `seconds` and returns the texture to show; `None` before an
-    /// appearance was set.
-    pub fn render(&mut self, seconds: f64, width: u32, height: u32) -> Result<Option<wgpu::Texture>> {
-        let Some(loaded) = &self.loaded else { return Ok(None) };
-        let (slim, cape) = (loaded.slim, loaded.cape);
-        let (width, height) = (width.clamp(16, 2048), height.clamp(16, 2048));
-        self.resize(width, height);
-        let params = params(seconds, slim, cape, width as f32 / height as f32);
-        self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&params));
-        let target = &self.targets[self.next];
-        self.next = (self.next + 1) % self.targets.len();
-        let Some(loaded) = &self.loaded else { return Ok(None) };
+        if needs_target {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+            let output = self.make_texture("avatar output", size, FORMAT, usage);
+            let view = output.create_view(&Default::default());
+            self.figures.get_mut(key).context("avatar figure")?.targets.push(Target { output, view });
+        }
+        let used: Vec<(u32, u32)> = self.figures.values().map(|f| f.size).collect();
+        self.depths.retain(|size, _| used.contains(size));
+        let figure = self.figures.get_mut(key).context("avatar figure")?;
+        let params = params(pose, figure.slim, figure.cape, size.0 as f32 / size.1 as f32);
+        self.queue.write_buffer(&figure.uniforms, 0, bytemuck::bytes_of(&params));
+        let target = &figure.targets[figure.next];
+        figure.next = (figure.next + 1) % 2;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("avatar") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -284,16 +343,16 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: self.depth.as_ref().expect("depth target"),
+                    view: &self.depths[&size],
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &loaded.group, &[]);
-            pass.set_vertex_buffer(0, loaded.vertices.slice(..));
-            pass.draw(0..loaded.count, 0..1);
+            pass.set_bind_group(0, &figure.group, &[]);
+            pass.set_vertex_buffer(0, figure.vertices.slice(..));
+            pass.draw(0..figure.count, 0..1);
         }
         self.queue.submit([encoder.finish()]);
         Ok(Some(target.output.clone()))
@@ -312,11 +371,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Renders Steve with a cape offscreen and reads it back: the middle column holds the player,
-    /// the corners stay transparent. Skipped without a GPU adapter; `AVATAR_CAPTURE_PATH` saves
-    /// the frame as a PNG.
-    #[test]
-    fn draws_a_player_on_a_transparent_background() {
+    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or_default(),
             flags: wgpu::InstanceFlags::from_build_config().with_env(),
@@ -326,18 +381,14 @@ mod tests {
         });
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter; skipped");
-            return;
+            return None;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
-        let mut renderer = Renderer::new(device.clone(), queue.clone()).expect("renderer");
-        assert!(renderer.render(0., 60, 90).unwrap().is_none(), "nothing before an appearance");
-        let mut steve = Appearance::steve().unwrap();
-        steve.cape = Some(image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255])));
-        renderer.set_appearance(steve).unwrap();
-        let (width, height) = (300u32, 450u32);
-        let texture = renderer.render(1.3, width, height).unwrap().expect("frame");
-        let second = renderer.render(1.4, width, height).unwrap().expect("frame");
-        assert_ne!(texture, second, "frames alternate between two textures");
+        Some(pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device"))
+    }
+
+    /// Reads a frame back as an image.
+    fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> image::RgbaImage {
+        let (width, height) = (texture.width(), texture.height());
         let row = 4 * width;
         let aligned = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -359,21 +410,81 @@ mod tests {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = buffer.slice(..).get_mapped_range().expect("mapped").to_vec();
-        let pixel = |x: u32, y: u32| {
+        image::RgbaImage::from_fn(width, height, |x, y| {
             let i = (y * aligned + x * 4) as usize;
-            [data[i], data[i + 1], data[i + 2], data[i + 3]]
-        };
-        assert_eq!(pixel(2, 2)[3], 0, "transparent corner");
-        assert_eq!(pixel(width - 3, height - 3)[3], 0, "transparent corner");
-        let opaque = (0..height).filter(|y| pixel(width / 2, *y)[3] > 200).count();
+            image::Rgba([data[i], data[i + 1], data[i + 2], data[i + 3]])
+        })
+    }
+
+    /// Renders Steve with a cape offscreen and reads it back: the middle column holds the player,
+    /// the corners stay transparent. Skipped without a GPU adapter; `AVATAR_CAPTURE_PATH` saves
+    /// the frame as a PNG.
+    #[test]
+    fn draws_a_player_on_a_transparent_background() {
+        let Some((device, queue)) = device() else { return };
+        let mut renderer = Renderer::new(device.clone(), queue.clone()).expect("renderer");
+        assert!(renderer.render("preview", Pose::walking(0., 0.), 60, 90).unwrap().is_none(), "nothing before an appearance");
+        let mut steve = Appearance::steve().unwrap();
+        steve.cape = Some(image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255])));
+        renderer.set_figure("preview", &steve).unwrap();
+        let (width, height) = (300u32, 450u32);
+        let texture = renderer.render("preview", Pose::walking(0., 1.3), width, height).unwrap().expect("frame");
+        let second = renderer.render("preview", Pose::walking(0., 1.4), width, height).unwrap().expect("frame");
+        assert_ne!(texture, second, "frames alternate between two textures");
+        let image = read(&device, &queue, &texture);
+        assert_eq!(image.get_pixel(2, 2)[3], 0, "transparent corner");
+        assert_eq!(image.get_pixel(width - 3, height - 3)[3], 0, "transparent corner");
+        let opaque = (0..height).filter(|y| image.get_pixel(width / 2, *y)[3] > 200).count();
         assert!(opaque as u32 > height / 2, "the player fills the middle column: {opaque} rows");
         if let Ok(path) = std::env::var("AVATAR_CAPTURE_PATH") {
-            let mut image = image::RgbaImage::new(width, height);
-            for (x, y, p) in image.enumerate_pixels_mut() {
-                *p = image::Rgba(pixel(x, y));
-            }
             image.save(path).unwrap();
         }
+    }
+
+    /// Room members: each figure keeps its own player, a still figure needs one texture, and a
+    /// removed figure draws nothing. `AVATAR_MEMBERS_CAPTURE_PATH` saves the two still figures.
+    #[test]
+    fn figures_are_separate_players() {
+        let Some((device, queue)) = device() else { return };
+        let mut renderer = Renderer::new(device.clone(), queue.clone()).expect("renderer");
+        let steve = Appearance::steve().unwrap();
+        let red = Appearance { skin: Skin { pixels: image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 20, 20, 255])), slim: true }, cape: None };
+        renderer.set_figure("a", &steve).unwrap();
+        renderer.set_figure("b", &red).unwrap();
+        let (width, height) = (240u32, 360u32);
+        let a = renderer.render("a", Pose::STILL, width, height).unwrap().expect("a");
+        let b = renderer.render("b", Pose::STILL, width, height).unwrap().expect("b");
+        assert_ne!(a, b);
+        let (a, b) = (read(&device, &queue, &a), read(&device, &queue, &b));
+        let red_pixels = |image: &image::RgbaImage| image.pixels().filter(|p| p[3] > 200 && p[0] > 120 && p[1] < 40 && p[2] < 40).count();
+        assert!(red_pixels(&b) > 1000, "b is the red player");
+        assert!(red_pixels(&a) < 50, "a is still Steve");
+        assert!(renderer.has_figure("a"));
+        renderer.remove_figure("a");
+        assert!(!renderer.has_figure("a"));
+        assert!(renderer.render("a", Pose::STILL, width, height).unwrap().is_none());
+        if let Ok(path) = std::env::var("AVATAR_MEMBERS_CAPTURE_PATH") {
+            let mut both = image::RgbaImage::from_pixel(width * 2, height, image::Rgba([236, 238, 232, 255]));
+            image::imageops::overlay(&mut both, &a, 0, 0);
+            image::imageops::overlay(&mut both, &b, i64::from(width), 0);
+            both.save(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn hovering_turns_from_the_still_pose_and_settles_back() {
+        let start = Pose::walking(STILL_TURN, 0.);
+        assert_eq!(start, Pose::STILL, "turning starts where the still figure stands");
+        let moving = Pose::walking(STILL_TURN, 2.);
+        assert!((moving.turn - STILL_TURN - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "a quarter turn in two seconds");
+        assert_eq!(Pose::settling(moving, 0.), moving, "settling starts where the pointer left");
+        assert_eq!(Pose::settling(moving, SETTLE_SECONDS), Pose::STILL);
+        let halfway = Pose::settling(moving, SETTLE_SECONDS / 2.);
+        assert!(halfway.turn < moving.turn && halfway.turn > STILL_TURN, "the short way back: {halfway:?}");
+        assert!(halfway.swing.abs() < moving.swing.abs() || moving.swing == 0.);
+        // After most of a turn the short way back goes on forward.
+        let around = Pose { turn: STILL_TURN + 5.5, swing: 0. };
+        assert!(Pose::settling(around, SETTLE_SECONDS / 2.).turn > around.turn);
     }
 
     #[test]
@@ -395,14 +506,17 @@ mod tests {
     #[test]
     fn params_match_the_shader_layout_and_swing_limbs() {
         assert_eq!(std::mem::size_of::<Params>(), 64 * 9 + 16);
-        let a = params(0.3, false, true, 2. / 3.);
+        let a = params(Pose::walking(0., 0.3), false, true, 2. / 3.);
         // Arms and legs swing opposite each other; head and body stay still.
         assert_eq!(a.bones[0], Mat4::IDENTITY.to_cols_array_2d());
         assert_ne!(a.bones[2], a.bones[3]);
         assert_ne!(a.bones[4], a.bones[5]);
         assert_eq!(a.traits[0], 1.);
-        assert_eq!(params(0.3, false, false, 1.).traits[0], 0.);
+        assert_eq!(params(Pose::walking(0., 0.3), false, false, 1.).traits[0], 0.);
         // The model turns over time.
-        assert_ne!(params(0., false, false, 1.).model, params(1., false, false, 1.).model);
+        assert_ne!(params(Pose::walking(0., 0.), false, false, 1.).model, params(Pose::walking(0., 1.), false, false, 1.).model);
+        // A still member's limbs hang straight.
+        let still = params(Pose::STILL, false, false, 1.);
+        assert_eq!(still.bones[2], Mat4::IDENTITY.to_cols_array_2d());
     }
 }

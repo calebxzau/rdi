@@ -21,7 +21,8 @@ export struct RoomInfo {
     is-dav: bool,
 }
 // role: 0 owner, 1 admin, 2 member.
-export struct RoomMember { id: string, name: string, head: image, role: int, label: string, menu: bool }
+// figure: the member as a 3D player, drawn by the render loop (src/member_figures.rs).
+export struct RoomMember { id: string, name: string, head: image, role: int, label: string, menu: bool, figure: image, has-figure: bool }
 export struct RoomMenuEntry { key: string, label: string, glyph: string, danger: bool }
 export struct RoomFriend { id: string, name: string, head: image }
 // level: the generated terrain card (0-3), or -1 while a template is chosen.
@@ -43,6 +44,10 @@ export global Rooms {
     in-out property <bool> members-loading;
     in-out property <string> members-note;
     in-out property <[RoomMember]> members;
+    /// Members show as 3D players with a name tag (2026-11-27); off without the wgpu renderer.
+    in-out property <bool> figures;
+    /// The member card under the pointer; its player turns.
+    in-out property <string> hovered-member;
     in-out property <bool> can-invite;
     in-out property <bool> deleting;
     /// A room game is being prepared (src/app.rs `start_room`); 开始游玩 waits meanwhile.
@@ -219,39 +224,79 @@ export component RoomDetails inherits Rectangle {
             retry => { Rooms.action("retry", ""); } }
         if root.ready && root.info.can-view-members: members := Rectangle {
             x: 24px; y: 76px; width: parent.width - 48px; height: parent.height - self.y - 20px;
-            HorizontalLayout { x: 0px; y: 0px; width: parent.width; height: 28px; spacing: 8px; alignment: start;
+            // The title, the cards and the button row are one block, centred on the page both ways and
+            // left-aligned inside (owner, 2026-11-28). The grid is as wide as the cells it uses; its height
+            // comes from the rows and the room left, never from its position, so nothing loops.
+            // 3D cards: the name tag above a 120x180 figure (FIGURE_WIDTH/HEIGHT in src/member_figures.rs).
+            property <length> chip-width: Rooms.figures ? 132px : 210px;
+            property <length> chip-height: Rooms.figures ? 196px : 44px;
+            property <length> gap: 8px;
+            property <int> columns: max(1, floor((self.width + self.gap) / (self.chip-width + self.gap)));
+            property <int> cells: Rooms.members.length + (Rooms.can-invite ? 1 : 0);
+            property <length> grid-width: max(1, min(self.columns, self.cells)) * (self.chip-width + self.gap) - self.gap;
+            property <length> block-width: min(self.width, max(self.grid-width, max(title.preferred-width, actions.preferred-width)));
+            property <length> block-x: (self.width - self.block-width) / 2;
+            // 36px above the grid (title), 12px + 64px below it (button row).
+            property <length> grid-height: min(ceil(self.cells / self.columns) * (self.chip-height + self.gap), self.height - 112px);
+            property <length> block-y: max(0px, (self.height - self.grid-height - 112px) / 2);
+            title := HorizontalLayout { x: members.block-x; y: members.block-y; width: members.block-width; height: 28px; spacing: 8px; alignment: start;
                 SectionTitle { text: "成员列表"; vertical-alignment: center; }
                 Text { text: "仅房间成员可随时启动房间"; color: #5b625b; font-size: 13px; vertical-alignment: center; }
             }
-            if Rooms.members-loading && Rooms.members.length == 0: LoadingState { x: 0px; y: 36px; width: parent.width; height: 48px; }
-            if Rooms.members-note != "": Text { x: 0px; y: 40px; text: Rooms.members-note; color: #ba3434; font-size: 14px; }
+            if Rooms.members-loading && Rooms.members.length == 0: LoadingState { x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: 48px; }
+            if Rooms.members-note != "": Text { x: members.block-x; y: members.block-y + 40px; text: Rooms.members-note; color: #ba3434; font-size: 14px; }
             chips := Flickable {
                 // As tall as the chips, so Compose's page row sits right under them.
-                x: 0px; y: 36px; width: parent.width; height: min(self.content-height, parent.height - self.y - 76px);
-                private property <length> chip-width: 210px;
-                private property <length> gap: 8px;
-                private property <int> columns: max(1, floor((self.width + self.gap) / (self.chip-width + self.gap)));
-                private property <int> cells: Rooms.members.length + (Rooms.can-invite ? 1 : 0);
-                content-height: ceil(self.cells / self.columns) * 52px;
-                for member[i] in Rooms.members: Rectangle {
-                    x: mod(i, chips.columns) * (chips.chip-width + chips.gap); y: floor(i / chips.columns) * 52px;
-                    width: chips.chip-width; height: 44px; border-radius: 12px;
+                x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: members.grid-height;
+                content-height: ceil(members.cells / members.columns) * (members.chip-height + members.gap);
+                for member[i] in Rooms.members: card := Rectangle {
+                    x: mod(i, members.columns) * (members.chip-width + members.gap); y: floor(i / members.columns) * (members.chip-height + members.gap);
+                    width: members.chip-width; height: members.chip-height; border-radius: 12px;
                     background: member-touch.has-hover && member.menu ? #e3e8dd : #eceee8;
                     accessible-role: button; accessible-label: member.name + " " + member.label;
                     accessible-action-default => { if member.menu { Rooms.menu-x = self.absolute-position.x; Rooms.menu-y = self.absolute-position.y + self.height; Rooms.action("menu", member.id); } }
-                    PlayerHead { x: 10px; y: 12px; width: 20px; height: 20px; source: member.head; }
-                    Text { x: 38px; y: 0px; width: parent.width - 38px - badge.width - 16px; height: parent.height; text: member.name; font-size: 15px; color: Theme.ink; overflow: elide; vertical-alignment: center; }
-                    badge := Rectangle { x: parent.width - self.width - 8px; y: 12px; height: 20px; width: badge-text.preferred-width + 16px; border-radius: 10px;
-                        background: member.role == 0 ? #6b5778 : member.role == 1 ? #a8a8a8 : #cd7f32;
-                        badge-text := Text { text: (member.role == 0 ? "\u{edeb}" : member.role == 1 ? "\u{efa6}" : "\u{ef0c}") + " " + member.label;
-                            font-family: Theme.symbols; color: white; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                    property <string> role-glyph: member.role == 0 ? "\u{edeb}" : member.role == 1 ? "\u{efa6}" : "\u{ef0c}";
+                    // Without figures: the head, the name and the role badge in one row.
+                    if !Rooms.figures: Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        PlayerHead { x: 10px; y: 12px; width: 20px; height: 20px; source: member.head; }
+                        Text { x: 38px; y: 0px; width: parent.width - 38px - badge.width - 16px; height: parent.height; text: member.name; font-size: 15px; color: Theme.ink; overflow: elide; vertical-alignment: center; }
+                        badge := Rectangle { x: parent.width - self.width - 8px; y: 12px; height: 20px; width: badge-text.preferred-width + 16px; border-radius: 10px;
+                            background: member.role == 0 ? #6b5778 : member.role == 1 ? #a8a8a8 : #cd7f32;
+                            badge-text := Text { text: card.role-glyph + " " + member.label;
+                                font-family: Theme.symbols; color: white; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
                     }
-                    member-touch := TouchArea { enabled: member.menu; mouse-cursor: member.menu ? pointer : default;
-                        clicked => { Rooms.menu-x = parent.absolute-position.x; Rooms.menu-y = parent.absolute-position.y + parent.height; Rooms.action("menu", member.id); } }
+                    if Rooms.figures && member.has-figure: Image { x: (parent.width - 120px) / 2; y: 21px; width: 120px; height: 180px;
+                        source: member.figure; image-fit: fill; accessible-role: image; accessible-label: member.name; }
+                    // While the player loads, its head stands where the face will be.
+                    if Rooms.figures && !member.has-figure: PlayerHead { x: (parent.width - 32px) / 2; y: 44px; width: 32px; height: 32px; source: member.head; }
+                    // Minecraft's name tag: white on translucent black, the role's icon in front of the name.
+                    if Rooms.figures: Rectangle {
+                        x: (parent.width - self.width) / 2; y: 8px; height: 22px;
+                        width: min(parent.width - 12px, tag.preferred-width);
+                        background: #0000006b; border-radius: 3px;
+                        tag := HorizontalLayout { padding-left: 6px; padding-right: 6px; spacing: 4px; alignment: center;
+                            Text { text: card.role-glyph; font-family: Theme.symbols; font-size: 11px; vertical-alignment: center;
+                                color: member.role == 0 ? #ffd54f : member.role == 1 ? #e3e7ea : #f0a95e; }
+                            Text { text: member.name; color: white; font-size: 13px; overflow: elide; vertical-alignment: center; min-width: 0px; }
+                        }
+                    }
+                    member-touch := TouchArea { mouse-cursor: member.menu ? pointer : default;
+                        clicked => { Hint.clear(); if member.menu { Rooms.menu-x = parent.absolute-position.x; Rooms.menu-y = parent.absolute-position.y + parent.height; Rooms.action("menu", member.id); } }
+                        changed has-hover => {
+                            if self.has-hover {
+                                Rooms.hovered-member = member.id;
+                                if Rooms.figures { Hint.show(member.label, card.absolute-position.x, card.absolute-position.y, card.width, card.height); }
+                            } else {
+                                if Rooms.hovered-member == member.id { Rooms.hovered-member = ""; }
+                                if Rooms.figures { Hint.hide(card.absolute-position.x, card.absolute-position.y); }
+                            }
+                        }
+                    }
                 }
                 if Rooms.can-invite: CircleIconButton {
-                    x: mod(Rooms.members.length, chips.columns) * (chips.chip-width + chips.gap) + 4px;
-                    y: floor(Rooms.members.length / chips.columns) * 52px + 4px;
+                    x: mod(Rooms.members.length, members.columns) * (members.chip-width + members.gap) + (Rooms.figures ? (members.chip-width - 36px) / 2 : 4px);
+                    y: floor(Rooms.members.length / members.columns) * (members.chip-height + members.gap) + (members.chip-height - 36px) / 2;
                     glyph: "\u{f067}"; accessible-label: "邀请"; clicked => { Rooms.action("invite", ""); }
                     hint: "邀请";
                 }
@@ -259,8 +304,8 @@ export component RoomDetails inherits Rectangle {
             // Compose's row under the members: 模组, 存档, 后台 (文件 is cut; 后台 only for davickk), then the runtime
             // buttons that used to sit on 后台 (owner, 2026-11-27). Same visibility as there: 启动 for members, the rest for managers.
             // 开始游玩 enters the game as a host tile does (owner, 2026-11-27); 启动 only starts the room.
-            HorizontalLayout {
-                x: 0px; y: chips.y + chips.height + 12px; height: 64px; spacing: 16px; alignment: start;
+            actions := HorizontalLayout {
+                x: members.block-x; y: chips.y + chips.height + 12px; width: self.preferred-width; height: 64px; spacing: 16px; alignment: start;
                 for page in [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f145b}", label: "存档", key: "world" }]: PageButton {
                     glyph: page.glyph; label: page.label; clicked => { RoomPages.action("open-" + page.key, root.info.hid); }
                 }

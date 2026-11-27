@@ -6,6 +6,7 @@ use crate::{
     api::{Client, model::PlayerInfo},
     app::name_placeholder,
     images,
+    member_figures::Figures,
     rooms::{
         form::{FormState, Submission, WorldSource},
         game_rules::{self, Draft, ValueType},
@@ -15,6 +16,7 @@ use crate::{
     },
 };
 use anyhow::Result;
+use rdi_renderer::scene::player::Appearance;
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::mpsc};
 use tokio::runtime::Handle;
@@ -58,6 +60,8 @@ enum Reply {
     Detail(u64, Result<HostDetail>),
     Members(u64, Result<Vec<Member>>),
     Player(String, Result<(String, image::RgbaImage)>),
+    /// A member's whole player for the 3D card.
+    Figure(String, Appearance),
     PackIcon(u64, image::RgbaImage),
     Op(u64, Op, Result<()>),
     FormHost(u64, Result<HostDetail>),
@@ -98,6 +102,11 @@ pub struct RoomsUi {
     form_epoch: u64,
     players: HashMap<String, (String, slint::Image)>,
     requested: std::collections::HashSet<String>,
+    /// Members as 3D players (2026-11-27): `false` without the wgpu renderer.
+    gpu: bool,
+    figures: Figures,
+    figure_requested: std::collections::HashSet<String>,
+    figure_version: u64,
     member_rows: Rc<VecModel<RoomMember>>,
     friend_rows: Rc<VecModel<RoomFriend>>,
     world_rows: Rc<VecModel<RoomWorld>>,
@@ -140,6 +149,14 @@ pub(crate) async fn player(api: &Client, uid: &str) -> Result<(String, image::Rg
     Ok((info.name, head))
 }
 
+/// A room member for the 3D card: name, head and the whole player; Steve without a skin.
+async fn member(api: &Client, uid: &str) -> Result<(String, image::RgbaImage, Appearance)> {
+    let info: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
+    let appearance = images::background_appearance(&api.http, info.cloth).await?;
+    let head = images::head(&appearance.skin.pixels)?;
+    Ok((info.name, head, appearance))
+}
+
 /// A player's name and head from the cache: 「…」 while the request runs, 「未知玩家」 for a
 /// missing id. A failed request is cached as 「未知玩家」 by `Reply::Player`.
 fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, fallback: &slint::Image) -> (String, slint::Image) {
@@ -167,7 +184,7 @@ fn world_row(world: &BaseWorld, players: &HashMap<String, (String, slint::Image)
 }
 
 impl RoomsUi {
-    pub fn wire(ui: &AppWindow, runtime: Handle) -> Rc<RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: Handle, gpu: bool) -> Rc<RefCell<Self>> {
         let (tx, rx) = mpsc::channel();
         let member_rows = Rc::new(VecModel::default());
         let friend_rows = Rc::new(VecModel::default());
@@ -193,6 +210,10 @@ impl RoomsUi {
             form_epoch: 0,
             players: HashMap::new(),
             requested: Default::default(),
+            gpu,
+            figures: Figures::default(),
+            figure_requested: Default::default(),
+            figure_version: 0,
             member_rows,
             friend_rows,
             world_rows,
@@ -231,6 +252,18 @@ impl RoomsUi {
     /// U4e2: a player's head changed; the next card asks the server again.
     pub fn forget_player(&mut self, uid: &str) {
         self.players.remove(uid);
+        self.figure_requested.remove(uid);
+        self.figures.borrow_mut().appearances.remove(uid);
+    }
+
+    /// The members' 3D players, for the render loop.
+    pub fn figures(&self) -> Figures {
+        self.figures.clone()
+    }
+
+    /// Members show as 3D players unless the renderer is missing or failed.
+    fn figures_on(&self) -> bool {
+        self.gpu && !self.figures.borrow().failed
     }
     pub fn connect(&mut self, api: Option<Client>) {
         self.detail_epoch += 1;
@@ -243,6 +276,13 @@ impl RoomsUi {
         self.members.clear();
         self.players.clear();
         self.requested.clear();
+        self.figure_requested.clear();
+        {
+            let mut slot = self.figures.borrow_mut();
+            slot.appearances.clear();
+            slot.shown.clear();
+            slot.busy = true;
+        }
         self.form = None;
         self.draft = None;
         self.confirm = None;
@@ -313,6 +353,7 @@ impl RoomsUi {
                 self.detail = None;
                 self.members.clear();
                 self.member_rows.clear();
+                g.set_hovered_member("".into());
                 g.set_info(RoomInfo::default());
                 self.just_opened = true;
                 self.load_detail(&ui);
@@ -485,6 +526,34 @@ impl RoomsUi {
         });
     }
 
+    /// One request for a member's name, head and whole player.
+    fn request_figure(&mut self, uid: &str) {
+        if self.figure_requested.contains(uid) {
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        self.figure_requested.insert(uid.into());
+        self.requested.insert(uid.into());
+        let (uid, tx) = (uid.to_owned(), self.tx.clone());
+        self.runtime.spawn(async move {
+            match member(&api, &uid).await {
+                Ok((name, head, appearance)) => {
+                    let _ = tx.send(Reply::Player(uid.clone(), Ok((name, head))));
+                    let _ = tx.send(Reply::Figure(uid, appearance));
+                }
+                Err(error) => {
+                    let _ = tx.send(Reply::Player(uid.clone(), Err(error)));
+                    match Appearance::steve() {
+                        Ok(steve) => {
+                            let _ = tx.send(Reply::Figure(uid, steve));
+                        }
+                        Err(error) => tracing::error!(error = %format!("{error:#}"), "内置Steve皮肤无法加载"),
+                    }
+                }
+            }
+        });
+    }
+
     fn show_detail(&mut self, ui: &AppWindow, detail: HostDetail) {
         let Some((me, dav)) = self.me() else { return };
         let me = Me { id: &me, is_dav: dav };
@@ -547,11 +616,15 @@ impl RoomsUi {
             .into(),
         );
         let fallback = self.fallback.clone();
+        // The render loop draws the figures into the rows; a rebuilt row keeps its member's.
+        let drawn: HashMap<String, slint::Image> =
+            self.member_rows.iter().filter(|r| r.has_figure).map(|r| (r.id.to_string(), r.figure)).collect();
         let rows: Vec<RoomMember> = if pane.can_view {
             self.members
                 .iter()
                 .map(|m| {
                     let (name, head) = cached_player(&self.players, &m.id, &fallback);
+                    let figure = drawn.get(&m.id).cloned();
                     RoomMember {
                         id: m.id.as_str().into(),
                         name: name.into(),
@@ -559,6 +632,8 @@ impl RoomsUi {
                         role: m.role.level(),
                         label: m.role.label().into(),
                         menu: pane.can_open_menu(m),
+                        has_figure: figure.is_some(),
+                        figure: figure.unwrap_or_default(),
                     }
                 })
                 .collect()
@@ -567,8 +642,13 @@ impl RoomsUi {
         };
         let ids: Vec<String> = self.members.iter().map(|m| m.id.clone()).collect();
         sync_rows(&self.member_rows, rows);
+        let figures = self.figures_on();
         for id in ids {
-            self.request_player(&id);
+            if figures {
+                self.request_figure(&id);
+            } else {
+                self.request_player(&id);
+            }
         }
     }
 
@@ -1017,6 +1097,31 @@ impl RoomsUi {
         shown
     }
 
+    /// Tells the render loop which members are on the page and asks for frames while a new
+    /// player waits or a figure moves.
+    fn sync_figures(&mut self, ui: &AppWindow, screen: i32) {
+        let g = rooms(ui);
+        let on = self.figures_on();
+        if g.get_figures() != on {
+            // Without figures (no wgpu, or the renderer failed) the cards fall back to heads.
+            g.set_figures(on);
+        }
+        let shown: Vec<String> =
+            if on && screen == 1 { self.member_rows.iter().map(|r| r.id.to_string()).collect() } else { Vec::new() };
+        let hovered = !g.get_hovered_member().is_empty();
+        let redraw = {
+            let mut slot = self.figures.borrow_mut();
+            if slot.shown != shown {
+                slot.shown = shown;
+                slot.busy = true;
+            }
+            slot.busy || (hovered && !slot.shown.is_empty())
+        };
+        if redraw {
+            ui.window().request_redraw();
+        }
+    }
+
     pub fn tick(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
         for action in std::mem::take(&mut self.pending_nav) {
@@ -1040,7 +1145,9 @@ impl RoomsUi {
             }
             self.just_opened = false;
             self.last_screen = screen;
+            rooms(&ui).set_hovered_member("".into());
         }
+        self.sync_figures(&ui, screen);
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::Detail(epoch, result) if epoch == self.detail_epoch => {
@@ -1084,6 +1191,12 @@ impl RoomsUi {
                     if self.form.is_some() {
                         self.render_form(&ui);
                     }
+                }
+                Reply::Figure(uid, appearance) => {
+                    self.figure_version += 1;
+                    let mut slot = self.figures.borrow_mut();
+                    slot.appearances.insert(uid, (self.figure_version, appearance));
+                    slot.busy = true;
                 }
                 Reply::PackIcon(epoch, icon) if epoch == self.detail_epoch => {
                     let g = rooms(&ui);
