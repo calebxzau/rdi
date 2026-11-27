@@ -72,7 +72,7 @@ export component TitleBar inherits Rectangle {
             // The 游戏 menu; the dot shows a game starting (amber) or running (green).
             games-button := Rectangle { width: 28px; height: 28px;
                 GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f11b}";
-                    accessible-label: root.games-alive > 0 ? "游戏（" + root.games-alive + "个运行中）" : "游戏";
+                    accessible-label: root.games-alive > 0 ? "MC（" + root.games-alive + "个运行中）" : "MC";
                     hint: self.accessible-label;
                     clicked => {root.games();} }
                 if root.game-dot != 0: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px;

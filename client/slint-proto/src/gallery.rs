@@ -133,15 +133,6 @@ impl Gallery {
             }
         });
         let weak = Rc::downgrade(&state);
-        ui.on_select_log(move |index| {
-            if let Some(s) = weak.upgrade() {
-                let s = s.borrow();
-                if let (Some(ui), Some(row)) = (s.ui.upgrade(), s.logs.row_data(index as usize)) {
-                    ui.set_gallery_selected_log(row.text);
-                }
-            }
-        });
-        let weak = Rc::downgrade(&state);
         ui.on_toggle_task(move |index| {
             if index == 0
                 && let Some(s) = weak.upgrade()
@@ -219,7 +210,6 @@ impl Gallery {
             "clear" => {
                 self.logs.clear();
                 ui.set_gallery_log_text("".into());
-                ui.set_gallery_selected_log("".into());
             }
             "copy" => ui.invoke_notify("日志已复制".into()),
             "export" => {

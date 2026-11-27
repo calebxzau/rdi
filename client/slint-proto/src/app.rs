@@ -1313,7 +1313,8 @@ impl App {
                                     value["hostId"].as_str().unwrap_or("").into(),
                                 );
                             }
-                            Ok(_) => {}
+                            // The game started: open the MC menu so the player sees it (owner, 2026-11-27).
+                            Ok(_) => ui.set_game_menu(true),
                             Err(error) => ui.set_action_error(format!("{error:#}").into()),
                         }
                     }

@@ -2,7 +2,7 @@
 //! start offline in Rust and installed RDI packs start alone in Rust (`play::room::start_solo`);
 //! Microsoft online play resolves the bound profile in Rust (`crate::msa_play`). Every game is a
 //! Rust session; the launcher starts no other process for play (J5c C4).
-use super::{CandidateRow, LogRow, PackUi, sync};
+use super::{LogRow, PackUi, sync};
 use crate::AppWindow;
 use slint::ComponentHandle;
 use std::path::PathBuf;
@@ -403,21 +403,8 @@ impl PackUi {
 
     pub(super) fn render_console(&mut self) {
         self.settle_console_session();
-        let rust = self.play.views();
-        let rows: Vec<(String, String)> = rust.iter().map(|s| (s.id.clone(), s.title.clone())).collect();
-        sync(
-            &self.sessions,
-            rows.iter()
-                .enumerate()
-                .map(|(i, (id, title))| CandidateRow {
-                    name: title.as_str().into(),
-                    detail: id.as_str().into(),
-                    index: i as i32,
-                    collapsed: *id == self.session_id,
-                    ..Default::default()
-                })
-                .collect(),
-        );
+        // The console shows only the game the player opened it on (owner, 2026-11-27).
+        let title = self.play.views().into_iter().find(|s| s.id == self.session_id).map(|s| s.title).unwrap_or_default();
         let lines = if self.play.contains(&self.session_id) { self.play.lines(&self.session_id) } else { Vec::new() };
         sync(
             &self.logs,
@@ -436,6 +423,7 @@ impl PackUi {
                 .collect(),
         );
         if let Some(ui) = self.ui.upgrade() {
+            ui.set_activity_console_title(title.into());
             ui.set_activity_log_text(lines.join("\n").into());
         }
     }

@@ -42,7 +42,7 @@ component GameMenuEntry inherits Rectangle {
         if root.open: VerticalLayout { padding-left: 24px;
             AccountMenuItem { glyph: "\u{f018d}"; label: "查看日志"; clicked => {root.act("log");} }
             if root.game.can-restart: AccountMenuItem { glyph: "\u{f01e}"; label: "重新启动"; clicked => {root.act("restart");} }
-            if root.game.state == 0 || root.game.state == 1: AccountMenuItem { glyph: "\u{f04d}"; label: "结束游戏"; clicked => {root.act("stop");} }
+            if root.game.state == 0 || root.game.state == 1: AccountMenuItem { glyph: "\u{f04d}"; label: "结束MC"; clicked => {root.act("stop");} }
             if root.game.state == 2: AccountMenuItem { glyph: "\u{f0156}"; label: "移除"; clicked => {root.act("remove");} }
         }
     }
@@ -70,7 +70,7 @@ export component GameMenu inherits Rectangle {
         Flickable { width: parent.width; height: parent.height; content-width: self.width; content-height: items.preferred-height;
             items := VerticalLayout { width: parent.width;
                 padding-top: 6px; padding-bottom: 6px;
-                if root.games.length == 0: Text { height: 44px; text: "还没有启动游戏"; font-size: 14px; color: #5c6370;
+                if root.games.length == 0: Text { height: 44px; text: "还没有启动MC"; font-size: 14px; color: #5c6370;
                     horizontal-alignment: center; vertical-alignment: center; }
                 for game in root.games: GameMenuEntry {
                     game: game; foldable: root.games.length > 1;

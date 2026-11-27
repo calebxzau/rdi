@@ -267,7 +267,6 @@ impl RoomPagesUi {
         g.set_download_today("".into());
         g.set_has_saves(false);
         g.set_rollback_loaded(false);
-        g.set_selected_log("".into());
     }
 
     fn action(&mut self, action: &str, value: &str) {
@@ -372,14 +371,7 @@ impl RoomPagesUi {
             "command-cancel" if !g.get_command_sending() => g.set_command_open(false),
             "command-send" => self.send_command(&ui),
             "console-copied" => ui.invoke_notify("已复制".into()),
-            "console-clear" => {
-                self.console.clear();
-                g.set_selected_log("".into());
-            }
-            "console-select" => {
-                let line = value.parse::<usize>().ok().and_then(|i| self.console.lines().nth(i).cloned()).unwrap_or_default();
-                g.set_selected_log(line.into());
-            }
+            "console-clear" => self.console.clear(),
             "console-export" => self.export(),
             // 存档
             "reset" if self.access.can_reset && !self.busy => {

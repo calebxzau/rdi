@@ -29,7 +29,6 @@ export global RoomPages {
     in-out property <bool> can-manage;
     in-out property <[LogRow]> logs;
     in-out property <string> all-logs;
-    in-out property <string> selected-log;
     in-out property <bool> command-open;
     in-out property <string> command-text;
     in-out property <bool> command-sending;
@@ -153,11 +152,10 @@ export component RoomBackend inherits PageCard {
                         clicked => { console.scroll-to-end(); } } }
             }
             console := Console { x: 0px; y: 54px; width: parent.width; height: parent.height - 54px; title-visible: false; toolbar-visible: false;
-                lines: RoomPages.logs; selected-text: RoomPages.selected-log; all-text: RoomPages.all-logs;
+                lines: RoomPages.logs; all-text: RoomPages.all-logs;
                 copy-all => { RoomPages.action("console-copied", ""); }
                 export => { RoomPages.action("console-export", ""); }
                 clear => { RoomPages.action("console-clear", ""); }
-                select-line(i) => { RoomPages.action("console-select", i); }
             }
         }
     }

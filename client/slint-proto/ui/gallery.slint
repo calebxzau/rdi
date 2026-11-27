@@ -22,7 +22,6 @@ export component ComponentGallery inherits FocusScope {
     out property <length> tile-scroll: tile-grid.scroll;
     out property <float> tile-scale: root.press-scale;
     in property <[LogRow]> logs;
-    in property <string> selected-log;
     in property <string> all-logs;
     in property <[TaskRow]> tasks;
     in-out property <int> content-state;
@@ -30,7 +29,6 @@ export component ComponentGallery inherits FocusScope {
     callback notify(string);
     callback dialog();
     callback console-action(string);
-    callback select-log(int);
     callback toggle-task(int);
     out property <[GlassShape]> surfaces: [left.shape, right.shape];
     HorizontalLayout { x: 20px; y: 16px; width: parent.width - 40px; height: 36px; spacing: 12px;
@@ -85,8 +83,8 @@ export component ComponentGallery inherits FocusScope {
             viewport: tile-grid.width; extent: tile-grid.scroll-extent; position: -tile-grid.scroll;
             scrolled(offset) => {tile-grid.scroll = -offset;}
         }
-        if root.page == 2: Console { x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px; lines: root.logs; selected-text: root.selected-log; all-text: root.all-logs;
-            copy-all => {root.console-action("copy");} export => {root.console-action("export");} clear => {root.console-action("clear");} select-line(i) => {root.select-log(i);} }
+        if root.page == 2: Console { x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px; lines: root.logs; all-text: root.all-logs;
+            copy-all => {root.console-action("copy");} export => {root.console-action("export");} clear => {root.console-action("clear");} }
     }
     right := GlassSurface { x: left.x + left.width + 20px; y: left.y; width: parent.width - self.x - 20px; height: left.height; tint: #ffffffb8;
         if root.page == 0: VerticalLayout { padding: 20px; spacing: 4px;

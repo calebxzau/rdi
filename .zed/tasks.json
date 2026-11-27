@@ -6,6 +6,12 @@
     "cwd": "$ZED_WORKTREE_ROOT/client/slint-proto"
   },
   {
+    "label": "Slint Preview Ship",
+    "command": "cargo",
+    "args": ["preview-ship"],
+    "cwd": "$ZED_WORKTREE_ROOT/client/slint-proto"
+  },
+  {
     "label": "UI Compose Run",
     "command": ".\\gradlew.bat",
     "args": ["run"],

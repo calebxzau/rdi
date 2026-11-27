@@ -117,7 +117,6 @@ pub struct PackUi {
     logs: Rc<VecModel<LogRow>>,
     tasks: Rc<VecModel<TaskRow>>,
     task_list: Rc<VecModel<CandidateRow>>,
-    sessions: Rc<VecModel<CandidateRow>>,
     task: Value,
     task_run_id: String,
     collapsed: HashSet<String>,
@@ -145,7 +144,6 @@ impl PackUi {
         let logs = Rc::new(VecModel::default());
         let tasks = Rc::new(VecModel::default());
         let task_list = Rc::new(VecModel::default());
-        let sessions = Rc::new(VecModel::default());
         ui.set_install_candidates(candidates.clone().into());
         ui.set_picked_candidates(picked.clone().into());
         ui.set_install_runtimes(runtimes.clone().into());
@@ -153,7 +151,6 @@ impl PackUi {
         ui.set_activity_logs(logs.clone().into());
         ui.set_activity_tasks(tasks.clone().into());
         ui.set_activity_task_list(task_list.clone().into());
-        ui.set_activity_sessions(sessions.clone().into());
         let state = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
             runtime,
@@ -189,7 +186,6 @@ impl PackUi {
             logs,
             tasks,
             task_list,
-            sessions,
             task: Value::Null,
             task_run_id: String::new(),
             collapsed: Default::default(),
@@ -873,15 +869,6 @@ impl PackUi {
                 }
             }
             "console.subscribe" | "console.select" | "console.clear" => self.console_action(action, value),
-            "console.line" => {
-                if let Some(row) = value
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| self.logs.row_data(i))
-                {
-                    ui.set_activity_selected_log(row.text);
-                }
-            }
             "console.export" => self.export(ui.get_activity_log_text().to_string()),
             _ => {}
         }

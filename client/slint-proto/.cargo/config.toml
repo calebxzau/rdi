@@ -1,7 +1,7 @@
 [alias]
 preview-run = [
     "run",
-    "--release",
+    "--profile", "preview",
     "--features", "slint/live-preview,slint/mcp",
     "--config", 'env.SLINT_LIVE_PREVIEW="1"',
     "--config", 'env.SLINT_EMIT_DEBUG_INFO="1"',
@@ -10,7 +10,7 @@ preview-run = [
 # preview-run with the owner's test data folder (the shipped install's data) instead of client/ui/run.
 preview-ship = [
     "run",
-    "--release",
+    "--profile", "preview",
     "--features", "slint/live-preview,slint/mcp",
     "--config", 'env.SLINT_LIVE_PREVIEW="1"',
     "--config", 'env.SLINT_EMIT_DEBUG_INFO="1"',

@@ -171,12 +171,12 @@ export component AppWindow inherits Window {
     in property <[TaskRow]> activity-tasks;
     in property <[LogRow]> activity-logs;
     in property <[CandidateRow]> activity-task-list;
-    in property <[CandidateRow]> activity-sessions;
+    /// The game whose log the console shows.
+    in property <string> activity-console-title;
     in property <string> activity-title;
     in property <string> activity-message;
     in property <string> activity-error;
     in property <float> activity-fraction;
-    in-out property <string> activity-selected-log;
     in property <string> activity-log-text;
     in property <bool> packs-loading;
     in property <string> packs-error;
@@ -196,7 +196,6 @@ export component AppWindow inherits Window {
     out property <float> gallery-press-scale: gallery-view.tile-scale;
     in property <[ContentRow]> gallery-items;
     in property <[LogRow]> gallery-logs;
-    in property <string> gallery-selected-log;
     in property <string> gallery-log-text;
     in property <[TaskRow]> gallery-tasks;
     in-out property <bool> gallery-dialog;
@@ -206,7 +205,6 @@ export component AppWindow inherits Window {
     callback gallery-filter(string,int,bool);
     callback notify(string);
     callback console-action(string);
-    callback select-log(int);
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
@@ -233,11 +231,11 @@ export component AppWindow inherits Window {
     in-out property <string> game-confirm;
     in-out property <string> game-confirm-id;
     in-out property <string> game-confirm-title;
-    private property <string> game-confirm-heading: root.game-confirm == "stop" ? "确认结束游戏" : root.game-confirm == "restart" ? "确认重新启动" : "确认全部结束";
+    private property <string> game-confirm-heading: root.game-confirm == "stop" ? "确认结束MC" : root.game-confirm == "restart" ? "确认重新启动" : "确认全部结束";
     private property <string> game-confirm-text: root.game-confirm == "stop" ? "确定结束「" + root.game-confirm-title + "」吗？未保存的进度可能丢失。"
-        : root.game-confirm == "restart" ? "确定重新启动「" + root.game-confirm-title + "」吗？游戏会先关闭，未保存的进度可能丢失。"
-        : "确定结束全部" + root.games-alive + "个游戏吗？未保存的进度可能丢失。";
-    private property <string> game-confirm-label: root.game-confirm == "stop" ? "结束游戏" : root.game-confirm == "restart" ? "重新启动" : "全部结束";
+        : root.game-confirm == "restart" ? "确定重新启动「" + root.game-confirm-title + "」吗？MC会先关闭，未保存的进度可能丢失。"
+        : "确定结束全部" + root.games-alive + "个MC吗？未保存的进度可能丢失。";
+    private property <string> game-confirm-label: root.game-confirm == "stop" ? "结束MC" : root.game-confirm == "restart" ? "重新启动" : "全部结束";
     in-out property <bool> confirm-exit;
     // J6c: the restart question after an update installed while idle (text from update_ui.rs).
     in-out property <string> update-restart;
@@ -645,9 +643,9 @@ export component AppWindow inherits Window {
     gallery-view := ComponentGallery {
         x: 0px; y: 40px; width: parent.width; height: parent.height - 40px; visible: root.gallery; enabled: !root.modal-open;
         page <=> root.gallery-page; head: root.gallery-image; image-state: root.gallery-image-state; items: root.gallery-items; tiles: root.gallery-tiles; logs: root.gallery-logs;
-        selected-log: root.gallery-selected-log; all-logs: root.gallery-log-text; tasks: root.gallery-tasks; content-state <=> root.gallery-content-state;
+        all-logs: root.gallery-log-text; tasks: root.gallery-tasks; content-state <=> root.gallery-content-state;
         filter(q,k,d) => {root.gallery-filter(q,k,d);} notify(s) => {root.notify(s);} dialog => {root.gallery-dialog = true;}
-        console-action(s) => {root.console-action(s);} select-log(i) => {root.select-log(i);} toggle-task(i) => {root.toggle-task(i);}
+        console-action(s) => {root.console-action(s);} toggle-task(i) => {root.toggle-task(i);}
     }
     if root.activity-panel != 0: Rectangle { x: 0px; y: 40px; width: parent.width; height: parent.height - 40px; background: #0006;
         TouchArea { clicked => {root.activity-panel = 0;} }
@@ -656,17 +654,18 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             background: #fafcf4f2; border-radius: 24px;
             TouchArea {}
+            // Only the game the console was opened on; the log refreshes by itself (owner, 2026-11-27).
             HorizontalLayout { x: 16px; y: 12px; width: parent.width - 32px; height: 36px; spacing: 8px;
                 Text { text: "控制台"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; }
-                // `collapsed` marks the session whose log is shown.
-                for session in root.activity-sessions: GlassButton { label: session.name; checked: session.collapsed; clicked => {root.pack-action("console.select",session.detail);} }
-                Rectangle { horizontal-stretch: 1; }
-                CircleIconButton { glyph: "\u{f021}"; accessible-label: "刷新"; clicked => {root.pack-action("console.subscribe", "");} }
-                CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; clicked => {root.activity-panel = 0;} }
+                Text { text: root.activity-console-title; color: Theme.ink; font-size: 15px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                CircleIconButton { glyph: "\u{f0c5}"; accessible-label: "复制"; hint: "复制"; enabled: root.activity-logs.length > 0; clicked => {activity-console.copy-lines();} }
+                CircleIconButton { glyph: "\u{f093}"; accessible-label: "导出"; hint: "导出"; enabled: root.activity-logs.length > 0; clicked => {root.pack-action("console.export", "");} }
+                CircleIconButton { glyph: "\u{f063}"; checked: activity-console.follow-tail; accessible-label: "跟随最新日志"; hint: "跟随最新日志"; clicked => {activity-console.scroll-to-end();} }
+                CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; hint: "关闭"; clicked => {root.activity-panel = 0;} }
             }
-            Console { x: 4px; y: 52px; width: parent.width - 8px; height: parent.height - 68px; background: transparent; title-visible: false;
-                lines: root.activity-logs; all-text: root.activity-log-text; selected-text: root.activity-selected-log;
-                export => {root.pack-action("console.export", "");} clear => {root.pack-action("console.clear", "");} select-line(i) => {root.pack-action("console.line",i);}
+            activity-console := Console { x: 4px; y: 52px; width: parent.width - 8px; height: parent.height - 68px; background: transparent; title-visible: false; toolbar-visible: false;
+                lines: root.activity-logs; all-text: root.activity-log-text;
+                export => {root.pack-action("console.export", "");}
             }
         }
         if root.activity-panel == 2: task-panel := Rectangle {
