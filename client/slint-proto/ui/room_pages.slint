@@ -128,7 +128,7 @@ export component Busy inherits HorizontalLayout {
     Text { text: root.text; color: Theme.ink; font-size: 14px; vertical-alignment: center; }
 }
 
-// 后台: the room log and the start/stop buttons (HostBackendScreen).
+// 后台: the room log (HostBackendScreen); the start/stop buttons moved to 房间信息.
 export component RoomBackend inherits PageCard {
     in property <bool> enabled: true;
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
@@ -145,18 +145,6 @@ export component RoomBackend inherits PageCard {
                 export => { RoomPages.action("console-export", ""); }
                 clear => { RoomPages.action("console-clear", ""); }
                 select-line(i) => { RoomPages.action("console-select", i); }
-            }
-            VerticalLayout { x: parent.width - 60px; y: parent.height - self.preferred-height - 16px; width: 44px; spacing: 8px;
-                CircleIconButton { glyph: "\u{f04b}"; accessible-label: "启动"; filled: true; clicked => { RoomPages.action("runtime", "start"); }
-                    hint: "启动"; }
-                if RoomPages.can-manage: CircleIconButton { glyph: "\u{f120}"; accessible-label: "发送命令"; clicked => { RoomPages.action("command", ""); }
-                    hint: "发送命令"; }
-                if RoomPages.can-manage: CircleIconButton { glyph: "\u{f01e}"; accessible-label: "重启"; clicked => { RoomPages.action("runtime", "restart"); }
-                    hint: "重启"; }
-                if RoomPages.can-manage: CircleIconButton { glyph: "\u{f04d}"; accessible-label: "停止"; destructive: true; clicked => { RoomPages.action("runtime", "stop"); }
-                    hint: "停止"; }
-                if RoomPages.can-manage: CircleIconButton { glyph: "\u{f05e}"; accessible-label: "强制停止"; destructive: true; clicked => { RoomPages.action("runtime", "force-stop"); }
-                    hint: "强制停止"; }
             }
         }
     }

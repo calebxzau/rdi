@@ -350,6 +350,24 @@ impl RoomPagesUi {
                 g.set_command_result("".into());
                 g.set_command_open(true);
             }
+            // 房间信息 has the runtime buttons too: `hid|start` etc., or `hid` for 发送命令.
+            "room-runtime" | "room-command" => {
+                let (hid, key) = value.split_once('|').unwrap_or((value, ""));
+                if !hex_id(hid) || self.api.is_none() {
+                    return;
+                }
+                if self.host != hid {
+                    self.leave();
+                    self.host = hid.into();
+                    self.detail = None;
+                    self.page = Page::None;
+                }
+                if action == "room-command" {
+                    self.action("command", "");
+                } else {
+                    self.action("runtime", key);
+                }
+            }
             "command-edited" => g.set_command_result("".into()),
             "command-cancel" if !g.get_command_sending() => g.set_command_open(false),
             "command-send" => self.send_command(&ui),

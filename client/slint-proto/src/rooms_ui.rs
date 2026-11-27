@@ -497,6 +497,7 @@ impl RoomsUi {
             is_owner: permissions::is_owner(&detail, me),
             can_view_members: permissions::can_view_members(&detail, me),
             needs_name: detail.version >= 2,
+            is_dav: dav,
         });
         if !same_pack
             && let Some((api, url)) = self.api.clone().zip(pack.icon.clone().filter(|u| !u.trim().is_empty()))
