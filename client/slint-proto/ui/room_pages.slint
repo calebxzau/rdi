@@ -131,15 +131,28 @@ export component Busy inherits HorizontalLayout {
 // 后台: the room log (HostBackendScreen); the start/stop buttons moved to 房间信息.
 export component RoomBackend inherits PageCard {
     in property <bool> enabled: true;
+    private property <bool> show-console: !RoomPages.loading && RoomPages.error == "" && RoomPages.can-view;
     FocusScope { x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
-        PageTitle { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; text: RoomPages.title; }
+        if !root.show-console: PageTitle { x: 20px; y: 14px; width: parent.width - 40px; height: 48px; text: RoomPages.title; }
         if RoomPages.loading: LoadingState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px; }
         if !RoomPages.loading && RoomPages.error != "": ErrorState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px;
             message: RoomPages.error; retry => { RoomPages.action("retry", ""); } }
         if !RoomPages.loading && RoomPages.error == "" && !RoomPages.can-view: Text { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px;
             text: "仅房间成员可查看后台"; color: #ba3434; horizontal-alignment: center; vertical-alignment: center; }
-        if !RoomPages.loading && RoomPages.error == "" && RoomPages.can-view: Rectangle { x: 16px; y: 68px; width: parent.width - 32px; height: parent.height - 84px;
-            Console { x: 0px; y: 0px; width: parent.width; height: parent.height; title-visible: false;
+        // The room name and 复制/导出/清空 share one row above the log.
+        if root.show-console: Rectangle { x: 16px; y: 14px; width: parent.width - 32px; height: parent.height - 30px;
+            PageTitle { x: 4px; y: 0px; width: parent.width - 8px; height: 48px; text: RoomPages.title;
+                VerticalLayout { alignment: center;
+                    GlassButton { label: "复制"; enabled: RoomPages.logs.length > 0; clicked => { console.copy-lines(); } } }
+                VerticalLayout { alignment: center;
+                    GlassButton { label: "导出"; enabled: RoomPages.logs.length > 0; clicked => { RoomPages.action("console-export", ""); } } }
+                VerticalLayout { alignment: center;
+                    GlassButton { label: "清空"; enabled: RoomPages.logs.length > 0; clicked => { RoomPages.action("console-clear", ""); } } }
+                VerticalLayout { alignment: center;
+                    CircleIconButton { glyph: "\u{f063}"; checked: console.follow-tail; accessible-label: "跟随最新日志"; hint: "跟随最新日志";
+                        clicked => { console.scroll-to-end(); } } }
+            }
+            console := Console { x: 0px; y: 54px; width: parent.width; height: parent.height - 54px; title-visible: false; toolbar-visible: false;
                 lines: RoomPages.logs; selected-text: RoomPages.selected-log; all-text: RoomPages.all-logs;
                 copy-all => { RoomPages.action("console-copied", ""); }
                 export => { RoomPages.action("console-export", ""); }
