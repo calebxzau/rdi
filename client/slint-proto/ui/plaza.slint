@@ -1,4 +1,4 @@
-import { CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
@@ -9,7 +9,8 @@ import { Theme } from "theme.slint";
 
 export struct PlazaFilters { sort: int, mine: bool }
 export struct PlazaCard {
-    id: string, name: string, intro: string, metadata: string, play-count: string,
+    // tags: category names (at most three); updated: relative time such as 4天前; play-count: 119次.
+    id: string, name: string, intro: string, tags: [string], updated: string, play-count: string,
     initial: NameInitial, icon: image, has-icon: bool,
 }
 // code: the short Minecraft version and loader tag (`mc21n`), for players who need not know them.
@@ -107,21 +108,34 @@ component PlazaPackCard inherits Rectangle {
             return reject;
         }
     }
-    if root.item.has-icon: Image {
-        x: 14px; y: 16px; width: 68px; height: self.width;
-        source: root.item.icon; image-fit: contain;
+    // Every icon fills the same rounded square, whatever its shape.
+    Rectangle {
+        x: 14px; y: 16px; width: 68px; height: self.width; border-radius: 12px; clip: true;
+        if root.item.has-icon: Image { width: parent.width; height: parent.height; source: root.item.icon; image-fit: cover; }
+        if !root.item.has-icon: NameInitialIcon { width: parent.width; height: parent.height; initial: root.item.initial; font-size: 28px; }
     }
-    if !root.item.has-icon: NameInitialIcon {
-        x: 14px; y: 16px; width: 68px; height: self.width;
-        initial: root.item.initial; border-radius: 8px; font-size: 28px;
-    }
-    VerticalLayout {
-        x: 94px; y: 12px; width: parent.width - 108px; height: parent.height - 24px; spacing: 4px;
-        Text { text: root.item.name; color: Theme.ink; font-size: 17px; font-weight: 600; overflow: elide; }
-        Text { text: root.item.intro; color: #526050; font-size: 13px; wrap: word-wrap; overflow: elide; vertical-stretch: 1; }
-        HorizontalLayout { spacing: 6px;
-            Text { text: root.item.metadata; color: #616c5f; font-size: 12px; overflow: elide; horizontal-stretch: 1; }
-            Text { text: root.item.play-count; color: #446c49; font-size: 12px; }
+    // Placed, not laid out: a wrapped Text in a layout asks for all its lines and pushed the bottom line out of the card.
+    private property <length> text-x: 94px;
+    private property <length> text-w: root.width - 108px;
+    Text { x: root.text-x; y: 12px; width: root.text-w; height: 24px; text: root.item.name; color: Theme.ink; font-size: 17px; font-weight: 600; overflow: elide; vertical-alignment: center; }
+    // At most two lines; longer intros end in an ellipsis.
+    Text { x: root.text-x; y: 38px; width: root.text-w; height: 38px; text: root.item.intro; color: #526050; font-size: 13px; wrap: word-wrap; overflow: elide; }
+    // [科技] [大型]  🕒 4天前 ...  ▶ 119次
+    HorizontalLayout { x: root.text-x; y: root.height - 32px; width: root.text-w; height: 20px; spacing: 10px;
+        Rectangle { horizontal-stretch: 1; clip: true;
+            HorizontalLayout { x: 0px; width: self.preferred-width; height: parent.height; spacing: 4px;
+                for tag in root.item.tags: Rectangle { width: tag-text.preferred-width + 12px; border-radius: 6px; background: #446c491f;
+                    tag-text := Text { text: tag; color: #3d5a40; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                if root.item.updated != "": HorizontalLayout { spacing: 3px; padding-left: root.item.tags.length > 0 ? 4px : 0px;
+                    Text { text: "\u{f017}"; font-family: Theme.symbols; color: #8a9188; font-size: 11px; vertical-alignment: center; }
+                    Text { text: root.item.updated; color: #616c5f; font-size: 12px; vertical-alignment: center; }
+                }
+            }
+        }
+        HorizontalLayout { spacing: 3px;
+            Text { text: "\u{f04b}"; font-family: Theme.symbols; color: #446c49; font-size: 9px; vertical-alignment: center; }
+            Text { text: root.item.play-count; color: #446c49; font-size: 12px; vertical-alignment: center; }
         }
     }
     hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { focus.focus(); root.clicked(); } }
@@ -141,6 +155,7 @@ export component ModpackPlaza inherits Rectangle {
     in property <bool> base-worlds;
     callback action(string, string);
 
+    private property <bool> sort-open;
     background: #f8f7eff7;
     border-radius: 24px;
     FocusScope {
@@ -152,19 +167,21 @@ export component ModpackPlaza inherits Rectangle {
             if root.keyword != "" || root.filters.sort != 0 || root.filters.mine: VerticalLayout { alignment: center;
                 GlassButton { label: "清空筛选"; clicked => { root.action("clear", ""); } }
             }
+            // One height and shape for every control: white pills with a thin outline, like the search field.
             VerticalLayout { alignment: center;
-                ComboBox { width: 126px; model: root.sorts; current-index <=> root.filters.sort;
-                    accessible-label: "排序"; selected => { root.action("filter", ""); }
-                }
+                sort-button := GlassButton { glyph: "\u{f0dc}"; label: root.sorts[root.filters.sort]; checked: root.sort-open;
+                    background: self.checked ? #446c49 : self.pressed ? #446c4960 : self.hovered ? #ffffff : #ffffffb8;
+                    border-width: self.focused ? 2px : 1px; border-color: self.focused ? #446c49 : #b9c0b6;
+                    hint: "排序"; clicked => { root.sort-open = !root.sort-open; } }
             }
             VerticalLayout { alignment: center;
-                CheckBox { text: "只看我的"; checked <=> root.filters.mine; toggled => { root.action("filter", ""); } }
+                GlassButton { label: "只看我的"; glyph: root.filters.mine ? "\u{f00c}" : ""; checked: root.filters.mine;
+                    background: self.checked ? #446c49 : self.pressed ? #446c4960 : self.hovered ? #ffffff : #ffffffb8;
+                    border-width: self.focused ? 2px : 1px; border-color: self.focused ? #446c49 : #b9c0b6;
+                    clicked => { root.filters.mine = !root.filters.mine; root.action("filter", ""); } }
             }
-            TextField { width: 260px; hint: "搜索包名或简介"; reserve-error: false; text <=> root.keyword;
+            TextField { width: 260px; hint: "搜索包名或简介"; leading-glyph: "\u{f002}"; reserve-error: false; text <=> root.keyword;
                 accepted => { root.action("search", ""); }
-            }
-            VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f002}"; accessible-label: "搜索"; clicked => { root.action("search", ""); } }
             }
             if root.base-worlds: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f279}"; accessible-label: "地图模板"; clicked => { root.action("base-worlds", ""); }
@@ -221,6 +238,37 @@ export component ModpackPlaza inherits Rectangle {
         }
         if root.cards.length == 0 && !root.loading && root.error == "" && !root.more: EmptyState {
             x: grid.x; y: grid.y; width: grid.width; height: grid.height; label: "没有找到符合条件的整合包";
+        }
+        // The sort choices under the sort button; a click anywhere else closes them.
+        if root.sort-open: TouchArea { x: 0px; y: 0px; width: root.width; height: root.height; clicked => { root.sort-open = false; } }
+        if root.sort-open: Rectangle {
+            x: sort-button.absolute-position.x - root.absolute-position.x;
+            y: sort-button.absolute-position.y - root.absolute-position.y + sort-button.height + 6px;
+            width: max(sort-button.width, 140px); height: sort-items.preferred-height;
+            border-radius: 12px; background: #eef1f5;
+            drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000026;
+            TouchArea {}
+            sort-items := VerticalLayout { padding-top: 6px; padding-bottom: 6px;
+                for label[i] in root.sorts: Rectangle {
+                    height: 36px;
+                    accessible-role: button; accessible-label: label;
+                    accessible-action-default => { root.pick-sort(i); }
+                    Rectangle { x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px; border-radius: 8px;
+                        background: item-touch.has-hover ? #0000000f : transparent; }
+                    Text { x: 12px; width: 20px; height: parent.height; text: i == root.filters.sort ? "\u{f00c}" : "";
+                        font-family: Theme.symbols; font-size: 14px; color: Theme.accent; vertical-alignment: center; }
+                    Text { x: 36px; width: parent.width - self.x - 12px; height: parent.height; text: label; font-size: 14px;
+                        color: i == root.filters.sort ? Theme.accent : Theme.ink; vertical-alignment: center; }
+                    item-touch := TouchArea { mouse-cursor: pointer; clicked => { root.pick-sort(i); } }
+                }
+            }
+        }
+    }
+    function pick-sort(index: int) {
+        root.sort-open = false;
+        if index != root.filters.sort {
+            root.filters.sort = index;
+            root.action("filter", "");
         }
     }
 }

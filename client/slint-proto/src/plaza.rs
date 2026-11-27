@@ -11,13 +11,13 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use slint::{ComponentHandle, Model, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::{Arc, mpsc},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::Handle,
@@ -169,31 +169,21 @@ fn visible(version: &Version, uid: &str, is_author: bool) -> bool {
     is_author || version.status == "OK" || version.uploader_id.as_deref() == Some(uid)
 }
 
-fn categories(entries: &[String]) -> String {
+/// The Chinese names of the known categories, in the pack's order.
+fn category_labels(entries: &[String]) -> Vec<&'static str> {
     entries
         .iter()
-        .filter_map(|entry| {
-            CATEGORIES
-                .iter()
-                .find(|(_, key)| key == entry)
-                .map(|(label, _)| *label)
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .filter_map(|entry| CATEGORIES.iter().find(|(_, key)| key == entry).map(|(label, _)| *label))
+        .collect()
 }
 
+fn categories(entries: &[String]) -> String {
+    category_labels(entries).join(" · ")
+}
+
+/// Relative time such as 4天前; "" when out of range.
 fn ago(millis: u64) -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(millis / 1000);
-    for (unit, suffix) in [(86400, "天前"), (3600, "小时前"), (60, "分钟前")] {
-        if seconds >= unit {
-            return format!("{}{suffix}", seconds / unit);
-        }
-    }
-    "刚刚".into()
+    i64::try_from(millis).map(crate::human_time::relative_now).unwrap_or_default()
 }
 
 /// `Modpack.Status` as 0 可用, 1 构建中, 2 构建失败, 3 等待构建 or unknown; the page picks the
@@ -205,11 +195,6 @@ fn status_state(status: &str) -> i32 {
         "FAIL" => 2,
         _ => 3,
     }
-}
-
-/// Relative upload time such as 3小时前; "" when out of range.
-fn date_time(millis: u64) -> String {
-    i64::try_from(millis).map(crate::human_time::relative_now).unwrap_or_default()
 }
 
 fn status_text(status: &str) -> &str {
@@ -228,6 +213,7 @@ impl Version {
         if let Some(size) = self.total_size.filter(|size| *size > 0) {
             metadata.push(human_file_size(size));
         }
+        metadata.retain(|part| !part.is_empty());
         PlazaVersion {
             name: self.name.as_str().into(),
             status: status_text(&self.status).into(),
@@ -240,7 +226,7 @@ impl Version {
     /// 「time上传 · size」 before the uploader on the version page.
     /// An unknown time or size is left out.
     fn uploaded(&self) -> String {
-        let time = date_time(self.time);
+        let time = ago(self.time);
         let parts = [
             (!time.is_empty()).then(|| format!("{time}上传")),
             self.total_size.filter(|size| *size > 0).map(human_file_size),
@@ -722,20 +708,16 @@ impl Plaza {
             } else {
                 u64::from_str_radix(&card.id[..8], 16).unwrap_or_default() * 1000
             };
-            let category_text = categories(&card.categories);
-            let update = format!("{}更新", ago(timestamp));
-            let metadata = if category_text.is_empty() {
-                update
-            } else {
-                format!("{category_text} · {update}")
-            };
+            // At most three tags, so the clock and the play count still fit on a narrow card.
+            let tags: Vec<SharedString> = category_labels(&card.categories).into_iter().take(3).map(Into::into).collect();
             self.cards.push(PlazaCard {
                 id: card.id.into(),
                 initial: name_placeholder(&card.name),
                 name: card.name.into(),
                 intro: card.info.unwrap_or_default().into(),
-                play_count: format!("{}次游玩", card.play_count).into(),
-                metadata: metadata.into(),
+                play_count: format!("{}次", card.play_count).into(),
+                tags: ModelRc::from(tags.as_slice()),
+                updated: ago(timestamp).into(),
                 ..Default::default()
             });
         }
@@ -1028,6 +1010,6 @@ mod tests {
             ["BUILDING", "FAIL", "WAIT", "?"].map(status_state),
             [1, 2, 3, 3]
         );
-        assert_eq!(date_time(u64::MAX), "");
+        assert_eq!(ago(u64::MAX), "");
     }
 }
