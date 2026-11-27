@@ -1,6 +1,6 @@
 //! Authenticated browse flow for the RDI modpack plaza.
 use crate::{
-    AppWindow, PlazaCard, PlazaFilters, PlazaMod, PlazaPack, PlazaVersion,
+    AppWindow, ModEditRow, ModTile, PlazaCard, PlazaEdit, PlazaFilters, PlazaPack, PlazaVersion,
     api::Client,
     app::name_placeholder,
     images, local_packs,
@@ -11,10 +11,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -24,6 +26,8 @@ use tokio::{
     sync::Semaphore,
     task::{JoinHandle, JoinSet},
 };
+
+mod edit;
 
 const PAGE_SIZE: usize = 60;
 const SORTS: [(&str, &str); 3] = [
@@ -124,8 +128,6 @@ struct Version {
     time: u64,
     uploader_id: Option<String>,
     total_size: Option<u64>,
-    #[serde(default)]
-    changelog: String,
     #[serde(default)]
     mods: Vec<Mod>,
     #[serde(default)]
@@ -288,6 +290,62 @@ enum Reply {
     Cards(u64, HashMap<String, mod_cards::Card>),
     ModIcon(String, Option<image::RgbaImage>),
     Uploader(String, Result<(String, image::RgbaImage)>),
+    /// The pack again after a change, or while a rebuild is watched; tagged with `detail_epoch`.
+    Refreshed(u64, Result<Detail>),
+    Monitor(u64, Result<Detail>),
+    MatchProgress(u64, String),
+    /// `None` when the player picked no jar.
+    Matched(u64, Option<Result<(Vec<Mod>, Vec<String>)>>),
+    Mutated(u64, Mutation, Result<()>),
+}
+
+/// A change to the shown version; the counts go into the done message.
+#[derive(Clone, Copy, Debug)]
+enum Mutation {
+    Add(usize),
+    Edit(usize),
+    DeleteMods(usize),
+    DeleteVersion,
+    Rebuild,
+}
+
+/// What the open confirmation does.
+enum Confirm {
+    DeleteMods(Vec<edit::ModRef>),
+    DeleteVersion,
+    Rebuild,
+}
+
+/// `startRebuildMonitor`: polls the pack until the rebuild is seen through.
+#[derive(Default)]
+struct Monitor {
+    active: bool,
+    in_flight: bool,
+    polls: u32,
+    failures: u32,
+    next: Option<Instant>,
+}
+
+/// The version page's manager state (`plaza::edit` has the rules).
+#[derive(Default)]
+struct Manage {
+    manager: bool,
+    /// The shown version's server status: OK, FAIL, WAIT or BUILDING.
+    status: String,
+    selected: HashSet<String>,
+    rebuild: edit::Rebuild,
+    monitor: Monitor,
+    /// A batch or version request is in flight.
+    mutating: bool,
+    candidates: Vec<Mod>,
+    picked: HashSet<String>,
+    edits: Vec<edit::EditState>,
+    confirm: Option<Confirm>,
+}
+impl Manage {
+    fn can_mutate(&self) -> bool {
+        self.manager && self.status == "OK" && !self.rebuild.pending() && !self.mutating
+    }
 }
 
 pub struct Plaza {
@@ -325,6 +383,9 @@ pub struct Plaza {
     uploader: String,
     /// The pack author's id, whose head stands for the name on the pack page.
     author: String,
+    manage: Manage,
+    /// 添加Mod: picking and matching jars.
+    add_job: Option<JoinHandle<()>>,
 }
 
 impl Plaza {
@@ -366,11 +427,25 @@ impl Plaza {
             players: HashMap::new(),
             uploader: String::new(),
             author: String::new(),
+            manage: Manage::default(),
+            add_job: None,
         }));
         let weak = Rc::downgrade(&plaza);
         ui.on_plaza_action(move |action, value| {
             if let Some(plaza) = weak.upgrade() {
                 plaza.borrow_mut().action(action.as_str(), value.as_str());
+            }
+        });
+        let weak = Rc::downgrade(&plaza);
+        ui.global::<PlazaEdit>().on_action(move |action, value| {
+            if let Some(plaza) = weak.upgrade() {
+                plaza.borrow_mut().edit_action(action.as_str(), value.as_str());
+            }
+        });
+        let weak = Rc::downgrade(&plaza);
+        ui.global::<PlazaEdit>().on_edit_field(move |index, field, value| {
+            if let Some(plaza) = weak.upgrade() {
+                plaza.borrow_mut().edit_field(index, field.as_str(), value.as_str());
             }
         });
         plaza
@@ -392,6 +467,8 @@ impl Plaza {
         self.uploader.clear();
         self.author.clear();
         self.players.clear();
+        self.manage = Manage::default();
+        abort(&mut self.add_job);
         self.keyword.clear();
         self.filters = PlazaFilters::default();
         self.next = None;
@@ -411,8 +488,12 @@ impl Plaza {
             ui.set_plaza_mods(Default::default());
             ui.set_plaza_mod_query("".into());
             ui.set_plaza_extras("".into());
-            ui.set_plaza_changelog("".into());
             ui.set_plaza_base_world("".into());
+            let g = ui.global::<PlazaEdit>();
+            g.set_dialog(0);
+            g.set_matching("".into());
+            g.set_error("".into());
+            self.update_manage(&ui);
             ui.set_plaza_base_world_manage(false);
             ui.set_plaza_base_worlds(self.api.as_ref().is_some_and(|a| a.has_msid));
         }
@@ -548,7 +629,29 @@ impl Plaza {
                     ui.set_plaza_base_world(base_world_text(version.base_world.as_ref(), ui.get_plaza_base_world_manage()).into());
                 }
             }
-            "version" if ui.get_pack_screen() == 4 => self.show_version(&ui, value),
+            "version" if ui.get_pack_screen() == 4 => self.show_version(&ui, value, true),
+            // The managers' tools on the version page.
+            "mod-click" if ui.get_pack_screen() == 5 && self.manage.manager => {
+                if !self.manage.selected.remove(value) {
+                    self.manage.selected.insert(value.to_owned());
+                }
+                self.render_mods(&ui);
+                self.update_manage(&ui);
+            }
+            "mods-reload" if ui.get_pack_screen() == 5 && self.manage.manager => {
+                ui.global::<PlazaEdit>().set_error("".into());
+                self.refresh();
+            }
+            "mods-add" if ui.get_pack_screen() == 5 && self.manage.can_mutate() => self.pick_mods(&ui),
+            "mods-edit" if ui.get_pack_screen() == 5 && self.manage.can_mutate() => self.open_edit(&ui),
+            "mods-delete" if ui.get_pack_screen() == 5 && self.manage.can_mutate() => {
+                let refs: Vec<edit::ModRef> = self.selected_mods().into_iter().map(edit::ModRef::of).collect();
+                if !refs.is_empty() {
+                    self.ask(&ui, Confirm::DeleteMods(refs));
+                }
+            }
+            "version-delete" if ui.get_pack_screen() == 5 && self.manage.manager => self.ask(&ui, Confirm::DeleteVersion),
+            "version-rebuild" if ui.get_pack_screen() == 5 && self.manage.manager => self.ask(&ui, Confirm::Rebuild),
             "mods-search" if ui.get_pack_screen() == 5 => self.render_mods(&ui),
             "copied" if ui.get_pack_screen() == 4 => ui.invoke_notify(format!("已复制{value}").into()),
             "install" if ui.get_pack_screen() == 5 => {
@@ -594,8 +697,9 @@ impl Plaza {
         }
     }
 
-    /// The version page (`ModpackVersionInfoScreen` as a player sees it).
-    fn show_version(&mut self, ui: &AppWindow, name: &str) {
+    /// The version page (`ModpackVersionInfoScreen`). `open` comes from the pack page; without it
+    /// the shown page is refreshed in place and keeps its search and selection.
+    fn show_version(&mut self, ui: &AppWindow, name: &str, open: bool) {
         let Some((detail, api)) = self.detail.as_ref().zip(self.api.clone()) else {
             return;
         };
@@ -607,14 +711,29 @@ impl Plaza {
         else {
             return;
         };
-        ui.set_plaza_version(version.summary());
-        ui.set_plaza_changelog(version.changelog.trim().into());
         let manager = can_manage(version, &uid, api.is_dav, &detail.author_id);
+        if open {
+            self.manage = Manage::default();
+            let g = ui.global::<PlazaEdit>();
+            g.set_error("".into());
+            g.set_dialog(0);
+        }
+        self.manage.manager = manager;
+        self.manage.status = version.status.clone();
+        let keys: HashSet<String> = version.mods.iter().map(mods::key).collect();
+        self.manage.selected.retain(|key| keys.contains(key));
+        let mut summary = version.summary();
+        if manager {
+            summary.status = edit::manager_status(&version.status, self.manage.rebuild.pending()).into();
+        }
+        ui.set_plaza_version(summary);
         ui.set_plaza_base_world_manage(manager);
         ui.set_plaza_base_world(base_world_text(version.base_world.as_ref(), manager).into());
         ui.set_plaza_uploaded(version.uploaded().into());
         ui.set_plaza_extras(version.extras().into());
-        ui.set_plaza_mod_query("".into());
+        if open {
+            ui.set_plaza_mod_query("".into());
+        }
         self.uploader = version.uploader_id.clone().filter(|id| !id.trim().is_empty()).unwrap_or_else(|| detail.author_id.clone());
         self.version_epoch += 1;
         self.version_mods = version.mods.clone();
@@ -630,7 +749,10 @@ impl Plaza {
         self.show_uploader(ui, &api);
         self.render_mods(ui);
         self.update_install(ui);
-        ui.invoke_navigate("plaza-version".into());
+        self.update_manage(ui);
+        if open {
+            ui.invoke_navigate("plaza-version".into());
+        }
     }
 
     /// The author's head on the pack page; the name shows on hover.
@@ -671,25 +793,37 @@ impl Plaza {
         self.mods_dirty = false;
         self.mods_rendered = Some(Instant::now());
         let query = ui.get_plaza_mod_query().trim().to_lowercase();
-        let rows: Vec<PlazaMod> = self
+        let rows: Vec<ModTile> = self
             .version_mods
             .iter()
             .filter(|m| self.mod_cards.matches(m, &query))
             .map(|m| {
-                let name = self.mod_cards.name(m);
-                let icon = self.mod_cards.icon(m);
-                PlazaMod {
-                    key: mods::key(m).into(),
-                    initial: initial(&name).into(),
-                    detail: self.mod_cards.intro(m).into(),
-                    name: name.into(),
-                    has_icon: icon.is_some(),
-                    icon: icon.unwrap_or_default(),
-                }
+                let key = mods::key(m);
+                let selected = self.manage.manager && self.manage.selected.contains(&key);
+                self.tile(m, key, selected, "")
             })
             .collect();
         ui.set_plaza_mod_count(self.version_mods.len() as i32);
         ui.set_plaza_mods(VecModel::from_slice(&rows));
+        if ui.global::<PlazaEdit>().get_dialog() == 1 {
+            self.render_candidates(ui);
+        }
+    }
+
+    /// A mod as a card, with its catalog name, intro and icon when known.
+    fn tile(&self, m: &Mod, key: String, selected: bool, side: &str) -> ModTile {
+        let name = self.mod_cards.name(m);
+        let icon = self.mod_cards.icon(m);
+        ModTile {
+            key: key.into(),
+            initial: initial(&name).into(),
+            detail: self.mod_cards.intro(m).into(),
+            name: name.into(),
+            has_icon: icon.is_some(),
+            icon: icon.unwrap_or_default(),
+            selected,
+            side: side.into(),
+        }
     }
 
     fn show_page(&mut self, ui: &AppWindow, offset: usize, page: Page) {
@@ -811,12 +945,382 @@ impl Plaza {
         }
     }
 
+    /// The managers' buttons and lock line follow the version's status and pending work.
+    fn update_manage(&self, ui: &AppWindow) {
+        let (m, g) = (&self.manage, ui.global::<PlazaEdit>());
+        let pending = m.rebuild.pending();
+        let building = m.status == "WAIT" || m.status == "BUILDING";
+        g.set_manage(m.manager);
+        g.set_can_mutate(m.can_mutate());
+        g.set_version_actions(m.manager && !pending && !building && !m.mutating);
+        g.set_lock_note(if m.manager { edit::lock_note(&m.status, pending) } else { "" }.into());
+        g.set_selected(m.selected.len() as i32);
+    }
+
+    /// The selected mods in the version's order.
+    fn selected_mods(&self) -> Vec<&Mod> {
+        self.version_mods.iter().filter(|m| self.manage.selected.contains(&mods::key(m))).collect()
+    }
+
+    fn render_candidates(&self, ui: &AppWindow) {
+        let rows: Vec<ModTile> = self
+            .manage
+            .candidates
+            .iter()
+            .map(|m| {
+                let key = mods::key(m);
+                let picked = self.manage.picked.contains(&key);
+                self.tile(m, key, picked, mods::side_text(m.side))
+            })
+            .collect();
+        let g = ui.global::<PlazaEdit>();
+        g.set_candidates(VecModel::from_slice(&rows));
+        g.set_candidates_selected(rows.iter().filter(|r| r.selected).count() as i32);
+    }
+
+    /// Loads the pack again after a change, without leaving the version page (`reload`).
+    fn refresh(&mut self) {
+        let Some(api) = self.api.clone() else { return };
+        let (path, epoch, tx) = (format!("/modpack/{}/detail", self.detail_id), self.detail_epoch, self.tx.clone());
+        self.runtime.spawn(async move {
+            let _ = tx.send(Reply::Refreshed(epoch, api.get(&path).await));
+        });
+    }
+
+    /// Shows a reloaded pack; a version that is gone (deleted elsewhere) closes its page.
+    fn apply_detail(&mut self, ui: &AppWindow, detail: Detail) {
+        let Some((name, _)) = self.shown_version.clone() else { return };
+        if let Err(error) = self.show_pack(ui, detail) {
+            tracing::warn!(error = %format!("{error:#}"), "刷新整合包详情失败");
+            return;
+        }
+        if ui.get_pack_screen() != 5 {
+            return;
+        }
+        if self.detail.as_ref().is_some_and(|d| d.versions.iter().any(|v| v.name == name)) {
+            self.show_version(ui, &name, false);
+        } else {
+            ui.invoke_navigate("back".into());
+        }
+    }
+
+    /// 添加Mod: the player picks jars, which are checked and matched off the UI thread.
+    fn pick_mods(&mut self, ui: &AppWindow) {
+        if self.add_job.is_some() {
+            return;
+        }
+        let (Some(api), Some(detail)) = (self.api.clone(), self.detail.as_ref()) else { return };
+        let minecraft = local_packs::mc_version_name(&detail.mc_ver).unwrap_or(&detail.mc_ver).to_owned();
+        let catalog = self.mod_cards.catalog(&api);
+        let (epoch, tx, runtime) = (self.detail_epoch, self.tx.clone(), self.runtime.clone());
+        ui.global::<PlazaEdit>().set_error("".into());
+        self.add_job = Some(self.runtime.spawn(async move {
+            let picked = rfd::AsyncFileDialog::new().set_title("选择额外Mod JAR").add_filter("Mod", &["jar"]).pick_files().await;
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for file in picked.unwrap_or_default() {
+                let path = file.path().to_path_buf();
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            if paths.is_empty() {
+                let _ = tx.send(Reply::Matched(epoch, None));
+                return;
+            }
+            let _ = tx.send(Reply::MatchProgress(epoch, "先检查Mod支持的MC版本".into()));
+            let progress = tx.clone();
+            let result = async {
+                let catalog = catalog.await?;
+                tokio::task::spawn_blocking(move || {
+                    let phase = |text: String| {
+                        let _ = progress.send(Reply::MatchProgress(epoch, text));
+                    };
+                    match_jars(&runtime, &catalog, &paths, &minecraft, &phase)
+                })
+                .await?
+            }
+            .await;
+            let _ = tx.send(Reply::Matched(epoch, Some(result)));
+        }));
+    }
+
+    /// 添加版本Mod with the matched mods the version does not have yet, all picked.
+    fn offer_candidates(&mut self, ui: &AppWindow, found: Vec<Mod>, mut rejected: Vec<String>) {
+        let filtered = edit::filter_for_adding(found, &self.version_mods);
+        for reason in filtered.rejected {
+            if !rejected.contains(&reason) {
+                rejected.push(reason);
+            }
+        }
+        let g = ui.global::<PlazaEdit>();
+        if filtered.accepted.is_empty() && rejected.is_empty() {
+            g.set_error("没有在网上搜索到这些Mod的信息".into());
+            return;
+        }
+        self.manage.picked = filtered.accepted.iter().map(mods::key).collect();
+        self.manage.candidates = filtered.accepted;
+        g.set_rejected(if rejected.is_empty() { String::new() } else { format!("以下文件不能添加：\n{}", rejected.join("\n")) }.into());
+        g.set_dialog_error("".into());
+        g.set_busy(false);
+        g.set_dialog(1);
+        if let Some(lookup) = self.api.as_ref().and_then(|api| self.mod_cards.lookup(api, &self.manage.candidates)) {
+            let (epoch, tx) = (self.version_epoch, self.tx.clone());
+            self.runtime.spawn(async move {
+                let _ = tx.send(Reply::Cards(epoch, lookup.await));
+            });
+        }
+        self.render_candidates(ui);
+    }
+
+    /// 批量编辑 with the raw fields of the selected mods.
+    fn open_edit(&mut self, ui: &AppWindow) {
+        let edits: Vec<edit::EditState> = self.selected_mods().into_iter().map(|m| edit::EditState::new(m, self.mod_cards.name(m))).collect();
+        if edits.is_empty() {
+            return;
+        }
+        let rows: Vec<ModEditRow> = edits.iter().map(edit_row).collect();
+        self.manage.edits = edits;
+        let g = ui.global::<PlazaEdit>();
+        g.set_edits(VecModel::from_slice(&rows));
+        g.set_dialog_error("".into());
+        g.set_busy(false);
+        g.set_dialog(2);
+    }
+
+    /// The confirmations of `ModpackVersionInfoScreen`.
+    fn ask(&mut self, ui: &AppWindow, confirm: Confirm) {
+        let version = self.shown_version.as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
+        let (title, message, label, danger) = match &confirm {
+            Confirm::DeleteMods(refs) if refs.len() == 1 => {
+                let name = self.selected_mods().first().map(|m| self.mod_cards.name(m)).unwrap_or_default();
+                ("删除版本Mod", format!("确定删除《{name}》吗？删除后会发布更新后的Mod列表。"), "删除", true)
+            }
+            Confirm::DeleteMods(refs) => ("删除版本Mod", format!("确定删除选中的{}个Mod吗？删除后会发布更新后的Mod列表。", refs.len()), "删除", true),
+            Confirm::DeleteVersion => ("确认删除版本", format!("确定要永久删除版本 V{version} 吗？无法恢复！"), "删除", true),
+            Confirm::Rebuild => ("确认重构版本", "整合包出现mod不完整等问题，可重构以解决。确定吗？".to_owned(), "重构", false),
+        };
+        let g = ui.global::<PlazaEdit>();
+        g.set_confirm_title(title.into());
+        g.set_confirm_message(message.into());
+        g.set_confirm_label(label.into());
+        g.set_confirm_danger(danger);
+        g.set_dialog(3);
+        self.manage.confirm = Some(confirm);
+    }
+
+    fn close_dialog(&mut self, ui: &AppWindow) {
+        let g = ui.global::<PlazaEdit>();
+        g.set_dialog(0);
+        g.set_busy(false);
+        g.set_dialog_error("".into());
+        g.set_candidates(Default::default());
+        g.set_edits(Default::default());
+        self.manage.candidates.clear();
+        self.manage.picked.clear();
+        self.manage.edits.clear();
+        self.manage.confirm = None;
+    }
+
+    /// The dialogs' buttons and cards (`PlazaEdit.action`).
+    fn edit_action(&mut self, action: &str, value: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let g = ui.global::<PlazaEdit>();
+        match action {
+            "dismiss" if !g.get_busy() => self.close_dialog(&ui),
+            "candidate-click" if !g.get_busy() => {
+                if !self.manage.picked.remove(value) {
+                    self.manage.picked.insert(value.to_owned());
+                }
+                self.render_candidates(&ui);
+            }
+            "candidate-side" if !g.get_busy() => {
+                if let Some(m) = self.manage.candidates.iter_mut().find(|m| mods::key(m) == value) {
+                    m.side = edit::next_side(m.side);
+                }
+                self.render_candidates(&ui);
+            }
+            "add-submit" if !g.get_busy() && self.manage.can_mutate() => {
+                let chosen: Vec<&Mod> = self.manage.candidates.iter().filter(|m| self.manage.picked.contains(&mods::key(m))).collect();
+                if chosen.is_empty() {
+                    return;
+                }
+                let body = json!(chosen);
+                g.set_busy(true);
+                g.set_dialog_error("".into());
+                self.mutate(&ui, Mutation::Add(chosen.len()), body.into());
+            }
+            "edit-submit" if !g.get_busy() && self.manage.can_mutate() => {
+                match self.manage.edits.iter().map(edit::EditState::replace_item).collect::<Result<Vec<_>>>() {
+                    Ok(items) => {
+                        g.set_busy(true);
+                        g.set_dialog_error("".into());
+                        self.mutate(&ui, Mutation::Edit(items.len()), json!(items).into());
+                    }
+                    Err(error) => g.set_dialog_error(error.to_string().into()),
+                }
+            }
+            "confirm" => {
+                let Some(confirm) = self.manage.confirm.take() else { return };
+                self.close_dialog(&ui);
+                match confirm {
+                    Confirm::DeleteMods(refs) if self.manage.can_mutate() => self.mutate(&ui, Mutation::DeleteMods(refs.len()), json!(refs).into()),
+                    Confirm::DeleteVersion if self.manage.manager => self.mutate(&ui, Mutation::DeleteVersion, None),
+                    Confirm::Rebuild if self.manage.manager => self.mutate(&ui, Mutation::Rebuild, None),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A typed field of 批量编辑; only a side change is echoed back, so typing keeps its cursor.
+    fn edit_field(&mut self, index: i32, field: &str, value: &str) {
+        let Some(state) = usize::try_from(index).ok().and_then(|i| self.manage.edits.get_mut(i)) else { return };
+        state.set(field, value);
+        if field == "side"
+            && let Some(ui) = self.ui.upgrade()
+        {
+            ui.global::<PlazaEdit>().get_edits().set_row_data(index as usize, edit_row(state));
+        }
+    }
+
+    /// Sends one change of the shown version (`rdiRequestU` and `mutateVersion`).
+    fn mutate(&mut self, ui: &AppWindow, kind: Mutation, body: Option<Value>) {
+        let (Some(api), Some((version, _))) = (self.api.clone(), self.shown_version.clone()) else { return };
+        let batch = edit::batch_path(&self.detail_id, &version);
+        let path = match kind {
+            Mutation::DeleteVersion => edit::version_path(&self.detail_id, &version),
+            Mutation::Rebuild => format!("{}/rebuild", edit::version_path(&self.detail_id, &version)),
+            _ => batch,
+        };
+        self.manage.mutating = true;
+        self.update_manage(ui);
+        let (epoch, tx) = (self.detail_epoch, self.tx.clone());
+        self.runtime.spawn(async move {
+            let server = api.server();
+            let result = match kind {
+                Mutation::Add(_) => server.post::<Value>(&path, &body.unwrap_or_default()).await,
+                Mutation::Edit(_) => server.put::<Value>(&path, body.as_ref()).await,
+                Mutation::DeleteMods(_) => server.delete::<Value>(&path, body.as_ref()).await,
+                Mutation::DeleteVersion => server.delete::<Value>(&path, None).await,
+                Mutation::Rebuild => server.post_empty::<Value>(&path).await,
+            };
+            let _ = tx.send(Reply::Mutated(epoch, kind, result.map(|_| ())));
+        });
+    }
+
+    /// The end of a change: the done message and a reload, or why it failed.
+    fn mutated(&mut self, ui: &AppWindow, kind: Mutation, result: Result<()>) {
+        self.manage.mutating = false;
+        let g = ui.global::<PlazaEdit>();
+        if let Err(error) = &result {
+            tracing::warn!(?kind, error = %format!("{error:#}"), "整合包版本操作失败");
+        }
+        match (kind, result) {
+            (Mutation::Add(n), Ok(())) => {
+                ui.invoke_notify(format!("已添加{n}个Mod").into());
+                self.close_dialog(ui);
+                self.refresh();
+            }
+            (Mutation::Edit(n), Ok(())) => {
+                ui.invoke_notify(format!("已批量更新{n}个Mod").into());
+                self.close_dialog(ui);
+                self.manage.selected.clear();
+                self.refresh();
+            }
+            (Mutation::DeleteMods(n), Ok(())) => {
+                ui.invoke_notify(format!("已删除{n}个Mod").into());
+                self.manage.selected.clear();
+                self.refresh();
+            }
+            (Mutation::DeleteVersion, Ok(())) => {
+                ui.invoke_notify("已删除版本".into());
+                if ui.get_pack_screen() == 5 {
+                    ui.invoke_navigate("back".into());
+                }
+                self.request_detail(ui);
+            }
+            (Mutation::Rebuild, Ok(())) => {
+                ui.invoke_notify("提交请求了 完事了发信箱告诉你".into());
+                self.manage.rebuild = edit::Rebuild::AwaitingBusy;
+                self.manage.monitor = Monitor { active: true, next: Some(Instant::now() + edit::MONITOR_INTERVAL), ..Default::default() };
+                if let Some((name, _)) = self.shown_version.clone() {
+                    self.show_version(ui, &name, false);
+                }
+                self.refresh();
+            }
+            (Mutation::Add(_), Err(error)) => {
+                g.set_busy(false);
+                g.set_dialog_error(format!("添加Mod失败：{error}").into());
+            }
+            (Mutation::Edit(_), Err(error)) => {
+                g.set_busy(false);
+                g.set_dialog_error(format!("更新Mod失败：{error}").into());
+            }
+            (Mutation::DeleteMods(_), Err(error)) => g.set_error(format!("删除Mod失败：{error}").into()),
+            (Mutation::DeleteVersion, Err(error)) => g.set_error(format!("删除失败: {error}").into()),
+            (Mutation::Rebuild, Err(error)) => g.set_error(format!("重构失败: {error}").into()),
+        }
+        self.render_mods(ui);
+        self.update_manage(ui);
+    }
+
+    /// One check of a pending rebuild; locked until the server has built the version.
+    fn monitored(&mut self, ui: &AppWindow, result: Result<Detail>) {
+        self.manage.monitor.in_flight = false;
+        self.manage.monitor.polls += 1;
+        self.manage.monitor.next = Some(Instant::now() + edit::MONITOR_INTERVAL);
+        let name = self.shown_version.as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
+        match result {
+            Ok(detail) => {
+                self.manage.monitor.failures = 0;
+                match detail.versions.iter().find(|v| v.name == name).map(|v| v.status.clone()) {
+                    Some(status) => {
+                        self.manage.rebuild = self.manage.rebuild.next(&status);
+                        self.apply_detail(ui, detail);
+                    }
+                    None => ui.global::<PlazaEdit>().set_error(format!("未找到版本 V{name}").into()),
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "检查版本重构状态失败");
+                self.manage.monitor.failures += 1;
+                if self.manage.monitor.failures >= edit::MONITOR_FAILURES {
+                    ui.invoke_notify("暂时无法确认重构状态，将继续锁定操作".into());
+                    self.manage.monitor.active = false;
+                }
+            }
+        }
+        if !self.manage.rebuild.pending() {
+            self.manage.monitor.active = false;
+        } else if self.manage.monitor.active && self.manage.monitor.polls >= edit::MONITOR_POLLS {
+            ui.invoke_notify("重构状态暂未确认，操作仍保持锁定".into());
+            self.manage.monitor.active = false;
+        }
+        if let Some((name, _)) = self.shown_version.clone()
+            && ui.get_pack_screen() == 5
+        {
+            self.show_version(ui, &name, false);
+        }
+        self.update_manage(ui);
+    }
+
     pub fn tick(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
         if ui.get_pack_screen() == 5
             && self.install_checked.elapsed() >= std::time::Duration::from_millis(300)
         {
             self.update_install(&ui);
+        }
+        let monitor = &self.manage.monitor;
+        if monitor.active && !monitor.in_flight && self.manage.rebuild.pending() && monitor.next.is_some_and(|t| Instant::now() >= t)
+            && let Some(api) = self.api.clone()
+        {
+            self.manage.monitor.in_flight = true;
+            let (path, epoch, tx) = (format!("/modpack/{}/detail", self.detail_id), self.detail_epoch, self.tx.clone());
+            self.runtime.spawn(async move {
+                let _ = tx.send(Reply::Monitor(epoch, api.get(&path).await));
+            });
         }
         // Icons arrive one by one; the rows are rebuilt at most every 150ms.
         if self.mods_dirty && self.mods_rendered.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
@@ -870,6 +1374,30 @@ impl Plaza {
                         ui.set_plaza_uploader_head(head);
                     }
                 }
+                Reply::Refreshed(epoch, result) if epoch == self.detail_epoch => match result {
+                    Ok(detail) => self.apply_detail(&ui, detail),
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "刷新整合包详情失败");
+                        ui.global::<PlazaEdit>().set_error(format!("刷新失败：{error}").into());
+                    }
+                },
+                Reply::Monitor(epoch, result) if epoch == self.detail_epoch => self.monitored(&ui, result),
+                Reply::MatchProgress(epoch, text) if epoch == self.detail_epoch && self.add_job.is_some() => {
+                    ui.global::<PlazaEdit>().set_matching(text.into());
+                }
+                Reply::Matched(epoch, result) if epoch == self.detail_epoch => {
+                    self.add_job = None;
+                    ui.global::<PlazaEdit>().set_matching("".into());
+                    match result {
+                        None => {}
+                        Some(Ok((found, rejected))) => self.offer_candidates(&ui, found, rejected),
+                        Some(Err(error)) => {
+                            tracing::warn!(error = %format!("{error:#}"), "匹配Mod失败");
+                            ui.global::<PlazaEdit>().set_error(format!("匹配Mod失败：{error}").into());
+                        }
+                    }
+                }
+                Reply::Mutated(epoch, kind, result) if epoch == self.detail_epoch => self.mutated(&ui, kind, result),
                 Reply::Icon(epoch, index, image) if epoch == self.search_epoch => {
                     if let Some(mut card) = self.cards.row_data(index) {
                         card.icon = images::to_slint(&image);
@@ -883,10 +1411,69 @@ impl Plaza {
     }
 }
 
+/// A 批量编辑 row as the dialog shows it.
+fn edit_row(state: &edit::EditState) -> ModEditRow {
+    ModEditRow {
+        name: state.name.as_str().into(),
+        platform: state.platform.as_str().into(),
+        project_id: state.project_id.as_str().into(),
+        slug: state.slug.as_str().into(),
+        file_id: state.file_id.as_str().into(),
+        hash: state.hash.as_str().into(),
+        urls: state.urls.as_str().into(),
+        side: edit::side_key(state.side).into(),
+    }
+}
+
+/// `matchHostExtraModFiles`: the jars that suit the pack's Minecraft version, matched on
+/// Modrinth then CurseForge as the upload does; returns the mods and why the other jars cannot
+/// be added. Blocks, so it runs on a blocking thread.
+fn match_jars(
+    runtime: &Handle,
+    catalog: &Arc<crate::catalog::Catalog>,
+    paths: &[PathBuf],
+    minecraft: &str,
+    phase: &(dyn Fn(String) + Sync),
+) -> Result<(Vec<Mod>, Vec<String>)> {
+    let mut rejected = Vec::new();
+    let mut compatible = Vec::new();
+    for path in paths {
+        match edit::minecraft_mismatch(path, minecraft) {
+            Some(reason) => rejected.push(reason),
+            None => compatible.push(path.clone()),
+        }
+    }
+    if compatible.is_empty() {
+        return Ok((vec![], rejected));
+    }
+    phase("正在读取mod信息，请稍等一分钟".into());
+    let progress = |p: crate::upload::reader::Progress| match p {
+        crate::upload::reader::Progress::Phase(text) => phase(text),
+        crate::upload::reader::Progress::Percent(..) => {}
+        crate::upload::reader::Progress::Warn(text) => tracing::warn!(warning = %text, "匹配Mod警告"),
+    };
+    let slugs = |asked: &BTreeSet<String>| -> BTreeMap<String, String> { crate::upload::manifest::catalog_mr_slugs(catalog, asked) };
+    let ctx = crate::upload::reader::Context {
+        runtime: runtime.clone(),
+        platforms: crate::upload::platform::Platforms::new(catalog.transport()),
+        work_dir: std::env::temp_dir(),
+        cancel: Default::default(),
+        progress: &progress,
+        mr_slugs: &slugs,
+    };
+    let (found, unmatched) = crate::upload::reader::match_jars(&ctx, &compatible)?;
+    for path in unmatched {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        rejected.push(format!("{name}: 没有在Modrinth或CurseForge上找到对应信息"));
+    }
+    Ok((found, rejected))
+}
+
 impl Drop for Plaza {
     fn drop(&mut self) {
         self.cancel_search();
         abort(&mut self.detail_job);
+        abort(&mut self.add_job);
     }
 }
 

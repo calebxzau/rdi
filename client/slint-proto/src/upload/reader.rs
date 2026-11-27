@@ -444,6 +444,13 @@ pub(super) fn match_local(ctx: &Context, files: &[PathBuf]) -> Result<Matches> {
     Ok(Matches { mods: distinct_matches(mr.mods.into_iter().chain(cf.mods).collect()), matched, unmatched: cf.unmatched })
 }
 
+/// Plaza 添加Mod (`matchHostExtraModFiles`): the jars a player picked, matched on Modrinth then
+/// CurseForge; returns the mods and the jars neither platform knows.
+pub fn match_jars(ctx: &Context, files: &[PathBuf]) -> Result<(Vec<Mod>, Vec<PathBuf>)> {
+    let found = match_local(ctx, files)?;
+    Ok((found.mods.into_iter().map(|hit| hit.m).collect(), found.unmatched))
+}
+
 /// `stageMatchedEmbeddedMods`: copies under the name the content store uses.
 pub(super) fn stage_mods(ctx: &Context, found: &[Match]) -> Result<Vec<EmbeddedMod>> {
     if found.is_empty() {

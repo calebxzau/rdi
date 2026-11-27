@@ -61,6 +61,18 @@ pub fn initial(name: &str) -> String {
 }
 
 impl ModCards {
+    /// The shared catalog, opened on first use.
+    pub fn catalog(&self, api: &Client) -> impl Future<Output = anyhow::Result<Arc<Catalog>>> + Send + 'static {
+        let (cell, http) = (self.catalog.clone(), api.http.clone());
+        async move {
+            Ok(cell
+                .get_or_try_init(|| async {
+                    anyhow::Ok(Arc::new(tokio::task::spawn_blocking(move || Catalog::new(http, &crate::paths::data_dir())).await?))
+                })
+                .await?
+                .clone())
+        }
+    }
     /// A catalog lookup for the mods that have no card yet; `None` when none of them is in the
     /// catalog. A failed lookup is logged and yields no cards, so the slugs stay visible.
     pub fn lookup<'a>(
@@ -73,20 +85,9 @@ impl ModCards {
         if refs.is_empty() {
             return None;
         }
-        let (cell, http) = (self.catalog.clone(), api.http.clone());
+        let catalog = self.catalog(api);
         Some(async move {
-            let result = async {
-                let catalog = cell
-                    .get_or_try_init(|| async {
-                        anyhow::Ok(Arc::new(
-                            tokio::task::spawn_blocking(move || Catalog::new(http, &crate::paths::data_dir())).await?,
-                        ))
-                    })
-                    .await?
-                    .clone();
-                catalog.get_mods(&refs).await
-            }
-            .await;
+            let result = async { catalog.await?.get_mods(&refs).await }.await;
             let mut cards = HashMap::new();
             match result {
                 Ok(outcome) => {

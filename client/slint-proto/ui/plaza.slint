@@ -1,8 +1,9 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, TextEdit } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { AutoLoad } from "components/auto_load.slint";
+import { ModGrid, ModTile } from "components/mod_grid.slint";
 import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
@@ -17,7 +18,39 @@ export struct PlazaCard {
 export struct PlazaPack { id: string, name: string, minecraft: string, author: string, intro: string, code: string, categories: string, has-source: bool }
 // state: 0 可用, 1 构建中, 2 构建失败, 3 等待构建 (src/plaza.rs `status_state`).
 export struct PlazaVersion { name: string, status: string, state: int, available: bool, metadata: string }
-export struct PlazaMod { key: string, name: string, detail: string, icon: image, has-icon: bool, initial: string }
+// One mod in 批量编辑: its raw fields; side is the wire name (CLIENT, SERVER, BOTH, UNKNOWN).
+export struct ModEditRow { name: string, platform: string, project-id: string, slug: string, file-id: string, hash: string, urls: string, side: string }
+
+// The version page's tools for the version's uploader, the pack's author and davickk
+// (Compose `ModpackVersionInfoScreen`); src/plaza.rs fills it.
+export global PlazaEdit {
+    in-out property <bool> manage;
+    // The mods may change: the version is built and no rebuild is pending.
+    in-out property <bool> can-mutate;
+    // 删除版本 and 重构: not while the version builds or a rebuild is pending.
+    in-out property <bool> version-actions;
+    in-out property <string> lock-note;
+    in-out property <string> error;
+    in-out property <int> selected;
+    // Progress while 添加Mod matches the picked jars; "" when idle.
+    in-out property <string> matching;
+    // 0 none, 1 添加Mod, 2 批量编辑, 3 a confirmation.
+    in-out property <int> dialog;
+    in-out property <[ModTile]> candidates;
+    in-out property <int> candidates-selected;
+    in-out property <string> rejected;
+    // The open dialog's request is in flight.
+    in-out property <bool> busy;
+    in-out property <string> dialog-error;
+    in-out property <[ModEditRow]> edits;
+    in-out property <string> confirm-title;
+    in-out property <string> confirm-message;
+    in-out property <string> confirm-label;
+    in-out property <bool> confirm-danger;
+    out property <bool> modal: root.dialog != 0;
+    callback action(string, string);
+    callback edit-field(int, string, string);
+}
 
 // `ModpackVersionCard`: the status icon and colour, then the version.
 global VersionStatus {
@@ -74,20 +107,6 @@ component CopyText inherits Rectangle {
     TouchArea { mouse-cursor: pointer;
         clicked => { clip-source.select-all(); clip-source.copy(); clip-source.clear-selection(); root.copied(); }
     }
-}
-
-// One mod of the version page (`rememberModGridItems`): catalog icon, name and intro.
-component ModCard inherits Rectangle {
-    in property <PlazaMod> item;
-    border-radius: 12px;
-    background: #ffffffb0;
-    accessible-role: text;
-    accessible-label: root.item.name;
-    if root.item.has-icon: Image { x: 10px; y: (parent.height - 40px) / 2; width: 40px; height: 40px; source: root.item.icon; image-fit: contain; }
-    if !root.item.has-icon: Rectangle { x: 10px; y: (parent.height - 40px) / 2; width: 40px; height: 40px; border-radius: 8px; background: #dfe5d8;
-        Text { text: root.item.initial; color: #446c49; font-size: 17px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; } }
-    Text { x: 60px; y: 8px; width: parent.width - self.x - 10px; text: root.item.name; color: Theme.ink; font-size: 14px; font-weight: 600; overflow: elide; }
-    Text { x: 60px; y: 30px; width: parent.width - self.x - 10px; text: root.item.detail; color: #667064; font-size: 12px; overflow: elide; }
 }
 
 component PlazaPackCard inherits Rectangle {
@@ -282,7 +301,6 @@ export component ModpackDetails inherits Rectangle {
     in property <image> author-head;
     in property <[PlazaVersion]> versions;
     in property <PlazaVersion> version;
-    in property <string> changelog;
     in property <string> base-world;
     // U4e3: the version's managers see 初始地图模板 with 配置初始地图 instead of base-world.
     in property <bool> base-world-manage;
@@ -291,7 +309,7 @@ export component ModpackDetails inherits Rectangle {
     in property <string> uploader-name;
     in property <image> uploader-head;
     in property <string> extras;
-    in property <[PlazaMod]> mods;
+    in property <[ModTile]> mods;
     in property <int> mod-count;
     in property <bool> mods-hydrating;
     in-out property <string> mod-query;
@@ -312,6 +330,13 @@ export component ModpackDetails inherits Rectangle {
             if root.version-page && !root.loading && root.error == "": Text {
                 text: root.version.status; color: VersionStatus.color(root.version.state); font-size: 15px; vertical-alignment: center;
             }
+            // The managers' 删除版本 and 重构 (`ModpackVersionInfoScreen`).
+            if root.version-page && !root.loading && root.error == "" && PlazaEdit.manage: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除版本"; hint: "删除版本"; destructive: true; enabled: PlazaEdit.version-actions;
+                    clicked => { root.action("version-delete", ""); } } }
+            if root.version-page && !root.loading && root.error == "" && PlazaEdit.manage: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f0ad}"; accessible-label: "重构"; hint: "重构"; enabled: PlazaEdit.version-actions;
+                    clicked => { root.action("version-rebuild", ""); } } }
             // U4c1 D1(b): a room is created from a built version.
             if root.version-page && !root.loading && root.error == "": GlassButton {
                 label: "创建房间"; glyph: "\u{f0c0}"; enabled: root.version.available; clicked => { root.action("create-room", ""); }
@@ -370,13 +395,9 @@ export component ModpackDetails inherits Rectangle {
             x: 20px; y: 68px; width: parent.width - 40px; height: parent.height - self.y - 18px;
             version-flick := Flickable {
                 x: 0px; y: 0px; width: parent.width - 14px; height: parent.height;
-                private property <length> gap: 10px;
-                private property <length> row-height: 66px;
-                private property <int> columns: max(1, floor((self.width + self.gap) / (260px + self.gap)));
-                private property <length> card-width: (self.width + self.gap) / self.columns - self.gap;
                 private property <length> grid-y: version-head.preferred-height;
                 content-width: self.width;
-                content-height: max(self.height, self.grid-y + ceil(root.mods.length / self.columns) * self.row-height + 6px);
+                content-height: max(self.height, self.grid-y + mod-grid.grid-height + 6px);
                 version-head := VerticalLayout { x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 10px; padding-bottom: 12px;
                     HorizontalLayout { spacing: 6px; alignment: start; height: 28px;
                         Text { text: root.uploaded; color: #526050; font-size: 14px; vertical-alignment: center; }
@@ -391,33 +412,146 @@ export component ModpackDetails inherits Rectangle {
                             GlassButton { label: "配置初始地图"; glyph: "\u{ee69}"; clicked => { root.action("base-world-manage", ""); } }
                         }
                     }
-                    if root.changelog != "": Text { text: "更新日志"; color: Theme.ink; font-size: 18px; font-weight: 600; }
-                    if root.changelog != "": Text { text: root.changelog; color: Theme.ink; font-size: 14px; wrap: word-wrap; }
+                    if PlazaEdit.manage && PlazaEdit.error != "": Text { text: PlazaEdit.error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+                    if PlazaEdit.manage && PlazaEdit.lock-note != "": Text { text: PlazaEdit.lock-note; color: #616c5f; font-size: 14px; wrap: word-wrap; }
                     if root.extras != "": Text { text: "材质光影  " + root.extras; color: #526050; font-size: 13px; wrap: word-wrap; }
                     HorizontalLayout { spacing: 10px; height: 40px;
-                        Text { text: "当前版本Mod(" + root.mod-count + ")"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+                        Text { color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center;
+                            text: !PlazaEdit.manage ? "当前版本Mod(" + root.mod-count + ")"
+                                : PlazaEdit.selected == 0 ? "模组列表(" + root.mod-count + ")" : "已选中" + PlazaEdit.selected + "个Mod"; }
+                        // Click cards to select them, then 编辑选中 or 删除选中 (Compose's managers' row).
+                        if PlazaEdit.manage: VerticalLayout { alignment: center;
+                            CircleIconButton { glyph: "\u{f021}"; accessible-label: "刷新"; hint: "刷新"; enabled: PlazaEdit.matching == "";
+                                clicked => { root.action("mods-reload", ""); } } }
+                        if PlazaEdit.manage: VerticalLayout { alignment: center;
+                            CircleIconButton { glyph: "\u{f067}"; accessible-label: "添加Mod"; hint: PlazaEdit.can-mutate ? "添加Mod" : "当前版本不可修改";
+                                busy: PlazaEdit.matching != ""; enabled: PlazaEdit.can-mutate;
+                                clicked => { root.action("mods-add", ""); } } }
+                        if PlazaEdit.manage: VerticalLayout { alignment: center;
+                            CircleIconButton { glyph: "\u{f044}"; accessible-label: "编辑选中Mod"; hint: PlazaEdit.can-mutate ? "编辑选中Mod" : "当前版本不可修改";
+                                enabled: PlazaEdit.can-mutate && PlazaEdit.selected > 0;
+                                clicked => { root.action("mods-edit", ""); } } }
+                        if PlazaEdit.manage: VerticalLayout { alignment: center;
+                            CircleIconButton { glyph: "\u{ea81}"; accessible-label: "批量删除选中Mod"; hint: PlazaEdit.can-mutate ? "批量删除选中Mod" : "当前版本不可修改";
+                                destructive: true; enabled: PlazaEdit.can-mutate && PlazaEdit.selected > 0;
+                                clicked => { root.action("mods-delete", ""); } } }
                         Rectangle { horizontal-stretch: 1; }
                         if root.mod-count > 0: TextField { width: 220px; hint: "搜索Mod"; reserve-error: false; text <=> root.mod-query;
                             edited => { root.action("mods-search", ""); }
                         }
                     }
+                    if PlazaEdit.matching != "": LoadingState { height: 22px; alignment: start; font-size: 13px; label: PlazaEdit.matching; }
                     if root.mods-hydrating: Text { text: root.mods.length == 0 ? "正在载入Mod信息..." : "正在补充Mod详细信息..."; color: #616c5f; font-size: 13px; }
                     if root.mods.length == 0 && !root.mods-hydrating: Text {
                         text: root.mod-count == 0 ? "当前版本没有Mod" : "没有匹配的Mod"; color: #616c5f; font-size: 14px;
                     }
                 }
-                for item[i] in root.mods: ModCard {
-                    x: mod(i, version-flick.columns) * (version-flick.card-width + version-flick.gap);
-                    y: version-flick.grid-y + floor(i / version-flick.columns) * version-flick.row-height;
-                    width: version-flick.card-width; height: version-flick.row-height - version-flick.gap;
-                    visible: self.y + version-flick.content-y + self.height > 0px && self.y + version-flick.content-y < version-flick.height;
-                    item: item;
+                mod-grid := ModGrid {
+                    x: 0px; y: version-flick.grid-y; width: parent.width;
+                    items: root.mods; selectable: PlazaEdit.manage;
+                    view-top: -version-flick.content-y - self.y; view-height: version-flick.height;
+                    clicked(key) => { root.action("mod-click", key); }
                 }
             }
             RScrollbar {
                 x: parent.width - 6px; y: 0px; width: 6px; height: parent.height;
                 viewport: version-flick.height; extent: version-flick.content-height; position: -version-flick.content-y;
                 scrolled(offset) => { version-flick.content-y = -offset; }
+            }
+        }
+    }
+}
+
+component EditDialogCard inherits Rectangle {
+    background: #f7faf0; border-radius: 24px;
+    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
+    // Clicks on the card never reach the backdrop below.
+    TouchArea {}
+}
+
+// One raw field of 批量编辑 (Compose `OutlinedTextField(label = "platform")`).
+component EditField inherits TextField {
+    reserve-error: false; horizontal-stretch: 1; enabled: !PlazaEdit.busy;
+}
+
+// 添加版本Mod, 批量编辑 and the confirmations of the version page; the shell dims behind them.
+export component PlazaEditDialogs inherits Rectangle {
+    if PlazaEdit.dialog == 1: EditDialogCard { width: min(920px, root.width - 48px); height: min(root.height - 48px, 640px);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        VerticalLayout { padding: 22px; spacing: 10px;
+            Text { text: "添加版本Mod"; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            Text { color: #616c5f; font-size: 14px;
+                text: PlazaEdit.candidates-selected == 0 ? "点击下方Mod卡片选择要添加的Mod，点右侧标签切换运行端"
+                    : "当前准备添加" + PlazaEdit.candidates-selected + "个Mod，点右侧标签切换运行端"; }
+            if PlazaEdit.rejected != "": Text { text: PlazaEdit.rejected; color: #9a6700; font-size: 13px; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1;
+                pick := Flickable { x: 0px; y: 0px; width: parent.width - 10px; height: parent.height;
+                    content-height: max(self.height, pick-grid.grid-height);
+                    pick-grid := ModGrid { x: 0px; y: 0px; width: parent.width; min-card-width: 280px;
+                        items: PlazaEdit.candidates; selectable: !PlazaEdit.busy;
+                        view-top: -pick.content-y; view-height: pick.height;
+                        clicked(key) => { PlazaEdit.action("candidate-click", key); }
+                        side-clicked(key) => { if !PlazaEdit.busy { PlazaEdit.action("candidate-side", key); } }
+                    }
+                }
+                if PlazaEdit.candidates.length == 0: Text { text: "当前没有可添加的Mod"; color: #616c5f; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            if PlazaEdit.dialog-error != "": Text { text: PlazaEdit.dialog-error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+            HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "取消"; enabled: !PlazaEdit.busy; clicked => { PlazaEdit.action("dismiss", ""); } }
+                GlassButton { label: PlazaEdit.busy ? "添加中..." : "添加"; filled: true; busy: PlazaEdit.busy;
+                    enabled: PlazaEdit.candidates-selected > 0; clicked => { PlazaEdit.action("add-submit", ""); } }
+            }
+        }
+    }
+    if PlazaEdit.dialog == 2: EditDialogCard { width: min(920px, root.width - 48px); height: root.height - 48px;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        VerticalLayout { padding: 22px; spacing: 10px;
+            Text { text: "批量编辑" + PlazaEdit.edits.length + "个Mod"; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            if PlazaEdit.dialog-error != "": Text { text: PlazaEdit.dialog-error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+            edit-flick := Flickable { vertical-stretch: 1; content-height: edit-body.preferred-height;
+                edit-body := VerticalLayout { width: edit-flick.width - 12px; height: self.preferred-height; spacing: 12px;
+                    for row[i] in PlazaEdit.edits: Rectangle { border-radius: 16px; background: #ffffffb0; height: row-body.preferred-height;
+                        row-body := VerticalLayout { padding: 14px; spacing: 8px;
+                            Text { text: (i + 1) + ". " + row.name; color: Theme.ink; font-size: 15px; font-weight: 600; overflow: elide; }
+                            HorizontalLayout { spacing: 10px;
+                                EditField { label: "platform"; text: row.platform; edited(v) => { PlazaEdit.edit-field(i, "platform", v); } }
+                                EditField { label: "projectId"; text: row.project-id; edited(v) => { PlazaEdit.edit-field(i, "projectId", v); } }
+                                EditField { label: "slug"; text: row.slug; edited(v) => { PlazaEdit.edit-field(i, "slug", v); } }
+                            }
+                            HorizontalLayout { spacing: 10px;
+                                EditField { label: "fileId"; text: row.file-id; edited(v) => { PlazaEdit.edit-field(i, "fileId", v); } }
+                                EditField { label: "hash"; text: row.hash; edited(v) => { PlazaEdit.edit-field(i, "hash", v); } }
+                            }
+                            Text { text: "downloadUrls（每行一个）"; color: #446c49; font-size: 11px; }
+                            TextEdit { height: 64px; enabled: !PlazaEdit.busy; text: row.urls; font-size: 13px;
+                                edited(v) => { PlazaEdit.edit-field(i, "urls", v); } }
+                            HorizontalLayout { spacing: 8px; alignment: start;
+                                Text { text: "side"; color: Theme.ink; vertical-alignment: center; }
+                                for side in [{ key: "CLIENT", label: "客户端" }, { key: "SERVER", label: "服务端" }, { key: "BOTH", label: "客+服通用" }, { key: "UNKNOWN", label: "未知" }]: GlassButton {
+                                    label: side.label; checked: row.side == side.key; enabled: !PlazaEdit.busy;
+                                    clicked => { PlazaEdit.edit-field(i, "side", side.key); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "取消"; enabled: !PlazaEdit.busy; clicked => { PlazaEdit.action("dismiss", ""); } }
+                GlassButton { label: PlazaEdit.busy ? "保存中..." : "保存"; filled: true; busy: PlazaEdit.busy; clicked => { PlazaEdit.action("edit-submit", ""); } }
+            }
+        }
+    }
+    if PlazaEdit.dialog == 3: EditDialogCard { width: min(480px, root.width - 48px); height: confirm-body.preferred-height;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        confirm-body := VerticalLayout { padding: 24px; spacing: 16px;
+            Text { text: PlazaEdit.confirm-title; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            Text { text: PlazaEdit.confirm-message; color: Theme.ink; wrap: word-wrap; }
+            HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "取消"; clicked => { PlazaEdit.action("dismiss", ""); } }
+                GlassButton { label: PlazaEdit.confirm-label; filled: !PlazaEdit.confirm-danger; destructive: PlazaEdit.confirm-danger;
+                    clicked => { PlazaEdit.action("confirm", ""); } }
             }
         }
     }

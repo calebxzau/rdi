@@ -68,6 +68,7 @@ impl Shell {
                         else if ui.global::<crate::RoomPages>().get_modal() { ui.global::<crate::RoomPages>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::SaveImport>().get_modal() { ui.global::<crate::SaveImport>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Content>().get_modal() { ui.global::<crate::Content>().invoke_action("dismiss".into(), "".into()); }
+                        else if ui.global::<crate::PlazaEdit>().get_modal() { ui.global::<crate::PlazaEdit>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Account>().get_modal() { ui.global::<crate::Account>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Inbox>().get_modal() { ui.global::<crate::Inbox>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Settings>().get_modal() { ui.global::<crate::Settings>().invoke_action("dismiss".into(), "".into()); }
