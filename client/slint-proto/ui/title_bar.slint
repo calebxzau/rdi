@@ -1,6 +1,5 @@
 import { GlassButton } from "components/glass_button.slint";
 import { HeadButton } from "components/shared.slint";
-import { McpIcon } from "components/mcp_icon.slint";
 import { Theme } from "theme.slint";
 import { WindowDotButton } from "window_dot_button.slint";
 export component TitleBar inherits Rectangle {
@@ -40,13 +39,19 @@ export component TitleBar inherits Rectangle {
     HorizontalLayout { x: parent.width - 532px; y: 0px; width: 532px; height: 40px; spacing: 8px; padding: 0px; padding-right: 8px; alignment: end;
         // Padding centers the shorter items, since layouts place fixed-height items at the top.
         HorizontalLayout { spacing: 8px; padding-top: 6px; padding-bottom: 6px;
-            // Round with the MCP mark; a capsule with the agent's brand while one is connected.
+            // Round with 「AI」; a capsule with the agent's brand while one is connected.
             mcp-button := Rectangle { width: root.mcp-capsule ? 27px + agent-pill.width + 3px : 28px; height: 28px;
                 GlassButton { x: 0px; y: 0px; width: parent.width; height: 28px; circle: !root.mcp-capsule;
                     accessible-label: root.mcp-capsule ? "AI助手（已连接" + root.mcp-agent + "）" : root.mcp-state == 1 ? "AI助手（已开启）" : "AI助手";
                     hint: self.accessible-label;
                     clicked => {root.mcp();} }
-                McpIcon { x: 4px; y: 4px; }
+                // 「AI」, not the MCP mark most players do not know (owner, 2026-11-27). The code font's
+                // serifed I does not read as l; a dark badge gives it the weight of the solid icons beside it,
+                // since the bundled JetBrains Mono has no bold.
+                Rectangle { x: 3px; y: 5px; width: 22px; height: 18px; border-radius: 5px; background: Theme.ink;
+                    Text { text: "AI"; font-family: "JetBrains Mono"; font-size: 12px; color: white;
+                        horizontal-alignment: center; vertical-alignment: center; }
+                }
                 agent-pill := Rectangle { x: 27px; y: 3px; height: 22px; width: agent-row.preferred-width; visible: root.mcp-capsule;
                     border-radius: 11px; background: #ffffff99; border-width: 1px; border-color: #0000001a;
                     agent-row := HorizontalLayout { padding-left: root.mcp-agent-has-icon ? 3px : 8px; padding-right: 8px; padding-top: 3px; padding-bottom: 3px; spacing: 4px;
