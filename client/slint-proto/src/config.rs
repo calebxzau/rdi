@@ -92,11 +92,15 @@ impl Config {
         }
         Ok(c)
     }
-    pub fn credentials() -> Result<(String, String)> {
-        Ok((
-            std::env::var("RDI_PROTO_USR").context("请设置RDI_PROTO_USR和RDI_PROTO_PWD后重试")?,
-            std::env::var("RDI_PROTO_PWD").context("请设置RDI_PROTO_USR和RDI_PROTO_PWD后重试")?,
-        ))
+    /// Dev builds only: `RDI_PROTO_USR` and `RDI_PROTO_PWD` sign in at once, so agents and
+    /// scripts can test without a password on disk. The release layout never reads them.
+    #[cfg(not(feature = "release-layout"))]
+    pub fn dev_credentials() -> Option<(String, String)> {
+        Some((std::env::var("RDI_PROTO_USR").ok()?, std::env::var("RDI_PROTO_PWD").ok()?))
+    }
+    #[cfg(feature = "release-layout")]
+    pub fn dev_credentials() -> Option<(String, String)> {
+        None
     }
 }
 

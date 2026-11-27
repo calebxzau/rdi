@@ -94,12 +94,6 @@ impl Control {
             "proof-panel" => { ui.set_proof_panel_open(command.value.unwrap_or(0.) > 0.); }
             "proof-freeze" => { ui.set_proof_freeze(command.value.unwrap_or(-1.)); }
             "proof-modal" => { ui.set_proof_modal_open(command.value.unwrap_or(0.) > 0.); }
-            "proof-login" => {
-                match crate::config::Config::credentials() {
-                    Ok((user, password)) => ui.invoke_proof_submit(user.into(), password.into()),
-                    Err(error) => tracing::error!(?error, "U1 account environment missing"),
-                }
-            }
             "hide" => {
                 // Hiding Slint's last component unregisters it and exits its event loop.
                 // Keep that component registered to exercise native visibility pause/resume.

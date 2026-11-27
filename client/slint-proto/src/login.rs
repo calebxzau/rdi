@@ -246,7 +246,7 @@ impl LoginUi {
                     if accounts.signed_out {
                         continue;
                     }
-                    if let Ok((account, password)) = Config::credentials() {
+                    if let Some((account, password)) = Config::dev_credentials() {
                         ui.set_login_account(account.into());
                         ui.set_login_password(password.into());
                         ui.set_login_saved_id("".into());

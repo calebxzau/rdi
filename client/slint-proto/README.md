@@ -16,14 +16,14 @@ $env:RDI_PROTO_PWD = '<password>'
 From WSL, wrap the same commands in `pwsh.exe -NoProfile -Command "..."`; don't build against `/mnt/c` with the
 WSL toolchain.
 
-Without both account variables, the launcher opens the login page and uses saved-account
+Without both account variables (always in the release layout), the launcher opens the login page and uses saved-account
 prefill/auto-login settings. Rust reads saved passwords from the Compose-compatible account file; they never reach Slint properties.
 
 ### Environment
 
 | Variable | Meaning |
 |---|---|
-| `RDI_PROTO_USR`, `RDI_PROTO_PWD` | Account used by Rust for direct server login (optional development override; never commit them) |
+| `RDI_PROTO_USR`, `RDI_PROTO_PWD` | Dev builds only: sign in with this account at once, before saved accounts. The release layout (`release-layout` feature) never reads them. Never commit them |
 | `RDI_PROTO_SERVER` | API base URL override, for a local test master; it also turns off node switching and public nodes |
 | `RDI_DATA_DIR` | Launcher data directory; defaults to the install folder in the release layout and to `client/ui/run` in dev builds |
 | `WGPU_BACKEND` | Overrides the forced DX12 backend on Windows (`vulkan`, `gl`), for comparisons only |
@@ -88,6 +88,7 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
 - `examples/baseline.rs` — empty Slint window for measuring the renderer/driver floor:
   `cargo run --release --example baseline -- femtovg-wgpu` (or `software`; set `WGPU_BACKEND=dx12`).
 - `tools/release-pack.ps1` — installer and update files (`J6-PLAN.md`). `tools/u1-platform-window.py` — the
-  CI window smoke check (`.github/workflows/slint-proto-platforms.yml`). `evidence/` — logs and screenshots.
+  CI window smoke check (`.github/workflows/slint-proto-platforms.yml`). `evidence/` — local, git-ignored output
+  (the CI checks, scene captures, gallery log exports); created when needed.
 
 See `REPORT.md` for results and `PROGRESS.md` for the work log.
