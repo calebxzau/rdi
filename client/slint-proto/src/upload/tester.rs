@@ -177,7 +177,7 @@ impl Tests {
 
     pub fn view(&self) -> Value {
         let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        json!({"client": inner.client.state.view(), "server": inner.server.state.view(), "client_test_hint": testrun::CLIENT_HINT})
+        json!({"client": inner.client.state.view(), "server": inner.server.state.view()})
     }
 
     /// `close`: no new run starts, running ones are cancelled and their processes stopped.

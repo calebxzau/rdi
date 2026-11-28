@@ -94,7 +94,3 @@ pub fn text_result(text: impl Into<String>, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}], "isError": is_error})
 }
 
-/// A tool result whose text is pretty JSON.
-pub fn json_result(value: &Value) -> Value {
-    text_result(serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()), false)
-}

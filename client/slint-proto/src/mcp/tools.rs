@@ -1,5 +1,6 @@
-//! The launcher's MCP tools. Results are JSON text; failures are tool results with `isError`
-//! and a Chinese message the agent can show the player. No tool returns the login token, the
+//! The launcher's MCP tools. Each tool builds a structured value (`run`), which `render` turns
+//! into short English text (2026-11-28, `MCP-RESPONSE-PLAN.md`); failures are tool results with
+//! `isError` and a Chinese message the agent can show the player. No tool returns the login token, the
 //! MCP token, passwords or Microsoft tokens, and there is no generic HTTP or file tool.
 use super::bridge::Bridge;
 use super::protocol::{self, RpcError};
@@ -87,6 +88,13 @@ fn draft_id_schema() -> Value {
     json!({"type": "object", "properties": {"draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
+fn upload_draft_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."},
+        "mods": {"type": "string", "enum": super::render::ModFilter::NAMES,
+            "description": "Also list these mods, one row each: all, one side (client, server, both, unknown) or missing_jar. Leave it out to see the draft only, as when polling a test."}},
+        "required": ["draft_id"], "additionalProperties": false})
+}
 fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."},
@@ -105,7 +113,7 @@ fn upload_edit_schema() -> Value {
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
         "mod_sides": {"type": "array", "description": "Sides to set. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
-                "mod": {"type": "string", "description": "The mod's id from get_upload_draft, or its slug when no other mod has it."},
+                "mod": {"type": "string", "description": "The mod as the mod column of get_upload_draft names it: its slug, or its full id when slugs repeat."},
                 "side": {"type": "string", "enum": ["client", "server", "both"], "description": "client: only players' games load it; server: only the host (房间) server; both: both."}},
                 "required": ["mod", "side"], "additionalProperties": false}},
         "server_pack_path": {"type": "string", "description": "Full path of the pack's server files (服务端整合包, a .zip or folder holding mods). A launcher task reads it and merges its mods into the draft; follow it with get_task."}},
@@ -141,7 +149,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "play_host",
-        description: "Enter a host (房间): starts the host and the game. Result `started` gives the game session id; `need_install` means the modpack must be installed first (install_host_modpack, after asking the player: it can be a large download); `installing` gives the running install task; `duplicate` means the same modpack already runs (call again with allow_duplicate only if the player agrees); `java_missing` means Java 25 is missing and the player must install it from the launcher.",
+        description: "Enter a host (房间): starts the host and the game. The result says whether the game started (with its session id), the modpack must be installed first (install_host_modpack, after asking the player: it can be a large download), is being installed, already runs (call again with allow_duplicate only if the player agrees), or Java 25 is missing and the player must install it from the launcher.",
         schema: play_host_schema,
     },
     Tool {
@@ -176,7 +184,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "game_tools",
-        description: "The tools of a running game (游戏): reading and clicking its screens, running commands, screenshots and more. They differ between game versions, so read them before game_call. Available once get_status shows game_tools: available.",
+        description: "The tools of a running game (游戏): reading and clicking its screens, running commands, screenshots and more. They differ between game versions, so read them before game_call. Available once get_status shows game tools available.",
         schema: game_tools_schema,
     },
     Tool {
@@ -196,12 +204,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_upload_draft",
-        description: "The upload draft (上传草稿): form, problems, server check and, once the pack is read, every mod with its side (client, server or both), the mod id and version read from its jar, and `jar`, the full path of the mod's jar on this computer (null until downloaded, see upload_modpack_download_mods; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are often wrong. Decide each side from the jar itself: inspect its classes with the JDK (javap, jar) or by reading the class files, for example whether its code needs client-only classes (net.minecraft.client, rendering, screens) or the server, then set the sides with upload_modpack_edit. `tests` shows the client and server test runs (status not_run, running, passed, failed or stopped, the error and the last 40 console lines).",
-        schema: draft_id_schema,
+        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the client and server test runs (status not_run, running, passed, failed or stopped, with the error and the last 40 console lines of a failed or stopped one). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; upload_modpack_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until upload_modpack_download_mods; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are often wrong. Decide each side from the jar itself: inspect its classes with the JDK (javap, jar) or by reading the class files, for example whether its code needs client-only classes (net.minecraft.client, rendering, screens) or the server, then set the sides with upload_modpack_edit.",
+        schema: upload_draft_schema,
     },
     Tool {
         name: "upload_modpack_edit",
-        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Form fields are checked again, with the server once the form is complete. Returns the changed draft as get_upload_draft does.",
+        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; get_upload_draft lists the mods.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -211,7 +219,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "upload_modpack_test",
-        description: "Start the client or the server test (客户端测试, 服务端测试) of an upload draft as a launcher task; every mod jar must be downloaded first. The server test installs the local test server the first time (a large download) and passes by itself once the server has started. The client test opens the modpack in a game window and passes only when the player creates a singleplayer world (单机存档) and sends 开始运行客户端测试 in chat: tell the player to do that, then poll get_upload_draft (tests.client). A crash fails a test; cancel_task stops one. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
+        description: "Start the client or the server test (客户端测试, 服务端测试) of an upload draft as a launcher task; every mod jar must be downloaded first. The server test installs the local test server the first time (a large download) and passes by itself once the server has started. The client test opens the modpack in a game window and passes only when the player creates a singleplayer world (单机存档) and sends 开始运行客户端测试 in chat: tell the player to do that, then poll get_upload_draft (without mods) until the client test is passed or failed. A crash fails a test; cancel_task stops one. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
         schema: upload_test_schema,
     },
     Tool {
@@ -247,14 +255,41 @@ pub fn list() -> Value {
 
 /// The `tools/call` result. An unknown tool is a protocol error, as in the game's RMCP.
 pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Value, RpcError> {
+    check_call(name, arguments)?;
+    // The game's own result goes back as it is, images and `isError` included.
+    if name == "game_call" {
+        tracing::info!(tool = name, "AI助手调用工具");
+        return match game_call(context, arguments).await {
+            Ok(result) => Ok(result),
+            Err(error) => Ok(failed(name, &error)),
+        };
+    }
+    Ok(match run(context, name, arguments).await? {
+        Ok(value) => protocol::text_result(super::render::render(name, arguments, &value), false),
+        Err(error) => failed(name, &error),
+    })
+}
+
+fn check_call(name: &str, arguments: &Value) -> Result<(), RpcError> {
     if !TOOLS.iter().any(|t| t.name == name) {
         return Err(RpcError::invalid_params(format!("unknown tool: {name}")));
     }
     if !arguments.is_object() {
         return Err(RpcError::invalid_params("arguments must be object"));
     }
+    Ok(())
+}
+
+fn failed(name: &str, error: &anyhow::Error) -> Value {
+    tracing::info!(tool = name, error = %format!("{error:#}"), "AI助手工具返回错误");
+    protocol::text_result(format!("{error:#}"), true)
+}
+
+/// A tool's structured result before `render` (the tests check these).
+pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Result<Value>, RpcError> {
+    check_call(name, arguments)?;
     tracing::info!(tool = name, "AI助手调用工具");
-    let result = match name {
+    Ok(match name {
         "get_status" => get_status(context).await,
         "list_hosts" => list_hosts(context).await,
         "get_host" => get_host(context, arguments).await,
@@ -276,19 +311,9 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
         "upload_modpack_test" => upload_modpack_test(context, arguments).await,
         "upload_modpack" => upload_modpack(context, arguments).await,
         "game_tools" => game_tools(context, arguments).await,
-        // The game's own result goes back as it is, images and `isError` included.
-        "game_call" => match game_call(context, arguments).await {
-            Ok(result) => return Ok(result),
-            Err(error) => Err(error),
-        },
+        // The game's MCP result itself; `call` passes it on without `render`.
+        "game_call" => game_call(context, arguments).await,
         _ => unreachable!("listed tool without a handler"),
-    };
-    Ok(match result {
-        Ok(value) => protocol::json_result(&value),
-        Err(error) => {
-            tracing::info!(tool = name, error = %format!("{error:#}"), "AI助手工具返回错误");
-            protocol::text_result(format!("{error:#}"), true)
-        }
     })
 }
 
@@ -457,17 +482,12 @@ async fn get_host(context: &Context, arguments: &Value) -> Result<Value> {
 /// The answer of `play_host` for each way entering can end.
 pub fn entered_result(entered: Entered) -> Value {
     match entered {
-        Entered::Started(session) => json!({"result": "started", "session": session,
-            "next": "The game is starting; it can take minutes. Follow it with get_status or get_game_log; game_tools works once game_tools is available."}),
-        Entered::Duplicate => json!({"result": "duplicate",
-            "message": "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。"}),
+        Entered::Started(session) => json!({"result": "started", "session": session}),
+        Entered::Duplicate => json!({"result": "duplicate"}),
         Entered::NeedInstall(pack) => json!({"result": "need_install", "modpack": pack.name, "modpack_version": pack.version,
-            "size": pack.size.map(crate::packs::human_file_size),
-            "next": "Ask the player, then call install_host_modpack and play_host again when its task is done."}),
-        Entered::Installing(task) => json!({"result": "installing", "task_id": task,
-            "message": "整合包正在下载，请等待下载完成后再启动"}),
-        Entered::JavaMissing => json!({"result": "java_missing",
-            "message": format!("{}，请在启动器里进入房间，按提示自动下载安装", crate::java_runtime::MISSING_MESSAGE)}),
+            "size": pack.size.map(crate::packs::human_file_size)}),
+        Entered::Installing(task) => json!({"result": "installing", "task_id": task}),
+        Entered::JavaMissing => json!({"result": "java_missing"}),
     }
 }
 
@@ -486,14 +506,13 @@ async fn install_host_modpack(context: &Context, arguments: &Value) -> Result<Va
     let deps = tokio::task::spawn_blocking(kit.deps).await.context("准备安装失败")?;
     let check = crate::play::room::pack_check(&kit.api, &id, &deps.tasks, &deps.versions).await?;
     let pack = match check {
-        crate::play::room::PackCheck::Installed => return Ok(json!({"result": "installed", "next": "Call play_host."})),
+        crate::play::room::PackCheck::Installed => return Ok(json!({"result": "installed"})),
         crate::play::room::PackCheck::Installing(task) => return Ok(json!({"result": "installing", "task_id": task})),
         crate::play::room::PackCheck::Missing(pack) => pack,
     };
     let request = crate::pack_install::InstallRequest { modpack_id: pack.modpack_id, version: pack.version.clone(), include_extras: false };
     let task = tokio::task::spawn_blocking(move || crate::pack_install::start(&deps, request)).await.context("开始安装整合包失败")??;
-    Ok(json!({"result": "started", "task_id": task, "modpack": pack.name, "modpack_version": pack.version,
-        "next": "Follow the task with get_task; call play_host when it is done."}))
+    Ok(json!({"result": "started", "task_id": task, "modpack": pack.name, "modpack_version": pack.version}))
 }
 
 async fn list_modpacks(context: &Context) -> Result<Value> {
@@ -590,8 +609,7 @@ async fn restart_game(context: &Context, arguments: &Value) -> Result<Value> {
     // A 正版 pack whose saved login ran out opens the Microsoft sign-in page, as the 游戏 menu does.
     let on_link = crate::play::restart::open_sign_in;
     let session = crate::play::restart::restart(&kit.api, kit.deps, &context.sessions, &view.id, kit.window, on_link).await?;
-    Ok(json!({"result": "restarted", "session": session, "previous_session": view.id,
-        "next": "The game is starting again; it can take minutes. Follow it with get_status or get_game_log using the new session id."}))
+    Ok(json!({"result": "restarted", "session": session, "previous_session": view.id}))
 }
 
 const GAME_STARTING: &str = "游戏还在启动，请稍后再试";
@@ -698,12 +716,8 @@ async fn upload_modpack_check(context: &Context, arguments: &Value) -> Result<Va
     let task = context.drafts.start_read(deps, &id)?;
     let mut view = draft_view(context, &id).await?;
     view["reading_task_id"] = json!(task);
-    view["next"] = json!("Follow reading_task_id with get_task, then call get_upload_draft.");
-    view["note"] = json!(UPLOAD_FLOW);
     Ok(view)
 }
-
-const UPLOAD_FLOW: &str = "Steps: wait for the reading task; download the missing jars (upload_modpack_download_mods); inspect the jars and set the mod sides (upload_modpack_edit); run the server and the client test (upload_modpack_test; the client test needs the player in the game window); then upload_modpack, once the player agreed.";
 
 async fn install_deps(context: &Context) -> Result<crate::pack_install::Deps> {
     let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
@@ -730,9 +744,13 @@ async fn draft_view(context: &Context, id: &str) -> Result<Value> {
 }
 
 async fn get_upload_draft(context: &Context, arguments: &Value) -> Result<Value> {
-    let mut view = draft_view(context, draft_id(arguments)?).await?;
-    view["note"] = json!(UPLOAD_FLOW);
-    Ok(view)
+    // `render` lists the mods `mods` names; checked here so a typo is an error, not an empty list.
+    if let Some(mods) = optional_string(arguments, "mods")?
+        && super::render::ModFilter::parse(mods).is_none()
+    {
+        bail!("参数mods只能是{}", super::render::ModFilter::NAMES.join("、"));
+    }
+    draft_view(context, draft_id(arguments)?).await
 }
 
 fn mod_sides(arguments: &Value) -> Result<Vec<(String, crate::pack_install::mods::Side)>> {
@@ -797,7 +815,6 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     if let Some(task) = server_task {
         view["server_pack_task_id"] = json!(task);
     }
-    view["note"] = json!(UPLOAD_FLOW);
     Ok(view)
 }
 
@@ -809,9 +826,8 @@ async fn upload_modpack_download_mods(context: &Context, arguments: &Value) -> R
     let drafts = context.drafts.clone();
     let started = tokio::task::spawn_blocking(move || drafts.start_download(deps, &id)).await.context("开始下载Mod失败")??;
     Ok(match started {
-        None => json!({"result": "complete", "next": "Every jar is on this computer; see get_upload_draft."}),
-        Some((task, count)) => json!({"result": "started", "task_id": task, "mods": count,
-            "next": "Follow the task with get_task, then call get_upload_draft for the jar paths."}),
+        None => json!({"result": "complete"}),
+        Some((task, count)) => json!({"result": "started", "task_id": task, "mods": count}),
     })
 }
 
@@ -827,8 +843,7 @@ async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
         tools: crate::paths::data_dir().join("tools"),
     };
     Ok(match crate::upload::submit::start(&context.drafts, &id, needs).await? {
-        crate::upload::submit::Started::Task(task) => json!({"result": "started", "task_id": task,
-            "next": "Follow the task with get_task: it uploads, publishes and installs the pack (上传并安装整合包)."}),
+        crate::upload::submit::Started::Task(task) => json!({"result": "started", "task_id": task}),
         crate::upload::submit::Started::Running(task) => json!({"result": "already_running", "task_id": task}),
     })
 }
@@ -844,14 +859,7 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
     let drafts = context.drafts.clone();
     let needs = crate::upload::tester::Needs { room, window };
     let task = tokio::task::spawn_blocking(move || drafts.start_test(&id, target, needs)).await.context("开始整合包测试失败")??;
-    let next = match target {
-        crate::upload::testrun::Target::Client => format!(
-            "A game window opens once the client is prepared. Ask the player to {}, then poll get_upload_draft until tests.client.status is passed or failed.",
-            "create a singleplayer world (单机存档) and send 开始运行客户端测试 in chat"
-        ),
-        crate::upload::testrun::Target::Server => "Poll get_upload_draft (tests.server) or follow the task with get_task; the test passes once the server has started.".to_owned(),
-    };
-    Ok(json!({"result": "started", "task_id": task, "next": next}))
+    Ok(json!({"result": "started", "task_id": task, "target": target.name()}))
 }
 
 fn upload_modpack_discard(context: &Context, arguments: &Value) -> Result<Value> {

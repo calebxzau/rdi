@@ -1,0 +1,230 @@
+//! The text the agent reads for each tool (`render`), from structured results shaped as the
+//! tools build them.
+use super::render::{ModFilter, render};
+use serde_json::{Value, json};
+
+fn text(tool: &str, value: Value) -> String {
+    render(tool, &json!({}), &value)
+}
+
+#[test]
+fn status_lists_games_and_tasks_or_says_there_are_none() {
+    let status = json!({"launcher_version": "6.8.0", "signed_in": true, "player": "Steve",
+        "games": [{"session": "s3", "title": "周末房间", "state": "running", "game_tools": "available"}],
+        "active_tasks": [{"id": "t42", "title": "服务端测试", "status": "running", "message": "正在启动服务器", "progress_percent": 60, "error": null}]});
+    assert_eq!(
+        text("get_status", status),
+        "Signed in as Steve. Launcher 6.8.0.\nGames:\n  session=s3 \"周末房间\" running, game tools available\nActive tasks:\n  task_id=t42 \"服务端测试\" running 60%: 正在启动服务器"
+    );
+    let idle = json!({"launcher_version": "6.8.0", "signed_in": false, "player": null, "games": [], "active_tasks": []});
+    assert_eq!(
+        text("get_status", idle),
+        "Not signed in; ask the player to sign in to the launcher. Launcher 6.8.0. No running games or active tasks."
+    );
+}
+
+#[test]
+fn hosts_and_modpacks_are_rows_under_a_header() {
+    let hosts = json!({"hosts": [
+        {"host_id": "66a1b2c3d4e5f6a7b8c9d0e1", "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0", "status": "playable", "can_play": true, "online_players": 2},
+        {"host_id": "66a1b2c3d4e5f6a7b8c9d0e2", "name": "生存服", "modpack": "乙包", "modpack_version": "2.3", "status": "stopped", "can_play": false, "online_players": 0}]});
+    assert_eq!(
+        text("list_hosts", hosts),
+        "2 hosts (host_id | name | modpack version | status | players online):\n  66a1b2c3d4e5f6a7b8c9d0e1 | 周末房间 | 甲包 1.0 | playable | 2\n  66a1b2c3d4e5f6a7b8c9d0e2 | 生存服 | 乙包 2.3 | stopped, cannot be played | 0"
+    );
+    assert_eq!(text("list_hosts", json!({"hosts": []})), "No hosts.");
+    let packs = json!({"modpacks": [{"id": "p1", "name": "甲包", "version": "1.0", "kind": "rdi"}], "error": "网络错误"});
+    assert_eq!(
+        text("list_modpacks", packs),
+        "1 modpack on this computer (id | name | version | source):\n  p1 | 甲包 | 1.0 | rdi\nSome modpacks could not be read: 网络错误"
+    );
+}
+
+#[test]
+fn host_details_leave_out_what_is_empty() {
+    let host = json!({"host_id": "h1", "name": "周末房间", "modpack": {"id": "p1", "name": "甲包", "version": "1.0"},
+        "modpack_on_this_computer": {"state": "installing", "task_id": "t7"}, "extra_mods": 0, "disabled_mods": 0, "supported": true});
+    assert_eq!(text("get_host", host), "Host \"周末房间\" host_id=h1\nModpack: 甲包 1.0 (modpack_id=p1), installing on this computer, task_id=t7");
+    let unsupported = json!({"host_id": "h1", "name": "老房间", "modpack": {"id": "p1", "name": "甲包", "version": "1.0"},
+        "modpack_on_this_computer": {"state": "missing"}, "extra_mods": 3, "disabled_mods": 1, "supported": false});
+    let unsupported = text("get_host", unsupported);
+    assert!(unsupported.contains("not on this computer\nExtra mods: 3, disabled mods: 1\nThe launcher does not support"), "{unsupported}");
+}
+
+#[test]
+fn entering_and_installing_say_what_to_do_next() {
+    let started = text("play_host", json!({"result": "started", "session": "s3"}));
+    assert!(started.starts_with("The game is starting, session=s3;") && started.contains("\nNext: "), "{started}");
+    let need = text("play_host", json!({"result": "need_install", "modpack": "甲包", "modpack_version": "1.0", "size": "1.2GB"}));
+    assert!(need.starts_with("The modpack 甲包 1.0 is not on this computer (1.2GB)."), "{need}");
+    let unknown_size = text("play_host", json!({"result": "need_install", "modpack": "甲包", "modpack_version": "1.0", "size": null}));
+    assert!(unknown_size.starts_with("The modpack 甲包 1.0 is not on this computer."), "{unknown_size}");
+    assert!(text("play_host", json!({"result": "duplicate"})).contains("allow_duplicate=true"));
+    assert_eq!(text("install_host_modpack", json!({"result": "installed"})), "The modpack is installed.\nNext: call play_host.");
+    assert_eq!(
+        text("install_host_modpack", json!({"result": "started", "task_id": "t8", "modpack": "甲包", "modpack_version": "1.0"})),
+        "Installing the modpack 甲包 1.0, task_id=t8.\nNext: follow it with get_task, then call play_host."
+    );
+}
+
+#[test]
+fn a_task_shows_its_steps_and_a_failure_its_error() {
+    let task = json!({"id": "t42", "title": "服务端测试", "status": "running", "message": "正在启动服务器", "progress_percent": 60,
+        "steps": [{"title": "安装测试服", "status": "done", "detail": null}, {"title": "启动服务器", "status": "running", "detail": "已加载120/200个Mod"}]});
+    assert_eq!(
+        text("get_task", task),
+        "task_id=t42 \"服务端测试\" running 60%: 正在启动服务器\n  done 安装测试服\n  running 启动服务器: 已加载120/200个Mod"
+    );
+    let failed = json!({"id": "t9", "title": "下载Mod", "status": "failed", "message": "下载中", "progress_percent": 30, "error": "网络错误", "steps": []});
+    assert_eq!(text("get_task", failed), "task_id=t9 \"下载Mod\" failed: 网络错误");
+    assert_eq!(text("list_tasks", json!({"tasks": []})), "No tasks.");
+    assert_eq!(text("cancel_task", json!({"result": "cancelling", "task_id": "t42"})), "Cancelling task t42.");
+}
+
+#[test]
+fn games_logs_and_in_game_tools() {
+    let log = json!({"session": "s3", "title": "周末房间", "state": "running", "total_lines": 1532, "lines": ["[12:00:01] a", "[12:00:02] b"]});
+    assert_eq!(text("get_game_log", log), "Game session=s3 \"周末房间\" running, 1532 log lines; the last 2:\n[12:00:01] a\n[12:00:02] b");
+    assert_eq!(text("stop_game", json!({"result": "stopped", "session": "s3", "force": true})), "Force-stopped game s3.");
+    assert!(text("restart_game", json!({"result": "restarted", "session": "s4", "previous_session": "s3"})).contains("use session=s4"));
+    let tools = json!({"session": "s3", "title": "周末房间", "tools": [
+        {"name": "command", "description": "Run a command", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}]});
+    assert_eq!(
+        text("game_tools", tools),
+        "1 tool in game session=s3 \"周末房间\":\n- command: Run a command\n  arguments: {\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"type\":\"object\"}\nNext: call one with game_call, tool = its name, arguments as given."
+    );
+}
+
+/// A jar path on this platform.
+fn jar(folder: &str, name: &str) -> String {
+    std::path::Path::new(folder).join(format!("{name}.sha1")).display().to_string()
+}
+
+fn draft() -> Value {
+    json!({
+        "draft_id": "d9", "status": "ready",
+        "pack": {"format": "curseforge", "name": "甲包", "version": "1.0", "minecraft": "1.21.1", "loader": "neoforge", "path": "C:\\Downloads\\甲包.zip"},
+        "upload_as": "new_modpack",
+        "form": {"name": "甲包", "version": "1.0", "categories": ["tech", "magic"], "info": "", "icon_url": "https://x/icon.png", "source_url": ""},
+        "problems": ["简介需要10到100个字"], "preflight": "not_run", "notice": null,
+        "tests": {"client": {"status": "failed", "pass_seconds": null, "error": "游戏崩溃", "task_id": "t52", "last_lines": ["boom"]},
+                  "server": {"status": "passed", "pass_seconds": 42, "error": null, "task_id": "t53", "last_lines": []}},
+        "mods": [
+            {"id": "curseforge:1:11:aa", "slug": "jei", "platform": "curseforge", "side": "both", "side_locked": false, "mod_id": "jei", "mod_version": "19.0", "jar": jar("cache", "aa"), "file_in_pack": null, "client_only_override": false},
+            {"id": "curseforge:2:22:bb", "slug": "tweaks", "platform": "curseforge", "side": "unknown", "side_locked": true, "mod_id": null, "mod_version": null, "jar": null, "file_in_pack": "tweaks-1.2.jar", "client_only_override": false},
+            {"id": "modrinth:3:33:cc", "slug": "tweaks", "platform": "modrinth", "side": "client", "side_locked": false, "mod_id": "tw", "mod_version": "2", "jar": jar("other", "cc"), "file_in_pack": null, "client_only_override": true}],
+        "jars_missing": 1, "warnings": ["有1个Mod无法从平台下载"], "extras": 12, "server_pack": null
+    })
+}
+
+#[test]
+fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
+    let summary = text("get_upload_draft", draft());
+    assert_eq!(
+        summary,
+        "Upload draft draft_id=d9: ready\n\
+         Upload as: a new modpack\n\
+         Pack: curseforge export 甲包 1.0, Minecraft 1.21.1 neoforge, at C:\\Downloads\\甲包.zip\n\
+         Form: name 甲包; version 1.0; categories tech, magic; info (empty); icon https://x/icon.png; source (empty)\n\
+         Form problems:\n  - 简介需要10到100个字\n\
+         Server check: not run (the form still has problems)\n\
+         Mods: 3; both 1, client 1, server 0, unknown 1; 1 jar missing; 1 side locked by the mod files\n\
+         Resource and shader packs: 12; server pack: none\n\
+         Warnings:\n  - 有1个Mod无法从平台下载\n\
+         Tests:\n  server test passed (42 s)\n  client test failed: 游戏崩溃\n\
+         Last 1 line of the client test:\nboom\n\
+         For the mod rows, call get_upload_draft with mods=all, client, server, both, unknown, missing_jar."
+    );
+    let all = render("get_upload_draft", &json!({"mods": "all"}), &draft());
+    let rows = all.split_once("\n3 mods").map(|(_, rows)| rows).expect("mod rows");
+    assert_eq!(
+        rows,
+        format!(
+            " (mod | side | mod_id version | jar):\n  \
+             jei | both | jei 19.0 | {}\n  \
+             curseforge:2:22:bb | unknown, locked, in the pack as tweaks-1.2.jar | ? ? | not downloaded\n  \
+             modrinth:3:33:cc | client, client-only override | tw 2 | {}",
+            jar("cache", "aa"),
+            jar("other", "cc")
+        ),
+        "jars in two folders keep their full paths; repeated slugs use the full id"
+    );
+    assert!(!all.contains("For the mod rows"));
+    let unknown = render("get_upload_draft", &json!({"mods": "unknown"}), &draft());
+    assert!(unknown.ends_with("\n1 mod with side unknown (mod | side | mod_id version | jar):\n  curseforge:2:22:bb | unknown, locked, in the pack as tweaks-1.2.jar | ? ? | not downloaded"), "{unknown}");
+    let server = render("get_upload_draft", &json!({"mods": "server"}), &draft());
+    assert!(server.ends_with("\nNo mods with side server."), "{server}");
+}
+
+#[test]
+fn jars_in_one_folder_name_the_folder_once() {
+    let mut draft = draft();
+    draft["mods"].as_array_mut().unwrap().remove(2);
+    let rows = render("get_upload_draft", &json!({"mods": "both"}), &draft);
+    let expected = "\n1 mod with side both; the jars are in cache (mod | side | mod_id version | jar):\n  jei | both | jei 19.0 | aa.sha1";
+    assert!(rows.ends_with(expected), "{rows}");
+}
+
+#[test]
+fn a_draft_still_reading_has_no_mod_lines() {
+    let mut reading = draft();
+    reading["status"] = json!({"reading": {"task_id": "t50", "what": "modpack"}});
+    for key in ["mods", "jars_missing", "warnings", "extras", "server_pack"] {
+        reading.as_object_mut().unwrap().remove(key);
+    }
+    reading["reading_task_id"] = json!("t50");
+    let checked = text("upload_modpack_check", reading.clone());
+    assert!(checked.starts_with("Created upload draft draft_id=d9: reading the modpack (task_id=t50). Nothing is uploaded yet."), "{checked}");
+    assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: follow task_id=t50 with get_task, then call get_upload_draft."), "{checked}");
+    assert!(!checked.contains("Mods:"));
+    let rows = render("get_upload_draft", &json!({"mods": "all"}), &reading);
+    assert!(rows.ends_with("\nThe mod rows come once the pack is read."), "{rows}");
+    assert!(!text("get_upload_draft", reading).contains("Steps: "), "the flow is told once");
+}
+
+#[test]
+fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
+    let mut edited = draft();
+    edited["sides_changed"] = json!(2);
+    let out = text("upload_modpack_edit", edited);
+    assert!(out.starts_with("Updated upload draft draft_id=d9: 2 mod sides changed.\nForm problems:"), "{out}");
+    assert!(out.contains("\nTests that passed before the side change no longer count.\nTests:"), "{out}");
+    assert!(!out.contains("jei |"), "no mod rows");
+    let unchanged = text("upload_modpack_edit", draft());
+    assert!(unchanged.starts_with("Updated upload draft draft_id=d9.\n") && !unchanged.contains("no longer count"), "{unchanged}");
+}
+
+#[test]
+fn upload_actions_are_one_sentence_and_a_next_step() {
+    assert!(text("upload_modpack_download_mods", json!({"result": "started", "task_id": "t51", "mods": 12})).starts_with("Downloading the jars of 12 mods, task_id=t51.\nNext: "));
+    assert!(text("upload_modpack_download_mods", json!({"result": "complete"})).starts_with("Every jar is on this computer."));
+    let client = text("upload_modpack_test", json!({"result": "started", "task_id": "t52", "target": "client"}));
+    assert!(client.starts_with("Client test started, task_id=t52.") && client.contains("开始运行客户端测试"), "{client}");
+    assert!(text("upload_modpack_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("Server test started, task_id=t53."));
+    assert!(text("upload_modpack", json!({"result": "started", "task_id": "t54"})).starts_with("Upload started, task_id=t54:"));
+    assert_eq!(text("upload_modpack", json!({"result": "already_running", "task_id": "t54"})), "The upload is already running, task_id=t54.");
+    assert_eq!(text("upload_modpack_discard", json!({"result": "discarded"})), "Discarded the upload draft and its temporary files.");
+    let mine = json!({"modpacks": [{"id": "p1", "name": "甲包", "versions": ["1.2", "1.1"], "categories": ["tech"]}]});
+    assert_eq!(text("list_my_modpacks", mine), "1 modpack can take a new version:\n  modpack_id=p1 甲包; categories tech; versions 1.2, 1.1 (newest first)");
+}
+
+#[test]
+fn mod_filters_parse_their_names_only() {
+    for name in ModFilter::NAMES {
+        assert!(ModFilter::parse(name).is_some(), "{name}");
+    }
+    assert_eq!(ModFilter::parse("clients"), None);
+}
+
+/// Pretty JSON before, text after: the summary of a 200-mod draft is far smaller.
+#[test]
+fn the_text_is_smaller_than_the_json_was() {
+    let mut big = draft();
+    let one = big["mods"][0].clone();
+    big["mods"] = json!((0..200).map(|i| { let mut m = one.clone(); m["slug"] = json!(format!("mod-{i}")); m }).collect::<Vec<_>>());
+    let json = serde_json::to_string_pretty(&big).unwrap();
+    let summary = text("get_upload_draft", big.clone());
+    let rows = render("get_upload_draft", &json!({"mods": "all"}), &big);
+    assert!(summary.len() * 10 < json.len(), "summary {} vs json {}", summary.len(), json.len());
+    assert!(rows.len() * 2 < json.len(), "rows {} vs json {}", rows.len(), json.len());
+}

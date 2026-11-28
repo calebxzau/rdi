@@ -5,10 +5,13 @@ pub mod agent;
 pub mod bridge;
 pub mod game;
 pub mod protocol;
+pub mod render;
 pub mod server;
 pub mod tools;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod render_tests;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};

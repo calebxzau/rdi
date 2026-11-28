@@ -1,0 +1,572 @@
+//! 2026-11-28 (`MCP-RESPONSE-PLAN.md`): tool results as short English text instead of JSON. The
+//! tools build structured values (`tools::run`, which the tests check); this module turns each into
+//! a few lines: a one-line outcome first, ids the agent passes back as `key=value`, the words that
+//! match tool arguments (`client`, `running`, `passed`…) exactly as in the schemas, lists as
+//! ` | ` rows under a header naming the columns, at most two levels, and a `Next:` line when there
+//! is a next step. Empty values are left out. Data from the server or the pack (names, problems,
+//! log lines) stays as it is, often Chinese.
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+/// Which mods `get_upload_draft` lists (`mods` argument); none by default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ModFilter {
+    All,
+    Side(&'static str),
+    MissingJar,
+}
+
+impl ModFilter {
+    pub const NAMES: [&'static str; 6] = ["all", "client", "server", "both", "unknown", "missing_jar"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "all" => Self::All,
+            "client" => Self::Side("client"),
+            "server" => Self::Side("server"),
+            "both" => Self::Side("both"),
+            "unknown" => Self::Side("unknown"),
+            "missing_jar" => Self::MissingJar,
+            _ => return None,
+        })
+    }
+
+    fn keeps(self, m: &Value) -> bool {
+        match self {
+            Self::All => true,
+            Self::Side(side) => m["side"] == side,
+            Self::MissingJar => m["jar"].is_null(),
+        }
+    }
+
+    /// `3 mods with side client`; `No mods with side client` for none.
+    fn describe(self, count: usize) -> String {
+        let mods = if count == 0 { "No mods".to_owned() } else { plural(count, "mod", "mods") };
+        match self {
+            Self::All => mods,
+            Self::Side(side) => format!("{mods} with side {side}"),
+            Self::MissingJar => format!("{mods} with no downloaded jar"),
+        }
+    }
+}
+
+/// The text of a successful tool result. `arguments` are the call's, already checked.
+pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
+    let text = match tool {
+        "get_status" => status(value),
+        "list_hosts" => hosts(value),
+        "get_host" => host(value),
+        "play_host" => entered(value),
+        "install_host_modpack" => install(value),
+        "list_modpacks" => modpacks(value),
+        "list_tasks" => tasks(value),
+        "get_task" => task(value),
+        "cancel_task" => format!("Cancelling task {}.", s(&value["task_id"])),
+        "get_game_log" => game_log(value),
+        "stop_game" => stopped(value),
+        "restart_game" => restarted(value),
+        "game_tools" => game_tools(value),
+        "list_my_modpacks" => my_modpacks(value),
+        "upload_modpack_check" => checked(value),
+        "get_upload_draft" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
+        "upload_modpack_edit" => edited(value),
+        "upload_modpack_download_mods" => downloads(value),
+        "upload_modpack_test" => test_started(value),
+        "upload_modpack" => upload_started(value),
+        "upload_modpack_discard" => "Discarded the upload draft and its temporary files.".into(),
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    };
+    text.trim_end().to_owned()
+}
+
+/// A string field, empty when missing.
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+/// A field's text when it says something: a non-blank string or a number.
+fn present(v: &Value) -> Option<String> {
+    match v {
+        Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn list(v: &Value) -> Vec<&Value> {
+    v.as_array().map(|a| a.iter().collect()).unwrap_or_default()
+}
+
+fn joined(v: &Value, separator: &str) -> String {
+    list(v).iter().filter_map(|x| present(x)).collect::<Vec<_>>().join(separator)
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// `task_id=t42 "服务端测试" running 60%: 正在启动服务器`, or the error of a failed task.
+fn task_line(t: &Value) -> String {
+    let mut line = format!("task_id={} \"{}\" {}", s(&t["id"]), s(&t["title"]), s(&t["status"]));
+    if let Some(percent) = t["progress_percent"].as_u64().filter(|_| t["status"] == "running") {
+        let _ = write!(line, " {percent}%");
+    }
+    if let Some(detail) = present(&t["error"]).or_else(|| present(&t["message"])) {
+        let _ = write!(line, ": {detail}");
+    }
+    line
+}
+
+fn game_line(g: &Value) -> String {
+    format!("session={} \"{}\" {}, game tools {}", s(&g["session"]), s(&g["title"]), s(&g["state"]), s(&g["game_tools"]))
+}
+
+fn status(v: &Value) -> String {
+    let mut out = match present(&v["player"]).filter(|_| v["signed_in"] == true) {
+        Some(player) => format!("Signed in as {player}. Launcher {}.", s(&v["launcher_version"])),
+        None => format!("Not signed in; ask the player to sign in to the launcher. Launcher {}.", s(&v["launcher_version"])),
+    };
+    let (games, tasks) = (list(&v["games"]), list(&v["active_tasks"]));
+    if games.is_empty() && tasks.is_empty() {
+        out.push_str(" No running games or active tasks.");
+        return out;
+    }
+    if !games.is_empty() {
+        out.push_str("\nGames:");
+        games.iter().for_each(|g| { let _ = write!(out, "\n  {}", game_line(g)); });
+    }
+    if !tasks.is_empty() {
+        out.push_str("\nActive tasks:");
+        tasks.iter().for_each(|t| { let _ = write!(out, "\n  {}", task_line(t)); });
+    }
+    out
+}
+
+fn hosts(v: &Value) -> String {
+    let hosts = list(&v["hosts"]);
+    if hosts.is_empty() {
+        return "No hosts.".into();
+    }
+    let mut out = format!("{} (host_id | name | modpack version | status | players online):", plural(hosts.len(), "host", "hosts"));
+    for h in hosts {
+        let state = if h["can_play"] == true { s(&h["status"]).to_owned() } else { format!("{}, cannot be played", s(&h["status"])) };
+        let _ = write!(out, "\n  {} | {} | {} {} | {} | {}", s(&h["host_id"]), s(&h["name"]), s(&h["modpack"]), s(&h["modpack_version"]), state, h["online_players"]);
+    }
+    out
+}
+
+fn host(v: &Value) -> String {
+    let pack = &v["modpack"];
+    let here = &v["modpack_on_this_computer"];
+    let local = match s(&here["state"]) {
+        "installed" => "installed on this computer".to_owned(),
+        "installing" => format!("installing on this computer, task_id={}", s(&here["task_id"])),
+        _ => "not on this computer".to_owned(),
+    };
+    let mut out = format!(
+        "Host \"{}\" host_id={}\nModpack: {} {} (modpack_id={}), {local}",
+        s(&v["name"]), s(&v["host_id"]), s(&pack["name"]), s(&pack["version"]), s(&pack["id"])
+    );
+    let (extra, disabled) = (v["extra_mods"].as_u64().unwrap_or(0), v["disabled_mods"].as_u64().unwrap_or(0));
+    if extra > 0 || disabled > 0 {
+        let _ = write!(out, "\nExtra mods: {extra}, disabled mods: {disabled}");
+    }
+    if v["supported"] == false {
+        out.push_str("\nThe launcher does not support this modpack's game version, so the host cannot be played.");
+    }
+    out
+}
+
+fn entered(v: &Value) -> String {
+    match s(&v["result"]) {
+        "started" => format!(
+            "The game is starting, session={}; it can take minutes.\nNext: follow it with get_status or get_game_log; game_tools works once game tools are available.",
+            s(&v["session"])
+        ),
+        "duplicate" => "This modpack is already running. Starting it again can make the two games clash over saves, configs, logs or the mod cache.\nNext: only if the player agrees, call play_host again with allow_duplicate=true.".into(),
+        "need_install" => {
+            let size = present(&v["size"]).map(|size| format!(" ({size})")).unwrap_or_default();
+            format!(
+                "The modpack {} {} is not on this computer{size}.\nNext: ask the player, call install_host_modpack, then play_host once its task is done.",
+                s(&v["modpack"]), s(&v["modpack_version"])
+            )
+        }
+        "installing" => format!("The modpack is downloading, task_id={}.\nNext: call play_host once the task is done.", s(&v["task_id"])),
+        "java_missing" => "Java 25 (a full 64-bit JDK) is missing. Ask the player to enter the host in the launcher, which offers to download and install it.".into(),
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn install(v: &Value) -> String {
+    match s(&v["result"]) {
+        "installed" => "The modpack is installed.\nNext: call play_host.".into(),
+        "installing" => format!("The modpack is downloading, task_id={}.", s(&v["task_id"])),
+        _ => format!(
+            "Installing the modpack {} {}, task_id={}.\nNext: follow it with get_task, then call play_host.",
+            s(&v["modpack"]), s(&v["modpack_version"]), s(&v["task_id"])
+        ),
+    }
+}
+
+fn modpacks(v: &Value) -> String {
+    let packs = list(&v["modpacks"]);
+    let mut out = if packs.is_empty() {
+        "No modpacks on this computer.".to_owned()
+    } else {
+        format!("{} on this computer (id | name | version | source):", plural(packs.len(), "modpack", "modpacks"))
+    };
+    for p in packs {
+        let _ = write!(out, "\n  {} | {} | {} | {}", s(&p["id"]), s(&p["name"]), s(&p["version"]), s(&p["kind"]));
+    }
+    if let Some(error) = present(&v["error"]) {
+        let _ = write!(out, "\nSome modpacks could not be read: {error}");
+    }
+    out
+}
+
+fn tasks(v: &Value) -> String {
+    let tasks = list(&v["tasks"]);
+    if tasks.is_empty() {
+        return "No tasks.".into();
+    }
+    let mut out = format!("{}:", plural(tasks.len(), "task", "tasks"));
+    tasks.iter().for_each(|t| { let _ = write!(out, "\n  {}", task_line(t)); });
+    out
+}
+
+fn task(v: &Value) -> String {
+    let mut out = task_line(v);
+    for step in list(&v["steps"]) {
+        let _ = write!(out, "\n  {} {}", s(&step["status"]), s(&step["title"]));
+        if let Some(detail) = present(&step["detail"]) {
+            let _ = write!(out, ": {detail}");
+        }
+    }
+    out
+}
+
+fn game_log(v: &Value) -> String {
+    let lines = list(&v["lines"]);
+    let total = v["total_lines"].as_u64().unwrap_or(0);
+    let head = format!("Game session={} \"{}\" {}", s(&v["session"]), s(&v["title"]), s(&v["state"]));
+    if lines.is_empty() {
+        return format!("{head}, no log lines yet.");
+    }
+    let mut out = format!("{head}, {total} log lines; the last {}:", lines.len());
+    lines.iter().for_each(|line| { let _ = write!(out, "\n{}", s(line)); });
+    out
+}
+
+fn stopped(v: &Value) -> String {
+    if v["force"] == true { format!("Force-stopped game {}.", s(&v["session"])) } else { format!("Stopped game {}.", s(&v["session"])) }
+}
+
+fn restarted(v: &Value) -> String {
+    format!(
+        "The game is restarting as session={} (was {}); it can take minutes.\nNext: use session={} from now on.",
+        s(&v["session"]), s(&v["previous_session"]), s(&v["session"])
+    )
+}
+
+fn game_tools(v: &Value) -> String {
+    let tools = list(&v["tools"]);
+    let head = format!("game session={} \"{}\"", s(&v["session"]), s(&v["title"]));
+    if tools.is_empty() {
+        return format!("No tools in {head}.");
+    }
+    let mut out = format!("{} in {head}:", plural(tools.len(), "tool", "tools"));
+    for tool in tools {
+        let description = s(&tool["description"]).trim().replace('\n', "\n  ");
+        let _ = write!(out, "\n- {}: {description}", s(&tool["name"]));
+        if let Some(schema) = tool.get("inputSchema").filter(|schema| !schema.is_null()) {
+            let _ = write!(out, "\n  arguments: {}", serde_json::to_string(schema).unwrap_or_default());
+        }
+    }
+    out.push_str("\nNext: call one with game_call, tool = its name, arguments as given.");
+    out
+}
+
+fn my_modpacks(v: &Value) -> String {
+    let packs = list(&v["modpacks"]);
+    if packs.is_empty() {
+        return "No modpack can take a new version; an upload creates a new modpack.".into();
+    }
+    let mut out = format!("{} can take a new version:", plural(packs.len(), "modpack", "modpacks"));
+    for p in packs {
+        let _ = write!(out, "\n  modpack_id={} {}", s(&p["id"]), s(&p["name"]));
+        let categories = joined(&p["categories"], ", ");
+        if !categories.is_empty() {
+            let _ = write!(out, "; categories {categories}");
+        }
+        let versions = joined(&p["versions"], ", ");
+        if !versions.is_empty() {
+            let _ = write!(out, "; versions {versions} (newest first)");
+        }
+    }
+    out
+}
+
+/// The upload flow, told once by `upload_modpack_check`.
+const UPLOAD_FLOW: &str = "Steps: wait for the reading task; upload_modpack_download_mods for the missing jars; inspect the jars and set the sides with upload_modpack_edit; upload_modpack_test for the server and the client test; upload_modpack once the player agreed.";
+
+fn draft_state(v: &Value) -> String {
+    let status = &v["status"];
+    if status == "ready" {
+        return "ready".into();
+    }
+    if let Some(reading) = status.get("reading") {
+        let what = if reading["what"] == "server_pack" { "server pack" } else { "modpack" };
+        return format!("reading the {what} (task_id={})", s(&reading["task_id"]));
+    }
+    format!("reading failed: {}", s(&status["failed"]))
+}
+
+fn form_line(form: &Value) -> String {
+    let field = |label: &str, value: String| format!("{label} {}", if value.is_empty() { "(empty)".to_owned() } else { value });
+    [
+        field("name", s(&form["name"]).to_owned()),
+        field("version", s(&form["version"]).to_owned()),
+        field("categories", joined(&form["categories"], ", ")),
+        field("info", s(&form["info"]).to_owned()),
+        field("icon", s(&form["icon_url"]).to_owned()),
+        field("source", s(&form["source_url"]).to_owned()),
+    ]
+    .join("; ")
+}
+
+fn problems_and_check(out: &mut String, v: &Value) {
+    let problems = list(&v["problems"]);
+    if problems.is_empty() {
+        out.push_str("\nForm problems: none");
+    } else {
+        out.push_str("\nForm problems:");
+        problems.iter().for_each(|p| { let _ = write!(out, "\n  - {}", s(p)); });
+    }
+    let check = match &v["preflight"] {
+        Value::String(state) if state == "passed" => "passed".to_owned(),
+        Value::String(_) => "not run (the form still has problems)".to_owned(),
+        other => format!("failed: {}", s(&other["failed"])),
+    };
+    let _ = write!(out, "\nServer check: {check}");
+}
+
+fn mod_counts(v: &Value) -> Option<String> {
+    let mods = v["mods"].as_array()?;
+    let count = |side: &str| mods.iter().filter(|m| m["side"] == side).count();
+    let locked = mods.iter().filter(|m| m["side_locked"] == true).count();
+    let mut line = format!(
+        "Mods: {}; both {}, client {}, server {}, unknown {}; {} missing",
+        mods.len(), count("both"), count("client"), count("server"), count("unknown"),
+        plural(v["jars_missing"].as_u64().unwrap_or(0) as usize, "jar", "jars")
+    );
+    if locked > 0 {
+        let _ = write!(line, "; {} locked by the mod files", plural(locked, "side", "sides"));
+    }
+    Some(line)
+}
+
+fn tests_lines(out: &mut String, tests: &Value) {
+    out.push_str("\nTests:");
+    let mut logs = Vec::new();
+    for (key, label) in [("server", "server test"), ("client", "client test")] {
+        let t = &tests[key];
+        let status = s(&t["status"]);
+        let _ = write!(out, "\n  {label} {status}");
+        match status {
+            "passed" => {
+                if let Some(seconds) = t["pass_seconds"].as_u64() {
+                    let _ = write!(out, " ({seconds} s)");
+                }
+            }
+            "running" => {
+                if let Some(task) = present(&t["task_id"]) {
+                    let _ = write!(out, " (task_id={task})");
+                }
+            }
+            "failed" | "stopped" => {
+                if let Some(error) = present(&t["error"]) {
+                    let _ = write!(out, ": {error}");
+                }
+                if !list(&t["last_lines"]).is_empty() {
+                    logs.push((label, list(&t["last_lines"])));
+                }
+            }
+            _ => {}
+        }
+        if key == "client" && matches!(status, "not_run" | "running") {
+            out.push_str("; it passes once the player creates a singleplayer world (单机存档) in the game window and sends 开始运行客户端测试 in chat");
+        }
+    }
+    for (label, lines) in logs {
+        let _ = write!(out, "\nLast {} of the {label}:", plural(lines.len(), "line", "lines"));
+        lines.iter().for_each(|line| { let _ = write!(out, "\n{}", s(line)); });
+    }
+}
+
+/// The draft without its mod rows: what `get_upload_draft` shows by default, polling included.
+fn draft_summary(out: &mut String, v: &Value) {
+    match &v["upload_as"] {
+        Value::String(_) => out.push_str("\nUpload as: a new modpack"),
+        other => {
+            let target = &other["new_version_of"];
+            let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={})", s(&target["name"]), s(&target["id"]));
+        }
+    }
+    let pack = &v["pack"];
+    let _ = write!(
+        out,
+        "\nPack: {} export {} {}, Minecraft {} {}, at {}",
+        s(&pack["format"]), s(&pack["name"]), s(&pack["version"]), s(&pack["minecraft"]), s(&pack["loader"]), s(&pack["path"])
+    );
+    let _ = write!(out, "\nForm: {}", form_line(&v["form"]));
+    problems_and_check(out, v);
+    if let Some(notice) = present(&v["notice"]) {
+        let _ = write!(out, "\nNotice: {notice}");
+    }
+    if let Some(counts) = mod_counts(v) {
+        let _ = write!(out, "\n{counts}");
+        let extras = v["extras"].as_u64().unwrap_or(0);
+        let server = present(&v["server_pack"]).unwrap_or_else(|| "none".into());
+        let _ = write!(out, "\nResource and shader packs: {extras}; server pack: {server}");
+        let warnings = list(&v["warnings"]);
+        if !warnings.is_empty() {
+            out.push_str("\nWarnings:");
+            warnings.iter().for_each(|w| { let _ = write!(out, "\n  - {}", s(w)); });
+        }
+    }
+    tests_lines(out, &v["tests"]);
+}
+
+/// How the agent names a mod: its slug when no other mod has it, else the full id. Both work in
+/// `upload_modpack_edit`.
+fn mod_names(mods: &[&Value]) -> Vec<String> {
+    let mut slugs: HashMap<String, usize> = HashMap::new();
+    for m in mods {
+        *slugs.entry(s(&m["slug"]).to_lowercase()).or_default() += 1;
+    }
+    mods.iter()
+        .map(|m| {
+            let slug = s(&m["slug"]);
+            if !slug.is_empty() && slugs[&slug.to_lowercase()] == 1 { slug.to_owned() } else { s(&m["id"]).to_owned() }
+        })
+        .collect()
+}
+
+fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
+    let Some(all) = v["mods"].as_array() else {
+        out.push_str("\nThe mod rows come once the pack is read.");
+        return;
+    };
+    let all: Vec<&Value> = all.iter().collect();
+    let names = mod_names(&all);
+    let rows: Vec<(&Value, &String)> = all.iter().zip(&names).filter(|(m, _)| filter.keeps(m)).map(|(m, n)| (*m, n)).collect();
+    if rows.is_empty() {
+        let _ = write!(out, "\n{}.", filter.describe(0));
+        return;
+    }
+    // Jars sit in the launcher's cache; the folder is given once when they share it.
+    let jars: Vec<&str> = rows.iter().filter_map(|(m, _)| m["jar"].as_str()).collect();
+    let parents: Vec<Option<&std::path::Path>> =
+        jars.iter().map(|jar| std::path::Path::new(jar).parent().filter(|p| !p.as_os_str().is_empty())).collect();
+    let folder = parents.first().copied().flatten().filter(|first| parents.iter().all(|p| *p == Some(*first)));
+    let _ = write!(out, "\n{}", filter.describe(rows.len()));
+    if let Some(folder) = folder {
+        let _ = write!(out, "; the jars are in {}", folder.display());
+    }
+    out.push_str(" (mod | side | mod_id version | jar):");
+    for (m, name) in rows {
+        let mut side = s(&m["side"]).to_owned();
+        if m["side_locked"] == true {
+            side.push_str(", locked");
+        }
+        if let Some(file) = present(&m["file_in_pack"]) {
+            let _ = write!(side, ", in the pack as {file}");
+        }
+        if m["client_only_override"] == true {
+            side.push_str(", client-only override");
+        }
+        let id = format!("{} {}", present(&m["mod_id"]).unwrap_or_else(|| "?".into()), present(&m["mod_version"]).unwrap_or_else(|| "?".into()));
+        let jar = match m["jar"].as_str() {
+            None => "not downloaded".to_owned(),
+            Some(jar) if folder.is_some() => std::path::Path::new(jar).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| jar.to_owned()),
+            Some(jar) => jar.to_owned(),
+        };
+        let _ = write!(out, "\n  {name} | {side} | {id} | {jar}");
+    }
+}
+
+fn draft(v: &Value, filter: Option<ModFilter>) -> String {
+    let mut out = format!("Upload draft draft_id={}: {}", s(&v["draft_id"]), draft_state(v));
+    draft_summary(&mut out, v);
+    match filter {
+        Some(filter) => mod_rows(&mut out, v, filter),
+        None if v["mods"].is_array() => {
+            let _ = write!(out, "\nFor the mod rows, call get_upload_draft with mods={}.", ModFilter::NAMES.join(", "));
+        }
+        None => {}
+    }
+    out
+}
+
+fn checked(v: &Value) -> String {
+    let mut out = format!("Created upload draft draft_id={}: {}. Nothing is uploaded yet.", s(&v["draft_id"]), draft_state(v));
+    draft_summary(&mut out, v);
+    let _ = write!(out, "\n{UPLOAD_FLOW}");
+    if let Some(task) = present(&v["reading_task_id"]) {
+        let _ = write!(out, "\nNext: follow task_id={task} with get_task, then call get_upload_draft.");
+    }
+    out
+}
+
+fn edited(v: &Value) -> String {
+    let changed = v["sides_changed"].as_u64();
+    let mut out = format!("Updated upload draft draft_id={}", s(&v["draft_id"]));
+    match changed {
+        Some(count) => { let _ = write!(out, ": {} changed.", plural(count as usize, "mod side", "mod sides")); }
+        None => out.push('.'),
+    }
+    problems_and_check(&mut out, v);
+    if let Some(counts) = mod_counts(v) {
+        let _ = write!(out, "\n{counts}");
+    }
+    if let Some(task) = present(&v["server_pack_task_id"]) {
+        let _ = write!(out, "\nReading the server pack, task_id={task}; both tests start over once it is read.");
+    }
+    if changed.is_some_and(|count| count > 0) {
+        out.push_str("\nTests that passed before the side change no longer count.");
+    }
+    tests_lines(&mut out, &v["tests"]);
+    out
+}
+
+fn downloads(v: &Value) -> String {
+    if v["result"] == "complete" {
+        return "Every jar is on this computer.\nNext: call get_upload_draft with mods=all (or a side) for the jar files.".into();
+    }
+    format!(
+        "Downloading the jars of {}, task_id={}.\nNext: follow it with get_task, then call get_upload_draft with mods=all (or a side) for the jar files.",
+        plural(v["mods"].as_u64().unwrap_or(0) as usize, "mod", "mods"), s(&v["task_id"])
+    )
+}
+
+fn test_started(v: &Value) -> String {
+    let task = s(&v["task_id"]);
+    if v["target"] == "client" {
+        format!(
+            "Client test started, task_id={task}. A game window opens once the client is prepared.\nNext: ask the player to create a singleplayer world (单机存档) and send 开始运行客户端测试 in chat, then poll get_upload_draft (without mods) until the client test is passed or failed."
+        )
+    } else {
+        format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with get_task or get_upload_draft.")
+    }
+}
+
+fn upload_started(v: &Value) -> String {
+    if v["result"] == "already_running" {
+        return format!("The upload is already running, task_id={}.", s(&v["task_id"]));
+    }
+    format!(
+        "Upload started, task_id={}: it builds the archive, uploads and publishes it, then installs the modpack on this computer. The draft is used up.\nNext: follow it with get_task.",
+        s(&v["task_id"])
+    )
+}

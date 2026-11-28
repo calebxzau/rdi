@@ -316,11 +316,19 @@ fn secrets_compare_whole_values() {
     assert!(!server::same_secret(b"", b"abc"));
 }
 
+/// A tool's structured result (`tools::run`), or its error message; the text the agent reads
+/// is checked in `render_tests`.
 pub(super) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, Value) {
+    match runtime.block_on(tools::run(context, name, &arguments)).unwrap() {
+        Ok(value) => (false, value),
+        Err(error) => (true, Value::String(format!("{error:#}"))),
+    }
+}
+
+/// The text the agent reads, and whether it is an error.
+pub(super) fn call_text(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, String) {
     let result = runtime.block_on(tools::call(context, name, &arguments)).unwrap();
-    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
-    let error = result["isError"] == true;
-    (error, if error { Value::String(text) } else { serde_json::from_str(&text).unwrap() })
+    (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_owned())
 }
 
 #[test]
@@ -359,6 +367,10 @@ fn status_reports_player_games_and_active_tasks() {
     assert_eq!(status["active_tasks"][0]["title"], "完整下载整合包 甲");
     let text = serde_json::to_string(&status).unwrap();
     assert!(!text.contains("jwt"), "the login token never reaches the agent");
+    let (error, text) = call_text(&context, &runtime, "get_status", json!({}));
+    assert!(!error && text.starts_with("Signed in as 玩家甲. Launcher 9.9.9.\nGames:"), "{text}");
+    assert!(text.contains(&format!("task_id={task} \"完整下载整合包 甲\"")), "{text}");
+    assert!(!text.contains("jwt"));
     context.tasks.shutdown(Duration::from_secs(2));
 }
 
@@ -562,7 +574,7 @@ fn play_host_reports_every_outcome() {
         window: (1280, 720),
     }));
     let (_, installing) = call(&context, &runtime, "play_host", json!({"host_id": HOST}));
-    assert_eq!(installing, json!({"result": "installing", "task_id": running, "message": "整合包正在下载，请等待下载完成后再启动"}));
+    assert_eq!(installing, json!({"result": "installing", "task_id": running}));
     tasks.shutdown(Duration::from_secs(2));
 
     use crate::play::room::{Entered, PackNeeded};
