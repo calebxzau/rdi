@@ -6,5 +6,14 @@ export global Theme {
     out property <color> accent: #446c49;
     out property <length> tile: 126px;
     out property <length> pitch: 138px;
+    /// The window's milk white; parade.rs clears its strip to the same colour (COLOR).
+    out property <color> backdrop: #f7f3e8;
+    /// Frosted fill over the backdrop: 20% white over it, kept opaque so tile shadows stay outside.
+    out property <color> tile-fill: #f9f5ed;
+    out property <color> tile-fill-hover: #fcfaf5;
+    /// A faint dark edge, which shows the outline of a light surface on the light backdrop.
+    out property <color> rim: #0000000f;
+    /// Fill of the tab bar and the round home shortcuts.
+    out property <color> pill: #faf7ff59;
 }
 export struct TileData { id:string, name:string, initial:NameInitial, detail:string, version:string, playable:bool, icon:image, has-icon:bool, dimmed:bool, owner:image, has-owner:bool, heads:[image], status:int }

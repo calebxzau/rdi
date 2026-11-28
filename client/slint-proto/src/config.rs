@@ -11,7 +11,6 @@ pub struct Config {
     /// Slint renderer name; glass needs `femtovg-wgpu`, `software` is for memory comparison only.
     pub renderer: String,
     /// Skip the glass underlay, to measure the renderer with real content but nothing of ours.
-    pub no_glass: bool,
     pub no_scene: bool,
     pub gpu_setup: crate::gpu_setup::Mode,
     pub scene: rdi_slint_proto::scene::diagnostics::Options,
@@ -41,7 +40,6 @@ impl Config {
             menu_proof: false,
             solid: false,
             renderer: "femtovg-wgpu".into(),
-            no_glass: false,
             no_scene: false,
             gpu_setup: crate::gpu_setup::Mode::Manual,
             scene: Default::default(),
@@ -65,7 +63,8 @@ impl Config {
                 // Older benchmark scripts still pass these flags.
                 "--show-others" | "--all-playable" => {}
                 "--solid-window" => c.solid = true,
-                "--no-glass" => c.no_glass = true,
+                // The glass pass is gone (2026-11-28); older measurement scripts mean "no scene".
+                "--no-glass" => c.no_scene = true,
                 "--no-scene" => c.no_scene = true,
                 "--background" => {
                     let name = args.next().context("--background需要背景名称")?;

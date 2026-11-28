@@ -1,5 +1,4 @@
 import { Theme } from "../theme.slint";
-import { GlassShape } from "surfaces.slint";
 import { Hint } from "hint.slint";
 import { Spinner } from "spinner.slint";
 export component GlassButton inherits Rectangle {
@@ -20,8 +19,8 @@ export component GlassButton inherits Rectangle {
     out property <bool> focused: focus.has-focus || root.preview-state == 3;
     // U4e1: whether Shift was held when the left button went down (Compose's Shift+click).
     out property <bool> shift-held;
-    out property <GlassShape> shape: { x: root.absolute-position.x / 1px, y: root.absolute-position.y / 1px,
-        w: root.width / 1px, h: root.height / 1px, radius: root.height / 2px, alpha: root.visible ? 1 : 0, tint: #ffffff65 };
+    /// A translucent fill with a rim while idle, for buttons standing alone on the backdrop.
+    in property <bool> surface: false;
     callback clicked();
     callback right-clicked();
     callback press(bool,float,float);
@@ -32,9 +31,9 @@ export component GlassButton inherits Rectangle {
     accessible-label: root.label;
     height: 36px; min-width: root.circle ? root.height : 64px;
     border-radius: self.height / 2;
-    border-width: root.focused ? 2px : 0px;
-    border-color: #446c49;
-    background: !root.enabled ? #313b3115 : root.pressed ? #446c4960 : root.checked || root.filled ? #446c49 : root.hovered ? (root.destructive ? #e8112380 : #ffffff70) : transparent;
+    border-width: root.focused ? 2px : root.surface ? 1px : 0px;
+    border-color: root.focused ? #446c49 : Theme.rim;
+    background: !root.enabled ? #313b3115 : root.pressed ? #446c4960 : root.checked || root.filled ? #446c49 : root.hovered ? (root.destructive ? #e8112380 : #ffffff70) : root.surface ? Theme.pill : transparent;
     HorizontalLayout { alignment: center; padding-left: root.circle ? 0px : 12px; padding-right: root.circle ? 0px : 16px; spacing: 8px;
         if root.busy: VerticalLayout { alignment: center; Spinner { ink: root.filled || root.checked ? white : Theme.accent; } }
         if root.glyph != "" && !root.busy: Text { text: root.glyph; font-family: Theme.symbols; color: !root.enabled ? #777b77 : root.filled || root.checked ? white : Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }

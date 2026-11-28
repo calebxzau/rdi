@@ -45,7 +45,6 @@ mod navigation;
 mod shell;
 mod gallery;
 mod wardrobe;
-use rdi_renderer::glass;
 use rdi_renderer::background;
 mod gpu_setup;
 mod hosts;
@@ -200,10 +199,10 @@ fn run() -> anyhow::Result<()> {
     );
     let proof = if config.ui_proof || config.menu_proof {
         ui.set_ui_proof(config.ui_proof);
-        Some(ui_proof::Proof::wire(&ui, runtime.handle().clone(), config.server.clone(), config.ui_proof_script, !(config.no_scene || config.no_glass), config.menu_proof))
+        Some(ui_proof::Proof::wire(&ui, runtime.handle().clone(), config.server.clone(), config.ui_proof_script, !config.no_scene, config.menu_proof))
     } else { None };
-    // Only the menu screen animates the scene. Other screens keep showing its last frame,
-    // and the scene stays loaded so returning to the menu resumes at once.
+    // Only the menu screen animates the parade. Other screens cover its strip, so the UI timer
+    // drops its textures; the scene itself stays loaded so returning to the menu resumes at once.
     let scene_frozen = Rc::new(std::cell::Cell::new(config.ui_proof && !config.ui_proof_live_scene));
     let render_frozen = scene_frozen.clone();
     let timer_frozen = scene_frozen.clone();
@@ -213,8 +212,7 @@ fn run() -> anyhow::Result<()> {
     scene::diagnostics::enable(scene_options.probe);
     let mut last_snapshot = Instant::now();
     let mut scene_live_start = None;
-    let no_glass = config.no_glass;
-    let no_scene = config.no_scene || no_glass;
+    let no_scene = config.no_scene;
     let scene_enabled = Arc::new(AtomicBool::new(!no_scene));
     let render_enabled = scene_enabled.clone();
     let render_paused = paused.clone();
@@ -225,7 +223,9 @@ fn run() -> anyhow::Result<()> {
     let mut terminal_reported = false;
     let mut scene_loader = None;
     let mut scene_start = None;
-    let mut scene_renderer = None;
+    // Shared with the UI timer, which drops the parade's textures while nobody can see them.
+    let scene_slot: Rc<std::cell::RefCell<Option<background::Renderer>>> = Rc::default();
+    let render_scene = scene_slot.clone();
     let mut scene_bound = false;
     let mut scene_epoch = 0;
     let shell = shell::Shell::new(&ui, config.gallery, runtime.handle().clone());
@@ -235,7 +235,6 @@ fn run() -> anyhow::Result<()> {
     let confirm_install = install.clone();
     let weak = ui.as_weak();
     let state = Rc::downgrade(&app);
-    let mut renderer = None;
     // U4e2: the skin preview's player, created on first use with the window's device. The room
     // page's members (2026-11-27) share it.
     let mut gpu: Option<(slint::wgpu_30::wgpu::Device, slint::wgpu_30::wgpu::Queue)> = None;
@@ -247,7 +246,6 @@ fn run() -> anyhow::Result<()> {
     let mut frame_pacing = scene::perf::FramePacing::default();
     ui.window()
         .set_rendering_notifier(move |stage, api| match stage {
-            slint::RenderingState::RenderingSetup if no_glass => failed = true,
             slint::RenderingState::RenderingSetup => {
                 if let slint::GraphicsAPI::WGPU30 { device, queue, .. } = api {
                     tracing::info!(
@@ -256,30 +254,13 @@ fn run() -> anyhow::Result<()> {
                         "Startup stage"
                     );
                     gpu = Some((device.clone(), queue.clone()));
-                    match glass::Renderer::new(device.clone(), queue.clone(), hosts::grid_metrics()) {
-                        Ok(r) => {
-                            tracing::info!(
-                                stage = "glass-ready",
-                                elapsed_ms = started.elapsed().as_millis(),
-                                "Startup stage"
-                            );
-                            renderer = Some(r);
-                            scene::diagnostics::snapshot(device, "glass-pipelines-source-ready");
-                            if render_enabled.load(Ordering::Relaxed) {
-                                let (start, wait) = std::sync::mpsc::sync_channel(1);
-                                scene_start = Some(start);
-                                match background::spawn(device.clone(), queue.clone(), wait, scene_options) {
-                                    Ok(loader) => {scene_loader = Some(loader);render_stats.borrow_mut().loading=true;},
-                                    Err(error) => { tracing::error!(error=%format!("{error:#}"), "Scene worker failed to start"); render_enabled.store(false, Ordering::Relaxed); }
-                                }
-                            }
-                        },
-                        Err(error) => {
-                            tracing::error!(error=?error,"Glass renderer setup failed");
-                            failed = true;
-                            if let Some(ui) = weak.upgrade() {
-                                ui.set_error(format!("玻璃绘制初始化失败：{error:#}").into());
-                            }
+                    scene::diagnostics::snapshot(device, "rendering-setup");
+                    if render_enabled.load(Ordering::Relaxed) {
+                        let (start, wait) = std::sync::mpsc::sync_channel(1);
+                        scene_start = Some(start);
+                        match background::spawn(device.clone(), queue.clone(), wait, scene_options) {
+                            Ok(loader) => {scene_loader = Some(loader);render_stats.borrow_mut().loading=true;},
+                            Err(error) => { tracing::error!(error=%format!("{error:#}"), "Scene worker failed to start"); render_enabled.store(false, Ordering::Relaxed); }
                         }
                     }
                 } else {
@@ -289,54 +270,66 @@ fn run() -> anyhow::Result<()> {
             }
             slint::RenderingState::BeforeRendering if !failed => {
                 if let Some(proof) = &render_proof { proof.borrow_mut().before_frame(); }
-                if let (Some(r), Some(ui), Some(app)) =
-                    (&mut renderer, weak.upgrade(), state.upgrade())
+                if let (Some((device, _)), Some(ui), Some(app)) =
+                    (gpu.clone(), weak.upgrade(), state.upgrade())
                 {
-                    let frame = app.borrow().frame(&ui);
+                    let mut scene_slot = render_scene.borrow_mut();
                     if let Some(loader) = &scene_loader {
                         match loader.try_recv() {
-                            Ok(Ok(scene)) => { scene_renderer = Some(scene); scene_loader = None; }
+                            Ok(Ok(scene)) => { *scene_slot = Some(scene); scene_loader = None; }
                             Ok(Err(error)) => { tracing::error!(error=%format!("{error:#}"), "Scene unavailable; static fallback"); scene_loader = None; render_enabled.store(false, Ordering::Relaxed); }
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => { tracing::error!("Scene worker disconnected; static fallback"); scene_loader = None; render_enabled.store(false, Ordering::Relaxed); }
                             Err(std::sync::mpsc::TryRecvError::Empty) => {}
                         }
                     }
                     if scene_options.drop_after.is_some_and(|seconds| scene_live_start.is_some_and(|t: Instant| t.elapsed().as_secs() >= seconds)) {
-                        r.set_scene(None); scene_renderer = None; scene_bound = false; scene_live_start = None;
+                        ui.set_parade(Default::default()); *scene_slot = None; scene_bound = false; scene_live_start = None;
                         render_enabled.store(false, Ordering::Relaxed);
                         tracing::warn!("Diagnostic terminal scene fallback");
-                        scene::diagnostics::snapshot(r.device(), "terminal-drop");
+                        scene::diagnostics::snapshot(&device, "terminal-drop");
                     }
                     if !render_enabled.load(Ordering::Relaxed) {
                         app.borrow_mut().stop_player_appearance();
                         scene_loader=None;scene_start=None;
                     }
-                    let mut changed = false;
                     let epoch = render_clock.borrow().generation();
                     if epoch != scene_epoch {
-                        if let Some(scene) = &mut scene_renderer { scene.pause(); }
+                        if let Some(scene) = scene_slot.as_mut() { scene.pause(); }
                         scene_epoch = epoch;
                     }
-                    let hold = render_paused.load(Ordering::Relaxed) || ui_proof::scene_held(render_frozen.get(), scene_bound);
-                    if hold && let Some(scene) = &mut scene_renderer { scene.pause(); }
-                    if !hold && let Some(scene) = &mut scene_renderer {
+                    // Textures the UI timer released come back with one frame once the strip shows
+                    // again, also on a screen that holds the parade (the login screen).
+                    let rebind = scene_bound
+                        && scene_slot.as_ref().is_some_and(|scene| !scene.has_targets())
+                        && !parade_unseen(&ui, render_frozen.get());
+                    let hold = !rebind && (render_paused.load(Ordering::Relaxed) || ui_proof::scene_held(render_frozen.get(), scene_bound));
+                    if hold && let Some(scene) = scene_slot.as_mut() { scene.pause(); }
+                    if !hold && let Some(scene) = scene_slot.as_mut() {
                         let appearance=app.borrow_mut().take_player_appearance();
                         let online_players=app.borrow_mut().take_online_players();
                         let crowd_skins=app.borrow_mut().take_crowd_skins();
                         // Pages other than the home menu cover the bottom edge; the players walk out of sight.
-                        scene.set_hidden(weak.upgrade().is_some_and(|ui| !ui.get_parade_visible()));
+                        scene.set_hidden(!ui.get_parade_visible());
+                        let size = ui.window().size();
+                        let scale = ui.window().scale_factor();
+                        // The strip along the bottom edge only; Slint paints the rest of the window.
+                        let strip = (ui.get_parade_height() * scale).round() as u32;
                         let result=(|| {
                             if let Some(appearance)=appearance { scene.set_player_appearance(appearance)?; }
                             if let Some(ids)=online_players { scene.set_online_players(ids); }
                             for (id,skin) in crowd_skins { scene.set_crowd_skin(&id,skin)?; }
-                            scene.render(render_clock.borrow().elapsed(), frame.width.max(0) as u32, frame.height.max(0) as u32, frame.scale)
+                            scene.render(render_clock.borrow().elapsed(), size.width, strip, scale)
                         })();
                         match result {
                             Ok((rendered, resized)) => {
-                                changed = rendered;
                                 if rendered {render_stats.borrow_mut().scene_frames+=1;}
+                                // A frame still in flight delays it; nothing else may ask for one.
+                                if rebind && !rendered { ui.window().request_redraw(); }
                                 if rendered && (!scene_bound || resized) {
-                                    r.set_scene(Some(scene.output()));
+                                    match slint::Image::try_from(scene.output().clone()) {
+                                        Ok(image) => ui.set_parade(image),
+                                        Err(error) => tracing::error!(error=%error, "Parade texture cannot be shown"),
+                                    }
                                     if !scene_bound {
                                         scene_live_start = Some(Instant::now());
                                         tracing::info!(elapsed_ms=started.elapsed().as_millis(), "First live scene frame");
@@ -346,11 +339,12 @@ fn run() -> anyhow::Result<()> {
                             }
                             Err(error) => {
                                 tracing::error!(error=%format!("{error:#}"), "Scene stopped; terminal static fallback");
-                                r.set_scene(None); scene_renderer = None; scene_bound = false;
+                                ui.set_parade(Default::default()); *scene_slot = None; scene_bound = false;
                                 render_enabled.store(false, Ordering::Relaxed);
                             }
                         }
                     }
+                    drop(scene_slot);
                     if !render_enabled.load(Ordering::Relaxed) {
                         app.borrow_mut().stop_player_appearance();
                         scene_loader=None;scene_start=None;
@@ -360,21 +354,6 @@ fn run() -> anyhow::Result<()> {
                         }
                     }
                     {let mut stats=render_stats.borrow_mut();stats.bound=scene_bound;stats.loading=scene_loader.is_some();}
-                    let backdrop = r.render(&frame, changed).and_then(|texture| {
-                        texture.map(|texture| {
-                            slint::Image::try_from(texture)
-                                .map_err(|e| anyhow::anyhow!("背景纹理无法交给Slint：{e}"))
-                        }).transpose()
-                    });
-                    match backdrop {
-                        Ok(Some(backdrop)) => ui.set_backdrop(backdrop),
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::error!(error=?error,"Glass frame failed");
-                            failed = true;
-                            ui.set_error(format!("玻璃绘制失败：{error:#}").into());
-                        }
-                    }
                     let make_avatar = || -> anyhow::Result<rdi_renderer::avatar::Renderer> {
                         let (device, queue) = gpu.clone().ok_or_else(|| anyhow::anyhow!("wgpu is unavailable"))?;
                         let renderer = rdi_renderer::avatar::Renderer::new(device, queue)?;
@@ -428,8 +407,8 @@ fn run() -> anyhow::Result<()> {
                     }
                     if let Some(proof) = &render_proof { proof.borrow_mut().underlay_done(); }
                     if scene_options.probe && last_snapshot.elapsed().as_secs() >= 5 {
-                        r.device().poll(slint::wgpu_30::wgpu::PollType::Poll).ok();
-                        scene::diagnostics::snapshot(r.device(), if scene_bound {"app-live-glass"} else {"app-static"});
+                        device.poll(slint::wgpu_30::wgpu::PollType::Poll).ok();
+                        scene::diagnostics::snapshot(&device, if scene_bound {"app-live"} else {"app-static"});
                         last_snapshot = Instant::now();
                     }
                 }
@@ -465,11 +444,10 @@ fn run() -> anyhow::Result<()> {
                 }
             }
             slint::RenderingState::RenderingTeardown => {
-                renderer = None;
                 avatar_renderer = None;
                 member_drawer.reset();
                 gpu = None;
-                scene_renderer = None;
+                render_scene.borrow_mut().take();
                 scene_loader = None;
                 scene_start = None;
                 render_enabled.store(false, Ordering::Relaxed);
@@ -477,9 +455,9 @@ fn run() -> anyhow::Result<()> {
             _ => {}
         })
         .or_else(|e| match e {
-            // The software renderer is only used for memory comparison; it runs without glass.
+            // The software renderer is only used for memory comparison; it runs without the parade.
             slint::SetRenderingNotifierError::Unsupported => {
-                tracing::warn!("Renderer has no rendering notifier; glass is disabled");
+                tracing::warn!("Renderer has no rendering notifier; the parade is disabled");
                 scene_enabled.store(false, Ordering::Relaxed);
                 Ok(())
             }
@@ -511,7 +489,7 @@ fn run() -> anyhow::Result<()> {
                     && let Some(ui) = ui.upgrade()
                 {
                     // Set here, not while rendering, so it cannot schedule a second frame.
-                    ui.set_backdrop_revision(ui.get_backdrop_revision().wrapping_add(1) & i32::MAX);
+                    ui.set_parade_revision(ui.get_parade_revision().wrapping_add(1) & i32::MAX);
                     ui.window().request_redraw();
                 }
             },
@@ -519,6 +497,7 @@ fn run() -> anyhow::Result<()> {
         pacer.stop();
     }
     let timer_pacer = pacer.clone();
+    let timer_scene = scene_slot;
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(16),
@@ -531,6 +510,15 @@ fn run() -> anyhow::Result<()> {
                 shell.tick();
                 // Proof-only diagnostics retain their own freeze override. Production follows navigation/game state.
                 if !ui.get_ui_proof() { timer_frozen.set(shell.scene_frozen(&ui)); }
+                // Unseen, the parade's textures go; its next frame creates them again.
+                if parade_unseen(&ui, timer_frozen.get())
+                    && !ui.get_ui_proof()
+                    && let Ok(mut scene) = timer_scene.try_borrow_mut()
+                    && scene.as_mut().is_some_and(|scene| scene.release_targets())
+                {
+                    ui.set_parade(Default::default());
+                    tracing::info!(game = ui.get_game_running(), minimized = ui.window().is_minimized(), "Parade textures released");
+                }
             }
             let active = scene_active();
             if active && !timer_pacer.running() {
@@ -576,3 +564,9 @@ fn run() -> anyhow::Result<()> {
     Ok(())
 }
 use slint::winit_030::WinitWindowAccessor;
+
+/// Nobody sees the parade while a game runs, the window is minimized or a page covers its strip
+/// (`frozen` off the home menu). The UI timer then releases its textures and frames do not recreate them.
+fn parade_unseen(ui: &AppWindow, frozen: bool) -> bool {
+    ui.get_game_running() || ui.window().is_minimized() || (frozen && !ui.get_parade_visible())
+}

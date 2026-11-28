@@ -1,7 +1,6 @@
 //! U1-only UI risk harness. No credentials or tokens are persisted or logged.
-use crate::{AppWindow, ProofRect, ProofRow, api::Client, images};
+use crate::{AppWindow, ProofRow, api::Client, images};
 use anyhow::Result;
-use rdi_renderer::glass::{Frame, Panel};
 use slint::{ComponentHandle, Model, ModelRc, VecModel, winit_030::WinitWindowAccessor};
 use std::{cell::RefCell, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use tokio::task::JoinHandle;
@@ -186,12 +185,11 @@ impl Proof {
     pub fn heartbeat(&self) {
         if let Some(ui) = self.ui.upgrade() {
             tracing::info!(data=%serde_json::json!({"scroll":ui.get_proof_scroll(),"progress":ui.get_proof_progress(),
-                "panel":[ui.get_proof_panel().x,ui.get_proof_panel().y,ui.get_proof_panel().w,ui.get_proof_panel().h],
                 "scale":ui.window().scale_factor()}),"U1 layout");
         }
     }
     pub fn before_frame(&mut self) { self.frame_start = Some(Instant::now()); self.underlay_ms = None; }
-    /// Marks the end of scene and glass work, so the rest of the frame is Slint's own.
+    /// Marks the end of scene work, so the rest of the frame is Slint's own.
     pub fn underlay_done(&mut self) {
         self.underlay_ms = self.frame_start.map(|start| start.elapsed().as_secs_f64()*1000.);
     }
@@ -231,15 +229,6 @@ fn pacing(values: &[f64]) -> serde_json::Value {
         "delivered_fps":values.len() as f64*1000./values.iter().sum::<f64>()})
 }
 impl Drop for Proof { fn drop(&mut self) { if let Some(job) = &self.login { job.abort(); } for job in &self.jobs { job.abort(); } } }
-fn panel(rect: ProofRect, tint: [f32;4]) -> Panel {
-    Panel { rect: [rect.x,rect.y,rect.w,rect.h], corner_radius:rect.radius, tint,opacity:rect.alpha }
-}
-pub fn frame(ui: &AppWindow) -> Frame {
-    let size = ui.window().size();
-    Frame { width:size.width as i32,height:size.height as i32,scale:ui.window().scale_factor(), grids:vec![],pills:vec![],
-        panels:vec![panel(ui.get_proof_form(),[1.,1.,1.,0.55]),panel(ui.get_proof_list(),[1.,1.,1.,0.32]),
-            panel(ui.get_proof_panel(),[0.98,0.97,1.,0.35]),panel(ui.get_proof_modal(),[1.,1.,1.,0.65])] }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

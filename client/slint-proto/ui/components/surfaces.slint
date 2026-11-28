@@ -1,11 +1,12 @@
-// Geometry is measured by Slint after layout, including ancestor offsets and DPI-independent coordinates.
-export struct GlassShape { x: float, y: float, w: float, h: float, radius: float, alpha: float, tint: color }
+import { Theme } from "../theme.slint";
+// A translucent panel with a faint rim. Until 2026-11-28 a wgpu pass painted these as frosted glass;
+// on the flat milk-white backdrop the frost showed nothing, so Slint draws them itself.
 export component GlassSurface inherits Rectangle {
-    in property <float> glass-alpha: 1;
     in property <color> tint: #ffffff65;
     in property <length> radius: 24px;
-    out property <GlassShape> shape: { x: root.absolute-position.x / 1px, y: root.absolute-position.y / 1px,
-        w: root.width / 1px, h: root.height / 1px, radius: root.radius / 1px, alpha: root.visible ? root.glass-alpha : 0, tint: root.tint };
-    // The wgpu underlay paints this surface. Never clip or apply opacity to its children.
+    background: root.tint;
+    border-radius: root.radius;
+    border-width: 1px;
+    border-color: Theme.rim;
     @children
 }

@@ -1,8 +1,6 @@
-import { GlassShape } from "surfaces.slint";
 import { TileData, Theme } from "../theme.slint";
 import { HostTile } from "host_tile.slint";
 export component TileGrid inherits Rectangle {
-    out property <GlassShape> shape: { x: root.absolute-position.x / 1px, y: root.absolute-position.y / 1px, w: root.width / 1px, h: root.height / 1px, radius: 22, alpha: root.fade, tint: transparent };
     out property <length> scroll-extent: root.row-major
         ? max(root.height, root.content-height)
         : max(root.width, ceil(root.tiles.length / 3) * Theme.pitch - (Theme.pitch - Theme.tile) + 32px);

@@ -1,10 +1,7 @@
 use crate::api::model::HostBrief;
 use std::collections::BTreeMap;
-pub const ROWS: usize = 3;
-pub const TILE: f32 = 126.0;
-pub const PITCH: f32 = 138.0;
+/// The tile grid's inner padding (16px in tile_grid.slint).
 pub const PADDING: f32 = 16.0;
-pub const HEIGHT: f32 = 434.0;
 #[derive(Default)]
 pub struct Hosts {
     pub items: BTreeMap<String, HostBrief>,
@@ -49,19 +46,12 @@ pub fn visible_rows(
     let end = ((top + height) / pitch).ceil().max(0.0) as usize;
     first.min(count)..end.min(count)
 }
-pub fn grid_metrics() -> rdi_renderer::glass::GridMetrics {
-    rdi_renderer::glass::GridMetrics {
-        tile: TILE,
-        pitch: PITCH,
-        padding: PADDING,
-        rows: ROWS,
-        height: HEIGHT,
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Theme.pitch in theme.slint.
+    const PITCH: f32 = 138.0;
     fn host(id: &str, p: bool) -> HostBrief {
         serde_json::from_value(
             serde_json::json!({"_id":id,"name":id,"modpackName":"m","playable":p}),

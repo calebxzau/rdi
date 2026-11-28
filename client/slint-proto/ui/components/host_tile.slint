@@ -1,4 +1,4 @@
-import { TileData } from "../theme.slint";
+import { TileData, Theme } from "../theme.slint";
 import { PlayerHead } from "player_head.slint";
 import { NameInitialIcon } from "name_initial_icon.slint";
 export component HostTile inherits Rectangle {
@@ -8,6 +8,11 @@ export component HostTile inherits Rectangle {
     in property <float> fade: 1;
     property <float> alpha: (root.tile.dimmed ? 0.45 : 1) * root.fade;
     property <float> icon-scale: root.width / 126px * root.scale;
+    // Hovering lifts the tile: its shadow drops further and spreads (Kotlin GlassTileGrid values).
+    property <bool> lifted: touch.has-hover;
+    property <length> shadow-y: root.lifted ? 6px : 3px;
+    property <length> shadow-blur: root.lifted ? 19px : 12px;
+    animate shadow-y, shadow-blur { duration: 120ms; easing: ease-out; }
     callback hover(bool);
     callback press(bool);
     callback action(bool);
@@ -15,7 +20,15 @@ export component HostTile inherits Rectangle {
     Rectangle { x: (parent.width - self.width) / 2; y: self.x; width: root.width * root.scale; height: self.width;
         // No rounded `clip` and no `opacity` on containers: on femtovg both render through an offscreen
         // layer per tile, which costs ~150MB with wgpu. Icons arrive with rounded corners baked in
-        // (images.rs) and the dimming alpha is applied to each leaf.
+        // (images.rs) and the dimming alpha is applied to each leaf. The fill is opaque, so the shadow
+        // shows only outside the tile; tiles of one size share one shadow texture in Slint's cache.
+        background: (root.lifted ? Theme.tile-fill-hover : Theme.tile-fill).with-alpha(root.fade);
+        border-radius: 22px * root.scale;
+        border-width: 1px;
+        border-color: #000000.with-alpha(0.08 * root.fade);
+        drop-shadow-offset-y: root.shadow-y;
+        drop-shadow-blur: root.shadow-blur;
+        drop-shadow-color: #000000.with-alpha(0.18 * root.fade);
         Rectangle { x: 9px * root.icon-scale; y: self.x; width: 108px * root.icon-scale; height: self.width;
             if root.tile.has-icon: Image { width: parent.width; height: parent.height; source: root.tile.icon; image-fit: cover; opacity: root.alpha; }
             if !root.tile.has-icon: NameInitialIcon {

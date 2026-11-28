@@ -2,7 +2,7 @@ import { TileGrid } from "components/tile_grid.slint";
 import { Theme, TileData } from "theme.slint";
 import { GlassButton, CircleIconButton, ToggleButton } from "components/glass_button.slint";
 import { TextField, PasswordField } from "components/fields.slint";
-import { GlassSurface, GlassShape } from "components/surfaces.slint";
+import { GlassSurface } from "components/surfaces.slint";
 import { ContentGrid, ContentRow, RScrollbar, HttpImage, HeadButton, LoadingState, EmptyState, ErrorState, TaskRow, LogRow } from "components/shared.slint";
 import { Spinner } from "components/spinner.slint";
 import { Console, TaskProgress } from "components/activity.slint";
@@ -18,9 +18,7 @@ export component ComponentGallery inherits FocusScope {
     in-out property <int> tile-pressed: -1;
     private property <float> press-scale: root.tile-pressed >= 0 ? 0.96 : 1;
     animate press-scale { duration: 140ms; easing: ease-out; }
-    out property <GlassShape> tile-shape: tile-grid.shape;
     out property <length> tile-scroll: tile-grid.scroll;
-    out property <float> tile-scale: root.press-scale;
     in property <[LogRow]> logs;
     in property <string> all-logs;
     in property <[TaskRow]> tasks;
@@ -30,7 +28,6 @@ export component ComponentGallery inherits FocusScope {
     callback dialog();
     callback console-action(string);
     callback toggle-task(int);
-    out property <[GlassShape]> surfaces: [left.shape, right.shape];
     HorizontalLayout { x: 20px; y: 16px; width: parent.width - 40px; height: 36px; spacing: 12px;
         Text { text: "共享组件"; font-size: 22px; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
         for tab[i] in ["按钮与输入", "内容与图片", "控制台与任务", "瓷砖网格"]: GlassButton { label: tab; checked: root.page == i; clicked => {root.page = i;} }

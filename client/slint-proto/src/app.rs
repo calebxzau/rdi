@@ -3,7 +3,6 @@ use crate::{
     anim::Spring,
     api::{Client, model::*},
     config::Config,
-    glass,
     hosts::{self, Hosts},
     images::{self, HeadCache},
 };
@@ -78,17 +77,15 @@ enum Event {
     /// A restarted 正版 pack opened the Microsoft sign-in page.
     SignInPage,
 }
+/// A tile grid's press: which tile is held and the spring that shrinks it.
 #[derive(Default)]
-pub struct Interaction {
-    pub(crate) hover: i32,
-    pub(crate) pressed: i32,
-    pub(crate) hover_spring: Spring,
-    pub(crate) press_spring: Spring,
+struct Interaction {
+    pressed: i32,
+    press_spring: Spring,
 }
 impl Interaction {
     fn new() -> Self {
         Self {
-            hover: -1,
             pressed: -1,
             ..Default::default()
         }
@@ -310,9 +307,7 @@ pub struct App {
     /// The 游戏 menu; redrawn when a game changes, and now and then for its start times.
     games: Rc<VecModel<GameRow>>,
     games_rendered: Instant,
-    pub interactions: [Interaction; 2],
-    pills: [Spring; 5],
-    pivots: [[f32; 2]; 5],
+    interactions: [Interaction; 2],
     selected: usize,
     last_scale: f32,
 }
@@ -348,7 +343,7 @@ impl App {
         crate::java_runtime::start(&runtime);
         let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let login_ui = crate::login::LoginUi::wire(ui, runtime.clone(), config.server.clone());
-        let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu" && !config.no_glass);
+        let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
         let room_pages = crate::room_pages_ui::RoomPagesUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let save_import = crate::save_import_ui::SaveImportUi::wire(ui, runtime.clone(), pack_ui.clone(), config.server.clone());
         let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone());
@@ -356,7 +351,7 @@ impl App {
         let rdipack2_ui = crate::rdipack2_ui::Rdipack2Ui::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone());
         let content_ui = crate::content_ui::ContentUi::wire(ui, runtime.clone(), pack_ui.clone());
         let base_world_ui = crate::base_world_ui::BaseWorldUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
-        let closet_ui = crate::closet_ui::ClosetUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu" && !config.no_glass);
+        let closet_ui = crate::closet_ui::ClosetUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
         let settings_ui = crate::settings_ui::SettingsUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone(), config.server.clone());
         let mcp_ui = crate::mcp_ui::McpUi::wire(ui, runtime.clone(), pack_ui.borrow().play.clone(), pack_ui.borrow().tasks());
         let app = Rc::new(RefCell::new(Self {
@@ -406,8 +401,6 @@ impl App {
             games,
             games_rendered: Instant::now(),
             interactions: [Interaction::new(), Interaction::new()],
-            pills: [Spring::default(); 5],
-            pivots: [[0.0; 2]; 5],
             selected: 0,
             last_scale: 0.0,
         }));
@@ -461,24 +454,6 @@ impl App {
                 && let Ok(mut a) = a.try_borrow_mut()
             {
                 a.refresh();
-                if let Some(ui) = a.ui.upgrade() {
-                    ui.set_backdrop_revision(ui.get_backdrop_revision().wrapping_add(1) & i32::MAX);
-                    ui.window().request_redraw();
-                }
-            }
-        });
-        let weak = Rc::downgrade(app);
-        ui.on_tile_hover(move |tab, index, on| {
-            if let Some(a) = weak.upgrade() {
-                let mut a = a.borrow_mut();
-                let i = &mut a.interactions[tab as usize];
-                if on {
-                    i.hover = index;
-                    i.hover_spring.value = 0.0;
-                    i.hover_spring.target(1.0, 1500.0, 1.0);
-                } else if i.hover == index {
-                    i.hover_spring.target(0.0, 1500.0, 1.0);
-                }
             }
         });
         let weak = Rc::downgrade(app);
@@ -492,19 +467,6 @@ impl App {
                 } else if i.pressed == index {
                     i.press_spring.target(0.0, 400.0, 0.55);
                 }
-            }
-        });
-        let weak = Rc::downgrade(app);
-        ui.on_pill_press(move |index, on, x, y| {
-            if let Some(a) = weak.upgrade() {
-                let mut a = a.borrow_mut();
-                let index = index as usize;
-                a.pivots[index] = [x, y];
-                a.pills[index].target(
-                    if on { 1.0 } else { 0.0 },
-                    if on { 10000.0 } else { 400.0 },
-                    if on { 1.0 } else { 0.55 },
-                );
             }
         });
         let weak = Rc::downgrade(app);
@@ -586,7 +548,6 @@ impl App {
     fn player_enabled(&self) -> bool {
         let c = &self.config;
         !c.no_scene
-            && !c.no_glass
             && c.renderer == "femtovg-wgpu"
             && !c.scene.p1_only
             && !c.scene.p2_only
@@ -1516,11 +1477,7 @@ impl App {
         }
         let mut animated = false;
         for (tab, i) in self.interactions.iter_mut().enumerate() {
-            animated |= i.hover_spring.step(dt);
             animated |= i.press_spring.step(dt);
-            if i.hover_spring.value == 0.0 && i.hover_spring.target == 0.0 {
-                i.hover = -1;
-            }
             if i.press_spring.value == 0.0 && i.press_spring.target == 0.0 {
                 i.pressed = -1;
             }
@@ -1532,9 +1489,6 @@ impl App {
                 ui.set_modpack_pressed(i.pressed);
                 ui.set_modpack_scale(scale);
             }
-        }
-        for p in &mut self.pills {
-            animated |= p.step(dt);
         }
         if animated {
             ui.window().request_redraw();
@@ -1564,15 +1518,6 @@ impl App {
                 let _ = reply.send(kit);
             }
         }
-    }
-    pub fn frame(&self, ui: &AppWindow) -> glass::Frame {
-        crate::shell::frame(
-            ui,
-            &self.interactions,
-            &self.pills,
-            &self.pivots,
-            self.selected,
-        )
     }
 }
 /// A game in the 游戏 menu.

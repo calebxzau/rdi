@@ -1,4 +1,5 @@
-//! Milk-white background with a single, looping queue of Minecraft players.
+//! A single, looping queue of Minecraft players on milk white. It draws only a strip along the
+//! window's bottom edge (`parade-height` in app.slint); Slint paints the rest of the window.
 use crate::scene::{
     self, diagnostics, perf,
     player::{Appearance, Skin},
@@ -400,6 +401,15 @@ impl Renderer {
     pub fn pause(&mut self) {
         self.discard_completion = self.in_flight;
     }
+    /// Drops the output and depth textures while nobody can see the queue (a game is running, the
+    /// window is minimized or a page covers it). The next `render` creates them again and reports
+    /// `resized`. Returns whether there was anything to drop.
+    pub fn release_targets(&mut self) -> bool {
+        self.targets.take().is_some()
+    }
+    pub fn has_targets(&self) -> bool {
+        self.targets.is_some()
+    }
     pub fn output(&self) -> &wgpu::Texture {
         &self
             .targets
@@ -592,6 +602,33 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn released_targets_come_back_with_the_next_frame() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or_default(),
+            flags: wgpu::InstanceFlags::from_build_config().with_env(),
+            backend_options: wgpu::BackendOptions::from_env_or_default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).expect("device");
+        let mut parade = Renderer::new(device.clone(), queue, Default::default()).expect("parade");
+        assert!(!parade.release_targets(), "nothing to drop before the first frame");
+        assert!(!parade.has_targets());
+        assert_eq!(parade.render(0., 640, 144, 2.).unwrap(), (true, true));
+        assert_eq!((parade.output().width(), parade.output().height()), (640, 144));
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(parade.release_targets());
+        assert!(!parade.has_targets());
+        assert!(!parade.release_targets());
+        assert_eq!(parade.render(0.1, 640, 144, 2.).unwrap(), (true, true));
+        assert_eq!((parade.output().width(), parade.output().height()), (640, 144));
     }
     #[test]
     fn shader_is_valid() {

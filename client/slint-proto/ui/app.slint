@@ -9,7 +9,6 @@ import { LocalModpackInstall, ModpackLocalAdvanceOption, LocalPlay, CandidateRow
 import { GlassSurface } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
 import { ComponentGallery } from "gallery.slint";
-import { GlassShape } from "components/surfaces.slint";
 import { SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingState } from "components/shared.slint";
 import { InstallPackDialog } from "components/install_dialog.slint";
 import { PackMenuDialog } from "components/pack_menu_dialog.slint";
@@ -25,7 +24,7 @@ import { CardHint } from "components/card_hint.slint";
 import { NameInitial } from "components/name_initial_icon.slint";
 import { GlassTabBar } from "glass_tab_bar.slint";
 import { GlassButton, CircleIconButton } from "components/glass_button.slint";
-import { UiProof, ProofRow, ProofRect } from "ui_proof.slint";
+import { UiProof, ProofRow } from "ui_proof.slint";
 import { ResizeHandles } from "resize_handles.slint";
 import { HostList, HostListRow } from "host_list.slint";
 import { WardrobeScreen, WardrobeItem } from "wardrobe.slint";
@@ -41,7 +40,7 @@ import { Closet, SkinPreviewPage, ClosetDialogs } from "closet.slint";
 import { Worlds, WorldCard, WorldDetailRow, BaseWorldListPage, BaseWorldCreatePage, VersionBaseWorldPage, BaseWorldDialogs } from "base_world.slint";
 import { Content, ContentCard, ContentFile, ResourceCard, GalleryItem, ContentModsPage, ContentResourcesPage, ContentModDetailPage, ContentResourceDetailPage, ContentDialogs, ContentSnack } from "content.slint";
 export { Account, Inbox, MailRow, Settings, Rooms, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld, RoomPages, RollbackRow, RoomModRow, GithubAssetRow, SaveImport, SaveRoleRow, SaveMapRow, Closet, Worlds, WorldCard, WorldDetailRow, Content, ContentCard, ContentFile, ResourceCard, GalleryItem }
-export { LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ProofRect, GlassShape, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit }
+export { LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit }
 
 component MenuTileGrid inherits TileGrid {
     row-major: true;
@@ -60,10 +59,8 @@ export component AppWindow inherits Window {
     in-out property <bool> login-history;
     in-out property <bool> login-register;
     in property <[LoginAccount]> login-accounts;
-    out property <GlassShape> login-panel: Account.page != 0 ? account-form.shape : login-view.shape;
     callback login-submit();
     callback login-select(string);
-    out property <[GlassShape]> pack-panels: [install-view.shape, options-view.shape];
     in property <int> pack-screen;
     in property <[PlazaCard]> plaza-cards;
     in property <[string]> plaza-sorts;
@@ -188,12 +185,8 @@ export component AppWindow inherits Window {
     in property <image> gallery-image;
     in property <int> gallery-image-state;
     in property <[TileData]> gallery-tiles;
-    out property <GlassShape> gallery-grid: gallery-view.tile-shape;
     out property <length> gallery-content-scroll: gallery-view.content-scroll;
     out property <length> gallery-scroll: gallery-view.tile-scroll;
-    out property <int> gallery-hover: gallery-view.tile-hover;
-    out property <int> gallery-pressed: gallery-view.tile-pressed;
-    out property <float> gallery-press-scale: gallery-view.tile-scale;
     in property <[ContentRow]> gallery-items;
     in property <[LogRow]> gallery-logs;
     in property <string> gallery-log-text;
@@ -209,9 +202,6 @@ export component AppWindow inherits Window {
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
     out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
-    out property <[GlassShape]> menu-grids: [host-grid.shape, pack-grid.shape];
-    out property <[GlassShape]> menu-pills: [tabs.shape, tabs.selected-shape, first-shortcut.shape, second-shortcut.shape, third-shortcut.shape];
-    out property <[GlassShape]> glass-panels: [gallery-view.surfaces[0], gallery-view.surfaces[1], dialog.shape];
     in-out property <string> action-error;
     in-out property <string> duplicate-host;
     callback confirm-duplicate();
@@ -247,10 +237,6 @@ export component AppWindow inherits Window {
     in-out property <bool> proof-panel-open;
     in-out property <bool> proof-modal-open;
     in-out property <float> proof-freeze: -1;
-    out property <ProofRect> proof-form: proof.form-rect;
-    out property <ProofRect> proof-list: proof.list-rect;
-    out property <ProofRect> proof-panel: proof.panel-rect;
-    out property <ProofRect> proof-modal: proof.modal-rect;
     out property <float> proof-progress: proof.progress;
     out property <float> proof-scroll: proof.scroll;
     callback proof-submit(string, string);
@@ -265,11 +251,13 @@ export component AppWindow inherits Window {
     preferred-width: 1280px; preferred-height: 720px; min-width: 800px; min-height: 600px;
     no-frame: true; background: transparent;
     default-font-family: "OPPO Sans 4.0";
-    /// Background and glass, rendered with wgpu before each frame (see glass/mod.rs).
-    in property <image> backdrop;
-    /// The backdrop texture is redrawn in place, so its image never changes. Raising this tells
+    /// The player parade, drawn by wgpu (parade.rs) into a strip this tall along the bottom edge.
+    /// Taller than the players (42px plus their bob), so none of them is cut off.
+    out property <length> parade-height: 72px;
+    in property <image> parade;
+    /// The parade texture is redrawn in place, so its image never changes. Raising this tells
     /// Slint the pixels did; otherwise the rounded window's cached layer keeps showing old ones.
-    in property <int> backdrop-revision;
+    in property <int> parade-revision;
     in property <[TileData]> hosts;
     in property <[TileData]> modpacks;
     in property <string> player-name: "未登录";
@@ -319,19 +307,13 @@ export component AppWindow inherits Window {
     private property <length> centered-grid-y: root.room-grid-top + (root.room-grid-space - root.menu-grid-height) / 2;
     out property <float> grid-y: min(root.centered-grid-y, root.menu-grid-bottom-limit - root.menu-grid-height) / 1px;
     out property <int> menu-grid-columns: host-grid.columns;
-    out property <float> menu-grid-row-offset: host-grid.row-offset / 1px;
-    out property <float> host-grid-last-row-offset: host-grid.last-row-offset / 1px;
-    out property <float> pack-grid-last-row-offset: pack-grid.last-row-offset / 1px;
     out property <float> menu-grid-row-pitch: host-grid.row-pitch / 1px;
-    out property <float> menu-grid-tile-size: host-grid.tile-size / 1px;
     callback window-action(int);
     callback window-resize(int);
     in property <bool> window-maximized;
     callback select-tab(int);
-    callback tile-hover(int,int,bool);
     callback tile-press(int,int,bool);
     callback tile-action(int,int,bool);
-    callback pill-press(int,bool,float,float);
     callback scroll-changed();
     callback retry();
     callback retry-page();
@@ -349,6 +331,7 @@ export component AppWindow inherits Window {
     window-content := Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         border-radius: root.window-maximized ? 0px : 24px;
+        background: Theme.backdrop;
         clip: true;
     shell-focus := FocusScope { x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(e) => {
@@ -359,7 +342,7 @@ export component AppWindow inherits Window {
             if e.modifiers.alt && e.text == Key.LeftArrow {root.navigate("back"); return accept;}
             return reject;
         }
-    Image { width: parent.width; height: parent.height; source: root.backdrop-revision >= 0 ? root.backdrop : root.backdrop; image-fit: fill; }
+    Image { y: parent.height - root.parade-height; width: parent.width; height: root.parade-height; source: root.parade-revision >= 0 ? root.parade : root.parade; image-fit: fill; }
     title-bar := TitleBar { y: 0px; width: parent.width; player-name: root.player-name; head: root.player-head; account => {if !root.login-visible {root.account-menu = !root.account-menu;}} action(a) => {root.window-action(a);} can-back: root.can-back; host-list-visible: root.host-list-visible; gallery-enabled: root.gallery-enabled; navigate(s) => {root.navigate(s);}
         mcp-state: root.mcp-state;
         game-dot: root.game-dot; games-alive: root.games-alive;
@@ -377,7 +360,6 @@ export component AppWindow inherits Window {
     tabs := GlassTabBar {
         x: (parent.width - self.width) / 2; y: 16px; tab-position: root.tab-position; selected: root.selected;
         select(t) => {root.select-tab(t);}
-        press(i,on,x,y) => {root.pill-press(i,on,x,y);}
     }
     Rectangle { y: root.grid-y * 1px - 40px; width: parent.width; height: root.menu-grid-height; clip: true;
         // Tile leaves fade individually to avoid an offscreen layer for each grid.
@@ -386,14 +368,14 @@ export component AppWindow inherits Window {
             visible: !root.loading && root.error == "" && root.tab-position < 1;
             tiles: root.hosts; scroll <=> root.host-scroll; fade: 1 - root.tab-position;
             pressed: root.host-pressed; press-scale: root.host-scale;
-            hover(i,on) => {root.tile-hover(0,i,on);} press(i,on) => {root.tile-press(0,i,on);} action(i,r) => {root.tile-action(0,i,r);} moved => {root.scroll-changed();}
+            press(i,on) => {root.tile-press(0,i,on);} action(i,r) => {root.tile-action(0,i,r);} moved => {root.scroll-changed();}
         }
         pack-grid := MenuTileGrid {
             x: (1 - root.tab-position) * parent.width; width: parent.width; viewport-height: parent.height;
             visible: !root.loading && !root.packs-loading && root.packs-error == "" && root.error == "" && root.tab-position > 0;
             tiles: root.modpacks; scroll <=> root.modpack-scroll; fade: root.tab-position;
             pressed: root.modpack-pressed; press-scale: root.modpack-scale;
-            hover(i,on) => {root.tile-hover(1,i,on);} press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
+            press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
         }
         if root.loading || (root.selected == 1 && root.packs-loading): LoadingState { width: parent.width; height: parent.height; font-size: 18px; }
         if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
@@ -424,7 +406,7 @@ export component AppWindow inherits Window {
             enabled: menu.enabled && !root.account-menu;
             clicked => {root.navigate(home-shortcuts.modpacks ? "plaza" : "host-list");}
             accessible-action-default => {if self.enabled {self.clicked();}}
-            press(on,x,y) => {root.pill-press(2,on,x,y);}
+            surface: true;
             hint: home-shortcuts.modpacks ? "整合广场" : "房间列表";
         }
         second-shortcut := CircleIconButton {
@@ -435,7 +417,7 @@ export component AppWindow inherits Window {
             enabled: first-shortcut.enabled;
             clicked => {root.navigate(home-shortcuts.modpacks ? "install" : "wardrobe");}
             accessible-action-default => {if self.enabled {self.clicked();}}
-            press(on,x,y) => {root.pill-press(3,on,x,y);}
+            surface: true;
             hint: home-shortcuts.modpacks ? "整合包本地安装" : "衣柜";
         }
         third-shortcut := CircleIconButton {
@@ -446,7 +428,7 @@ export component AppWindow inherits Window {
             enabled: first-shortcut.enabled;
             clicked => {if home-shortcuts.modpacks {root.rdipack2("import", "");} else {Rooms.action("guide", "");} }
             accessible-action-default => {if self.enabled {self.clicked();}}
-            press(on,x,y) => {root.pill-press(4,on,x,y);}
+            surface: true;
             hint: home-shortcuts.modpacks ? "导入rdipack2" : "创建房间";
         }
     }

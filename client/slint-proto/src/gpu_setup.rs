@@ -27,6 +27,7 @@ impl Mode {
 /// `WGPU_BACKEND` still overrides it for comparisons, and leaves device creation to Slint.
 pub fn configuration(mode: Mode) -> WGPUConfiguration {
     let mut settings = WGPUSettings::default();
+    settings.device_memory_hints = memory_hints();
     if cfg!(windows) {
         // HWND swapchains are opaque; DirectComposition preserves the rounded window's alpha.
         settings.backend_options.dx12.presentation_system =
@@ -65,6 +66,15 @@ pub fn configuration(mode: Mode) -> WGPUConfiguration {
     }
 }
 
+/// Suballocation blocks of 4-8MiB, so every texture over 8MiB (all window-sized targets) gets a
+/// heap of its own that is freed with it. Slint's default lets blocks grow to 64MiB; textures
+/// recreated at a new window size then leave partly used blocks behind, and on 2026-11-28 ten
+/// maximize/restore cycles grew the reserved memory from 180 to 308MiB while use stayed at 122MiB.
+fn memory_hints() -> wgpu::MemoryHints {
+    const MIB: u64 = 1024 * 1024;
+    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 * MIB..8 * MIB }
+}
+
 fn manual_input(settings: &WGPUSettings) -> rdi_renderer::gpu::GpuSettings {
     rdi_renderer::gpu::GpuSettings {
         backends: settings.backends,
@@ -87,6 +97,7 @@ pub fn self_check() -> Result<()> {
         return Ok(());
     }
     let mut settings = WGPUSettings::default();
+    settings.device_memory_hints = memory_hints();
     settings.backends = wgpu::Backends::DX12;
     let context = rdi_renderer::gpu::create(&manual_input(&settings), bundled_dxc().as_deref())?;
     // Same reason as in `configuration`: never destroy the device.

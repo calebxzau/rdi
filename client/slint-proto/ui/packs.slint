@@ -2,13 +2,12 @@ import { ListView, ScrollView, CheckBox, TextEdit } from "std-widgets.slint";
 import { GlassButton, CircleIconButton } from "components/glass_button.slint";
 import { TextField } from "components/fields.slint";
 import { ContentGrid, ContentRow, EmptyState, LoadingState } from "components/shared.slint";
-import { GlassShape } from "components/surfaces.slint";
+import { GlassSurface } from "components/surfaces.slint";
 import { Theme } from "theme.slint";
 
 export struct CandidateRow { name: string, detail: string, index: int, group: string, header: bool, collapsed: bool }
 export struct OptionDraft { java-custom-enabled: bool, java-path: string, memory-custom-enabled: bool, max-memory-text: string, jdwp-enabled: bool, jdwp-param: string, custom-jvm-params: string, forgeguard-disabled: bool }
 export component LocalModpackInstall inherits FocusScope {
-    out property <GlassShape> shape: { x: root.absolute-position.x / 1px, y: root.absolute-position.y / 1px, w: root.width / 1px, h: root.height / 1px, radius: 24, alpha: root.visible ? 1 : 0, tint: #ffffffbb };
     in property <bool> editor;
     in property <bool> loading;
     in property <bool> scanning;
@@ -32,6 +31,7 @@ export component LocalModpackInstall inherits FocusScope {
     callback action(string,string);
     callback filter(string,int,bool);
 
+    GlassSurface { width: parent.width; height: parent.height; tint: #ffffffbb; }
     HorizontalLayout { x: 24px; y: 16px; width: parent.width - 48px; height: 40px; spacing: 12px;
         Text { text: root.source == "empty" ? "创建整合包" : "导入整合包"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
         Text { visible: root.editor; text: root.size-text; color: #667064; vertical-alignment: center; }
@@ -94,7 +94,6 @@ export component LocalModpackInstall inherits FocusScope {
 }
 
 export component ModpackLocalAdvanceOption inherits FocusScope {
-    out property <GlassShape> shape: { x: root.absolute-position.x / 1px, y: root.absolute-position.y / 1px, w: root.width / 1px, h: root.height / 1px, radius: 24, alpha: root.visible ? 1 : 0, tint: #ffffffbb };
     in property <string> title;
     in property <bool> loading;
     in property <bool> enabled-controls;
@@ -103,6 +102,7 @@ export component ModpackLocalAdvanceOption inherits FocusScope {
     in-out property <OptionDraft> draft;
     callback action(string,string);
 
+    GlassSurface { width: parent.width; height: parent.height; tint: #ffffffbb; }
     HorizontalLayout { x: 24px; y: 16px; width: parent.width - 48px; height: 40px; spacing: 12px;
         Text { text: root.title + "·设置"; color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         CircleIconButton { enabled: root.enabled-controls; glyph: "\u{f021}"; accessible-label: "恢复默认"; clicked => {root.action("reset", "");} }
