@@ -366,6 +366,51 @@ fn compare_versions(left: &str, right: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// `matchHostExtraModFiles`: the jars that suit the pack's Minecraft version, matched on
+/// Modrinth then CurseForge as the upload does; returns the mods and why the other jars cannot
+/// be added. Blocks, so it runs on a blocking thread. The version page and the launcher MCP
+/// (`modpack_version_mod_add`) use it.
+pub fn match_jars(
+    runtime: &tokio::runtime::Handle,
+    catalog: &std::sync::Arc<crate::catalog::Catalog>,
+    paths: &[std::path::PathBuf],
+    minecraft: &str,
+    phase: &(dyn Fn(String) + Sync),
+) -> Result<(Vec<Mod>, Vec<String>)> {
+    let mut rejected = Vec::new();
+    let mut compatible = Vec::new();
+    for path in paths {
+        match minecraft_mismatch(path, minecraft) {
+            Some(reason) => rejected.push(reason),
+            None => compatible.push(path.clone()),
+        }
+    }
+    if compatible.is_empty() {
+        return Ok((vec![], rejected));
+    }
+    phase("正在读取mod信息，请稍等一分钟".into());
+    let progress = |p: crate::upload::reader::Progress| match p {
+        crate::upload::reader::Progress::Phase(text) => phase(text),
+        crate::upload::reader::Progress::Percent(..) => {}
+        crate::upload::reader::Progress::Warn(text) => tracing::warn!(warning = %text, "匹配Mod警告"),
+    };
+    let slugs = |asked: &std::collections::BTreeSet<String>| -> std::collections::BTreeMap<String, String> { crate::upload::manifest::catalog_mr_slugs(catalog, asked) };
+    let ctx = crate::upload::reader::Context {
+        runtime: runtime.clone(),
+        platforms: crate::upload::platform::Platforms::new(catalog.transport()),
+        work_dir: std::env::temp_dir(),
+        cancel: Default::default(),
+        progress: &progress,
+        mr_slugs: &slugs,
+    };
+    let (found, unmatched) = crate::upload::reader::match_jars(&ctx, &compatible)?;
+    for path in unmatched {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        rejected.push(format!("{name}: 没有在Modrinth或CurseForge上找到对应信息"));
+    }
+    Ok((found, rejected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

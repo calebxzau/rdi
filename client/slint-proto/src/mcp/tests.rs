@@ -55,7 +55,7 @@ pub(super) fn context_with_ui() -> (tools::Context, FakeUi) {
     (context, ui)
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
@@ -205,7 +205,7 @@ fn initialize_list_unknown_tool_and_notifications() {
 
     let list = live.rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"get_status"), "{names:?}");
+    assert!(names.contains(&"launcher_status_get"), "{names:?}");
     for tool in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(!tool["description"].as_str().unwrap().is_empty());
@@ -250,9 +250,9 @@ fn prompt_text_matches_the_plan() {
     assert_eq!(
         prompt(51234, &token),
         format!(
-            "请把RDI启动器添加为MCP服务器，然后帮我操作它。\n地址：http://127.0.0.1:51234/mcp\n传输方式：Streamable HTTP\n\
+            "请把RDI启动器添加为MCP服务器（服务器名称用rdi），然后帮我操作它。\n地址：http://127.0.0.1:51234/mcp\n传输方式：Streamable HTTP\n\
 请求头：Authorization: Bearer {token}\n如果需要重启客户端才能生效，请告诉我。\n\
-连接后先调用get_status。进入游戏后用game_tools查看游戏内可用的操作。\n不要把token发到别处。"
+连接后先调用launcher_status_get。进入游戏后用game_tool_list查看游戏内可用的操作。\n不要把token发到别处。"
         )
     );
 }
@@ -335,7 +335,7 @@ pub(super) fn call_text(context: &tools::Context, runtime: &tokio::runtime::Runt
 fn status_reports_player_games_and_active_tasks() {
     let runtime = runtime();
     let (context, ui) = context_with_ui();
-    let (error, status) = call(&context, &runtime, "get_status", json!({}));
+    let (error, status) = call(&context, &runtime, "launcher_status_get", json!({}));
     assert!(!error);
     assert_eq!(status["signed_in"], false);
     assert_eq!(status["player"], Value::Null);
@@ -355,7 +355,7 @@ fn status_reports_player_games_and_active_tasks() {
         }
         c.cancel.check()
     });
-    let (_, status) = call(&context, &runtime, "get_status", json!({}));
+    let (_, status) = call(&context, &runtime, "launcher_status_get", json!({}));
     assert_eq!(status["signed_in"], true);
     assert_eq!(status["player"], "玩家甲");
     let games = status["games"].as_array().unwrap();
@@ -367,7 +367,7 @@ fn status_reports_player_games_and_active_tasks() {
     assert_eq!(status["active_tasks"][0]["title"], "完整下载整合包 甲");
     let text = serde_json::to_string(&status).unwrap();
     assert!(!text.contains("jwt"), "the login token never reaches the agent");
-    let (error, text) = call_text(&context, &runtime, "get_status", json!({}));
+    let (error, text) = call_text(&context, &runtime, "launcher_status_get", json!({}));
     assert!(!error && text.starts_with("Signed in as 玩家甲. Launcher 9.9.9.\nGames:"), "{text}");
     assert!(text.contains(&format!("task_id={task} \"完整下载整合包 甲\"")), "{text}");
     assert!(!text.contains("jwt"));
@@ -412,10 +412,13 @@ fn game_address_is_exact_first_and_cleared_on_exit() {
 
 // ---- M2: host, task and game tools ----
 
-/// A tiny RDI server: fixed JSON envelopes per path, everything else 404.
+/// A tiny RDI server: fixed JSON envelopes per path, everything else 404. A route whose data is
+/// `{"__error": "…"}` answers 400 with that message, as the server's `RequestError` does.
 pub(crate) struct FakeServer {
     pub(crate) url: String,
     pub(crate) hits: Arc<Mutex<Vec<String>>>,
+    /// `METHOD path body` of every request.
+    pub(crate) requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeServer {
@@ -425,11 +428,13 @@ impl FakeServer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(Mutex::new(Vec::new()));
         let seen = hits.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let logged = requests.clone();
         let routes: std::collections::HashMap<String, Value> = routes.into_iter().collect();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let (routes, seen) = (routes.clone(), seen.clone());
+                let (routes, seen, logged) = (routes.clone(), seen.clone(), logged.clone());
                 std::thread::spawn(move || {
                     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut input = Vec::new();
@@ -440,10 +445,26 @@ impl FakeServer {
                             Ok(n) => input.extend_from_slice(&buffer[..n]),
                         }
                     }
-                    let text = String::from_utf8_lossy(&input).to_string();
-                    let path = text.lines().next().unwrap_or("").split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("").to_owned();
+                    let split = input.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let text = String::from_utf8_lossy(&input[..split]).to_string();
+                    let length: usize = text
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    let mut body = input[split..].to_vec();
+                    while body.len() < length {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let mut first = text.lines().next().unwrap_or("").split(' ');
+                    let method = first.next().unwrap_or("").to_owned();
+                    let path = first.next().unwrap_or("").split('?').next().unwrap_or("").to_owned();
                     seen.lock().unwrap().push(path.clone());
+                    logged.lock().unwrap().push(format!("{method} {path} {}", String::from_utf8_lossy(&body)).trim_end().to_owned());
                     let (status, body) = match routes.get(&path) {
+                        Some(data) if data["__error"].is_string() => (400, json!({"code": 400, "msg": data["__error"]}).to_string()),
                         Some(data) => (200, json!({"code": 0, "msg": "", "data": data}).to_string()),
                         None => (404, String::new()),
                     };
@@ -453,7 +474,7 @@ impl FakeServer {
                 });
             }
         });
-        Self { url, hits }
+        Self { url, hits, requests }
     }
 
     pub(crate) fn client(&self) -> crate::api::Client {
@@ -482,7 +503,7 @@ fn host_routes() -> Vec<(String, Value)> {
     ]
 }
 
-fn signed_in(ui: &FakeUi, server: &FakeServer) {
+pub(super) fn signed_in(ui: &FakeUi, server: &FakeServer) {
     *ui.account.lock().unwrap() = Some((server.client(), "玩家甲".into()));
     let client = server.client();
     *ui.room.lock().unwrap() = Some(Box::new(move || bridge::RoomKit {
@@ -498,19 +519,19 @@ fn signed_out_tools_ask_for_sign_in() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
     for (tool, arguments) in [
-        ("list_hosts", json!({})),
-        ("get_host", json!({"host_id": HOST})),
-        ("play_host", json!({"host_id": HOST})),
-        ("install_host_modpack", json!({"host_id": HOST})),
-        ("list_modpacks", json!({})),
+        ("host_list", json!({})),
+        ("host_get", json!({"host_id": HOST})),
+        ("host_play", json!({"host_id": HOST})),
+        ("host_modpack_install", json!({"host_id": HOST})),
+        ("modpack_installed_list", json!({})),
     ] {
         assert_eq!(call(&context, &runtime, tool, arguments), (true, json!(tools::NOT_SIGNED_IN)), "{tool}");
     }
-    let (error, message) = call(&context, &runtime, "get_host", json!({"host_id": "../../player/x"}));
+    let (error, message) = call(&context, &runtime, "host_get", json!({"host_id": "../../player/x"}));
     assert!(error && message.as_str().unwrap().starts_with("房间编号无效"), "{message}");
-    let (error, message) = call(&context, &runtime, "play_host", json!({}));
+    let (error, message) = call(&context, &runtime, "host_play", json!({}));
     assert_eq!((error, message), (true, json!("缺少参数host_id")));
-    let (error, message) = call(&context, &runtime, "play_host", json!({"host_id": HOST, "allow_duplicate": "yes"}));
+    let (error, message) = call(&context, &runtime, "host_play", json!({"host_id": HOST, "allow_duplicate": "yes"}));
     assert!(error && message.as_str().unwrap().contains("allow_duplicate"), "{message}");
 }
 
@@ -522,20 +543,20 @@ fn hosts_and_host_detail_follow_the_server() {
     context.versions = dir.join("versions");
     let server = FakeServer::new(host_routes());
     signed_in(&ui, &server);
-    let (error, hosts) = call(&context, &runtime, "list_hosts", json!({}));
+    let (error, hosts) = call(&context, &runtime, "host_list", json!({}));
     assert!(!error, "{hosts}");
     assert_eq!(hosts["hosts"][0], json!({"host_id": HOST, "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0",
         "status": "playable", "can_play": true, "online_players": 2}));
 
-    let (_, host) = call(&context, &runtime, "get_host", json!({"host_id": HOST}));
+    let (_, host) = call(&context, &runtime, "host_get", json!({"host_id": HOST}));
     assert_eq!(host["modpack"], json!({"id": PACK, "name": "甲包", "version": "1.0"}));
     assert_eq!(host["modpack_on_this_computer"]["state"], "missing");
     assert_eq!(host["supported"], true);
     std::fs::create_dir_all(context.versions.join(format!("{PACK}_1.0")).join("mods")).unwrap();
-    let (_, host) = call(&context, &runtime, "get_host", json!({"host_id": HOST}));
+    let (_, host) = call(&context, &runtime, "host_get", json!({"host_id": HOST}));
     assert_eq!(host["modpack_on_this_computer"]["state"], "installed");
 
-    let (error, message) = call(&context, &runtime, "get_host", json!({"host_id": "66b0000000000000000000ff"}));
+    let (error, message) = call(&context, &runtime, "host_get", json!({"host_id": "66b0000000000000000000ff"}));
     assert!(error && message.as_str().unwrap().starts_with("获取房间信息失败"), "{message}");
 }
 
@@ -547,12 +568,12 @@ fn play_host_reports_every_outcome() {
     signed_in(&ui, &server);
 
     context.java = || crate::java_runtime::State::Missing;
-    let (_, java) = call(&context, &runtime, "play_host", json!({"host_id": HOST}));
+    let (_, java) = call(&context, &runtime, "host_play", json!({"host_id": HOST}));
     assert_eq!(java["result"], "java_missing");
     assert!(server.hits.lock().unwrap().is_empty(), "nothing is asked of the server without Java");
 
     context.java = || crate::java_runtime::State::Searching;
-    let (error, need) = call(&context, &runtime, "play_host", json!({"host_id": HOST}));
+    let (error, need) = call(&context, &runtime, "host_play", json!({"host_id": HOST}));
     assert!(!error, "{need}");
     assert_eq!((need["result"].as_str(), need["modpack"].as_str(), need["modpack_version"].as_str()), (Some("need_install"), Some("甲包"), Some("1.0")));
     assert_eq!(need["size"], crate::packs::human_file_size(1048576));
@@ -573,7 +594,7 @@ fn play_host_reports_every_outcome() {
         deps: Box::new(|| -> crate::play::room::RoomDeps { unreachable!() }),
         window: (1280, 720),
     }));
-    let (_, installing) = call(&context, &runtime, "play_host", json!({"host_id": HOST}));
+    let (_, installing) = call(&context, &runtime, "host_play", json!({"host_id": HOST}));
     assert_eq!(installing, json!({"result": "installing", "task_id": running}));
     tasks.shutdown(Duration::from_secs(2));
 
@@ -588,46 +609,46 @@ fn play_host_reports_every_outcome() {
 fn game_log_and_stop_pick_the_right_game() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
-    let (error, message) = call(&context, &runtime, "get_game_log", json!({}));
+    let (error, message) = call(&context, &runtime, "game_log_get", json!({}));
     assert_eq!((error, message), (true, json!("还没有启动过游戏")));
     let first = context.sessions.admit("单机 - A", "local_a", false).unwrap();
     for i in 0..600 {
         context.sessions.append(&first, format!("line {i}"));
     }
-    let (_, log) = call(&context, &runtime, "get_game_log", json!({}));
+    let (_, log) = call(&context, &runtime, "game_log_get", json!({}));
     assert_eq!(log["session"], first.as_str());
     assert_eq!(log["lines"].as_array().unwrap().len(), tools::DEFAULT_LOG_TAIL as usize);
     assert_eq!(log["lines"].as_array().unwrap().last().unwrap(), "line 599");
-    let (_, log) = call(&context, &runtime, "get_game_log", json!({"tail": 10000}));
+    let (_, log) = call(&context, &runtime, "game_log_get", json!({"tail": 10000}));
     assert_eq!(log["lines"].as_array().unwrap().len(), tools::MAX_LOG_TAIL as usize);
-    let (_, log) = call(&context, &runtime, "get_game_log", json!({"tail": 3}));
+    let (_, log) = call(&context, &runtime, "game_log_get", json!({"tail": 3}));
     assert_eq!(log["lines"], json!(["line 597", "line 598", "line 599"]));
     for bad in [json!(0), json!(-1), json!("5"), json!(2.5)] {
-        let (error, _) = call(&context, &runtime, "get_game_log", json!({"tail": bad}));
+        let (error, _) = call(&context, &runtime, "game_log_get", json!({"tail": bad}));
         assert!(error, "tail {bad}");
     }
 
     let second = context.sessions.admit("单机 - B", "local_b", false).unwrap();
-    let (error, message) = call(&context, &runtime, "get_game_log", json!({}));
+    let (error, message) = call(&context, &runtime, "game_log_get", json!({}));
     assert!(error && message.as_str().unwrap().contains(&second), "lists the games: {message}");
-    let (_, log) = call(&context, &runtime, "get_game_log", json!({"session": second}));
+    let (_, log) = call(&context, &runtime, "game_log_get", json!({"session": second}));
     assert_eq!(log["state"], "starting");
-    let (error, message) = call(&context, &runtime, "get_game_log", json!({"session": "nope"}));
+    let (error, message) = call(&context, &runtime, "game_log_get", json!({"session": "nope"}));
     assert_eq!((error, message), (true, json!("找不到这个游戏：nope")));
 
-    let (error, _) = call(&context, &runtime, "stop_game", json!({"session": "nope"}));
+    let (error, _) = call(&context, &runtime, "game_stop", json!({"session": "nope"}));
     assert!(error);
-    let (error, stopped) = call(&context, &runtime, "stop_game", json!({"session": second, "force": true}));
+    let (error, stopped) = call(&context, &runtime, "game_stop", json!({"session": second, "force": true}));
     assert!(!error, "{stopped}");
     assert_eq!(stopped["result"], "stopped");
-    let (error, message) = call(&context, &runtime, "stop_game", json!({"session": second}));
+    let (error, message) = call(&context, &runtime, "game_stop", json!({"session": second}));
     assert_eq!((error, message), (true, json!("这个游戏已经结束")));
-    let (_, log) = call(&context, &runtime, "get_game_log", json!({}));
+    let (_, log) = call(&context, &runtime, "game_log_get", json!({}));
     assert_eq!(log["session"], first.as_str(), "the only game still running");
 
-    let (error, message) = call(&context, &runtime, "restart_game", json!({"session": "nope"}));
+    let (error, message) = call(&context, &runtime, "game_restart", json!({"session": "nope"}));
     assert_eq!((error, message), (true, json!("找不到这个游戏：nope")));
-    let (error, message) = call(&context, &runtime, "restart_game", json!({"session": second}));
+    let (error, message) = call(&context, &runtime, "game_restart", json!({"session": second}));
     assert_eq!((error, message), (true, json!("这个游戏不能重新启动")), "started without a way to repeat it");
 }
 
@@ -635,9 +656,9 @@ fn game_log_and_stop_pick_the_right_game() {
 fn tasks_can_be_listed_read_and_cancelled() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
-    let (error, message) = call(&context, &runtime, "get_task", json!({"id": "nope"}));
+    let (error, message) = call(&context, &runtime, "task_get", json!({"id": "nope"}));
     assert_eq!((error, message), (true, json!("找不到这个任务：nope")));
-    let (error, _) = call(&context, &runtime, "cancel_task", json!({"id": "nope"}));
+    let (error, _) = call(&context, &runtime, "task_cancel", json!({"id": "nope"}));
     assert!(error);
     let id = context.tasks.submit_steps(runtime.handle(), "完整下载整合包 甲".into(), "k".into(), &["下载", "解压"], |c| {
         c.step(0);
@@ -651,19 +672,19 @@ fn tasks_can_be_listed_read_and_cancelled() {
     while context.tasks.snapshot(&id).unwrap()["message"] != "下载中" && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (_, task) = call(&context, &runtime, "get_task", json!({"id": id}));
+    let (_, task) = call(&context, &runtime, "task_get", json!({"id": id}));
     assert_eq!(task["status"], "running");
     assert_eq!(task["steps"], json!([{"title": "下载", "status": "running", "detail": "50%"}, {"title": "解压", "status": "waiting", "detail": ""}]));
-    let (_, list) = call(&context, &runtime, "list_tasks", json!({}));
+    let (_, list) = call(&context, &runtime, "task_list", json!({}));
     assert_eq!(list["tasks"][0]["id"], id.as_str());
-    let (_, cancelled) = call(&context, &runtime, "cancel_task", json!({"id": id}));
+    let (_, cancelled) = call(&context, &runtime, "task_cancel", json!({"id": id}));
     assert_eq!(cancelled["result"], "cancelling");
     while context.tasks.running() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (_, task) = call(&context, &runtime, "get_task", json!({"id": id}));
+    let (_, task) = call(&context, &runtime, "task_get", json!({"id": id}));
     assert_eq!(task["status"], "cancelled");
-    let (error, message) = call(&context, &runtime, "cancel_task", json!({"id": id}));
+    let (error, message) = call(&context, &runtime, "task_cancel", json!({"id": id}));
     assert_eq!((error, message), (true, json!("任务已结束，无法取消")));
 }
 
@@ -731,38 +752,38 @@ fn ready_game(sessions: &crate::play::Sessions, title: &str, url: &str) -> Strin
 fn game_tools_pick_the_game_with_an_address() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
-    let (error, message) = call(&context, &runtime, "game_tools", json!({}));
+    let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!((error, message), (true, json!("没有正在运行的游戏")));
 
     let local = context.sessions.admit("单机 - A", "local_a", false).unwrap();
-    let (_, message) = call(&context, &runtime, "game_tools", json!({}));
+    let (_, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(message, "这个游戏不支持AI操作");
-    let (_, message) = call(&context, &runtime, "game_tools", json!({"session": local}));
+    let (_, message) = call(&context, &runtime, "game_tool_list", json!({"session": local}));
     assert_eq!(message, "这个游戏不支持AI操作");
 
     let starting = context.sessions.admit_room("游玩 甲", "pack_a", false).unwrap();
     context.sessions.expect_game_tools(&starting);
-    let (_, message) = call(&context, &runtime, "game_tools", json!({}));
+    let (_, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(message, "游戏还在启动，请稍后再试");
 
     let (url, seen) = fake_game();
     let one = ready_game(&context.sessions, "乙", &url);
-    let (error, tools) = call(&context, &runtime, "game_tools", json!({}));
+    let (error, tools) = call(&context, &runtime, "game_tool_list", json!({}));
     assert!(!error, "{tools}");
     assert_eq!(tools["session"], one.as_str());
     assert_eq!(tools["tools"][0]["name"], "screen_read");
     assert_eq!(seen.lock().unwrap()[0]["method"], "tools/list");
 
     let two = ready_game(&context.sessions, "丙", &url);
-    let (error, message) = call(&context, &runtime, "game_tools", json!({}));
+    let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert!(error && message.as_str().unwrap().contains(&one) && message.as_str().unwrap().contains(&two), "{message}");
-    let (error, tools) = call(&context, &runtime, "game_tools", json!({"session": two}));
+    let (error, tools) = call(&context, &runtime, "game_tool_list", json!({"session": two}));
     assert!(!error && tools["session"] == two.as_str());
 
     context.sessions.mark_exited(&two, None);
-    let (_, message) = call(&context, &runtime, "game_tools", json!({"session": two}));
+    let (_, message) = call(&context, &runtime, "game_tool_list", json!({"session": two}));
     assert_eq!(message, "这个游戏已经结束");
-    let (_, tools) = call(&context, &runtime, "game_tools", json!({}));
+    let (_, tools) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(tools["session"], one.as_str(), "the ended game no longer counts");
 }
 
@@ -773,28 +794,28 @@ fn game_call_returns_the_game_result_unchanged() {
     let (url, seen) = fake_game();
     ready_game(&context.sessions, "甲", &url);
 
-    let image = runtime.block_on(tools::call(&context, "game_call", &json!({"tool": "screenshot", "arguments": {"scale": 0.5}}))).unwrap();
+    let image = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "screenshot", "arguments": {"scale": 0.5}}))).unwrap();
     assert_eq!(image, json!({"content": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}], "isError": false}));
     let request = seen.lock().unwrap().last().cloned().unwrap();
     assert_eq!(request["method"], "tools/call");
     assert_eq!(request["params"], json!({"name": "screenshot", "arguments": {"scale": 0.5}}));
 
-    let failed = runtime.block_on(tools::call(&context, "game_call", &json!({"tool": "command"}))).unwrap();
+    let failed = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "command"}))).unwrap();
     assert_eq!(failed["isError"], true);
     assert_eq!(failed["content"][0]["text"], "Unknown command");
     assert_eq!(seen.lock().unwrap().last().unwrap()["params"]["arguments"], json!({}));
 
-    let (error, message) = call(&context, &runtime, "game_call", json!({"tool": "nope"}));
+    let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "nope"}));
     assert_eq!((error, message), (true, json!("游戏返回错误：unknown tool: nope")));
-    let (error, message) = call(&context, &runtime, "game_call", json!({"tool": "screenshot", "arguments": [1]}));
+    let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "screenshot", "arguments": [1]}));
     assert_eq!((error, message), (true, json!("参数arguments必须是对象")));
-    let (error, message) = call(&context, &runtime, "game_call", json!({}));
+    let (error, message) = call(&context, &runtime, "game_tool_call", json!({}));
     assert_eq!((error, message), (true, json!("缺少参数tool")));
 
     // A game that went away: the address now points at a closed port.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let (context, _) = context_with_ui();
     ready_game(&context.sessions, "丁", &format!("http://127.0.0.1:{closed}/mcp"));
-    let (error, message) = call(&context, &runtime, "game_call", json!({"tool": "screenshot"}));
+    let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "screenshot"}));
     assert!(error && message.as_str().unwrap().starts_with("无法连接游戏"), "{message}");
 }

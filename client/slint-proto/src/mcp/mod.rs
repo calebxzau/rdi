@@ -8,6 +8,9 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod tools;
+mod versions;
+#[cfg(test)]
+mod versions_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -182,12 +185,12 @@ pub async fn handle(context: &tools::Context, body: &[u8]) -> Option<Value> {
 /// The text the player pastes into the agent.
 pub fn prompt(port: u16, token: &str) -> String {
     format!(
-        "请把RDI启动器添加为MCP服务器，然后帮我操作它。\n\
+        "请把RDI启动器添加为MCP服务器（服务器名称用rdi），然后帮我操作它。\n\
 地址：http://127.0.0.1:{port}/mcp\n\
 传输方式：Streamable HTTP\n\
 请求头：Authorization: Bearer {token}\n\
 如果需要重启客户端才能生效，请告诉我。\n\
-连接后先调用get_status。进入游戏后用game_tools查看游戏内可用的操作。\n\
+连接后先调用launcher_status_get。进入游戏后用game_tool_list查看游戏内可用的操作。\n\
 不要把token发到别处。"
     )
 }

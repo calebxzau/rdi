@@ -841,7 +841,7 @@ pub(crate) async fn check_launch(launch: &crate::mc_install::Launch, version_dir
 
 /// Starts the command, attaches the process to the session and adds the exit line when it ends
 /// (`readProcessOutput`). A session stopped meanwhile kills the new process instead.
-/// `game_tools`: the game runs the RDI core with RMCP, so its address line is awaited.
+/// `game_tools` (the MCP `game_tool_list`): the game runs the RDI core with RMCP, so its address line is awaited.
 fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], version_dir: &Path, version_id: &str, room_port: Option<u16>, game_tools: bool) -> Result<()> {
     if game_tools {
         sessions.expect_game_tools(session);

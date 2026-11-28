@@ -84,9 +84,9 @@ pub fn initialize(params: &Value, version: &str) -> Value {
 }
 
 const INSTRUCTIONS: &str = "Tools of the RDI Minecraft launcher, acting as the signed-in player. \
-Call get_status first. A host (房间) is a multiplayer world of the player and friends; a modpack (整合包) \
-is the mod set a host plays. play_host enters a host and starts the game. Once a game runs, game_tools \
-lists what can be done inside it and game_call runs one of those tools. Talk to the player in Chinese \
+Call launcher_status_get first. A host (房间) is a multiplayer world of the player and friends; a modpack (整合包) \
+is the mod set a host plays. host_play enters a host and starts the game. Once a game runs, game_tool_list \
+lists what can be done inside it and game_tool_call runs one of those tools. Talk to the player in Chinese \
 and use the words 房间, 整合包 and 游戏.";
 
 /// A tool result as MCP expects it: text content, optionally marked as an error.

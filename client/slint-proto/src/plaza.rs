@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -27,7 +27,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-mod edit;
+pub(crate) mod edit;
+pub(crate) mod model;
+
+use model::{BaseWorld, Detail, Version, can_manage, visible};
 
 const PAGE_SIZE: usize = 60;
 const SORTS: [(&str, &str); 3] = [
@@ -103,56 +106,6 @@ fn unknown_pack_name() -> String {
     "未知整合包".into()
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Detail {
-    name: String,
-    author_id: String,
-    #[serde(default)]
-    author_name: String,
-    info: Option<String>,
-    source_url: Option<String>,
-    modloader: String,
-    mc_ver: String,
-    #[serde(default)]
-    categories: Vec<String>,
-    #[serde(default)]
-    versions: Vec<Version>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Version {
-    name: String,
-    status: String,
-    time: u64,
-    uploader_id: Option<String>,
-    total_size: Option<u64>,
-    #[serde(default)]
-    mods: Vec<Mod>,
-    #[serde(default)]
-    client_extras: Vec<Extra>,
-    base_world: Option<BaseWorld>,
-}
-#[derive(Deserialize)]
-struct Extra {
-    slug: String,
-    #[serde(rename = "type")]
-    kind: String,
-}
-/// `Modpack.Version.BaseWorldBinding`.
-#[derive(Clone, Deserialize, serde::Serialize)]
-struct BaseWorld {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    required: bool,
-}
-
-/// `canManageModpackVersion`: davickk, the pack's author or the version's uploader.
-fn can_manage(version: &Version, uid: &str, is_dav: bool, author_id: &str) -> bool {
-    is_dav || author_id == uid || version.uploader_id.as_deref() == Some(uid)
-}
 
 /// The version page's base world line: the manager row of `ModpackVersionInfoScreen`, or what a
 /// player sees.
@@ -167,9 +120,6 @@ fn base_world_text(binding: Option<&BaseWorld>, manager: bool) -> &'static str {
     }
 }
 
-fn visible(version: &Version, uid: &str, is_author: bool) -> bool {
-    is_author || version.status == "OK" || version.uploader_id.as_deref() == Some(uid)
-}
 
 /// The Chinese names of the known categories, in the pack's order.
 fn category_labels(entries: &[String]) -> Vec<&'static str> {
@@ -1035,7 +985,7 @@ impl Plaza {
                     let phase = |text: String| {
                         let _ = progress.send(Reply::MatchProgress(epoch, text));
                     };
-                    match_jars(&runtime, &catalog, &paths, &minecraft, &phase)
+                    edit::match_jars(&runtime, &catalog, &paths, &minecraft, &phase)
                 })
                 .await?
             }
@@ -1423,50 +1373,6 @@ fn edit_row(state: &edit::EditState) -> ModEditRow {
         urls: state.urls.as_str().into(),
         side: edit::side_key(state.side).into(),
     }
-}
-
-/// `matchHostExtraModFiles`: the jars that suit the pack's Minecraft version, matched on
-/// Modrinth then CurseForge as the upload does; returns the mods and why the other jars cannot
-/// be added. Blocks, so it runs on a blocking thread.
-fn match_jars(
-    runtime: &Handle,
-    catalog: &Arc<crate::catalog::Catalog>,
-    paths: &[PathBuf],
-    minecraft: &str,
-    phase: &(dyn Fn(String) + Sync),
-) -> Result<(Vec<Mod>, Vec<String>)> {
-    let mut rejected = Vec::new();
-    let mut compatible = Vec::new();
-    for path in paths {
-        match edit::minecraft_mismatch(path, minecraft) {
-            Some(reason) => rejected.push(reason),
-            None => compatible.push(path.clone()),
-        }
-    }
-    if compatible.is_empty() {
-        return Ok((vec![], rejected));
-    }
-    phase("正在读取mod信息，请稍等一分钟".into());
-    let progress = |p: crate::upload::reader::Progress| match p {
-        crate::upload::reader::Progress::Phase(text) => phase(text),
-        crate::upload::reader::Progress::Percent(..) => {}
-        crate::upload::reader::Progress::Warn(text) => tracing::warn!(warning = %text, "匹配Mod警告"),
-    };
-    let slugs = |asked: &BTreeSet<String>| -> BTreeMap<String, String> { crate::upload::manifest::catalog_mr_slugs(catalog, asked) };
-    let ctx = crate::upload::reader::Context {
-        runtime: runtime.clone(),
-        platforms: crate::upload::platform::Platforms::new(catalog.transport()),
-        work_dir: std::env::temp_dir(),
-        cancel: Default::default(),
-        progress: &progress,
-        mr_slugs: &slugs,
-    };
-    let (found, unmatched) = crate::upload::reader::match_jars(&ctx, &compatible)?;
-    for path in unmatched {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        rejected.push(format!("{name}: 没有在Modrinth或CurseForge上找到对应信息"));
-    }
-    Ok((found, rejected))
 }
 
 impl Drop for Plaza {

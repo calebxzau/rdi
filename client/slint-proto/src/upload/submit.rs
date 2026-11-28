@@ -69,7 +69,7 @@ pub fn test_gate(gate: &TestGate, tests: &super::tester::Tests) -> Result<()> {
     Ok(())
 }
 
-/// What `upload_modpack` needs beyond the draft.
+/// What `modpack_upload_draft_submit` needs beyond the draft.
 pub struct Needs {
     pub api: crate::api::Client,
     pub deps: Deps,

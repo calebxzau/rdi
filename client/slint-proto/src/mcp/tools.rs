@@ -40,12 +40,12 @@ fn no_arguments() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 fn host_id_schema() -> Value {
-    json!({"type": "object", "properties": {"host_id": {"type": "string", "description": "The host (房间) id from list_hosts."}},
+    json!({"type": "object", "properties": {"host_id": {"type": "string", "description": "The host (房间) id from host_list."}},
         "required": ["host_id"], "additionalProperties": false})
 }
 fn play_host_schema() -> Value {
     json!({"type": "object", "properties": {
-        "host_id": {"type": "string", "description": "The host (房间) id from list_hosts."},
+        "host_id": {"type": "string", "description": "The host (房间) id from host_list."},
         "allow_duplicate": {"type": "boolean", "description": "Start although the same modpack already runs. Only after the player agreed: two copies can conflict over saves and configs."}},
         "required": ["host_id"], "additionalProperties": false})
 }
@@ -55,20 +55,20 @@ fn task_id_schema() -> Value {
 }
 fn game_log_schema() -> Value {
     json!({"type": "object", "properties": {
-        "session": {"type": "string", "description": "The game session id from get_status. May be left out when one game runs."},
+        "session": {"type": "string", "description": "The game session id from launcher_status_get. May be left out when one game runs."},
         "tail": {"type": "integer", "minimum": 1, "maximum": MAX_LOG_TAIL, "description": "How many of the newest lines; default 100."}},
         "additionalProperties": false})
 }
 fn game_tools_schema() -> Value {
     json!({"type": "object", "properties": {
-        "session": {"type": "string", "description": "The game session id from get_status. May be left out when one game has game tools."}},
+        "session": {"type": "string", "description": "The game session id from launcher_status_get. May be left out when one game has game tools."}},
         "additionalProperties": false})
 }
 fn game_call_schema() -> Value {
     json!({"type": "object", "properties": {
-        "tool": {"type": "string", "description": "The name of an in-game tool from game_tools."},
-        "arguments": {"type": "object", "description": "The in-game tool's arguments, as its input schema in game_tools describes."},
-        "session": {"type": "string", "description": "The game session id from get_status. May be left out when one game has game tools."}},
+        "tool": {"type": "string", "description": "The name of an in-game tool from game_tool_list."},
+        "arguments": {"type": "object", "description": "The in-game tool's arguments, as its input schema in game_tool_list describes."},
+        "session": {"type": "string", "description": "The game session id from launcher_status_get. May be left out when one game has game tools."}},
         "required": ["tool"], "additionalProperties": false})
 }
 fn upload_check_schema() -> Value {
@@ -81,30 +81,75 @@ fn upload_check_schema() -> Value {
         "info": {"type": "string", "description": "Short introduction (简介) of a new pack, 10 to 100 characters."},
         "icon_url": {"type": "string", "description": "Icon image address of a new pack, on the pack's publishing site (CurseForge, Modrinth, MC百科, bilibili and similar)."},
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
-        "update_modpack_id": {"type": "string", "description": "Upload a new version of this existing pack (an id from list_my_modpacks) instead of a new pack."}},
+        "update_modpack_id": {"type": "string", "description": "Upload a new version of this existing pack (an id from modpack_uploadable_list) instead of a new pack."}},
         "required": ["path"], "additionalProperties": false})
 }
 fn draft_id_schema() -> Value {
-    json!({"type": "object", "properties": {"draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."}},
+    json!({"type": "object", "properties": {"draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."}},
         "required": ["draft_id"], "additionalProperties": false})
+}
+fn version_props() -> serde_json::Map<String, Value> {
+    let value = json!({
+        "modpack_id": {"type": "string", "description": "The modpack (整合包) id, from modpack_uploadable_list."},
+        "version": {"type": "string", "description": "The version name, as modpack_uploadable_list lists it."}});
+    value.as_object().cloned().unwrap_or_default()
+}
+fn version_schema_with(extra: Value, required: &[&str]) -> Value {
+    let mut properties = version_props();
+    if let Some(extra) = extra.as_object() {
+        properties.extend(extra.clone());
+    }
+    let mut needed = vec!["modpack_id", "version"];
+    needed.extend_from_slice(required);
+    json!({"type": "object", "properties": properties, "required": needed, "additionalProperties": false})
+}
+fn version_schema() -> Value {
+    version_schema_with(json!({}), &[])
+}
+fn version_mod_list_schema() -> Value {
+    version_schema_with(json!({
+        "side": {"type": "string", "enum": ["client", "server", "both", "unknown"], "description": "Only the mods of this side."},
+        "query": {"type": "string", "description": "Only the mods whose name or slug contains this text."}}), &[])
+}
+fn version_mod_add_schema() -> Value {
+    version_schema_with(json!({
+        "jar_paths": {"type": "array", "items": {"type": "string"}, "description": "Full paths of the mod jars on this computer."},
+        "side": {"type": "string", "enum": ["client", "server", "both"], "description": "Give every added mod this side instead of the platforms' tags."}}), &["jar_paths"])
+}
+fn version_mod_edit_schema() -> Value {
+    version_schema_with(json!({
+        "changes": {"type": "array", "description": "One entry per mod; fields left out stay as they are.", "items": {"type": "object", "properties": {
+            "mod": {"type": "string", "description": "The mod as modpack_version_mod_list names it: its slug, or its full id when slugs repeat."},
+            "side": {"type": "string", "enum": ["client", "server", "both"]},
+            "platform": {"type": "string"},
+            "project_id": {"type": "string"},
+            "slug": {"type": "string"},
+            "file_id": {"type": "string"},
+            "hash": {"type": "string"},
+            "urls": {"type": "array", "items": {"type": "string"}, "description": "Download addresses; replaces the old ones."}},
+            "required": ["mod"], "additionalProperties": false}}}), &["changes"])
+}
+fn version_mod_delete_schema() -> Value {
+    version_schema_with(json!({
+        "mods": {"type": "array", "items": {"type": "string"}, "description": "The mods as modpack_version_mod_list names them."}}), &["mods"])
 }
 fn upload_draft_schema() -> Value {
     json!({"type": "object", "properties": {
-        "draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."},
+        "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
         "mods": {"type": "string", "enum": super::render::ModFilter::NAMES,
             "description": "Also list these mods, one row each: all, one side (client, server, both, unknown) or missing_jar. Leave it out to see the draft only, as when polling a test."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
 fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
-        "draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."},
+        "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
         "target": {"type": "string", "enum": ["client", "server"], "description": "Which test to start."}},
         "required": ["draft_id", "target"], "additionalProperties": false})
 }
 fn upload_edit_schema() -> Value {
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
     json!({"type": "object", "properties": {
-        "draft_id": {"type": "string", "description": "The draft_id from upload_modpack_check."},
+        "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
         "name": {"type": "string", "description": "Modpack name of a new pack."},
         "version": {"type": "string", "description": "Version name. Spaces become underscores."},
         "categories": {"type": "array", "items": {"type": "string"}, "description": format!("1 to 4 category names for a new pack: {}", categories.join(", "))},
@@ -113,134 +158,166 @@ fn upload_edit_schema() -> Value {
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
         "mod_sides": {"type": "array", "description": "Sides to set. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
-                "mod": {"type": "string", "description": "The mod as the mod column of get_upload_draft names it: its slug, or its full id when slugs repeat."},
+                "mod": {"type": "string", "description": "The mod as the mod column of modpack_upload_draft_get names it: its slug, or its full id when slugs repeat."},
                 "side": {"type": "string", "enum": ["client", "server", "both"], "description": "client: only players' games load it; server: only the host (房间) server; both: both."}},
                 "required": ["mod", "side"], "additionalProperties": false}},
-        "server_pack_path": {"type": "string", "description": "Full path of the pack's server files (服务端整合包, a .zip or folder holding mods). A launcher task reads it and merges its mods into the draft; follow it with get_task."}},
+        "server_pack_path": {"type": "string", "description": "Full path of the pack's server files (服务端整合包, a .zip or folder holding mods). A launcher task reads it and merges its mods into the draft; follow it with task_get."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
 fn stop_game_schema() -> Value {
     json!({"type": "object", "properties": {
-        "session": {"type": "string", "description": "The game session id from get_status."},
+        "session": {"type": "string", "description": "The game session id from launcher_status_get."},
         "force": {"type": "boolean", "description": "Kill the game at once instead of asking it to close."}},
         "required": ["session"], "additionalProperties": false})
 }
 fn restart_game_schema() -> Value {
     json!({"type": "object", "properties": {
-        "session": {"type": "string", "description": "The game session id from get_status or an earlier play_host."}},
+        "session": {"type": "string", "description": "The game session id from launcher_status_get or an earlier host_play."}},
         "required": ["session"], "additionalProperties": false})
 }
 
+// Families sit together, as `tools/list` returns them, named `[namespace_]resource_action`
+// (owner, 2026-11-28).
 const TOOLS: &[Tool] = &[
     Tool {
-        name: "get_status",
+        name: "launcher_status_get",
         description: "Launcher status: version, the signed-in player, running games (游戏) with whether their in-game tools are available, and active launcher tasks (任务). Call this first.",
         schema: no_arguments,
     },
     Tool {
-        name: "list_hosts",
+        name: "host_list",
         description: "The player's hosts (房间): the ones they own or joined, with modpack (整合包) name and version and whether the host can be played.",
         schema: no_arguments,
     },
     Tool {
-        name: "get_host",
+        name: "host_get",
         description: "Details of one host (房间): its modpack (整合包) and version and whether that modpack is installed, being installed or missing on this computer.",
         schema: host_id_schema,
     },
     Tool {
-        name: "play_host",
-        description: "Enter a host (房间): starts the host and the game. The result says whether the game started (with its session id), the modpack must be installed first (install_host_modpack, after asking the player: it can be a large download), is being installed, already runs (call again with allow_duplicate only if the player agrees), or Java 25 is missing and the player must install it from the launcher.",
+        name: "host_play",
+        description: "Enter a host (房间): starts the host and the game. The result says whether the game started (with its session id), the modpack must be installed first (host_modpack_install, after asking the player: it can be a large download), is being installed, already runs (call again with allow_duplicate only if the player agrees), or Java 25 is missing and the player must install it from the launcher.",
         schema: play_host_schema,
     },
     Tool {
-        name: "install_host_modpack",
-        description: "Start installing a host's modpack (整合包). Returns a task id; follow it with get_task. Call play_host again once it is done.",
+        name: "host_modpack_install",
+        description: "Start installing a host's modpack (整合包). Returns a task id; follow it with task_get. Call host_play again once it is done.",
         schema: host_id_schema,
     },
     Tool {
-        name: "list_modpacks",
-        description: "Modpacks (整合包) installed on this computer, read only.",
-        schema: no_arguments,
-    },
-    Tool {
-        name: "list_tasks",
+        name: "task_list",
         description: "Launcher tasks (任务) such as modpack installs, newest first, with status and progress.",
         schema: no_arguments,
     },
     Tool {
-        name: "get_task",
+        name: "task_get",
         description: "One launcher task (任务) with its steps and progress.",
         schema: task_id_schema,
     },
     Tool {
-        name: "cancel_task",
+        name: "task_cancel",
         description: "Cancel a running launcher task (任务).",
         schema: task_id_schema,
     },
     Tool {
-        name: "get_game_log",
+        name: "game_log_get",
         description: "The newest lines of a game's console output (游戏日志), at most 500.",
         schema: game_log_schema,
     },
     Tool {
-        name: "game_tools",
-        description: "The tools of a running game (游戏): reading and clicking its screens, running commands, screenshots and more. They differ between game versions, so read them before game_call. Available once get_status shows game tools available.",
-        schema: game_tools_schema,
-    },
-    Tool {
-        name: "game_call",
-        description: "Run one in-game tool from game_tools in a running game (游戏) and return its result unchanged, images included.",
-        schema: game_call_schema,
-    },
-    Tool {
-        name: "list_my_modpacks",
-        description: "Modpacks (整合包) on the RDI server that the player may upload a new version to, with their versions newest first.",
-        schema: no_arguments,
-    },
-    Tool {
-        name: "upload_modpack_check",
-        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with get_task, then call get_upload_draft. Uploads nothing. A new check replaces the previous draft.",
-        schema: upload_check_schema,
-    },
-    Tool {
-        name: "get_upload_draft",
-        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the client and server test runs (status not_run, running, passed, failed or stopped, with the error and the last 40 console lines of a failed or stopped one). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; upload_modpack_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until upload_modpack_download_mods; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are often wrong. Decide each side from the jar itself: inspect its classes with the JDK (javap, jar) or by reading the class files, for example whether its code needs client-only classes (net.minecraft.client, rendering, screens) or the server, then set the sides with upload_modpack_edit.",
-        schema: upload_draft_schema,
-    },
-    Tool {
-        name: "upload_modpack_edit",
-        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; get_upload_draft lists the mods.",
-        schema: upload_edit_schema,
-    },
-    Tool {
-        name: "upload_modpack_download_mods",
-        description: "Download into the launcher's cache the jars of the draft's mods that are not on this computer yet, so that every jar can be inspected. Returns a task id to follow with get_task, or `complete` when nothing is missing.",
-        schema: draft_id_schema,
-    },
-    Tool {
-        name: "upload_modpack_test",
-        description: "Start the client or the server test (客户端测试, 服务端测试) of an upload draft as a launcher task; every mod jar must be downloaded first. The server test installs the local test server the first time (a large download) and passes by itself once the server has started. The client test opens the modpack in a game window and passes only when the player creates a singleplayer world (单机存档) and sends 开始运行客户端测试 in chat: tell the player to do that, then poll get_upload_draft (without mods) until the client test is passed or failed. A crash fails a test; cancel_task stops one. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
-        schema: upload_test_schema,
-    },
-    Tool {
-        name: "upload_modpack",
-        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. Without a server pack the client and the server test (upload_modpack_test) must have passed with the current mod sides. Returns a task id; follow it with get_task. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
-        schema: draft_id_schema,
-    },
-    Tool {
-        name: "upload_modpack_discard",
-        description: "Throw away the upload draft (上传草稿) and its temporary files.",
-        schema: draft_id_schema,
-    },
-    Tool {
-        name: "stop_game",
+        name: "game_stop",
         description: "Stop a running game (游戏). Unsaved progress in a single-player world can be lost; ask the player first.",
         schema: stop_game_schema,
     },
     Tool {
-        name: "restart_game",
+        name: "game_restart",
         description: "Restart a game (游戏), running or ended: it is closed, then started the same way again as a new session. Unsaved progress in a single-player world can be lost; ask the player first. Games found again after a launcher restart and save import marking games cannot be restarted.",
         schema: restart_game_schema,
+    },
+    Tool {
+        name: "game_tool_list",
+        description: "The tools of a running game (游戏): reading and clicking its screens, running commands, screenshots and more. They differ between game versions, so read them before game_tool_call. Available once launcher_status_get shows game tools available.",
+        schema: game_tools_schema,
+    },
+    Tool {
+        name: "game_tool_call",
+        description: "Run one in-game tool from game_tool_list in a running game (游戏) and return its result unchanged, images included.",
+        schema: game_call_schema,
+    },
+    Tool {
+        name: "modpack_installed_list",
+        description: "Modpacks (整合包) installed on this computer, read only.",
+        schema: no_arguments,
+    },
+    Tool {
+        name: "modpack_uploadable_list",
+        description: "Modpacks (整合包) on the RDI server that the player may upload a new version to, with their versions newest first.",
+        schema: no_arguments,
+    },
+    Tool {
+        name: "modpack_upload_draft_create",
+        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. A new check replaces the previous draft.",
+        schema: upload_check_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_get",
+        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the client and server test runs (status not_run, running, passed, failed or stopped, with the error and the last 40 console lines of a failed or stopped one). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; modpack_upload_draft_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until modpack_upload_draft_mod_download; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are often wrong. Decide each side from the jar itself: inspect its classes with the JDK (javap, jar) or by reading the class files, for example whether its code needs client-only classes (net.minecraft.client, rendering, screens) or the server, then set the sides with modpack_upload_draft_edit.",
+        schema: upload_draft_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_edit",
+        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
+        schema: upload_edit_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_mod_download",
+        description: "Download into the launcher's cache the jars of the draft's mods that are not on this computer yet, so that every jar can be inspected. Returns a task id to follow with task_get, or `complete` when nothing is missing.",
+        schema: draft_id_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_test",
+        description: "Start the client or the server test (客户端测试, 服务端测试) of an upload draft as a launcher task; every mod jar must be downloaded first. The server test installs the local test server the first time (a large download) and passes by itself once the server has started. The client test opens the modpack in a game window and passes only when the player creates a singleplayer world (单机存档) and sends 开始运行客户端测试 in chat: tell the player to do that, then poll modpack_upload_draft_get (without mods) until the client test is passed or failed. A crash fails a test; task_cancel stops one. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
+        schema: upload_test_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_submit",
+        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. Without a server pack the client and the server test (modpack_upload_draft_test) must have passed with the current mod sides. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
+        schema: draft_id_schema,
+    },
+    Tool {
+        name: "modpack_upload_draft_discard",
+        description: "Throw away the upload draft (上传草稿) and its temporary files.",
+        schema: draft_id_schema,
+    },
+    Tool {
+        name: "modpack_version_mod_list",
+        description: "The mods of a published modpack version (整合包版本) on the RDI server, one row each (mod | side | platform project_id file_id), with the version's build status and whether the player may change it: its uploader, the modpack's author and davickk may. side and query narrow the rows.",
+        schema: version_mod_list_schema,
+    },
+    Tool {
+        name: "modpack_version_mod_add",
+        description: "Add mods to a published modpack version from jar files on this computer, as the version page does: jars made for another Minecraft version are left out, the others are identified on Modrinth and CurseForge (a jar found on neither is left out), and mods the version already has are skipped. Runs as a launcher task; follow it with task_get, whose done message names what was added and what was left out and why. The sides come from the platforms' tags unless side is given; check them with modpack_version_mod_list and fix them with modpack_version_mod_edit. Call it only after the player agreed.",
+        schema: version_mod_add_schema,
+    },
+    Tool {
+        name: "modpack_version_mod_edit",
+        description: "Change mods of a published modpack version: the side (client, server or both) or the platform record (platform, project_id, slug, file_id, hash, urls). Fields left out stay as they are. Call it only after the player agreed.",
+        schema: version_mod_edit_schema,
+    },
+    Tool {
+        name: "modpack_version_mod_delete",
+        description: "Delete mods from a published modpack version. The server refuses while any host (房间) uses the modpack, running or stopped, and names those hosts. Call it only after the player agreed: it cannot be undone.",
+        schema: version_mod_delete_schema,
+    },
+    Tool {
+        name: "modpack_version_delete",
+        description: "Delete a whole published modpack version and its files. The server refuses while any host (房间) uses the modpack, running or stopped, or while the version is being built. Call it only after the player agreed: it cannot be undone.",
+        schema: version_schema,
+    },
+    Tool {
+        name: "modpack_version_rebuild",
+        description: "Build a published modpack version's files again, for a version whose build failed or whose files are broken; changing mods does not need it. Its mods cannot change until the build is done; poll modpack_version_mod_list until the status is OK (FAIL means it failed again).",
+        schema: version_schema,
     },
 ];
 
@@ -257,7 +334,7 @@ pub fn list() -> Value {
 pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Value, RpcError> {
     check_call(name, arguments)?;
     // The game's own result goes back as it is, images and `isError` included.
-    if name == "game_call" {
+    if name == "game_tool_call" {
         tracing::info!(tool = name, "AI助手调用工具");
         return match game_call(context, arguments).await {
             Ok(result) => Ok(result),
@@ -290,34 +367,40 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     check_call(name, arguments)?;
     tracing::info!(tool = name, "AI助手调用工具");
     Ok(match name {
-        "get_status" => get_status(context).await,
-        "list_hosts" => list_hosts(context).await,
-        "get_host" => get_host(context, arguments).await,
-        "play_host" => play_host(context, arguments).await,
-        "install_host_modpack" => install_host_modpack(context, arguments).await,
-        "list_modpacks" => list_modpacks(context).await,
-        "list_tasks" => Ok(json!({"tasks": context.tasks.list().iter().map(task_summary).collect::<Vec<_>>()})),
-        "get_task" => get_task(context, arguments),
-        "cancel_task" => cancel_task(context, arguments),
-        "get_game_log" => get_game_log(context, arguments),
-        "stop_game" => stop_game(context, arguments),
-        "restart_game" => restart_game(context, arguments).await,
-        "list_my_modpacks" => list_my_modpacks(context).await,
-        "upload_modpack_check" => upload_modpack_check(context, arguments).await,
-        "get_upload_draft" => get_upload_draft(context, arguments).await,
-        "upload_modpack_edit" => upload_modpack_edit(context, arguments).await,
-        "upload_modpack_download_mods" => upload_modpack_download_mods(context, arguments).await,
-        "upload_modpack_discard" => upload_modpack_discard(context, arguments),
-        "upload_modpack_test" => upload_modpack_test(context, arguments).await,
-        "upload_modpack" => upload_modpack(context, arguments).await,
-        "game_tools" => game_tools(context, arguments).await,
+        "launcher_status_get" => get_status(context).await,
+        "host_list" => list_hosts(context).await,
+        "host_get" => get_host(context, arguments).await,
+        "host_play" => play_host(context, arguments).await,
+        "host_modpack_install" => install_host_modpack(context, arguments).await,
+        "modpack_installed_list" => list_modpacks(context).await,
+        "task_list" => Ok(json!({"tasks": context.tasks.list().iter().map(task_summary).collect::<Vec<_>>()})),
+        "task_get" => get_task(context, arguments),
+        "task_cancel" => cancel_task(context, arguments),
+        "game_log_get" => get_game_log(context, arguments),
+        "game_stop" => stop_game(context, arguments),
+        "game_restart" => restart_game(context, arguments).await,
+        "modpack_uploadable_list" => list_my_modpacks(context).await,
+        "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,
+        "modpack_upload_draft_get" => get_upload_draft(context, arguments).await,
+        "modpack_upload_draft_edit" => upload_modpack_edit(context, arguments).await,
+        "modpack_upload_draft_mod_download" => upload_modpack_download_mods(context, arguments).await,
+        "modpack_upload_draft_discard" => upload_modpack_discard(context, arguments),
+        "modpack_upload_draft_test" => upload_modpack_test(context, arguments).await,
+        "modpack_upload_draft_submit" => upload_modpack(context, arguments).await,
+        "modpack_version_mod_list" => super::versions::list(context, arguments).await,
+        "modpack_version_mod_add" => super::versions::add(context, arguments).await,
+        "modpack_version_mod_edit" => super::versions::edit(context, arguments).await,
+        "modpack_version_mod_delete" => super::versions::delete(context, arguments).await,
+        "modpack_version_delete" => super::versions::delete_version(context, arguments).await,
+        "modpack_version_rebuild" => super::versions::rebuild(context, arguments).await,
+        "game_tool_list" => game_tools(context, arguments).await,
         // The game's MCP result itself; `call` passes it on without `render`.
-        "game_call" => game_call(context, arguments).await,
+        "game_tool_call" => game_call(context, arguments).await,
         _ => unreachable!("listed tool without a handler"),
     })
 }
 
-fn string_arg<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
+pub(super) fn string_arg<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
     match arguments.get(name) {
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.trim()),
         Some(Value::String(_)) | None | Some(Value::Null) => bail!("缺少参数{name}"),
@@ -325,7 +408,7 @@ fn string_arg<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
     }
 }
 
-fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>> {
+pub(super) fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
@@ -418,7 +501,7 @@ pub fn pick_session(sessions: &crate::play::Sessions, given: Option<&str>, wante
     }
 }
 
-async fn signed_in(context: &Context) -> Result<super::bridge::Account> {
+pub(super) async fn signed_in(context: &Context) -> Result<super::bridge::Account> {
     context.bridge.account().await?.context(NOT_SIGNED_IN)
 }
 
@@ -479,7 +562,7 @@ async fn get_host(context: &Context, arguments: &Value) -> Result<Value> {
     }))
 }
 
-/// The answer of `play_host` for each way entering can end.
+/// The answer of `host_play` for each way entering can end.
 pub fn entered_result(entered: Entered) -> Value {
     match entered {
         Entered::Started(session) => json!({"result": "started", "session": session}),

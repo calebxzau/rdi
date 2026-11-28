@@ -225,7 +225,7 @@ fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
     let id = drafts.insert_read(loaded("forge", vec![a.clone(), b.clone()]), &cache);
     cache_jar(&cache, &a);
     let error = drafts.test_input(&id, Target::Client).err().unwrap().to_string();
-    assert_eq!(error, "客户端测试需要先下载缺失Mod1个，请先用upload_modpack_download_mods下载");
+    assert_eq!(error, "客户端测试需要先下载缺失Mod1个，请先用modpack_upload_draft_mod_download下载");
     cache_jar(&cache, &b);
     let (input, _) = drafts.test_input(&id, Target::Server).unwrap();
     assert_eq!((input.mc_version.as_str(), input.mc_label.as_str(), input.loader.as_str()), ("1.20.1", "V201", "forge"));

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Which mods `get_upload_draft` lists (`mods` argument); none by default.
+/// Which mods `modpack_upload_draft_get` lists (`mods` argument); none by default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModFilter {
     All,
@@ -54,27 +54,39 @@ impl ModFilter {
 /// The text of a successful tool result. `arguments` are the call's, already checked.
 pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
     let text = match tool {
-        "get_status" => status(value),
-        "list_hosts" => hosts(value),
-        "get_host" => host(value),
-        "play_host" => entered(value),
-        "install_host_modpack" => install(value),
-        "list_modpacks" => modpacks(value),
-        "list_tasks" => tasks(value),
-        "get_task" => task(value),
-        "cancel_task" => format!("Cancelling task {}.", s(&value["task_id"])),
-        "get_game_log" => game_log(value),
-        "stop_game" => stopped(value),
-        "restart_game" => restarted(value),
-        "game_tools" => game_tools(value),
-        "list_my_modpacks" => my_modpacks(value),
-        "upload_modpack_check" => checked(value),
-        "get_upload_draft" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
-        "upload_modpack_edit" => edited(value),
-        "upload_modpack_download_mods" => downloads(value),
-        "upload_modpack_test" => test_started(value),
-        "upload_modpack" => upload_started(value),
-        "upload_modpack_discard" => "Discarded the upload draft and its temporary files.".into(),
+        "launcher_status_get" => status(value),
+        "host_list" => hosts(value),
+        "host_get" => host(value),
+        "host_play" => entered(value),
+        "host_modpack_install" => install(value),
+        "modpack_installed_list" => modpacks(value),
+        "task_list" => tasks(value),
+        "task_get" => task(value),
+        "task_cancel" => format!("Cancelling task {}.", s(&value["task_id"])),
+        "game_log_get" => game_log(value),
+        "game_stop" => stopped(value),
+        "game_restart" => restarted(value),
+        "game_tool_list" => game_tools(value),
+        "modpack_uploadable_list" => my_modpacks(value),
+        "modpack_upload_draft_create" => checked(value),
+        "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
+        "modpack_upload_draft_edit" => edited(value),
+        "modpack_upload_draft_mod_download" => downloads(value),
+        "modpack_upload_draft_test" => test_started(value),
+        "modpack_upload_draft_submit" => upload_started(value),
+        "modpack_upload_draft_discard" => "Discarded the upload draft and its temporary files.".into(),
+        "modpack_version_mod_list" => version_mods(value),
+        "modpack_version_mod_add" => format!(
+            "Adding the mods of {} to {}, task_id={}.\nNext: follow it with task_get; its done message names the added mods and the jars left out, with the reason. Then check the sides with modpack_version_mod_list.",
+            plural(value["jars"].as_u64().unwrap_or(0) as usize, "jar", "jars"), version_label(value), s(&value["task_id"])
+        ),
+        "modpack_version_mod_edit" => format!("Changed {} of {}: {}.", plural(list(&value["changed"]).len(), "mod", "mods"), version_label(value), joined(&value["changed"], ", ")),
+        "modpack_version_mod_delete" => format!("Deleted {} from {}: {}.", plural(list(&value["deleted"]).len(), "mod", "mods"), version_label(value), joined(&value["deleted"], ", ")),
+        "modpack_version_delete" => format!("Deleted {}.", version_label(value)),
+        "modpack_version_rebuild" => format!(
+            "Rebuilding {}; its mods cannot change until the build is done.\nNext: poll modpack_version_mod_list until the status is OK (FAIL means the build failed).",
+            version_label(value)
+        ),
         _ => serde_json::to_string(value).unwrap_or_default(),
     };
     text.trim_end().to_owned()
@@ -181,18 +193,18 @@ fn host(v: &Value) -> String {
 fn entered(v: &Value) -> String {
     match s(&v["result"]) {
         "started" => format!(
-            "The game is starting, session={}; it can take minutes.\nNext: follow it with get_status or get_game_log; game_tools works once game tools are available.",
+            "The game is starting, session={}; it can take minutes.\nNext: follow it with launcher_status_get or game_log_get; game_tool_list works once game tools are available.",
             s(&v["session"])
         ),
-        "duplicate" => "This modpack is already running. Starting it again can make the two games clash over saves, configs, logs or the mod cache.\nNext: only if the player agrees, call play_host again with allow_duplicate=true.".into(),
+        "duplicate" => "This modpack is already running. Starting it again can make the two games clash over saves, configs, logs or the mod cache.\nNext: only if the player agrees, call host_play again with allow_duplicate=true.".into(),
         "need_install" => {
             let size = present(&v["size"]).map(|size| format!(" ({size})")).unwrap_or_default();
             format!(
-                "The modpack {} {} is not on this computer{size}.\nNext: ask the player, call install_host_modpack, then play_host once its task is done.",
+                "The modpack {} {} is not on this computer{size}.\nNext: ask the player, call host_modpack_install, then host_play once its task is done.",
                 s(&v["modpack"]), s(&v["modpack_version"])
             )
         }
-        "installing" => format!("The modpack is downloading, task_id={}.\nNext: call play_host once the task is done.", s(&v["task_id"])),
+        "installing" => format!("The modpack is downloading, task_id={}.\nNext: call host_play once the task is done.", s(&v["task_id"])),
         "java_missing" => "Java 25 (a full 64-bit JDK) is missing. Ask the player to enter the host in the launcher, which offers to download and install it.".into(),
         _ => serde_json::to_string(v).unwrap_or_default(),
     }
@@ -200,10 +212,10 @@ fn entered(v: &Value) -> String {
 
 fn install(v: &Value) -> String {
     match s(&v["result"]) {
-        "installed" => "The modpack is installed.\nNext: call play_host.".into(),
+        "installed" => "The modpack is installed.\nNext: call host_play.".into(),
         "installing" => format!("The modpack is downloading, task_id={}.", s(&v["task_id"])),
         _ => format!(
-            "Installing the modpack {} {}, task_id={}.\nNext: follow it with get_task, then call play_host.",
+            "Installing the modpack {} {}, task_id={}.\nNext: follow it with task_get, then call host_play.",
             s(&v["modpack"]), s(&v["modpack_version"]), s(&v["task_id"])
         ),
     }
@@ -283,7 +295,7 @@ fn game_tools(v: &Value) -> String {
             let _ = write!(out, "\n  arguments: {}", serde_json::to_string(schema).unwrap_or_default());
         }
     }
-    out.push_str("\nNext: call one with game_call, tool = its name, arguments as given.");
+    out.push_str("\nNext: call one with game_tool_call, tool = its name, arguments as given.");
     out
 }
 
@@ -307,8 +319,48 @@ fn my_modpacks(v: &Value) -> String {
     out
 }
 
-/// The upload flow, told once by `upload_modpack_check`.
-const UPLOAD_FLOW: &str = "Steps: wait for the reading task; upload_modpack_download_mods for the missing jars; inspect the jars and set the sides with upload_modpack_edit; upload_modpack_test for the server and the client test; upload_modpack once the player agreed.";
+/// `version 1.0.1 of 星门归途 (modpack_id=…)`.
+fn version_label(v: &Value) -> String {
+    format!("version {} of {} (modpack_id={})", s(&v["version"]), s(&v["modpack"]), s(&v["modpack_id"]))
+}
+
+fn version_mods(v: &Value) -> String {
+    let mut out = format!("{}: status {}, {}", capitalized(&version_label(v)), s(&v["status"]), plural(v["total"].as_u64().unwrap_or(0) as usize, "mod", "mods"));
+    match (v["can_manage"] == true, s(&v["status"])) {
+        (false, _) => out.push_str("; the player can view it but not change it (only its uploader, the modpack's author and davickk can)."),
+        (true, "OK") => out.push_str("; the player can change it."),
+        (true, "WAIT" | "BUILDING") => out.push_str("; it is being built, so its mods cannot change until the status is OK."),
+        (true, _) => out.push_str("; its build failed, so rebuild it (modpack_version_rebuild) before changing its mods."),
+    }
+    let c = &v["counts"];
+    let _ = write!(out, "\nMods: both {}, client {}, server {}, unknown {}", c["both"], c["client"], c["server"], c["unknown"]);
+    let rows = list(&v["mods"]);
+    let mut which = Vec::new();
+    if let Some(side) = present(&v["filter"]["side"]) {
+        which.push(format!("with side {side}"));
+    }
+    if let Some(query) = present(&v["filter"]["query"]) {
+        which.push(format!("matching \"{query}\""));
+    }
+    let which = if which.is_empty() { String::new() } else { format!(" {}", which.join(" ")) };
+    if rows.is_empty() {
+        let _ = write!(out, "\nNo mods{which}.");
+        return out;
+    }
+    let _ = write!(out, "\n{}{which} (mod | side | platform project_id file_id):", plural(rows.len(), "mod", "mods"));
+    for m in rows {
+        let _ = write!(out, "\n  {} | {} | {} {} {}", s(&m["name"]), s(&m["side"]), s(&m["platform"]), s(&m["project_id"]), s(&m["file_id"]));
+    }
+    out
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The upload flow, told once by `modpack_upload_draft_create`.
+const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; inspect the jars and set the sides with modpack_upload_draft_edit; modpack_upload_draft_test for the server and the client test; modpack_upload_draft_submit once the player agreed.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -404,7 +456,7 @@ fn tests_lines(out: &mut String, tests: &Value) {
     }
 }
 
-/// The draft without its mod rows: what `get_upload_draft` shows by default, polling included.
+/// The draft without its mod rows: what `modpack_upload_draft_get` shows by default, polling included.
 fn draft_summary(out: &mut String, v: &Value) {
     match &v["upload_as"] {
         Value::String(_) => out.push_str("\nUpload as: a new modpack"),
@@ -439,7 +491,7 @@ fn draft_summary(out: &mut String, v: &Value) {
 }
 
 /// How the agent names a mod: its slug when no other mod has it, else the full id. Both work in
-/// `upload_modpack_edit`.
+/// `modpack_upload_draft_edit`.
 fn mod_names(mods: &[&Value]) -> Vec<String> {
     let mut slugs: HashMap<String, usize> = HashMap::new();
     for m in mods {
@@ -502,7 +554,7 @@ fn draft(v: &Value, filter: Option<ModFilter>) -> String {
     match filter {
         Some(filter) => mod_rows(&mut out, v, filter),
         None if v["mods"].is_array() => {
-            let _ = write!(out, "\nFor the mod rows, call get_upload_draft with mods={}.", ModFilter::NAMES.join(", "));
+            let _ = write!(out, "\nFor the mod rows, call modpack_upload_draft_get with mods={}.", ModFilter::NAMES.join(", "));
         }
         None => {}
     }
@@ -514,7 +566,7 @@ fn checked(v: &Value) -> String {
     draft_summary(&mut out, v);
     let _ = write!(out, "\n{UPLOAD_FLOW}");
     if let Some(task) = present(&v["reading_task_id"]) {
-        let _ = write!(out, "\nNext: follow task_id={task} with get_task, then call get_upload_draft.");
+        let _ = write!(out, "\nNext: follow task_id={task} with task_get, then call modpack_upload_draft_get.");
     }
     out
 }
@@ -542,10 +594,10 @@ fn edited(v: &Value) -> String {
 
 fn downloads(v: &Value) -> String {
     if v["result"] == "complete" {
-        return "Every jar is on this computer.\nNext: call get_upload_draft with mods=all (or a side) for the jar files.".into();
+        return "Every jar is on this computer.\nNext: call modpack_upload_draft_get with mods=all (or a side) for the jar files.".into();
     }
     format!(
-        "Downloading the jars of {}, task_id={}.\nNext: follow it with get_task, then call get_upload_draft with mods=all (or a side) for the jar files.",
+        "Downloading the jars of {}, task_id={}.\nNext: follow it with task_get, then call modpack_upload_draft_get with mods=all (or a side) for the jar files.",
         plural(v["mods"].as_u64().unwrap_or(0) as usize, "mod", "mods"), s(&v["task_id"])
     )
 }
@@ -554,10 +606,10 @@ fn test_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
     if v["target"] == "client" {
         format!(
-            "Client test started, task_id={task}. A game window opens once the client is prepared.\nNext: ask the player to create a singleplayer world (单机存档) and send 开始运行客户端测试 in chat, then poll get_upload_draft (without mods) until the client test is passed or failed."
+            "Client test started, task_id={task}. A game window opens once the client is prepared.\nNext: ask the player to create a singleplayer world (单机存档) and send 开始运行客户端测试 in chat, then poll modpack_upload_draft_get (without mods) until the client test is passed or failed."
         )
     } else {
-        format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with get_task or get_upload_draft.")
+        format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with task_get or modpack_upload_draft_get.")
     }
 }
 
@@ -566,7 +618,7 @@ fn upload_started(v: &Value) -> String {
         return format!("The upload is already running, task_id={}.", s(&v["task_id"]));
     }
     format!(
-        "Upload started, task_id={}: it builds the archive, uploads and publishes it, then installs the modpack on this computer. The draft is used up.\nNext: follow it with get_task.",
+        "Upload started, task_id={}: it builds the archive, uploads and publishes it, then installs the modpack on this computer. The draft is used up.\nNext: follow it with task_get.",
         s(&v["task_id"])
     )
 }

@@ -1,4 +1,4 @@
-//! Stage A5a: the upload draft of owner decision E6. `upload_modpack_check` makes one and a
+//! Stage A5a: the upload draft of owner decision E6. `modpack_upload_draft_create` makes one and a
 //! launcher task reads the pack into it (Kotlin `loadClientPack` with `prepareClientPack`);
 //! then the agent reads the mods with their jar files, sets sides (`updateModSide`), adds a
 //! server pack (`loadServerPack`) and downloads the jars that are not local yet
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 pub const IDLE: Duration = Duration::from_secs(60 * 60);
 const DIR_PREFIX: &str = "upload-draft-";
-pub const GONE: &str = "上传草稿不存在或已过期，请重新调用upload_modpack_check";
+pub const GONE: &str = "上传草稿不存在或已过期，请重新调用modpack_upload_draft_create";
 /// `MODPACK_UPLOAD_MCA_WARNING`.
 pub const MCA_WARNING: &str = "可能含有内置地图，请创建地图模板，详见说明书。";
 const READING: &str = "整合包正在读取中，请等读取任务完成后再试";
@@ -148,7 +148,7 @@ impl Draft {
     pub(super) fn pack_mut(&mut self) -> Result<&mut Pack> {
         match &self.phase {
             Phase::Reading { .. } => bail!(READING),
-            Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用upload_modpack_check"),
+            Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_create"),
             Phase::Ready => {}
         }
         self.pack.as_mut().ok_or_else(|| anyhow::anyhow!(READING))
@@ -511,7 +511,7 @@ impl Drafts {
             let pack = draft.pack_mut()?;
             let label = target.label();
             let missing = prepare::missing_mods(&cache, &pack.mods).len();
-            ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用upload_modpack_download_mods下载");
+            ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用modpack_upload_draft_mod_download下载");
             let mc_version = crate::import::scanner::version_label(&summary.mc_version).to_owned();
             if target == Target::Server && crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
                 bail!("不支持{mc_version} {}测试服务端", summary.loader);

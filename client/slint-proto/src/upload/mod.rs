@@ -50,7 +50,7 @@ mod tests;
 
 use anyhow::Result;
 
-/// What `upload_modpack_check` reports.
+/// What `modpack_upload_draft_create` reports.
 #[derive(Debug)]
 pub struct Check {
     pub summary: source::Summary,
