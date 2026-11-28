@@ -10,6 +10,7 @@ import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
 import { Hint } from "components/hint.slint";
+import { FigureTouchArea } from "components/figure_touch_area.slint";
 import { RoomPages } from "room_pages.slint";
 
 export struct RoomInfo {
@@ -48,6 +49,11 @@ export global Rooms {
     in-out property <bool> figures;
     /// The member card under the pointer; its player turns.
     in-out property <string> hovered-member;
+    /// The member being dragged (2026-11-28: the camera orbits their player) and the pointer's
+    /// offset from the press point; read by the render loop (src/member_figures.rs).
+    in-out property <string> dragged-member;
+    in-out property <length> drag-x;
+    in-out property <length> drag-y;
     in-out property <bool> can-invite;
     in-out property <bool> deleting;
     /// A room game is being prepared (src/app.rs `start_room`); 开始游玩 waits meanwhile.
@@ -246,6 +252,8 @@ export component RoomDetails inherits Rectangle {
             if Rooms.members-loading && Rooms.members.length == 0: LoadingState { x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: 48px; }
             if Rooms.members-note != "": Text { x: members.block-x; y: members.block-y + 40px; text: Rooms.members-note; color: #ba3434; font-size: 14px; }
             chips := Flickable {
+                // A drag on a 3D player orbits its camera, so the cards only scroll with the wheel then.
+                interactive: !Rooms.figures;
                 // As tall as the chips, so Compose's page row sits right under them.
                 x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: members.grid-height;
                 content-height: ceil(members.cells / members.columns) * (members.chip-height + members.gap);
@@ -281,8 +289,24 @@ export component RoomDetails inherits Rectangle {
                             Text { text: member.name; color: white; font-size: 13px; overflow: elide; vertical-alignment: center; min-width: 0px; }
                         }
                     }
-                    member-touch := TouchArea { mouse-cursor: member.menu ? pointer : default;
-                        clicked => { Hint.clear(); if member.menu { Rooms.menu-x = parent.absolute-position.x; Rooms.menu-y = parent.absolute-position.y + parent.height; Rooms.action("menu", member.id); } }
+                    member-touch := FigureTouchArea {
+                        mouse-cursor: !Rooms.figures ? (member.menu ? MouseCursor.pointer : MouseCursor.default)
+                            : self.dragging && self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                        drag-changed(on) => {
+                            if !Rooms.figures { return; }
+                            if on {
+                                Hint.clear();
+                                Rooms.drag-x = 0px;
+                                Rooms.drag-y = 0px;
+                                Rooms.dragged-member = member.id;
+                            } else if Rooms.dragged-member == member.id {
+                                Rooms.dragged-member = "";
+                            }
+                        }
+                        drag-moved(x, y) => {
+                            if Rooms.dragged-member == member.id { Rooms.drag-x = x; Rooms.drag-y = y; }
+                        }
+                        tapped => { Hint.clear(); if member.menu { Rooms.menu-x = parent.absolute-position.x; Rooms.menu-y = parent.absolute-position.y + parent.height; Rooms.action("menu", member.id); } }
                         changed has-hover => {
                             if self.has-hover {
                                 Rooms.hovered-member = member.id;

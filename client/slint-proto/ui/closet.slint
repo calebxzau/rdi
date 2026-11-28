@@ -3,6 +3,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { GlassButton } from "components/glass_button.slint";
+import { FigureTouchArea } from "components/figure_touch_area.slint";
 import { ErrorState, LoadingState } from "components/shared.slint";
 import { PageCard, DialogCard, DialogTitle } from "room_pages.slint";
 import { Theme } from "theme.slint";
@@ -18,6 +19,10 @@ export global Closet {
     // 0 waiting, 1 the turning player, 2 the skin site's still picture.
     in-out property <int> avatar-state;
     in-out property <image> avatar;
+    // Dragging the preview orbits the camera; the offset is from the press point.
+    in-out property <bool> avatar-dragged;
+    in-out property <length> avatar-drag-x;
+    in-out property <length> avatar-drag-y;
     in-out property <image> fallback;
     // 导入正版皮肤/披风.
     in-out property <bool> mojang-open;
@@ -49,6 +54,15 @@ export component SkinPreviewPage inherits PageCard {
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                 height: parent.height * 0.9; width: self.height * 2 / 3;
                 source: Closet.avatar; image-fit: contain; accessible-role: image; accessible-label: Closet.title;
+                // 2026-11-28: dragging orbits the camera (src/main.rs reads the offset).
+                FigureTouchArea {
+                    drag-changed(on) => {
+                        Closet.avatar-drag-x = 0px;
+                        Closet.avatar-drag-y = 0px;
+                        Closet.avatar-dragged = on;
+                    }
+                    drag-moved(x, y) => { Closet.avatar-drag-x = x; Closet.avatar-drag-y = y; }
+                }
             }
             if !Closet.loading && Closet.error == "" && Closet.avatar-state == 2: Image {
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;

@@ -682,9 +682,16 @@ fn open(url: &str) {
 }
 
 /// The id of the player under the pointer on 个人信息, or empty.
-pub fn hovered(ui: &AppWindow) -> String {
+/// The pointer over 个人信息's player: hovered, or dragged to orbit the camera.
+pub fn pointer(ui: &AppWindow) -> crate::member_figures::Pointer {
     let g = account(ui);
-    if g.get_figure_hovered() { ui.global::<Account>().get_me_id().to_string() } else { String::new() }
+    let id = g.get_me_id().to_string();
+    crate::member_figures::Pointer {
+        hovered: if g.get_figure_hovered() { id.clone() } else { String::new() },
+        dragged: if g.get_figure_dragged() { id } else { String::new() },
+        drag_x: g.get_figure_drag_x(),
+        drag_y: g.get_figure_drag_y(),
+    }
 }
 
 /// Puts the drawn player on 个人信息.

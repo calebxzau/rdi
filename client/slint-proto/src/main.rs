@@ -241,7 +241,8 @@ fn run() -> anyhow::Result<()> {
     let mut avatar_renderer: Option<rdi_renderer::avatar::Renderer> = None;
     let mut member_drawer = member_figures::Drawer::new("member", member_figures::FIGURE_WIDTH, member_figures::FIGURE_HEIGHT);
     let mut me_drawer = member_figures::Drawer::new("me", account_ui::FIGURE_WIDTH, account_ui::FIGURE_HEIGHT);
-    let avatar_clock = Instant::now();
+    // The skin preview's turn, walk and drag; a new one each time the preview opens.
+    let mut preview_motion: Option<member_figures::Motion> = None;
     let mut failed = false;
     let mut first = true;
     let mut frame_pacing = scene::perf::FramePacing::default();
@@ -369,11 +370,19 @@ fn run() -> anyhow::Result<()> {
                             if let Some(a) = &mut avatar_renderer { a.remove_figure(PREVIEW); }
                             slot.clear = false;
                         }
+                        if !slot.active || slot.failed {
+                            preview_motion = None;
+                        }
                         if slot.active && !slot.failed {
+                            let closet = ui.global::<Closet>();
+                            let scale = ui.window().scale_factor();
+                            let drag = closet.get_avatar_dragged().then(|| (closet.get_avatar_drag_x() * scale, closet.get_avatar_drag_y() * scale));
+                            let motion = preview_motion.get_or_insert_with(member_figures::Motion::front);
+                            let pose = motion.advance(true, drag, Instant::now());
                             let result = (|| -> anyhow::Result<Option<slint::Image>> {
                                 let a = member_figures::renderer(&mut avatar_renderer, make_avatar)?;
                                 if let Some(appearance) = slot.pending.take() { a.set_figure(PREVIEW, &appearance)?; }
-                                let pose = rdi_renderer::avatar::Pose::walking(0., avatar_clock.elapsed().as_secs_f64());
+                                let Some(pose) = pose else { return Ok(None) };
                                 a.render(PREVIEW, pose, 600, 900)?
                                     .map(|texture| slint::Image::try_from(texture).map_err(|e| anyhow::anyhow!("预览纹理无法交给Slint：{e}")))
                                     .transpose()
@@ -402,8 +411,8 @@ fn run() -> anyhow::Result<()> {
                         let scale = ui.window().scale_factor();
                         let figures = app.borrow().member_figures();
                         let mut slot = figures.borrow_mut();
-                        let hovered = ui.global::<Rooms>().get_hovered_member();
-                        match member_drawer.draw(&mut slot, scale, &hovered, &mut avatar_renderer, &make_avatar) {
+                        let pointer = member_figures::rooms_pointer(&ui);
+                        match member_drawer.draw(&mut slot, scale, &pointer, &mut avatar_renderer, &make_avatar) {
                             Ok(frames) => member_figures::show_members(&ui, frames),
                             Err(error) => {
                                 tracing::error!(error = %format!("{error:#}"), "成员3D形象绘制失败；改用头像");
@@ -415,8 +424,8 @@ fn run() -> anyhow::Result<()> {
                         // 2026-11-28: 个人信息 shows the account's own figure.
                         let figures = app.borrow().me_figure();
                         let mut slot = figures.borrow_mut();
-                        let hovered = account_ui::hovered(&ui);
-                        match me_drawer.draw(&mut slot, scale, &hovered, &mut avatar_renderer, &make_avatar) {
+                        let pointer = account_ui::pointer(&ui);
+                        match me_drawer.draw(&mut slot, scale, &pointer, &mut avatar_renderer, &make_avatar) {
                             Ok(frames) => account_ui::show_figure(&ui, frames),
                             Err(error) => {
                                 tracing::error!(error = %format!("{error:#}"), "个人信息3D形象绘制失败；改用头像");

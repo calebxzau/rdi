@@ -1,0 +1,36 @@
+// 2026-11-28: the pointer area over a 3D player (Compose `PlayerModel`'s drag gesture). Dragging
+// with the left button orbits the camera; the render loop reads the offset from the press point.
+// A press that moves less than 3px stays a click and calls `tapped`.
+export component FigureTouchArea inherits TouchArea {
+    // The left button moved past the threshold since the press; stays true until the next press,
+    // so the release's `clicked` (which comes before the `up` event) can tell a drag from a click.
+    out property <bool> dragging;
+    // A press and release without a drag.
+    callback tapped();
+    // The drag started or ended (the button went up, or the pointer was taken away).
+    callback drag-changed(bool);
+    // The pointer's offset from the press point while dragging.
+    callback drag-moved(length, length);
+    mouse-cursor: self.dragging && self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            self.dragging = false;
+        }
+        if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && self.dragging && !self.pressed {
+            root.drag-changed(false);
+        }
+    }
+    moved => {
+        if !self.pressed { return; }
+        if !self.dragging && (abs(self.mouse-x - self.pressed-x) > 3px || abs(self.mouse-y - self.pressed-y) > 3px) {
+            self.dragging = true;
+            root.drag-changed(true);
+        }
+        if self.dragging {
+            root.drag-moved(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+        }
+    }
+    clicked => {
+        if !self.dragging { root.tapped(); }
+    }
+}

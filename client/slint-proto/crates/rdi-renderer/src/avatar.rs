@@ -2,7 +2,9 @@
 //! the outer layer). 2026-11-27: also the room page's members, one figure each, standing still in a
 //! three-quarter view and turning while the pointer is on them. Every figure renders into its own
 //! offscreen RGBA texture that Slint shows as an image. A moving figure alternates two output
-//! textures, so every new frame is a different image to Slint.
+//! textures, so every new frame is a different image to Slint. 2026-11-28: the camera orbits the
+//! player (Compose `PlayerModelRenderer`), so the light stays on the player's front and a drag can
+//! look from above or below.
 use crate::{
     scene::{
         self,
@@ -26,23 +28,53 @@ const ARM_SWING: f32 = 0.45;
 pub const STILL_TURN: f32 = 0.45;
 /// How long a member takes to turn back to the still pose once the pointer leaves.
 pub const SETTLE_SECONDS: f64 = 0.3;
+/// A drag, per physical pixel, as Compose's `PlayerModelRenderSession.drag`.
+const DRAG_TURN_PER_PIXEL: f32 = 0.65 * std::f32::consts::PI / 180.;
+const DRAG_PITCH_PER_PIXEL: f32 = 0.35 * std::f32::consts::PI / 180.;
+/// How far a drag looks from above or below.
+pub const MAX_PITCH: f32 = 80. * std::f32::consts::PI / 180.;
+/// The camera at `turn` and `pitch` 0, and the point it orbits.
+const EYE: Vec3 = Vec3::new(0., 20., 78.);
+const TARGET: Vec3 = Vec3::new(0., 16., 0.);
 
-/// Which way the player faces (radians about the vertical axis, 0 faces the camera) and how far
+/// Where the camera stands, in radians: `turn` around the player (0 in front of the face, growing
+/// moves round to the player's right side) and `pitch` above the usual height (negative below); and how far
 /// the arms and legs swing (-1 to 1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub turn: f32,
+    pub pitch: f32,
     pub swing: f32,
 }
 
 impl Pose {
     /// A member standing still.
-    pub const STILL: Pose = Pose { turn: STILL_TURN, swing: 0. };
+    pub const STILL: Pose = Pose { turn: STILL_TURN, pitch: 0., swing: 0. };
 
     /// Turning and walking, `seconds` after starting at `turn` with the limbs together.
     pub fn walking(turn: f32, seconds: f64) -> Self {
+        Self::walking_from(Pose { turn, pitch: 0., swing: 0. }, seconds)
+    }
+
+    /// Turning and walking on from `from`, `seconds` later, at the same height.
+    pub fn walking_from(from: Pose, seconds: f64) -> Self {
         let t = seconds as f32;
-        Self { turn: turn + t * TURN_RADIANS_PER_SECOND, swing: (t * WALK_RADIANS_PER_SECOND).sin() }
+        let phase = from.swing.clamp(-1., 1.).asin();
+        Self {
+            turn: from.turn + t * TURN_RADIANS_PER_SECOND,
+            pitch: from.pitch,
+            swing: (phase + t * WALK_RADIANS_PER_SECOND).sin(),
+        }
+    }
+
+    /// `self` with the camera dragged by (`dx`, `dy`) physical pixels: the player turns with the
+    /// pointer, as if held; dragging down looks from below.
+    pub fn dragged(self, dx: f32, dy: f32) -> Self {
+        Self {
+            turn: self.turn + dx * DRAG_TURN_PER_PIXEL,
+            pitch: (self.pitch - dy * DRAG_PITCH_PER_PIXEL).clamp(-MAX_PITCH, MAX_PITCH),
+            swing: self.swing,
+        }
     }
 
     /// From `from` back to the still pose, the short way round, `seconds` after the pointer left;
@@ -55,7 +87,7 @@ impl Pose {
         if progress >= 1. {
             return Self::STILL;
         }
-        Self { turn: from.turn + delta * ease, swing: from.swing * (1. - ease) }
+        Self { turn: from.turn + delta * ease, pitch: from.pitch * (1. - ease), swing: from.swing * (1. - ease) }
     }
 }
 
@@ -72,7 +104,16 @@ fn pivot(position: Vec3, pitch: f32) -> Mat4 {
     Mat4::from_translation(position) * Mat4::from_rotation_x(pitch) * Mat4::from_translation(-position)
 }
 
-/// The player in `pose`: turned, limbs swinging opposite each other.
+/// The camera on its orbit around the player for `pose`.
+fn eye(pose: Pose) -> Vec3 {
+    let offset = EYE - TARGET;
+    let radius = offset.length();
+    let limit = 85f32.to_radians();
+    let elevation = (offset.y.atan2(offset.z) + pose.pitch).clamp(-limit, limit);
+    TARGET + radius * Vec3::new(-pose.turn.sin() * elevation.cos(), elevation.sin(), pose.turn.cos() * elevation.cos())
+}
+
+/// The player in `pose`: seen from the orbiting camera, limbs swinging opposite each other.
 fn params(pose: Pose, slim: bool, cape: bool, aspect: f32) -> Params {
     let swing = pose.swing;
     let arm = if slim { 5.5 } else { 6. };
@@ -85,8 +126,8 @@ fn params(pose: Pose, slim: bool, cape: bool, aspect: f32) -> Params {
         pivot(Vec3::new(1.9, 12., 0.), swing * LEG_SWING),
         pivot(Vec3::new(0., 24., -2.1), 0.12 + swing.abs() * 0.18),
     ];
-    let model = Mat4::from_rotation_y(pose.turn);
-    let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0., 20., 78.), Vec3::new(0., 16., 0.), Vec3::Y);
+    let model = Mat4::IDENTITY;
+    let view = glam::camera::rh::view::look_at_mat4(eye(pose), TARGET, Vec3::Y);
     let projection = glam::camera::rh::proj::directx::perspective(30f32.to_radians(), aspect, 1., 200.);
     Params {
         vp: (projection * view).to_cols_array_2d(),
@@ -483,7 +524,7 @@ mod tests {
         assert!(halfway.turn < moving.turn && halfway.turn > STILL_TURN, "the short way back: {halfway:?}");
         assert!(halfway.swing.abs() < moving.swing.abs() || moving.swing == 0.);
         // After most of a turn the short way back goes on forward.
-        let around = Pose { turn: STILL_TURN + 5.5, swing: 0. };
+        let around = Pose { turn: STILL_TURN + 5.5, pitch: 0., swing: 0. };
         assert!(Pose::settling(around, SETTLE_SECONDS / 2.).turn > around.turn);
     }
 
@@ -513,10 +554,47 @@ mod tests {
         assert_ne!(a.bones[4], a.bones[5]);
         assert_eq!(a.traits[0], 1.);
         assert_eq!(params(Pose::walking(0., 0.3), false, false, 1.).traits[0], 0.);
-        // The model turns over time.
-        assert_ne!(params(Pose::walking(0., 0.), false, false, 1.).model, params(Pose::walking(0., 1.), false, false, 1.).model);
+        // The camera goes round over time.
+        assert_ne!(params(Pose::walking(0., 0.), false, false, 1.).vp, params(Pose::walking(0., 1.), false, false, 1.).vp);
         // A still member's limbs hang straight.
         let still = params(Pose::STILL, false, false, 1.);
         assert_eq!(still.bones[2], Mat4::IDENTITY.to_cols_array_2d());
+    }
+
+    /// Orbiting the camera by `turn` shows the same picture as turning the player the other way
+    /// in front of the old fixed camera, so the framing did not change.
+    #[test]
+    fn the_orbit_frames_the_player_as_the_fixed_camera_did() {
+        let projection = glam::camera::rh::proj::directx::perspective(30f32.to_radians(), 2. / 3., 1., 200.);
+        let fixed = projection * glam::camera::rh::view::look_at_mat4(EYE, TARGET, Vec3::Y);
+        assert!(eye(Pose { turn: 0., pitch: 0., swing: 0. }).abs_diff_eq(EYE, 1e-4));
+        for turn in [0., STILL_TURN, 2.1, -1.3] {
+            let pose = Pose { turn, pitch: 0., swing: 0. };
+            let orbit = Mat4::from_cols_array_2d(&params(pose, false, false, 2. / 3.).vp);
+            assert!(orbit.abs_diff_eq(fixed * Mat4::from_rotation_y(turn), 1e-3), "turn {turn}");
+        }
+        // Looking from above raises the camera, from below lowers it, at the same distance.
+        let above = eye(Pose { turn: 0., pitch: 0.5, swing: 0. });
+        let below = eye(Pose { turn: 0., pitch: -0.5, swing: 0. });
+        assert!(above.y > EYE.y && below.y < TARGET.y);
+        assert!(((above - TARGET).length() - (EYE - TARGET).length()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dragging_turns_and_tilts_within_limits() {
+        let dragged = Pose::STILL.dragged(100., 0.);
+        assert!((dragged.turn - STILL_TURN - 65f32.to_radians()).abs() < 1e-4, "0.65° per pixel");
+        assert_eq!(dragged.pitch, 0.);
+        let up = Pose::STILL.dragged(0., -100.);
+        assert!((up.pitch - 35f32.to_radians()).abs() < 1e-4, "dragging up looks from above");
+        assert_eq!(Pose::STILL.dragged(0., -10_000.).pitch, MAX_PITCH);
+        assert_eq!(Pose::STILL.dragged(0., 10_000.).pitch, -MAX_PITCH);
+        // Settling brings the camera back to the usual height.
+        assert_eq!(Pose::settling(up, SETTLE_SECONDS), Pose::STILL);
+        assert!(Pose::settling(up, SETTLE_SECONDS / 2.).pitch < up.pitch);
+        // Walking on after a drag keeps the height and the stride.
+        let mid = Pose { turn: 1., pitch: 0.3, swing: 0.6 };
+        let on = Pose::walking_from(mid, 0.);
+        assert!((on.swing - 0.6).abs() < 1e-5 && on.pitch == 0.3 && on.turn == 1.);
     }
 }
