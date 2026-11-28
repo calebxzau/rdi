@@ -239,7 +239,8 @@ fn run() -> anyhow::Result<()> {
     // page's members (2026-11-27) share it.
     let mut gpu: Option<(slint::wgpu_30::wgpu::Device, slint::wgpu_30::wgpu::Queue)> = None;
     let mut avatar_renderer: Option<rdi_renderer::avatar::Renderer> = None;
-    let mut member_drawer = member_figures::Drawer::default();
+    let mut member_drawer = member_figures::Drawer::new("member", member_figures::FIGURE_WIDTH, member_figures::FIGURE_HEIGHT);
+    let mut me_drawer = member_figures::Drawer::new("me", account_ui::FIGURE_WIDTH, account_ui::FIGURE_HEIGHT);
     let avatar_clock = Instant::now();
     let mut failed = false;
     let mut first = true;
@@ -392,17 +393,36 @@ fn run() -> anyhow::Result<()> {
                                     slot.failed = true;
                                     avatar_renderer = None;
                                     member_drawer.reset();
+                                    me_drawer.reset();
                                 }
                             }
                         }
                     }
                     {
+                        let scale = ui.window().scale_factor();
                         let figures = app.borrow().member_figures();
                         let mut slot = figures.borrow_mut();
-                        if let Err(error) = member_drawer.draw(&mut slot, &ui, &mut avatar_renderer, make_avatar) {
-                            tracing::error!(error = %format!("{error:#}"), "成员3D形象绘制失败；改用头像");
-                            slot.failed = true;
-                            slot.busy = false;
+                        let hovered = ui.global::<Rooms>().get_hovered_member();
+                        match member_drawer.draw(&mut slot, scale, &hovered, &mut avatar_renderer, &make_avatar) {
+                            Ok(frames) => member_figures::show_members(&ui, frames),
+                            Err(error) => {
+                                tracing::error!(error = %format!("{error:#}"), "成员3D形象绘制失败；改用头像");
+                                slot.failed = true;
+                                slot.busy = false;
+                            }
+                        }
+                        drop(slot);
+                        // 2026-11-28: 个人信息 shows the account's own figure.
+                        let figures = app.borrow().me_figure();
+                        let mut slot = figures.borrow_mut();
+                        let hovered = account_ui::hovered(&ui);
+                        match me_drawer.draw(&mut slot, scale, &hovered, &mut avatar_renderer, &make_avatar) {
+                            Ok(frames) => account_ui::show_figure(&ui, frames),
+                            Err(error) => {
+                                tracing::error!(error = %format!("{error:#}"), "个人信息3D形象绘制失败；改用头像");
+                                slot.failed = true;
+                                slot.busy = false;
+                            }
                         }
                     }
                     if let Some(proof) = &render_proof { proof.borrow_mut().underlay_done(); }
@@ -446,6 +466,7 @@ fn run() -> anyhow::Result<()> {
             slint::RenderingState::RenderingTeardown => {
                 avatar_renderer = None;
                 member_drawer.reset();
+                me_drawer.reset();
                 gpu = None;
                 render_scene.borrow_mut().take();
                 scene_loader = None;

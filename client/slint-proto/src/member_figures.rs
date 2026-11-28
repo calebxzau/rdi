@@ -1,7 +1,8 @@
-//! 2026-11-27: the room page's members as 3D players with their names above them. `RoomsUi` fills
-//! the shared `Slot` (who is shown and how each looks); the render loop in `main.rs` calls
-//! `Drawer::draw` before every frame. A member stands still in a three-quarter view and only
-//! turns while the pointer is on the card, so a still figure is drawn once.
+//! 2026-11-27: the room page's members as 3D players with their names above them; 2026-11-28 the
+//! same figure on 个人信息. A page (`RoomsUi`, `AccountUi`) fills its shared `Slot` (who is shown
+//! and how each looks); the render loop in `main.rs` calls each page's `Drawer::draw` before
+//! every frame. A figure stands still in a three-quarter view and only turns while the pointer is
+//! on it, so a still figure is drawn once.
 use crate::{AppWindow, Rooms};
 use anyhow::Result;
 use rdi_renderer::{
@@ -23,24 +24,19 @@ pub fn renderer<'a>(renderer: &'a mut Option<Renderer>, make: impl FnOnce() -> R
 pub const FIGURE_WIDTH: f32 = 120.;
 pub const FIGURE_HEIGHT: f32 = 180.;
 
-/// What `RoomsUi` shares with the render loop.
+/// What a page shares with the render loop.
 #[derive(Default)]
 pub struct Slot {
-    /// Each member's skin and cape; the number changes with every new appearance.
+    /// Each player's skin and cape; the number changes with every new appearance.
     pub appearances: HashMap<String, (u64, Appearance)>,
-    /// Members whose cards show a figure now; empty while the room page is hidden.
+    /// Players whose figures are on screen now; empty while the page is hidden.
     pub shown: Vec<String>,
-    /// The renderer failed; the cards show the heads.
+    /// The renderer failed; the page shows heads.
     pub failed: bool,
     /// More frames are wanted: a new appearance or a moving figure.
     pub busy: bool,
 }
 pub type Figures = Rc<RefCell<Slot>>;
-
-/// The renderer's key for a member, apart from the skin preview's.
-fn key(id: &str) -> String {
-    format!("member:{id}")
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -49,7 +45,7 @@ enum State {
     Settling { since: Instant, from: Pose },
 }
 
-/// One member's motion: still, turning while hovered, then settling back.
+/// One figure's motion: still, turning while hovered, then settling back.
 #[derive(Debug)]
 struct Motion {
     state: State,
@@ -91,78 +87,96 @@ impl Motion {
     }
 }
 
-/// The render loop's side: which appearances are uploaded and how each member moves.
-#[derive(Default)]
+/// The render loop's side of one page: which appearances are uploaded and how each figure moves.
 pub struct Drawer {
+    /// Keeps this page's renderer keys apart from other pages' and the skin preview's.
+    prefix: &'static str,
+    /// The figure image in logical pixels.
+    width: f32,
+    height: f32,
     uploaded: HashMap<String, u64>,
     motions: HashMap<String, Motion>,
     size: (u32, u32),
 }
 
 impl Drawer {
+    pub fn new(prefix: &'static str, width: f32, height: f32) -> Self {
+        Self { prefix, width, height, uploaded: HashMap::new(), motions: HashMap::new(), size: (0, 0) }
+    }
+
+    fn key(&self, id: &str) -> String {
+        format!("{}:{id}", self.prefix)
+    }
+
     /// The renderer was dropped: everything is uploaded again.
     pub fn reset(&mut self) {
         self.uploaded.clear();
         self.motions.clear();
     }
 
-    /// Uploads new appearances, drops members no longer shown and draws the figures that changed
-    /// into the member rows. `make` creates the shared renderer on first use.
+    /// Uploads new appearances, drops players no longer shown and returns the figures that
+    /// changed, for the caller to put on the page. `hovered` is the id under the pointer, or
+    /// empty. `make` creates the shared renderer on first use.
     pub fn draw(
         &mut self,
         slot: &mut Slot,
-        ui: &AppWindow,
+        scale: f32,
+        hovered: &str,
         shared: &mut Option<Renderer>,
         make: impl Fn() -> Result<Renderer>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, slint::Image)>> {
         let gone: Vec<String> = self.uploaded.keys().filter(|id| slot.failed || !slot.shown.contains(id)).cloned().collect();
         for id in gone {
             if let Some(renderer) = shared.as_mut() {
-                renderer.remove_figure(&key(&id));
+                renderer.remove_figure(&self.key(&id));
             }
             self.uploaded.remove(&id);
             self.motions.remove(&id);
         }
         if slot.failed || slot.shown.is_empty() {
             slot.busy = false;
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let scale = ui.window().scale_factor();
-        let size = ((FIGURE_WIDTH * scale).round() as u32, (FIGURE_HEIGHT * scale).round() as u32);
+        let size = ((self.width * scale).round() as u32, (self.height * scale).round() as u32);
         if size != self.size {
             self.size = size;
             self.motions.values_mut().for_each(|m| m.stale = true);
         }
-        let hovered = ui.global::<Rooms>().get_hovered_member();
         let now = Instant::now();
         let mut frames = Vec::new();
         for id in &slot.shown {
             let Some((version, appearance)) = slot.appearances.get(id) else { continue };
+            let key = self.key(id);
             let motion = self.motions.entry(id.clone()).or_default();
             if self.uploaded.get(id) != Some(version) {
-                renderer(shared, &make)?.set_figure(&key(id), appearance)?;
+                renderer(shared, &make)?.set_figure(&key, appearance)?;
                 self.uploaded.insert(id.clone(), *version);
                 motion.stale = true;
             }
-            let Some(pose) = motion.advance(hovered.as_str() == id, now) else { continue };
-            if let Some(texture) = renderer(shared, &make)?.render(&key(id), pose, size.0, size.1)? {
-                let image = slint::Image::try_from(texture).map_err(|e| anyhow::anyhow!("成员纹理无法交给Slint：{e}"))?;
+            let Some(pose) = motion.advance(hovered == id, now) else { continue };
+            if let Some(texture) = renderer(shared, &make)?.render(&key, pose, size.0, size.1)? {
+                let image = slint::Image::try_from(texture).map_err(|e| anyhow::anyhow!("3D形象纹理无法交给Slint：{e}"))?;
                 frames.push((id.clone(), image));
             }
         }
         slot.busy = self.motions.values().any(Motion::moving);
-        if !frames.is_empty() {
-            let rows = ui.global::<Rooms>().get_members();
-            for i in 0..rows.row_count() {
-                let Some(mut row) = rows.row_data(i) else { continue };
-                if let Some((_, image)) = frames.iter().find(|(id, _)| row.id.as_str() == id) {
-                    row.figure = image.clone();
-                    row.has_figure = true;
-                    rows.set_row_data(i, row);
-                }
-            }
+        Ok(frames)
+    }
+}
+
+/// Puts drawn member figures into the room page's rows.
+pub fn show_members(ui: &AppWindow, frames: Vec<(String, slint::Image)>) {
+    if frames.is_empty() {
+        return;
+    }
+    let rows = ui.global::<Rooms>().get_members();
+    for i in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(i) else { continue };
+        if let Some((_, image)) = frames.iter().find(|(id, _)| row.id.as_str() == id) {
+            row.figure = image.clone();
+            row.has_figure = true;
+            rows.set_row_data(i, row);
         }
-        Ok(())
     }
 }
 

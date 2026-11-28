@@ -346,7 +346,7 @@ impl App {
         let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
         let room_pages = crate::room_pages_ui::RoomPagesUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let save_import = crate::save_import_ui::SaveImportUi::wire(ui, runtime.clone(), pack_ui.clone(), config.server.clone());
-        let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone());
+        let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone(), config.renderer == "femtovg-wgpu");
         let mail_ui = crate::mail_ui::MailUi::wire(ui, runtime.clone());
         let rdipack2_ui = crate::rdipack2_ui::Rdipack2Ui::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone());
         let content_ui = crate::content_ui::ContentUi::wire(ui, runtime.clone(), pack_ui.clone());
@@ -577,6 +577,10 @@ impl App {
     /// The room page's members as 3D players, drawn by the render loop.
     pub fn member_figures(&self) -> crate::member_figures::Figures {
         self.rooms.borrow().figures()
+    }
+    /// 个人信息's own 3D player, drawn by the render loop.
+    pub fn me_figure(&self) -> crate::member_figures::Figures {
+        self.account_ui.borrow().figure()
     }
     /// U4e2 D3: after a change of clothes, the title bar head, the account's player in the parade
     /// and the cached player cards follow (Compose updates the session and `playerInfoCache`).

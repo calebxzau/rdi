@@ -8,13 +8,20 @@ use crate::{
         msa::{self, MsaProfile},
         requests, validate,
     },
-    api::{Client, server::ServerApi},
+    api::{Client, model::PlayerInfo, server::ServerApi},
+    images,
+    member_figures::Figures,
 };
 use anyhow::Result;
+use rdi_renderer::scene::player::Appearance;
 use serde_json::Value;
 use slint::ComponentHandle;
 use std::{cell::RefCell, rc::Rc, sync::mpsc};
 use tokio::{runtime::Handle, task::JoinHandle};
+
+/// 个人信息's 3D player in logical pixels (`ui/account.slint`).
+pub const FIGURE_WIDTH: f32 = 200.;
+pub const FIGURE_HEIGHT: f32 = 300.;
 
 /// What a finished Microsoft sign-in is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +43,8 @@ enum Reply {
     Refreshed(u64, Purpose, Result<Value>),
     /// The saved QQ number of an account id.
     Qq(String, String),
+    /// The account's skin and cape for the 3D player.
+    Appearance(u64, String, Result<Appearance>),
 }
 
 /// The signed-in player as 个人信息 shows it.
@@ -65,6 +74,11 @@ pub struct AccountUi {
     last_screen: i32,
     /// Navigation runs from `tick`: the shell may call `dismiss` while it holds its own state.
     pending_nav: Vec<&'static str>,
+    /// 个人信息 shows a 3D player (2026-11-28): `false` without the wgpu renderer.
+    gpu: bool,
+    figure: Figures,
+    /// Raised with every appearance request; also the figure's version for the renderer.
+    figure_epoch: u64,
 }
 
 fn account(ui: &AppWindow) -> Account<'_> {
@@ -76,7 +90,7 @@ fn text(error: &anyhow::Error) -> String {
 }
 
 impl AccountUi {
-    pub fn wire(ui: &AppWindow, runtime: Handle, base: String) -> Rc<RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: Handle, base: String, gpu: bool) -> Rc<RefCell<Self>> {
         let (tx, rx) = mpsc::channel();
         let state = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
@@ -93,6 +107,9 @@ impl AccountUi {
             me: Me::default(),
             last_screen: 0,
             pending_nav: Vec::new(),
+            gpu,
+            figure: Figures::default(),
+            figure_epoch: 0,
         }));
         let weak = Rc::downgrade(&state);
         account(ui).on_action(move |name, value| {
@@ -129,9 +146,67 @@ impl AccountUi {
             });
         }
         self.api = api;
+        self.figure_epoch += 1;
+        {
+            let mut slot = self.figure.borrow_mut();
+            slot.appearances.clear();
+            slot.shown.clear();
+        }
         if let Some(ui) = self.ui.upgrade() {
             self.clear(&ui);
             account(&ui).set_page(0);
+            account(&ui).set_has_me_figure(false);
+        }
+    }
+
+    /// 个人信息's 3D player, for the render loop.
+    pub fn figure(&self) -> Figures {
+        self.figure.clone()
+    }
+
+    /// The page shows a 3D player unless the renderer is missing or failed.
+    fn figure_on(&self) -> bool {
+        self.gpu && !self.figure.borrow().failed
+    }
+
+    /// Fetches the account's current skin and cape; every visit asks again, so a change made in
+    /// 衣柜 shows up.
+    fn request_figure(&mut self) {
+        let Some(api) = self.api.clone() else { return };
+        if !self.figure_on() || self.me.id.is_empty() {
+            return;
+        }
+        self.figure_epoch += 1;
+        let (tx, epoch, uid) = (self.tx.clone(), self.figure_epoch, self.me.id.clone());
+        self.runtime.spawn(async move {
+            let result = async {
+                let info: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
+                images::background_appearance(&api.http, info.cloth).await
+            }
+            .await;
+            let _ = tx.send(Reply::Appearance(epoch, uid, result));
+        });
+    }
+
+    /// Tells the render loop whether the player is on screen and asks for frames while a new
+    /// appearance waits or the player turns.
+    fn sync_figure(&self, ui: &AppWindow, screen: i32) {
+        let g = account(ui);
+        let on = self.figure_on();
+        if g.get_figures() != on {
+            g.set_figures(on);
+        }
+        let shown = if on && screen == 1 && !self.me.id.is_empty() { vec![self.me.id.clone()] } else { Vec::new() };
+        let redraw = {
+            let mut slot = self.figure.borrow_mut();
+            if slot.shown != shown {
+                slot.shown = shown;
+                slot.busy = true;
+            }
+            slot.busy || (g.get_figure_hovered() && !slot.shown.is_empty())
+        };
+        if redraw {
+            ui.window().request_redraw();
         }
     }
 
@@ -167,6 +242,7 @@ impl AccountUi {
         g.set_profile_open(false);
         g.set_profile_busy(false);
         g.set_profile_pwd("".into());
+        g.set_figure_hovered(false);
     }
 
     fn show_me(&self, ui: &AppWindow) {
@@ -203,6 +279,7 @@ impl AccountUi {
                 self.stop();
                 self.clear(&ui);
                 self.show_me(&ui);
+                self.request_figure();
             }
             // The title bar's back leaves 个人信息 itself; drop any sign-in still running.
             "info-close" => self.stop(),
@@ -476,6 +553,7 @@ impl AccountUi {
         while let Ok(reply) = self.rx.try_recv() {
             self.reply(&ui, reply);
         }
+        self.sync_figure(&ui, screen);
     }
 
     fn reply(&mut self, ui: &AppWindow, reply: Reply) {
@@ -570,6 +648,17 @@ impl AccountUi {
                     self.show_me(ui);
                 }
             }
+            Reply::Appearance(epoch, uid, result) if epoch == self.figure_epoch => match result {
+                Ok(appearance) => {
+                    let mut slot = self.figure.borrow_mut();
+                    slot.appearances.clear();
+                    slot.appearances.insert(uid, (epoch, appearance));
+                    slot.busy = true;
+                    ui.window().request_redraw();
+                }
+                // The head stays until a later visit gets the skin.
+                Err(error) => tracing::warn!(error = %format!("{error:#}"), "个人信息3D形象的皮肤获取失败；保留头像"),
+            },
             _ => {}
         }
     }
@@ -589,5 +678,20 @@ impl AccountUi {
 fn open(url: &str) {
     if let Err(error) = webbrowser::open(url) {
         tracing::warn!(%error, "打开浏览器失败");
+    }
+}
+
+/// The id of the player under the pointer on 个人信息, or empty.
+pub fn hovered(ui: &AppWindow) -> String {
+    let g = account(ui);
+    if g.get_figure_hovered() { ui.global::<Account>().get_me_id().to_string() } else { String::new() }
+}
+
+/// Puts the drawn player on 个人信息.
+pub fn show_figure(ui: &AppWindow, frames: Vec<(String, slint::Image)>) {
+    if let Some((_, image)) = frames.into_iter().last() {
+        let g = account(ui);
+        g.set_me_figure(image);
+        g.set_has_me_figure(true);
     }
 }
