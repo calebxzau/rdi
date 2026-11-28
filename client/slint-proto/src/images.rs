@@ -59,8 +59,10 @@ pub fn to_slint(image: &RgbaImage) -> slint::Image {
     )
 }
 /// media.forgecdn.net resets TLS handshakes beyond about five parallel connections from one address
-/// (curl behaves the same), so downloads are limited per host; `image_cache` retries connect errors.
-const DOWNLOADS_PER_HOST: usize = 3;
+/// (curl behaves the same). Over HTTP/2 (2026-11-28) the requests to such a host share one
+/// connection; HTTP/1.1-only hosts still open one each. Eight per host, as Compose's OkHttp
+/// dispatcher; `image_cache` retries connect errors.
+const DOWNLOADS_PER_HOST: usize = 8;
 static HOST_LIMITS: LazyLock<std::sync::Mutex<HashMap<String, Arc<Semaphore>>>> =
     LazyLock::new(Default::default);
 fn host_limit(url: &str) -> Arc<Semaphore> {
@@ -74,7 +76,7 @@ fn host_limit(url: &str) -> Arc<Semaphore> {
         .or_insert_with(|| Arc::new(Semaphore::new(DOWNLOADS_PER_HOST)))
         .clone()
 }
-/// An image's bytes through the disk cache (`image_cache`), at most three requests per host.
+/// An image's bytes through the disk cache (`image_cache`), at most eight requests per host.
 pub async fn download(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     let _permit = host_limit(url).acquire_owned().await?;
     crate::image_cache::global().get(http, url).await
