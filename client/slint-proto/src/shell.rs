@@ -92,6 +92,7 @@ impl Shell {
                     "room-mods" if s.navigation.current() == Screen::RoomDetail => s.navigation.push(Screen::RoomMods),
                     "room-save-import" if s.navigation.current() == Screen::RoomWorld => s.navigation.push(Screen::RoomSaveImport),
                     "plaza-version" if s.navigation.current() == Screen::ModpackDetail => s.navigation.push(Screen::ModpackVersionDetail),
+                    "plaza-uploaders" if s.navigation.current() == Screen::ModpackDetail => s.navigation.push(Screen::ModpackUploaders),
                     "content-mods" if matches!(s.navigation.current(), Screen::Menu | Screen::RoomMods) => s.navigation.push(Screen::ContentMods),
                     "content-mod" if s.navigation.current() == Screen::ContentMods => s.navigation.push(Screen::ContentModDetail),
                     "content-resources" if s.navigation.current() == Screen::Menu => s.navigation.push(Screen::ContentResources),
@@ -177,6 +178,7 @@ impl Shell {
             Screen::ModpackPlaza => 3,
             Screen::ModpackDetail => 4,
             Screen::ModpackVersionDetail => 5,
+            Screen::ModpackUploaders => 6,
             _ => 0,
         });
         ui.global::<crate::Rooms>().set_screen(match self.navigation.current() {

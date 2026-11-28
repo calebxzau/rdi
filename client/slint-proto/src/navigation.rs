@@ -11,6 +11,8 @@ pub enum Screen {
     ModpackPlaza,
     ModpackDetail,
     ModpackVersionDetail,
+    /// 版本上传权限, the pack author's page.
+    ModpackUploaders,
     /// U4c1: room details and members.
     RoomDetail,
     /// U4c1: the create or edit form of a room.
@@ -105,6 +107,7 @@ mod tests {
             Screen::HostList,
             Screen::LocalModpackInstall,
             Screen::ModpackLocalAdvanceOption,
+            Screen::ModpackUploaders,
             Screen::RoomDetail,
             Screen::RoomForm,
             Screen::RoomBackend,

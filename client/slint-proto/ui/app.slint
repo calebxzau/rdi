@@ -28,7 +28,7 @@ import { UiProof, ProofRow } from "ui_proof.slint";
 import { ResizeHandles } from "resize_handles.slint";
 import { HostList, HostListRow } from "host_list.slint";
 import { WardrobeScreen, WardrobeItem } from "wardrobe.slint";
-import { ModpackPlaza, ModpackDetails, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, PlazaEdit, PlazaEditDialogs, ModEditRow } from "plaza.slint";
+import { ModpackPlaza, ModpackDetails, ModpackUploaders, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, PlazaEdit, PlazaEditDialogs, ModEditRow, PlazaChoice, PlazaUploader } from "plaza.slint";
 import { ModTile } from "components/mod_grid.slint";
 import { Rooms, RoomDetails, RoomForm, RoomDialogs, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld } from "rooms.slint";
 import { Account, AccountForm, PlayerInfoPage, AccountDialogs } from "account.slint";
@@ -40,7 +40,7 @@ import { Closet, SkinPreviewPage, ClosetDialogs } from "closet.slint";
 import { Worlds, WorldCard, WorldDetailRow, BaseWorldListPage, BaseWorldCreatePage, VersionBaseWorldPage, BaseWorldDialogs } from "base_world.slint";
 import { Content, ContentCard, ContentFile, ResourceCard, GalleryItem, ContentModsPage, ContentResourcesPage, ContentModDetailPage, ContentResourceDetailPage, ContentDialogs, ContentSnack } from "content.slint";
 export { Account, Inbox, MailRow, Settings, Rooms, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld, RoomPages, RollbackRow, RoomModRow, GithubAssetRow, SaveImport, SaveRoleRow, SaveMapRow, Closet, Worlds, WorldCard, WorldDetailRow, Content, ContentCard, ContentFile, ResourceCard, GalleryItem }
-export { LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit }
+export { LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit, PlazaChoice, PlazaUploader }
 
 component MenuTileGrid inherits TileGrid {
     row-major: true;
@@ -499,6 +499,14 @@ export component AppWindow inherits Window {
         extras: root.plaza-extras; mods: root.plaza-mods; mod-count: root.plaza-mod-count;
         mods-hydrating: root.plaza-mods-hydrating; mod-query <=> root.plaza-mod-query;
         action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
+    }
+    // 版本上传权限, opened from the pack page's 谁能上传版本.
+    ModpackUploaders {
+        x: (root.width - self.width) / 2; y: 56px; width: min(920px, root.width - 48px);
+        height: root.height - self.y - 16px;
+        visible: root.pack-screen == 6 && !root.login-visible;
+        enabled: self.visible && !root.modal-open && root.activity-panel == 0;
+        action(a, v) => { root.plaza-action(a, v); }
     }
     host-list-view := HostList {
         x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - 16px;

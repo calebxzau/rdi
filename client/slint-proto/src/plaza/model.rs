@@ -12,6 +12,9 @@ pub struct Detail {
     pub author_name: String,
     pub info: Option<String>,
     pub source_url: Option<String>,
+    /// The icon link the author set; 修改信息 starts from it.
+    #[serde(default)]
+    pub icon: Option<String>,
     pub modloader: String,
     pub mc_ver: String,
     #[serde(default)]

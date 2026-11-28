@@ -19,6 +19,10 @@ export struct PlazaPack { id: string, name: string, minecraft: string, author: s
 // state: 0 可用, 1 构建中, 2 构建失败, 3 等待构建 (src/plaza.rs `status_state`).
 export struct PlazaVersion { name: string, status: string, state: int, available: bool, metadata: string }
 // One mod in 批量编辑: its raw fields; side is the wire name (CLIENT, SERVER, BOTH, UNKNOWN).
+// 修改信息's category chips; key is the `Modpack.Category` name.
+export struct PlazaChoice { key: string, label: string, checked: bool }
+// One player of 版本上传权限; known is false for an id the server gave no name for.
+export struct PlazaUploader { id: string, name: string, head: image, known: bool }
 export struct ModEditRow { name: string, platform: string, project-id: string, slug: string, file-id: string, hash: string, urls: string, side: string }
 
 // The version page's tools for the version's uploader, the pack's author and davickk
@@ -34,7 +38,7 @@ export global PlazaEdit {
     in-out property <int> selected;
     // Progress while 添加Mod matches the picked jars; "" when idle.
     in-out property <string> matching;
-    // 0 none, 1 添加Mod, 2 批量编辑, 3 a confirmation.
+    // 0 none, 1 添加Mod, 2 批量编辑, 3 a confirmation, 4 修改信息, 5 添加指定玩家.
     in-out property <int> dialog;
     in-out property <[ModTile]> candidates;
     in-out property <int> candidates-selected;
@@ -47,6 +51,25 @@ export global PlazaEdit {
     in-out property <string> confirm-message;
     in-out property <string> confirm-label;
     in-out property <bool> confirm-danger;
+    // The pack page's 修改信息, 删除整合包 and 谁能上传版本: the pack's author and davickk.
+    in-out property <bool> author;
+    // 修改信息 (src/plaza/author_ui.rs reads the fields on 保存).
+    in-out property <string> info-name;
+    in-out property <string> info-icon;
+    in-out property <string> info-source;
+    in-out property <string> info-intro;
+    in-out property <[PlazaChoice]> info-categories;
+    // 版本上传权限: 0 所有人, 1 仅自己, 2 指定人, and the 指定人 list.
+    in-out property <int> uploader-mode;
+    in-out property <[PlazaUploader]> uploaders;
+    in-out property <bool> uploaders-loading;
+    in-out property <string> uploaders-error;
+    // Why the list was not saved.
+    in-out property <string> uploaders-note;
+    in-out property <bool> uploaders-dirty;
+    in-out property <bool> uploaders-saving;
+    // 添加指定玩家: a name or QQ.
+    in-out property <string> uploader-query;
     out property <bool> modal: root.dialog != 0;
     callback action(string, string);
     callback edit-field(int, string, string);
@@ -351,6 +374,16 @@ export component ModpackDetails inherits Rectangle {
             if !root.version-page && root.pack.has-source: GlassButton {
                 label: "打开原帖"; glyph: "\u{f08e}"; clicked => { root.action("source", ""); }
             }
+            // The author's tools (`ModpackInfoScreen`).
+            if !root.version-page && !root.loading && root.error == "" && PlazaEdit.author: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f4fe}"; accessible-label: "谁能上传版本"; hint: "谁能上传版本";
+                    clicked => { root.action("uploaders", ""); } } }
+            if !root.version-page && !root.loading && root.error == "" && PlazaEdit.author: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f040}"; accessible-label: "修改信息"; hint: "修改信息";
+                    clicked => { root.action("info-edit", ""); } } }
+            if !root.version-page && !root.loading && root.error == "" && PlazaEdit.author: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除整合包"; hint: "删除整合包"; destructive: true;
+                    clicked => { root.action("pack-delete", ""); } } }
         }
         if root.loading: LoadingState {
             x: 20px; y: 64px; width: parent.width - 40px; height: parent.height - 80px;
@@ -552,6 +585,108 @@ export component PlazaEditDialogs inherits Rectangle {
                 GlassButton { label: "取消"; clicked => { PlazaEdit.action("dismiss", ""); } }
                 GlassButton { label: PlazaEdit.confirm-label; filled: !PlazaEdit.confirm-danger; destructive: PlazaEdit.confirm-danger;
                     clicked => { PlazaEdit.action("confirm", ""); } }
+            }
+        }
+    }
+    if PlazaEdit.dialog == 4: EditDialogCard { width: min(640px, root.width - 48px); height: min(root.height - 48px, info-body.preferred-height);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        info-body := VerticalLayout { padding: 22px; spacing: 10px;
+            Text { text: "修改整合包信息"; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            if PlazaEdit.dialog-error != "": Text { text: PlazaEdit.dialog-error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+            EditField { label: "名称"; text <=> PlazaEdit.info-name; }
+            EditField { label: "图标链接"; text <=> PlazaEdit.info-icon; }
+            EditField { label: "来源链接"; text <=> PlazaEdit.info-source; }
+            Text { text: "简介"; color: #446c49; font-size: 11px; }
+            TextEdit { height: 96px; enabled: !PlazaEdit.busy; text <=> PlazaEdit.info-intro; font-size: 14px; }
+            Text { text: "分类 最多4个"; color: #446c49; font-size: 11px; }
+            // Chips in rows; Slint has no flow layout.
+            category-grid := Rectangle {
+                property <length> cell-width: 84px;
+                property <length> cell-height: 36px;
+                property <length> gap: 8px;
+                property <int> columns: max(1, floor((self.width + self.gap) / (self.cell-width + self.gap)));
+                height: ceil(PlazaEdit.info-categories.length / self.columns) * (self.cell-height + self.gap) - self.gap;
+                for choice[i] in PlazaEdit.info-categories: GlassButton {
+                    x: mod(i, category-grid.columns) * (category-grid.cell-width + category-grid.gap);
+                    y: floor(i / category-grid.columns) * (category-grid.cell-height + category-grid.gap);
+                    width: category-grid.cell-width; height: category-grid.cell-height;
+                    label: choice.label; checked: choice.checked; enabled: !PlazaEdit.busy;
+                    clicked => { PlazaEdit.action("info-category", choice.key); }
+                }
+            }
+            HorizontalLayout { alignment: end; spacing: 12px; padding-top: 6px;
+                GlassButton { label: "取消"; enabled: !PlazaEdit.busy; clicked => { PlazaEdit.action("dismiss", ""); } }
+                GlassButton { label: PlazaEdit.busy ? "保存中..." : "保存"; filled: true; busy: PlazaEdit.busy;
+                    clicked => { PlazaEdit.action("info-submit", ""); } }
+            }
+        }
+    }
+    if PlazaEdit.dialog == 5: EditDialogCard { width: min(440px, root.width - 48px); height: add-body.preferred-height;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        add-body := VerticalLayout { padding: 24px; spacing: 14px;
+            Text { text: "添加指定玩家"; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            EditField { label: "名/QQ"; hint: "请输入对方昵称或QQ"; text <=> PlazaEdit.uploader-query;
+                accepted => { PlazaEdit.action("uploader-submit", ""); } }
+            if PlazaEdit.dialog-error != "": Text { text: PlazaEdit.dialog-error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+            HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "取消"; enabled: !PlazaEdit.busy; clicked => { PlazaEdit.action("dismiss", ""); } }
+                GlassButton { label: PlazaEdit.busy ? "查找中…" : "添加"; filled: true; busy: PlazaEdit.busy;
+                    enabled: PlazaEdit.uploader-query != ""; clicked => { PlazaEdit.action("uploader-submit", ""); } }
+            }
+        }
+    }
+}
+
+// 版本上传权限 (Compose `ModpackUploaderManageScreen`): who besides the author may upload versions.
+export component ModpackUploaders inherits Rectangle {
+    in property <bool> enabled: true;
+    callback action(string, string);
+    background: #f8f7eff7;
+    border-radius: 24px;
+
+    FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
+        HorizontalLayout {
+            x: 20px; y: 16px; width: parent.width - 40px; height: 40px; spacing: 8px;
+            Text { text: "版本上传权限"; color: Theme.ink; font-size: 22px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f00c}"; accessible-label: "保存"; hint: "保存"; busy: PlazaEdit.uploaders-saving;
+                    enabled: PlazaEdit.uploaders-dirty && !PlazaEdit.uploaders-loading && !PlazaEdit.uploaders-saving;
+                    clicked => { root.action("uploaders-save", ""); } } }
+        }
+        if PlazaEdit.uploaders-loading: LoadingState {
+            x: 20px; y: 64px; width: parent.width - 40px; height: parent.height - 80px;
+        }
+        if !PlazaEdit.uploaders-loading && PlazaEdit.uploaders-error != "": ErrorState {
+            x: 20px; y: 64px; width: parent.width - 40px; height: parent.height - 80px; message: PlazaEdit.uploaders-error;
+            retry => { root.action("uploaders-retry", ""); }
+        }
+        if !PlazaEdit.uploaders-loading && PlazaEdit.uploaders-error == "": ScrollView {
+            x: 20px; y: 68px; width: parent.width - 40px; height: parent.height - self.y - 18px;
+            content-height: uploaders-body.preferred-height;
+            uploaders-body := VerticalLayout { width: parent.width; height: self.preferred-height; spacing: 12px; padding-right: 14px; padding-bottom: 6px;
+                HorizontalLayout { spacing: 8px; alignment: start; height: 40px;
+                    for choice[i] in ["所有人", "仅自己", "指定人"]: GlassButton {
+                        label: choice; glyph: PlazaEdit.uploader-mode == i ? "\u{f00c}" : ""; checked: PlazaEdit.uploader-mode == i;
+                        enabled: !PlazaEdit.uploaders-saving; clicked => { root.action("uploader-mode", "\{i}"); }
+                    }
+                    if PlazaEdit.uploader-mode == 2: GlassButton { label: "添加"; glyph: "\u{f067}"; enabled: !PlazaEdit.uploaders-saving;
+                        clicked => { root.action("uploader-add", ""); } }
+                }
+                if PlazaEdit.uploaders-note != "": Text { text: PlazaEdit.uploaders-note; color: #ba3434; font-size: 14px; wrap: word-wrap; }
+                if PlazaEdit.uploader-mode == 2 && PlazaEdit.uploaders.length == 0: Text { text: "还没有指定玩家"; color: #616c5f; font-size: 14px; }
+                if PlazaEdit.uploader-mode == 2: VerticalLayout { spacing: 6px;
+                    for row in PlazaEdit.uploaders: HorizontalLayout { spacing: 10px; height: 44px; max-width: 520px;
+                        VerticalLayout { alignment: center; PlayerHead { width: 26px; height: 26px; source: row.head; } }
+                        VerticalLayout { alignment: center; horizontal-stretch: 1;
+                            Text { text: row.name; color: Theme.ink; font-size: 15px; overflow: elide; }
+                            if !row.known: Text { text: row.id; color: #9aa197; font-size: 12px; }
+                        }
+                        VerticalLayout { alignment: center;
+                            CircleIconButton { glyph: "\u{f014}"; accessible-label: "移除" + row.name; hint: "移除"; destructive: true;
+                                enabled: !PlazaEdit.uploaders-saving; clicked => { root.action("uploader-remove", row.id); } } }
+                    }
+                }
             }
         }
     }

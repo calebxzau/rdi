@@ -27,6 +27,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+pub(crate) mod author;
+mod author_ui;
 pub(crate) mod edit;
 pub(crate) mod model;
 
@@ -247,6 +249,8 @@ enum Reply {
     /// `None` when the player picked no jar.
     Matched(u64, Option<Result<(Vec<Mod>, Vec<String>)>>),
     Mutated(u64, Mutation, Result<()>),
+    /// 修改信息, 删除整合包 and 版本上传权限 (src/plaza/author_ui.rs).
+    Author(u64, author_ui::Reply),
 }
 
 /// A change to the shown version; the counts go into the done message.
@@ -264,6 +268,8 @@ enum Confirm {
     DeleteMods(Vec<edit::ModRef>),
     DeleteVersion,
     Rebuild,
+    /// The pack page's 删除整合包.
+    DeletePack,
 }
 
 /// `startRebuildMonitor`: polls the pack until the rebuild is seen through.
@@ -336,6 +342,8 @@ pub struct Plaza {
     manage: Manage,
     /// 添加Mod: picking and matching jars.
     add_job: Option<JoinHandle<()>>,
+    /// The pack author's tools (src/plaza/author_ui.rs).
+    tools: author_ui::Tools,
 }
 
 impl Plaza {
@@ -379,6 +387,7 @@ impl Plaza {
             author: String::new(),
             manage: Manage::default(),
             add_job: None,
+            tools: author_ui::Tools::default(),
         }));
         let weak = Rc::downgrade(&plaza);
         ui.on_plaza_action(move |action, value| {
@@ -444,6 +453,7 @@ impl Plaza {
             g.set_matching("".into());
             g.set_error("".into());
             self.update_manage(&ui);
+            self.reset_tools(&ui);
             ui.set_plaza_base_world_manage(false);
             ui.set_plaza_base_worlds(self.api.as_ref().is_some_and(|a| a.has_msid));
         }
@@ -557,6 +567,15 @@ impl Plaza {
                 ui.global::<crate::Rooms>().invoke_action("create".into(), value.to_string().into());
             }
             "retry-detail" if ui.get_pack_screen() == 4 => self.request_detail(&ui),
+            // The author's tools on the pack page (`ModpackInfoScreen`).
+            "info-edit" if ui.get_pack_screen() == 4 && self.tools.author => self.open_info(&ui),
+            "pack-delete" if ui.get_pack_screen() == 4 && self.tools.author => self.ask(&ui, Confirm::DeletePack),
+            "uploaders" if ui.get_pack_screen() == 4 && self.tools.author => self.open_uploaders(&ui),
+            "uploader-mode" | "uploader-add" | "uploader-remove" | "uploaders-save" | "uploaders-retry"
+                if ui.get_pack_screen() == 6 =>
+            {
+                self.uploaders_action(&ui, action, value)
+            }
             // U4e3: 地图模板 from the plaza title bar.
             "base-worlds" if ui.get_pack_screen() == 3 => {
                 ui.global::<crate::Worlds>().invoke_action("open-list".into(), "".into());
@@ -844,9 +863,10 @@ impl Plaza {
     }
 
     fn show_pack(&mut self, ui: &AppWindow, detail: Detail) -> Result<()> {
-        let api = self.api.as_ref().context("请先登录")?;
+        let api = self.api.clone().context("请先登录")?;
         let uid = api.uid()?;
-        let is_author = api.is_dav || detail.author_id == uid;
+        let is_author = author::is_author(&detail, &uid, api.is_dav);
+        self.show_tools(ui, is_author);
         let versions: Vec<_> = detail
             .versions
             .iter()
@@ -939,11 +959,11 @@ impl Plaza {
 
     /// Shows a reloaded pack; a version that is gone (deleted elsewhere) closes its page.
     fn apply_detail(&mut self, ui: &AppWindow, detail: Detail) {
-        let Some((name, _)) = self.shown_version.clone() else { return };
         if let Err(error) = self.show_pack(ui, detail) {
             tracing::warn!(error = %format!("{error:#}"), "刷新整合包详情失败");
             return;
         }
+        let Some((name, _)) = self.shown_version.clone() else { return };
         if ui.get_pack_screen() != 5 {
             return;
         }
@@ -1048,6 +1068,10 @@ impl Plaza {
             Confirm::DeleteMods(refs) => ("删除版本Mod", format!("确定删除选中的{}个Mod吗？删除后会发布更新后的Mod列表。", refs.len()), "删除", true),
             Confirm::DeleteVersion => ("确认删除版本", format!("确定要永久删除版本 V{version} 吗？无法恢复！"), "删除", true),
             Confirm::Rebuild => ("确认重构版本", "整合包出现mod不完整等问题，可重构以解决。确定吗？".to_owned(), "重构", false),
+            Confirm::DeletePack => {
+                let name = self.detail.as_ref().map(|d| d.name.clone()).unwrap_or_default();
+                ("确认删除", format!("确定要永久删除整合包{name}吗？无法恢复！"), "删除", true)
+            }
         };
         let g = ui.global::<PlazaEdit>();
         g.set_confirm_title(title.into());
@@ -1109,6 +1133,9 @@ impl Plaza {
                     Err(error) => g.set_dialog_error(error.to_string().into()),
                 }
             }
+            "info-category" if !g.get_busy() => self.toggle_category(&ui, value),
+            "info-submit" if !g.get_busy() && self.tools.author => self.save_info(&ui),
+            "uploader-submit" if !g.get_busy() => self.resolve_uploader(&ui),
             "confirm" => {
                 let Some(confirm) = self.manage.confirm.take() else { return };
                 self.close_dialog(&ui);
@@ -1116,6 +1143,7 @@ impl Plaza {
                     Confirm::DeleteMods(refs) if self.manage.can_mutate() => self.mutate(&ui, Mutation::DeleteMods(refs.len()), json!(refs).into()),
                     Confirm::DeleteVersion if self.manage.manager => self.mutate(&ui, Mutation::DeleteVersion, None),
                     Confirm::Rebuild if self.manage.manager => self.mutate(&ui, Mutation::Rebuild, None),
+                    Confirm::DeletePack if self.tools.author => self.delete_pack(),
                     _ => {}
                 }
             }
@@ -1323,6 +1351,9 @@ impl Plaza {
                         ui.set_plaza_uploader_name(name.into());
                         ui.set_plaza_uploader_head(head);
                     }
+                    if ui.get_pack_screen() == 6 {
+                        self.render_uploaders(&ui);
+                    }
                 }
                 Reply::Refreshed(epoch, result) if epoch == self.detail_epoch => match result {
                     Ok(detail) => self.apply_detail(&ui, detail),
@@ -1348,6 +1379,7 @@ impl Plaza {
                     }
                 }
                 Reply::Mutated(epoch, kind, result) if epoch == self.detail_epoch => self.mutated(&ui, kind, result),
+                Reply::Author(epoch, reply) => self.author_reply(&ui, epoch == self.detail_epoch, reply),
                 Reply::Icon(epoch, index, image) if epoch == self.search_epoch => {
                     if let Some(mut card) = self.cards.row_data(index) {
                         card.icon = images::to_slint(&image);
