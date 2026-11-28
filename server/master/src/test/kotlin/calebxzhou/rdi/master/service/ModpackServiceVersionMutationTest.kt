@@ -51,6 +51,7 @@ class ModpackServiceVersionMutationTest {
         ModpackService.testDbcl = collection
         mockkObject(HostQueryService)
         coEvery { HostQueryService.findByModpackVersion(any(), any()) } returns emptyList()
+        coEvery { HostQueryService.findByModpack(any()) } returns emptyList()
         ModpackService.testServerModPreparer = { prepared += it.slug }
         val updateResult = mockk<UpdateResult>()
         every { updateResult.matchedCount } returns 1L
@@ -160,6 +161,27 @@ class ModpackServiceVersionMutationTest {
 
         coVerify(exactly = 0) { collection.updateOne(any<Bson>(), any<Bson>(), any<UpdateOptions>()) }
         assertTrue(submitted.isEmpty())
+    }
+
+    @Test
+    fun `mods cannot be deleted while any host uses the pack`() = runTest {
+        val player = ModpackServiceTestFixtures.account()
+        val pack = ModpackServiceTestFixtures.modpack(player._id)
+        val current = ModpackServiceTestFixtures.mod("old", projectId = "project", fileId = "file")
+        val version = ModpackServiceTestFixtures.version(pack, mods = mutableListOf(current))
+        pack.versions += version
+        useFreshPack(pack)
+        val host = io.mockk.mockk<Host>()
+        every { host.name } returns "已停止的房间"
+        coEvery { HostQueryService.findByModpack(pack._id) } returns listOf(host)
+
+        val error = assertFailsWith<RequestError> { ModpackContext(player, pack, version).removeVersionMod("project", "file") }
+
+        assertTrue(error.message.orEmpty().contains("已停止的房间"), error.message)
+        coVerify(exactly = 0) { collection.updateOne(any<Bson>(), any<Bson>(), any<UpdateOptions>()) }
+        // Changing a mod is not deleting it.
+        ModpackContext(player, pack, version).replaceVersionMod("project", "file", ModpackServiceTestFixtures.mod("new", projectId = "new", fileId = "new-file"))
+        assertEquals(1, updates.size)
     }
 
     @Test
@@ -430,7 +452,7 @@ class ModpackServiceVersionMutationTest {
         pack.versions += version
         val room = mockk<Host>(relaxed = true)
         every { room.name } returns "pending-room"
-        coEvery { HostQueryService.findByModpackVersion(pack._id, version.name) } returns listOf(room)
+        coEvery { HostQueryService.findByModpack(pack._id) } returns listOf(room)
         useFreshPack(pack)
 
         val error = assertFailsWith<RequestError> {

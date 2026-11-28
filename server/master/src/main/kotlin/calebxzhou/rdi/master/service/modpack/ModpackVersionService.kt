@@ -408,6 +408,7 @@ object ModpackVersionService {
     suspend fun ModpackContext.removeVersionMods(refs: List<ModRef>) {
         if (refs.isEmpty()) throw RequestError("缺少要删除的Mod")
         val normalizedRefs = refs.requireDistinctVersionMutationRefs("待删除Mod")
+        modpack.requireNoHostForDeletion()
         mutateVersionMods { mods ->
             val targetIndices = normalizedRefs.map { ref -> mods.findVersionModIndexOrThrow(ref) }
                 .sortedDescending()
@@ -484,6 +485,17 @@ object ModpackVersionService {
     internal suspend fun Modpack.hostsUsing(): List<Host> =
         HostQueryService.findByModpack(_id)
 
+    /**
+     * 2026-11-28 owner: while any host uses this modpack, running or stopped and on any of its
+     * versions, nothing of it can be deleted: not the pack, not a version, not a version's mods.
+     */
+    private suspend fun Modpack.requireNoHostForDeletion() {
+        val hosts = hostsUsing()
+        if (hosts.isNotEmpty()) {
+            throw RequestError("以下房间正在使用此整合包，无法删除：${hosts.joinToString("、") { it.name }}")
+        }
+    }
+
     suspend fun ModpackContext.deleteVersion() {
         val requestedName = versionNull?.name ?: throw RequestError("无此版本")
         ModpackVersionMutationLock.withLock(modpack._id, requestedName) {
@@ -497,10 +509,7 @@ object ModpackVersionService {
             ) {
                 throw RequestError("版本${freshVersion.name}正在构建中，暂时不能删除")
             }
-            val hostsUsing = HostQueryService.findByModpackVersion(freshPack._id, freshVersion.name)
-            if (hostsUsing.isNotEmpty()) {
-                throw RequestError("以下房间正在使用此版本整合包，无法删除：${hostsUsing.map { it.name }}")
-            }
+            freshPack.requireNoHostForDeletion()
             val deleteResult = dbcl.updateOne(
                 and(
                     eq(Modpack::_id.name, freshPack._id),
@@ -535,10 +544,7 @@ object ModpackVersionService {
     }
 
     suspend fun ModpackContext.deleteModpack() {
-        val hostsUsing = modpack.hostsUsing()
-        if (hostsUsing.isNotEmpty()) {
-            throw RequestError("以下房间正在使用此整合包，无法删除：${hostsUsing.joinToString("、") { it.name }}")
-        }
+        modpack.requireNoHostForDeletion()
         modpack.dir.deleteRecursivelyNoSymlink()
         dbcl.deleteOne(eq("_id", modpack._id))
     }

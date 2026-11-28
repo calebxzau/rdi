@@ -206,19 +206,22 @@ class ModpackServiceInstallDeleteTest {
     }
 
     @Test
-    fun `delete version blocks running hosts and cleans every archive and build dir`() = runTest {
+    fun `delete version is blocked by any host of the pack and cleans every archive and build dir`() = runTest {
         val owner = ModpackServiceTestFixtures.account()
         val pack = ModpackServiceTestFixtures.modpack(owner._id)
         val version = ModpackServiceTestFixtures.version(pack, "1.0.0")
         pack.versions += version
         stubPack(pack)
+        // A stopped host on another version of the pack blocks it too (owner, 2026-11-28).
         val host = mockk<Host>()
-        io.mockk.every { host.status } returns HostStatus.STARTED
-        coEvery { HostQueryService.findByModpackVersion(pack._id, version.name) } returns listOf(host)
-        assertFailsWith<Exception> { ModpackContext(owner, pack, version).deleteVersion() }
-
         io.mockk.every { host.status } returns HostStatus.STOPPED
-        coEvery { HostQueryService.findByModpackVersion(pack._id, version.name) } returns emptyList()
+        io.mockk.every { host.name } returns "别的版本的房间"
+        coEvery { HostQueryService.findByModpack(pack._id) } returns listOf(host)
+        val error = assertFailsWith<Exception> { ModpackContext(owner, pack, version).deleteVersion() }
+        assertTrue(error.message.orEmpty().contains("别的版本的房间"))
+        coVerify(exactly = 0) { collection.updateOne(any<Bson>(), any<Bson>(), any<UpdateOptions>()) }
+
+        coEvery { HostQueryService.findByModpack(pack._id) } returns emptyList()
         val deleteResult = mockk<UpdateResult>()
         every { deleteResult.matchedCount } returns 1L
         every { deleteResult.modifiedCount } returns 1L
