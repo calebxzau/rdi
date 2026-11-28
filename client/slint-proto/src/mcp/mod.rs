@@ -182,18 +182,23 @@ pub async fn handle(context: &tools::Context, body: &[u8]) -> Option<Value> {
     })
 }
 
-/// The text the player pastes into the agent.
+/// The text the player pastes into the agent: English for the agent, which is told to answer the
+/// player in Mandarin (owner, 2026-11-28).
 pub fn prompt(port: u16, token: &str) -> String {
     format!(
-        "请把RDI启动器添加为MCP服务器（服务器名称用rdi），然后帮我操作它。\n\
-地址：http://127.0.0.1:{port}/mcp\n\
-传输方式：Streamable HTTP\n\
-请求头：Authorization: Bearer {token}\n\
-如果需要重启客户端才能生效，请告诉我。\n\
-连接后先调用launcher_status_get。进入游戏后用game_tool_list查看游戏内可用的操作。\n\
-不要把token发到别处。"
+        "Add the RDI launcher as an MCP server named rdi, then help me operate it.\n\
+URL: http://127.0.0.1:{port}/mcp\n\
+Transport: Streamable HTTP\n\
+Header: Authorization: Bearer {token}\n\
+If your client needs a restart before the server works, tell me.\n\
+After connecting, call launcher_status_get first. Once a game is running, use game_tool_list to see what can be done in the game.\n\
+Never send the token anywhere else.\n\
+{MANDARIN}"
     )
 }
+
+/// The last line of every text the player copies to the agent.
+pub const MANDARIN: &str = "Always talk to me in Mandarin Chinese (简体中文).";
 
 pub fn settings_path() -> PathBuf {
     crate::paths::data_dir().join(SETTINGS_FILE)

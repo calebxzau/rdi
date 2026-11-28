@@ -1,0 +1,23 @@
+import { Theme } from "../theme.slint";
+
+/// A copy icon and an underlined label, read as a link: 复制给AI in the AI assistant menu and the
+/// upload guide. Slint's Text has no underline, so a 1px line is drawn under the label.
+export component CopyLink inherits Rectangle {
+    in property <string> label: "复制给AI";
+    in property <bool> enabled: true;
+    callback clicked();
+    private property <color> ink: !root.enabled ? #9aa197 : touch.pressed ? #2f4d33 : touch.has-hover ? #5a8a60 : Theme.accent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    min-width: row.preferred-width; min-height: 24px;
+    preferred-height: 24px;
+    row := HorizontalLayout { spacing: 4px; alignment: start;
+        Text { text: "\u{f0c5}"; font-family: Theme.symbols; font-size: 14px; color: root.ink; vertical-alignment: center; }
+        Rectangle { width: label.preferred-width;
+            label := Text { text: root.label; font-size: 13px; color: root.ink; vertical-alignment: center; }
+            Rectangle { y: (parent.height + label.preferred-height) / 2; height: 1px; background: root.ink; }
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}

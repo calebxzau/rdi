@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { AccountMenuItem } from "account_menu.slint";
-import { GlassButton } from "components/glass_button.slint";
+import { CopyLink } from "components/copy_link.slint";
 /// The AI assistant menu. Covers the window so that a click outside closes it. The switch in
 /// front of the status turns the assistant off (green) and on again (red); the menu stays open,
 /// so the player sees the new state. Until an agent connects, a short guide tells a new player
@@ -43,7 +43,7 @@ export component McpMenu inherits Rectangle {
                 Text { text: "让AI帮你操作启动器："; font-size: 12px; color: #5c6370; }
                 HorizontalLayout { spacing: 6px; alignment: start;
                     Text { text: "①"; font-size: 13px; color: Theme.ink; vertical-alignment: center; }
-                    GlassButton { height: 28px; label: "复制给AI"; filled: true; clicked => {root.copy-prompt();} }
+                    CopyLink { clicked => {root.copy-prompt();} }
                 }
                 Text { text: "② 打开电脑上装好的AI软件"; font-size: 13px; color: Theme.ink; }
                 HorizontalLayout { padding-left: 18px; spacing: 6px; alignment: start;

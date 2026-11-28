@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { GlassButton } from "components/glass_button.slint";
+import { CopyLink } from "components/copy_link.slint";
 import { DialogCard, DialogTitle } from "room_pages.slint";
 
 /// 上传整合包 / 上传新版本 from the plaza (src/plaza/upload_guide.rs). The Slint launcher has no
@@ -36,7 +37,7 @@ export component UploadGuideDialog inherits Rectangle {
             if root.allowed: VerticalLayout { spacing: 6px;
                 HorizontalLayout { spacing: 8px;
                     Text { text: "① 连接AI助手"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    if !root.connected: GlassButton { height: 30px; label: "复制给AI"; filled: true; clicked => { root.copy-connect(); } }
+                    if !root.connected: VerticalLayout { alignment: center; CopyLink { clicked => { root.copy-connect(); } } }
                 }
                 if root.connected: HorizontalLayout { padding-left: 22px; spacing: 6px;
                     Text { text: "\u{f00c}"; font-family: Theme.symbols; color: Theme.accent; font-size: 13px; vertical-alignment: center; }
@@ -55,7 +56,7 @@ export component UploadGuideDialog inherits Rectangle {
             if root.allowed: VerticalLayout { spacing: 6px;
                 HorizontalLayout { spacing: 8px;
                     Text { text: "② 让AI开始传包"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    GlassButton { height: 30px; label: "复制给AI"; filled: root.connected; clicked => { root.copy-request(); } }
+                    VerticalLayout { alignment: center; CopyLink { clicked => { root.copy-request(); } } }
                 }
                 HorizontalLayout { padding-left: 22px; Text { text: "在同一个对话框里粘贴并发送，再按AI说的做"; color: #5c6370; font-size: 13px; } }
             }

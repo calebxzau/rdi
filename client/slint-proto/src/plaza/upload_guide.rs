@@ -16,16 +16,21 @@ pub fn title(target: &Target) -> String {
     }
 }
 
-/// The text the player sends to the AI software after it is connected.
+/// The text the player sends to the AI software after it is connected; English like the
+/// connection text (`mcp::prompt`), with the agent told to answer in Mandarin.
 pub fn request(target: &Target) -> String {
     let (goal, location) = match target {
-        Target::NewPack => ("帮我把一个整合包上传到RDI整合广场".to_owned(), "整合包"),
-        Target::Version { id, name } => (format!("帮我给RDI整合广场的整合包「{name}」上传新版本（modpack_id：{id}）"), "新版本"),
+        Target::NewPack => ("upload a modpack to the RDI modpack plaza (整合广场)".to_owned(), "the modpack"),
+        Target::Version { id, name } => {
+            (format!("upload a new version of the modpack 「{name}」 (modpack_id: {id}) on the RDI modpack plaza (整合广场)"), "the new version")
+        }
     };
     format!(
-        "请用RDI启动器的工具（modpack_upload_开头）{goal}。\n\
-先问我{location}在电脑上的位置（CurseForge或Modrinth导出的zip，或解压后的文件夹），\
-再按工具说明一步步做：检查、分好客户端和服务端Mod、测试、上传。需要我操作时告诉我。"
+        "Use the RDI launcher's tools (the ones starting with modpack_upload_) to {goal}.\n\
+First ask me where {location} is on this computer (a CurseForge or Modrinth export .zip, or its unpacked folder). \
+Then follow the tools' instructions step by step: check the pack, sort the client and server mods, run the tests, upload. \
+Tell me whenever you need me to do something.\n{}",
+        crate::mcp::MANDARIN
     )
 }
 
@@ -42,8 +47,9 @@ mod tests {
     #[test]
     fn new_pack_request_asks_for_the_pack_location() {
         let text = request(&Target::NewPack);
-        assert!(text.contains("上传到RDI整合广场"));
-        assert!(text.contains("先问我整合包在电脑上的位置"));
+        assert!(text.contains("to upload a modpack to the RDI modpack plaza"));
+        assert!(text.contains("First ask me where the modpack is"));
+        assert!(text.ends_with(crate::mcp::MANDARIN));
         assert!(!text.contains("modpack_id"));
         assert_eq!(title(&Target::NewPack), "上传整合包");
     }
@@ -52,8 +58,9 @@ mod tests {
     fn version_request_names_the_pack_and_its_id() {
         let target = Target::Version { id: "6b066fc82181b6146857c151", name: "七七" };
         let text = request(&target);
-        assert!(text.contains("整合包「七七」上传新版本（modpack_id：6b066fc82181b6146857c151）"));
-        assert!(text.contains("先问我新版本在电脑上的位置"));
+        assert!(text.contains("a new version of the modpack 「七七」 (modpack_id: 6b066fc82181b6146857c151)"));
+        assert!(text.contains("First ask me where the new version is"));
+        assert!(text.ends_with(crate::mcp::MANDARIN));
         assert_eq!(title(&target), "上传新版本：七七");
     }
 }

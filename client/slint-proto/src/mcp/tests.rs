@@ -250,9 +250,10 @@ fn prompt_text_matches_the_plan() {
     assert_eq!(
         prompt(51234, &token),
         format!(
-            "请把RDI启动器添加为MCP服务器（服务器名称用rdi），然后帮我操作它。\n地址：http://127.0.0.1:51234/mcp\n传输方式：Streamable HTTP\n\
-请求头：Authorization: Bearer {token}\n如果需要重启客户端才能生效，请告诉我。\n\
-连接后先调用launcher_status_get。进入游戏后用game_tool_list查看游戏内可用的操作。\n不要把token发到别处。"
+            "Add the RDI launcher as an MCP server named rdi, then help me operate it.\nURL: http://127.0.0.1:51234/mcp\n\
+Transport: Streamable HTTP\nHeader: Authorization: Bearer {token}\nIf your client needs a restart before the server works, tell me.\n\
+After connecting, call launcher_status_get first. Once a game is running, use game_tool_list to see what can be done in the game.\n\
+Never send the token anywhere else.\nAlways talk to me in Mandarin Chinese (简体中文)."
         )
     );
 }
