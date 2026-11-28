@@ -10,7 +10,7 @@ pub enum HostStatus {
     #[serde(other)]
     Other,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostBrief {
     #[serde(rename = "_id")]

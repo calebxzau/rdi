@@ -300,6 +300,8 @@ export component AppWindow inherits Window {
     private property <length> parade-top: root.height - 56px;
     // Read each frame by the parade renderer: the players show on the home menu and the login screen only.
     out property <bool> parade-visible: menu.visible || root.login-visible;
+    // Read each tick: the 多人房间 grid on screen, so src/app.rs asks /host/my again (src/hosts.rs MineRefresh).
+    out property <bool> host-tab-shown: menu.visible && root.selected == 0 && !root.loading && root.error == "";
     private property <length> shortcut-size: 48px;
     private property <length> menu-grid-bottom-limit: root.parade-top - root.shortcut-size - 12px;
     out property <length> menu-grid-height: min(476px, root.room-grid-space,

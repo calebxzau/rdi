@@ -68,8 +68,14 @@ enum Event {
     Online(u64, Result<Vec<String>>),
     Art(u64, String, Art),
     Icon(u64, String, Option<image::RgbaImage>),
-    /// U4c1: `/host/my` again after a room was created, deleted or left.
-    Mine(u64, Result<Vec<HostBrief>>),
+    /// `/host/my` again: `reset` after this player created, deleted or left a room, otherwise the
+    /// home 多人房间 tab's refresh. Only the reply to the latest request (`seq`) is used.
+    Mine {
+        epoch: u64,
+        seq: u64,
+        reset: bool,
+        result: Result<Vec<HostBrief>>,
+    },
     /// U4e2: the account's new skin and cape after 确认使用 or 导入正版皮肤.
     Clothes(u64, Result<Appearance>),
     /// A restart from the 游戏 menu ended: the new game's id, or why it did not start.
@@ -291,6 +297,9 @@ pub struct App {
     login_job: Option<JoinHandle<()>>,
     poll_job: Option<JoinHandle<()>>,
     next_online_poll: Option<Instant>,
+    mine_job: Option<JoinHandle<()>>,
+    mine_seq: u64,
+    mine_refresh: hosts::MineRefresh,
     appearance_job: Option<JoinHandle<()>>,
     player_appearance: Option<Appearance>,
     crowd_job: Option<JoinHandle<()>>,
@@ -387,6 +396,9 @@ impl App {
             login_job: None,
             poll_job: None,
             next_online_poll: None,
+            mine_job: None,
+            mine_seq: 0,
+            mine_refresh: hosts::MineRefresh::default(),
             appearance_job: None,
             player_appearance: None,
             crowd_job: None,
@@ -714,6 +726,7 @@ impl App {
     fn stop_jobs(&mut self) {
         self.epoch += 1;
         self.next_online_poll = None;
+        self.mine_refresh = hosts::MineRefresh::default();
         self.online_crowd.update(Vec::new());
         self.crowd_skins.clear();
         for (_, j) in self.jobs.drain() {
@@ -723,6 +736,7 @@ impl App {
             &mut self.login_job,
             &mut self.page_job,
             &mut self.poll_job,
+            &mut self.mine_job,
             &mut self.appearance_job,
             &mut self.crowd_job,
         ] {
@@ -915,6 +929,24 @@ impl App {
             };
             let _ = tx.send(event);
         });
+    }
+    /// Asks `/host/my` again. `reset` starts the list over; otherwise the reply only replaces the
+    /// playable rooms and keeps the pages of other rooms.
+    fn fetch_mine(&mut self, reset: bool) {
+        let Some(api) = self.api.clone() else {
+            return;
+        };
+        if let Some(job) = self.mine_job.take() {
+            job.abort();
+        }
+        self.mine_seq += 1;
+        self.mine_refresh.sent(Instant::now());
+        tracing::debug!(reset, seq = self.mine_seq, "Asking /host/my again");
+        let (tx, epoch, seq) = (self.tx.clone(), self.epoch, self.mine_seq);
+        self.mine_job = Some(self.runtime.spawn(async move {
+            let result = api.get("/host/my").await;
+            let _ = tx.send(Event::Mine { epoch, seq, reset, result });
+        }));
     }
     fn load_page(&mut self) {
         if self.hosts.ended || self.page_job.is_some() {
@@ -1236,13 +1268,14 @@ impl App {
         if let Some(id) = play {
             self.start_room(&ui, &id, false);
         }
-        if self.rooms.borrow_mut().take_hosts_changed()
-            && let Some(api) = self.api.clone()
-        {
-            let (tx, epoch) = (self.tx.clone(), self.epoch);
-            self.runtime.spawn(async move {
-                let _ = tx.send(Event::Mine(epoch, api.get("/host/my").await));
-            });
+        if self.rooms.borrow_mut().take_hosts_changed() {
+            self.fetch_mine(true);
+        }
+        // Rooms change on the server too (started, stopped, players, invites), so the tab asks
+        // again while it is on screen; Compose did this only on coming back to the menu.
+        let shown = self.api.is_some() && !self.paused.load(Ordering::Relaxed) && ui.get_host_tab_shown();
+        if self.mine_refresh.due(shown, self.mine_job.is_some(), Instant::now()) {
+            self.fetch_mine(false);
         }
         let mut dirty = false;
         if let Some(packs) = self.pack_ui.borrow_mut().take_packs() {
@@ -1307,6 +1340,7 @@ impl App {
                             ui.set_player_name(data.player.name.into());
                             ui.set_player_head(images::to_slint(&data.head));
                             self.hosts.merge(data.mine);
+                            self.mine_refresh.sent(Instant::now());
                             self.packs = data.packs;
                             self.api = Some(data.api.clone());
                             self.pack_ui.borrow_mut().connect(Some(data.api.clone()));
@@ -1420,22 +1454,31 @@ impl App {
                         Err(error) => tracing::warn!(?error, "Online player poll failed"),
                     }
                 }
-                Event::Mine(epoch, result) if epoch == self.epoch => match result {
-                    Ok(mine) => {
-                        // A deleted or left room must disappear, so the list starts over.
-                        if let Some(job) = self.page_job.take() {
-                            job.abort();
+                Event::Mine { epoch, seq, reset, result } if epoch == self.epoch && seq == self.mine_seq => {
+                    self.mine_job = None;
+                    match result {
+                        Ok(mine) if !reset => {
+                            if self.hosts.replace_mine(mine) {
+                                tracing::info!(hosts = self.hosts.items.len(), "My rooms changed on the server");
+                                dirty = true;
+                            }
                         }
-                        ui.set_loading_more(false);
-                        self.hosts = Hosts::default();
-                        self.hosts.merge(mine);
-                        dirty = true;
-                        if ui.get_host_list_near_end() {
-                            self.load_page();
+                        Ok(mine) => {
+                            // A deleted or left room must disappear, so the list starts over.
+                            if let Some(job) = self.page_job.take() {
+                                job.abort();
+                            }
+                            ui.set_loading_more(false);
+                            self.hosts = Hosts::default();
+                            self.hosts.merge(mine);
+                            dirty = true;
+                            if ui.get_host_list_near_end() {
+                                self.load_page();
+                            }
                         }
+                        Err(error) => tracing::warn!(error = ?error, reset, "刷新我的房间失败"),
                     }
-                    Err(error) => tracing::warn!(error = ?error, "刷新我的房间失败"),
-                },
+                }
                 Event::Art(epoch, key, art)
                     if epoch == self.epoch && self.jobs.remove(&key).is_some() =>
                 {
