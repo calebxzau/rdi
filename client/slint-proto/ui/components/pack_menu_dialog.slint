@@ -3,7 +3,7 @@ import { NameInitialIcon } from "name_initial_icon.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
 
 // The right-click menu of a local modpack tile: play first, then its content, then less common actions.
-// Actions: "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail".
+// Actions: "room", "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail".
 export component PackMenuDialog inherits Rectangle {
     in property <TileData> pack;
     in property <bool> has-detail;
@@ -31,7 +31,14 @@ export component PackMenuDialog inherits Rectangle {
                     CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; clicked => { root.dismissed(); } }
                 }
             }
-            play := GlassButton { height: 44px; filled: true; glyph: "\u{f04b}"; label: "开始游戏"; clicked => { root.action("play"); } }
+            // A host needs a pack from the plaza (has-detail); a locally imported pack plays alone.
+            HorizontalLayout { spacing: 12px;
+                GlassButton { horizontal-stretch: 1; preferred-width: 120px; height: 44px; filled: true; glyph: "\u{f0c0}"; label: "创建多人房间";
+                    enabled: root.has-detail; hint: root.has-detail ? "" : "本地导入的整合包不能创建房间";
+                    background: !self.enabled ? #313b3115 : self.pressed ? #3b6aa8a0 : #3b6aa8;
+                    clicked => { root.action("room"); } }
+                play := GlassButton { horizontal-stretch: 1; preferred-width: 120px; height: 44px; filled: true; glyph: "\u{f04b}"; label: "单人游玩"; clicked => { root.action("play"); } }
+            }
             HorizontalLayout { spacing: 12px;
                 for entry in [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f03e}", label: "材质", key: "resourcepacks" }, { glyph: "\u{f0599}", label: "光影", key: "shaders" }]: Rectangle {
                     horizontal-stretch: 1; height: 72px; border-radius: 16px;

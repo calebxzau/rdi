@@ -31,6 +31,7 @@ pub(crate) mod author;
 mod author_ui;
 pub(crate) mod edit;
 pub(crate) mod model;
+mod upload_guide;
 
 use model::{BaseWorld, Detail, Version, can_manage, visible};
 
@@ -497,6 +498,13 @@ impl Plaza {
         }));
     }
 
+    fn open_upload_guide(&self, ui: &AppWindow, target: upload_guide::Target) {
+        ui.set_upload_guide_title(upload_guide::title(&target).into());
+        ui.set_upload_guide_request(upload_guide::request(&target).into());
+        ui.set_upload_guide_allowed(upload_guide::allowed(self.api.as_ref().is_some_and(|a| a.has_msid)));
+        ui.set_upload_guide(true);
+    }
+
     fn show_detail(&mut self, ui: &AppWindow, id: String) {
         self.detail_id = id;
         self.request_detail(ui);
@@ -575,6 +583,13 @@ impl Plaza {
                 if ui.get_pack_screen() == 6 =>
             {
                 self.uploaders_action(&ui, action, value)
+            }
+            "upload" if ui.get_pack_screen() == 3 => self.open_upload_guide(&ui, upload_guide::Target::NewPack),
+            "upload-version" if ui.get_pack_screen() == 4 => {
+                let Some(detail) = self.detail.as_ref().filter(|d| d.can_upload_version) else { return };
+                let name = detail.name.clone();
+                let id = self.detail_id.clone();
+                self.open_upload_guide(&ui, upload_guide::Target::Version { id: &id, name: &name });
             }
             // U4e3: 地图模板 from the plaza title bar.
             "base-worlds" if ui.get_pack_screen() == 3 => {
@@ -885,6 +900,7 @@ impl Plaza {
             code: short_code(minecraft, &detail.modloader).into(),
             categories: categories(&detail.categories).into(),
             has_source: source_url(detail.source_url.as_deref()).is_some(),
+            can_upload: detail.can_upload_version,
         });
         ui.set_plaza_versions(VecModel::from_slice(&versions));
         self.detail = Some(detail);

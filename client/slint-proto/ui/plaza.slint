@@ -15,7 +15,8 @@ export struct PlazaCard {
     initial: NameInitial, icon: image, has-icon: bool,
 }
 // code: the short Minecraft version and loader tag (`mc21n`), for players who need not know them.
-export struct PlazaPack { id: string, name: string, minecraft: string, author: string, intro: string, code: string, categories: string, has-source: bool }
+// can-upload: the server lets this player upload a new version (`canUploadVersion`).
+export struct PlazaPack { id: string, name: string, minecraft: string, author: string, intro: string, code: string, categories: string, has-source: bool, can-upload: bool }
 // state: 0 可用, 1 构建中, 2 构建失败, 3 等待构建 (src/plaza.rs `status_state`).
 export struct PlazaVersion { name: string, status: string, state: int, available: bool, metadata: string }
 // One mod in 批量编辑: its raw fields; side is the wire name (CLIENT, SERVER, BOTH, UNKNOWN).
@@ -229,6 +230,10 @@ export component ModpackPlaza inherits Rectangle {
                 CircleIconButton { glyph: "\u{f279}"; accessible-label: "地图模板"; clicked => { root.action("base-worlds", ""); }
                     hint: "地图模板"; }
             }
+            // Players did not find where to upload; the AI assistant does it (src/plaza/upload_guide.rs).
+            VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f03d5}"; accessible-label: "上传整合包"; hint: "上传整合包"; clicked => { root.action("upload", ""); } }
+            }
         }
         grid := Flickable {
             x: 20px; y: 68px; width: parent.width - 52px; height: parent.height - self.y - 16px;
@@ -374,6 +379,10 @@ export component ModpackDetails inherits Rectangle {
             if !root.version-page && root.pack.has-source: GlassButton {
                 label: "打开原帖"; glyph: "\u{f08e}"; clicked => { root.action("source", ""); }
             }
+            // 上传新版本 (`ModpackInfoScreen`), through the AI assistant like 上传整合包.
+            if !root.version-page && !root.loading && root.error == "" && root.pack.can-upload: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f1403}"; accessible-label: "上传新版本"; hint: "上传新版本";
+                    clicked => { root.action("upload-version", ""); } } }
             // The author's tools (`ModpackInfoScreen`).
             if !root.version-page && !root.loading && root.error == "" && PlazaEdit.author: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f4fe}"; accessible-label: "谁能上传版本"; hint: "谁能上传版本";

@@ -798,6 +798,15 @@ impl PackUi {
                         None => ui.set_action_error("找不到这个整合包，请刷新列表".into()),
                     },
                     "3" => ui.invoke_plaza_action("installed".into(), ui.get_pack_selected_id()),
+                    // 创建多人房间: the room form of the pack's installed version.
+                    "4" => {
+                        let id = ui.get_pack_selected_id();
+                        let (Some((pack_id, version)), Some(pack)) = (local_packs::remote_name(&id), self.installed.get(id.as_str())) else {
+                            return;
+                        };
+                        let value = json!({"modpackId": pack_id, "version": version, "name": pack.name, "mcVer": pack.minecraft});
+                        ui.global::<crate::Rooms>().invoke_action("create".into(), value.to_string().into());
+                    }
                     _ => {}
                 }
             }

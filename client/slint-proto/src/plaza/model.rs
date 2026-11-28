@@ -21,6 +21,9 @@ pub struct Detail {
     pub categories: Vec<String>,
     #[serde(default)]
     pub versions: Vec<Version>,
+    /// `ModpackDetailVo.canUploadVersion`: this player may upload a new version.
+    #[serde(default)]
+    pub can_upload_version: bool,
 }
 
 #[derive(Deserialize)]

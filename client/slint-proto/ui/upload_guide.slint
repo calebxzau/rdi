@@ -1,0 +1,67 @@
+import { Theme } from "theme.slint";
+import { GlassButton } from "components/glass_button.slint";
+import { DialogCard, DialogTitle } from "room_pages.slint";
+
+/// 上传整合包 / 上传新版本 from the plaza (src/plaza/upload_guide.rs). The Slint launcher has no
+/// upload form: the AI assistant uploads through the launcher MCP. The player connects an AI
+/// software (①) and then sends it the upload request (②). Without a Microsoft account the
+/// dialog only says that one is needed, as master refuses the upload.
+export component UploadGuideDialog inherits Rectangle {
+    in property <string> title;
+    in property <bool> allowed;
+    /// The AI assistant is on, and an agent has sent requests lately.
+    in property <bool> running;
+    in property <bool> connected;
+    in property <string> status;
+    in property <bool> hint;
+    in property <[image]> brand-icons;
+    callback dismiss();
+    /// ①: turns the assistant on when off, then copies the connection text.
+    callback copy-connect();
+    /// ②: copies the upload request.
+    callback copy-request();
+    callback bind();
+
+    TouchArea {}
+    DialogCard { width: min(480px, root.width - 48px); height: body.preferred-height;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        body := VerticalLayout { padding: 24px; spacing: 12px;
+            DialogTitle { text: root.title; }
+            if !root.allowed: Text { text: "上传整合包需要先绑定微软MC账号，可以在个人信息里绑定。"; color: Theme.ink; wrap: word-wrap; }
+            if !root.allowed: HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "关闭"; clicked => { root.dismiss(); } }
+                GlassButton { label: "去绑定"; filled: true; clicked => { root.bind(); } }
+            }
+            if root.allowed: Text { text: "上传由AI助手完成：它会检查整合包，分好客户端和服务端Mod，测试通过后再上传。"; color: Theme.ink; wrap: word-wrap; }
+            if root.allowed: VerticalLayout { spacing: 6px;
+                HorizontalLayout { spacing: 8px;
+                    Text { text: "① 连接AI助手"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    if !root.connected: GlassButton { height: 30px; label: "复制给AI"; filled: true; clicked => { root.copy-connect(); } }
+                }
+                if root.connected: HorizontalLayout { padding-left: 22px; spacing: 6px;
+                    Text { text: "\u{f00c}"; font-family: Theme.symbols; color: Theme.accent; font-size: 13px; vertical-alignment: center; }
+                    Text { text: root.status; color: Theme.accent; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                }
+                if !root.connected: HorizontalLayout { padding-left: 22px; spacing: 6px; alignment: start;
+                    Text { text: "打开电脑上装好的AI软件"; color: #5c6370; font-size: 13px; vertical-alignment: center; }
+                    for icon in root.brand-icons: Rectangle { width: 22px; height: 22px; border-radius: 11px; clip: true; background: white;
+                        border-width: 1px; border-color: #0000001f;
+                        Image { width: 20px; height: 20px; source: icon; image-fit: cover; }
+                    }
+                }
+                if !root.connected: HorizontalLayout { padding-left: 22px; Text { text: "在对话框里粘贴并发送，等它连上启动器"; color: #5c6370; font-size: 13px; } }
+                if !root.connected && root.hint: HorizontalLayout { padding-left: 22px; Text { text: "还没连上？网页版AI聊天连不上，要用电脑上装好的AI软件。"; color: #c0392b; font-size: 12px; wrap: word-wrap; } }
+            }
+            if root.allowed: VerticalLayout { spacing: 6px;
+                HorizontalLayout { spacing: 8px;
+                    Text { text: "② 让AI开始传包"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    GlassButton { height: 30px; label: "复制给AI"; filled: root.connected; clicked => { root.copy-request(); } }
+                }
+                HorizontalLayout { padding-left: 22px; Text { text: "在同一个对话框里粘贴并发送，再按AI说的做"; color: #5c6370; font-size: 13px; } }
+            }
+            if root.allowed: HorizontalLayout { alignment: end;
+                GlassButton { label: "关闭"; clicked => { root.dismiss(); } }
+            }
+        }
+    }
+}

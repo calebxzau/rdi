@@ -85,7 +85,7 @@ impl Shell {
                     }
                     "plaza-detail" if matches!(s.navigation.current(), Screen::Menu | Screen::ModpackPlaza | Screen::RoomDetail) => s.navigation.push(Screen::ModpackDetail),
                     "room-detail" if matches!(s.navigation.current(), Screen::Menu | Screen::HostList) => s.navigation.push(Screen::RoomDetail),
-                    "room-form" if matches!(s.navigation.current(), Screen::RoomDetail | Screen::ModpackVersionDetail) => s.navigation.push(Screen::RoomForm),
+                    "room-form" if matches!(s.navigation.current(), Screen::Menu | Screen::RoomDetail | Screen::ModpackVersionDetail) => s.navigation.push(Screen::RoomForm),
                     "room-backend" if s.navigation.current() == Screen::RoomDetail => s.navigation.push(Screen::RoomBackend),
                     "room-world" if s.navigation.current() == Screen::RoomDetail => s.navigation.push(Screen::RoomWorld),
                     "room-rollback" if s.navigation.current() == Screen::RoomWorld => s.navigation.push(Screen::RoomRollback),

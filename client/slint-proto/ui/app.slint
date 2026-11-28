@@ -18,6 +18,7 @@ import { TileData, Theme } from "theme.slint";
 import { TitleBar } from "title_bar.slint";
 import { AccountMenu } from "account_menu.slint";
 import { McpMenu } from "mcp_menu.slint";
+import { UploadGuideDialog } from "upload_guide.slint";
 import { GameMenu, GameRow } from "game_menu.slint";
 import { TileGrid } from "components/tile_grid.slint";
 import { CardHint } from "components/card_hint.slint";
@@ -201,7 +202,7 @@ export component AppWindow inherits Window {
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
-    out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
+    out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
     in-out property <string> action-error;
     in-out property <string> duplicate-host;
     callback confirm-duplicate();
@@ -279,6 +280,12 @@ export component AppWindow inherits Window {
     callback mcp-start() -> bool;
     callback mcp-stop();
     callback mcp-copied();
+    // 上传整合包 / 上传新版本 from the plaza (src/plaza/upload_guide.rs): connect the AI assistant,
+    // then send it the request. allowed is false without a Microsoft account.
+    in-out property <bool> upload-guide;
+    in property <string> upload-guide-title;
+    in property <string> upload-guide-request;
+    in property <bool> upload-guide-allowed;
     in property <image> player-head;
     in property <string> error;
     in property <string> page-error;
@@ -326,7 +333,7 @@ export component AppWindow inherits Window {
     private property <int> room-screen: Rooms.screen * 10 + RoomPages.screen;
     changed room-screen => { if !root.modal-open {shell-focus.focus();} }
     // Room dialogs focus their own fields; Escape then reaches shell-focus, which dismisses them.
-    changed modal-open => { Hint.clear(); if root.pack-menu {} else if root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
+    changed modal-open => { Hint.clear(); if root.pack-menu {} else if root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
     changed logical-width => {root.scroll-changed();}
     changed logical-height => {root.scroll-changed();}
     forward-focus: shell-focus;
@@ -339,6 +346,7 @@ export component AppWindow inherits Window {
         key-pressed(e) => {
             if e.text == Key.Escape && root.account-menu {root.account-menu = false; return accept;}
             if e.text == Key.Escape && root.mcp-menu {root.mcp-menu = false; return accept;}
+            if e.text == Key.Escape && root.upload-guide {root.upload-guide = false; return accept;}
             if e.text == Key.Escape && root.game-menu {root.game-menu = false; return accept;}
             if e.text == Key.Escape {root.navigate("back"); return accept;}
             if e.modifiers.alt && e.text == Key.LeftArrow {root.navigate("back"); return accept;}
@@ -718,7 +726,7 @@ export component AppWindow inherits Window {
     if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; visible: root.modal-open && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; visible: root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
         title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : "与朋友一起冒险";
         message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
         confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
@@ -736,6 +744,20 @@ export component AppWindow inherits Window {
     if PlazaEdit.modal: PlazaEditDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if Worlds.modal: BaseWorldDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if Closet.modal: ClosetDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if root.upload-guide: UploadGuideDialog { x: 0px; y: 0px; width: parent.width; height: parent.height;
+        title: root.upload-guide-title; allowed: root.upload-guide-allowed;
+        running: root.mcp-state == 1; connected: root.mcp-connected; status: root.mcp-status; hint: root.mcp-hint;
+        brand-icons: root.mcp-brand-icons;
+        dismiss => {root.upload-guide = false;}
+        bind => {root.upload-guide = false; root.navigate("player-info");}
+        // Off: turn it on first, as the title bar button does; a failure closes this for the error.
+        copy-connect => {
+            if root.mcp-state == 1 { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
+            else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
+            else { root.upload-guide = false; }
+        }
+        copy-request => { mcp-clip.text = root.upload-guide-request; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
+    }
     if root.login-register: Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(560px, root.width - 48px); height: 192px; border-radius: 24px; background: #f7faf0ff;
         VerticalLayout { padding: 24px; spacing: 16px;
             Text { text: "请选择注册方式"; font-size: 22px; color: Theme.ink; }
@@ -753,6 +775,7 @@ export component AppWindow inherits Window {
         // The menu indexes and "open-pack" kinds are the ones the old button list sent.
         action(a) => {
             if a == "play" {root.pack-action("menu", "0");}
+            else if a == "room" {root.pack-action("menu", "4");}
             else if a == "options" {root.pack-action("menu", "1");}
             else if a == "folder" {root.pack-action("menu", "2");}
             else if a == "detail" {root.pack-action("menu", "3");}
