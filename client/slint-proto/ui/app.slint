@@ -483,7 +483,9 @@ export component AppWindow inherits Window {
         action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
     }
     ModpackDetails {
-        x: (root.width - self.width) / 2; y: 56px; width: min(920px, root.width - 48px);
+        // 2026-11-28 owner: the version page uses the whole window width, as the plaza list does;
+        // the pack page keeps its 920px column.
+        x: (root.width - self.width) / 2; y: 56px; width: root.pack-screen == 5 ? root.width - 48px : min(920px, root.width - 48px);
         height: root.height - self.y - 16px;
         visible: (root.pack-screen == 4 || root.pack-screen == 5) && !root.login-visible;
         enabled: self.visible && !root.modal-open && root.activity-panel == 0;
