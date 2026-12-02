@@ -28,7 +28,7 @@ pub fn request(target: &Target) -> String {
     format!(
         "Use the RDI launcher's tools (the ones starting with modpack_upload_) to {goal}.\n\
 First ask me where {location} is on this computer (a CurseForge or Modrinth export .zip, or its unpacked folder). \
-Then follow the tools' instructions step by step: check the pack, sort the client and server mods, run the tests, upload. \
+Then follow the tools' instructions step by step: check the pack, run the join test, fix the client and server sides of the mods it fails on, upload. \
 Tell me whenever you need me to do something.\n{}",
         crate::mcp::MANDARIN
     )

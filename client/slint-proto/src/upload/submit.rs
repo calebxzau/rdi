@@ -48,23 +48,21 @@ pub struct TestGate {
 }
 
 /// `uploadDisabledReason` (tests running) and the test checks of `submitUpload`: without a server
-/// pack both tests must have passed, with the current mods and sides (`testedModsSignature`).
+/// pack the join test, which covers both sides, must have passed with the current mods and sides
+/// (`testedModsSignature`).
 pub fn test_gate(gate: &TestGate, tests: &super::tester::Tests) -> Result<()> {
     use super::testrun::Target;
     if tests.running(Target::Server) {
         bail!("服务端测试进行中");
     }
-    if tests.running(Target::Client) {
-        bail!("客户端测试进行中");
+    if tests.running(Target::Join) {
+        bail!("进服测试进行中");
     }
     if gate.has_server {
         return Ok(());
     }
-    if !tests.state(Target::Client).passed_for(&gate.mods, gate.fabric) {
-        bail!("请先完成客户端测试并通过");
-    }
-    if !tests.state(Target::Server).passed_for(&gate.mods, gate.fabric) {
-        bail!("请先完成服务端测试并通过");
+    if !tests.state(Target::Join).passed_for(&gate.mods, gate.fabric) {
+        bail!("请先完成进服测试并通过");
     }
     Ok(())
 }

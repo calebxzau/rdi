@@ -65,6 +65,8 @@ pub struct Pack {
     pub locked: BTreeSet<String>,
     /// Jar facts by `stable_key`, read once the jar is in the content store.
     meta: BTreeMap<String, jar_meta::JarMeta>,
+    /// `jar_meta::has_content` by `stable_key`, read for client mods only.
+    content: BTreeMap<String, bool>,
 }
 
 /// Fabric mods whose cached jar declares `client` or `server` (`availableFabricSides`).
@@ -86,7 +88,7 @@ impl Pack {
             all.insert(0, MCA_WARNING.to_owned());
         }
         let locked = declared_sides(cache, &loaded.mods, fabric);
-        Self { mods: loaded.mods.clone(), loaded, fabric, server: None, warnings: all, locked, meta: BTreeMap::new() }
+        Self { mods: loaded.mods.clone(), loaded, fabric, server: None, warnings: all, locked, meta: BTreeMap::new(), content: BTreeMap::new() }
     }
 
     /// `applyServerPack`.
@@ -240,6 +242,15 @@ impl Draft {
                     {
                         pack.meta.insert(key.clone(), meta);
                     }
+                    // Such a mod joins without an error, but its content is missing on the server.
+                    let mut suspicious = false;
+                    if m.side == Side::Client
+                        && !m.client_only_override
+                        && !pack.locked.contains(&key)
+                        && let Some(file) = &jar
+                    {
+                        suspicious = *pack.content.entry(key.clone()).or_insert_with(|| jar_meta::has_content(file));
+                    }
                     let meta = pack.meta.get(&key);
                     json!({
                         "id": key,
@@ -252,6 +263,7 @@ impl Draft {
                         "jar": jar.map(|file| file.display().to_string()),
                         "file_in_pack": pack.loaded.embedded_names.get(&m.file_name()),
                         "client_only_override": m.client_only_override,
+                        "client_with_content": suspicious,
                     })
                 })
                 .collect();
@@ -497,8 +509,7 @@ impl Drafts {
         Ok(task)
     }
 
-    /// Starts the client or server test of a read draft as a launcher task (`startClientTest`,
-    /// `startServerTest`). Missing jars are not downloaded here (owner decision E11).
+    /// Starts the join or server test of a read draft as a launcher task. Missing jars are not downloaded here (owner decision E11).
     pub fn start_test(&self, id: &str, target: Target, needs: tester::Needs) -> Result<String> {
         let (input, tests) = self.test_input(id, target)?;
         tester::start(&tests, input, needs)
@@ -513,7 +524,7 @@ impl Drafts {
             let missing = prepare::missing_mods(&cache, &pack.mods).len();
             ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用modpack_upload_draft_mod_download下载");
             let mc_version = crate::import::scanner::version_label(&summary.mc_version).to_owned();
-            if target == Target::Server && crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
+            if crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
                 bail!("不支持{mc_version} {}测试服务端", summary.loader);
             }
             let input = tester::Input {

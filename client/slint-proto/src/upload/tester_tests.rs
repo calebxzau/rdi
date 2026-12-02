@@ -4,14 +4,15 @@ use super::drafts::Drafts;
 use super::reader::Loaded;
 use super::source::{Kind, Summary};
 use super::submit::{TestGate, test_gate};
-use super::tester::{Proc, Tests, server_command};
+use super::join::{Join, Peer};
+use super::tester::{End, Proc, Processes, Tests, run_join, server_command};
 use super::testrun::{Status, Target, signature};
 use crate::content_store::cache_file;
 use crate::pack_install::mods::{Mod, Side};
 use crate::test_dir::TestDir;
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A process that runs for half a minute unless stopped.
@@ -68,27 +69,24 @@ fn mr(slug: &str, n: u8, side: Side) -> Mod {
 }
 
 #[test]
-fn the_marker_passes_a_run_and_stops_its_game() {
+fn done_passes_a_server_run_and_stops_it() {
     let tests = Tests::default();
-    let run = tests.begin(Target::Client, "sig".into()).unwrap();
-    assert_eq!(tests.begin(Target::Client, "sig".into()).unwrap_err().to_string(), "测试客户端已经在运行中");
+    let run = tests.begin(Target::Server, "sig".into()).unwrap();
+    assert_eq!(tests.begin(Target::Server, "sig".into()).unwrap_err().to_string(), "测试服务器已经在运行中");
     let process = Arc::new(Proc::new(sleeper(), false));
-    assert!(tests.attach(Target::Client, run, process.clone()));
+    assert!(tests.attach(Target::Server, run, process.clone()));
 
-    tests.line(Target::Client, run + 1, "开始运行客户端测试", "");
-    assert_eq!(tests.state(Target::Client).status, Status::Running, "an older or newer run's line is ignored");
-    tests.line(Target::Client, run, "[Render thread/INFO]: [CHAT] <Steve> 开始运行客户端测试", "");
-    let state = tests.state(Target::Client);
-    assert_eq!(state.status, Status::Passed);
-    assert_eq!(state.signature.as_deref(), Some("sig"));
-    assert!(state.pass_seconds.is_some());
-    assert_eq!(state.lines().last().unwrap(), "[RDI] 客户端测试通过");
+    tests.line(Target::Server, run + 1, "Done (4.2s)! For help", "");
+    assert_eq!(tests.state(Target::Server).status, Status::Running, "an older or newer run's line is ignored");
+    tests.line(Target::Server, run, "Done (4.2s)! For help", "");
+    let state = tests.state(Target::Server);
+    assert_eq!((state.status, state.pass_seconds.as_deref(), state.signature.as_deref()), (Status::Passed, Some("4.2"), Some("sig")));
     // A crash line after the pass changes nothing.
-    tests.line(Target::Client, run, "Preparing crash report", "");
-    assert_eq!(tests.state(Target::Client).status, Status::Passed);
+    tests.line(Target::Server, run, "Preparing crash report", "");
+    assert_eq!(tests.state(Target::Server).status, Status::Passed);
 
-    assert!(ended(&process, Duration::from_secs(10)), "the game is stopped after the pass");
-    let end = tests.end(Target::Client, run, Some(Some(1)), None);
+    assert!(ended(&process, Duration::from_secs(10)), "the server is stopped after the pass");
+    let end = tests.end(Target::Server, run, Some(Some(1)), None);
     assert_eq!((end.status, end.error), (Status::Passed, None));
     assert!(!tests.busy());
 }
@@ -97,7 +95,7 @@ fn the_marker_passes_a_run_and_stops_its_game() {
 fn a_crash_fails_the_run_with_the_exit_code() {
     let tests = Tests::default();
     let run = tests.begin(Target::Server, "sig".into()).unwrap();
-    assert!(tests.begin(Target::Client, "sig".into()).is_ok(), "the client test runs alongside");
+    assert!(tests.begin(Target::Join, "sig".into()).is_ok(), "the join test runs alongside");
     let process = Arc::new(Proc::new(sleeper(), false));
     assert!(tests.attach(Target::Server, run, process.clone()));
     tests.line(Target::Server, run, "Error: could not open `libraries/x/win_args.txt'", "缺少测试服务端文件");
@@ -110,22 +108,110 @@ fn a_crash_fails_the_run_with_the_exit_code() {
 }
 
 #[test]
-fn a_run_that_ends_without_the_marker_is_stopped_and_a_failure_names_its_cause() {
+fn a_run_that_ends_without_a_result_is_stopped_and_a_failure_names_its_cause() {
     let tests = Tests::default();
-    let run = tests.begin(Target::Client, "sig".into()).unwrap();
-    tests.request_stop(Target::Client, run);
-    let end = tests.end(Target::Client, run, None, None);
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    assert_eq!(tests.begin(Target::Join, "sig".into()).unwrap_err().to_string(), "进服测试已经在运行中");
+    tests.request_stop(Target::Join, run);
+    let end = tests.end(Target::Join, run, None, None);
     assert_eq!(end.status, Status::Stopped);
-    assert_eq!(end.lines().last().unwrap(), "[RDI] 已发送停止客户端测试指令");
+    assert_eq!(end.lines().last().unwrap(), "[RDI] 已发送停止进服测试指令");
 
-    let run = tests.begin(Target::Client, "sig".into()).unwrap();
-    let end = tests.end(Target::Client, run, Some(Some(0)), None);
-    assert_eq!((end.status, end.error), (Status::Stopped, None), "the player closed the game");
-
-    let run = tests.begin(Target::Client, "sig".into()).unwrap();
-    let end = tests.end(Target::Client, run, None, Some("启动客户端测试失败: 没找到可用的完整版64位JDK25".into()));
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    let end = tests.end(Target::Join, run, None, Some("启动进服测试失败: 没找到可用的完整版64位JDK25".into()));
     assert_eq!(end.status, Status::Failed);
-    assert_eq!(end.error.as_deref(), Some("启动客户端测试失败: 没找到可用的完整版64位JDK25"));
+    assert_eq!(end.error.as_deref(), Some("启动进服测试失败: 没找到可用的完整版64位JDK25"));
+
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    tests.pass(Target::Join, run + 1);
+    assert_eq!(tests.state(Target::Join).status, Status::Running);
+    tests.pass(Target::Join, run);
+    let end = tests.end(Target::Join, run, None, None);
+    assert_eq!((end.status, end.signature.as_deref(), end.error.as_deref()), (Status::Passed, Some("sig"), None));
+    assert_eq!(end.lines().last().unwrap(), "[RDI] 进服测试通过");
+}
+
+/// A process that ends at once with code 3.
+fn quitter() -> std::process::Child {
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "exit 3"]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", "exit 3"]);
+        c
+    };
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+}
+
+/// Runs `run_join` in a launcher task; the server sleeps, `client` makes the client.
+fn join_run(server_is_up: bool, client: fn() -> std::process::Child, cancel: bool) -> (String, Tests, Vec<Arc<Proc>>) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let tasks = crate::tasks::Manager::default();
+    let tests = Tests::default();
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = tests.clone();
+    let steps = ["下载测试服务端", "准备服务端和客户端", "启动服务端", "启动客户端并进服", "停留"];
+    let task = tasks.submit_steps(runtime.handle(), "进服测试".into(), "join".into(), &steps, move |ctx| {
+        let machine = Mutex::new(Join::new(Instant::now()));
+        let mut processes = Processes::default();
+        let end = run_join(&worker, run, Target::Join, &ctx, &machine, &mut processes, |side| {
+            Ok(match side {
+                Peer::Server => {
+                    if server_is_up {
+                        machine.lock().unwrap().line(Peer::Server, "Done (1.0s)! For help", Instant::now());
+                    }
+                    Proc::new(sleeper(), false)
+                }
+                Peer::Client => Proc::new(client(), false),
+            })
+        });
+        let started = worker.processes(Target::Join);
+        processes.stop(false);
+        let text = match end {
+            Ok(End::Failed(message)) => message,
+            Ok(other) => format!("{other:?}"),
+            Err(error) => error.to_string(),
+        };
+        send.send((text, started)).unwrap();
+        Ok(())
+    });
+    if cancel {
+        std::thread::sleep(Duration::from_millis(500));
+        tasks.cancel(&task);
+    }
+    let (text, started) = receive.recv_timeout(Duration::from_secs(20)).unwrap();
+    (text, tests, started)
+}
+
+#[test]
+fn a_join_run_whose_client_quits_fails_and_stops_both() {
+    let (text, tests, started) = join_run(true, quitter, false);
+    assert_eq!(text, "启动客户端阶段失败：测试客户端意外退出，退出代码3");
+    assert_eq!(started.len(), 2);
+    assert!(started.iter().all(|p| !p.alive()));
+    let view = tests.view();
+    assert_eq!(view["join"]["stage"], "client_start");
+}
+
+#[test]
+fn a_cancelled_join_run_stops_its_server() {
+    let (text, _, started) = join_run(false, quitter, true);
+    assert_eq!(text, "任务已取消");
+    assert_eq!(started.len(), 1, "the client was never started");
+    assert!(started.iter().all(|p| !p.alive()));
+}
+
+#[test]
+fn a_server_takes_console_lines() {
+    let process = Proc::new(line_reader(), false);
+    process.send("tellraw RDITest {}").unwrap();
+    assert!(ended(&process, Duration::from_secs(10)), "it read the line");
+    let silent = Proc::new(sleeper(), false);
+    assert!(silent.send("x").is_err(), "no standard input");
+    silent.stop().unwrap();
 }
 
 #[test]
@@ -147,7 +233,7 @@ fn closing_stops_the_processes_and_refuses_new_runs() {
     assert!(tests.close(Duration::from_secs(10)));
     ender.join().unwrap();
     assert!(!process.alive());
-    assert_eq!(tests.begin(Target::Client, "sig".into()).unwrap_err().to_string(), "整合包测试会话已关闭");
+    assert_eq!(tests.begin(Target::Join, "sig".into()).unwrap_err().to_string(), "整合包测试会话已关闭");
     let late = Arc::new(Proc::new(sleeper(), false));
     assert!(!tests.attach(Target::Server, run, late.clone()), "a process of a closed session is not taken");
     late.stop().unwrap();
@@ -183,7 +269,7 @@ fn the_server_command_follows_launch_server() {
             "java25",
             "-XX:-UseBASE64Intrinsics",
             "-Xmx6G",
-            "-Xms6G",
+            "-Xms1G",
             "-Dfile.encoding=UTF-8",
             "-Dsun.stdout.encoding=UTF-8",
             "-Dsun.stderr.encoding=UTF-8",
@@ -217,6 +303,27 @@ fn cache_jar(cache: &std::path::Path, m: &Mod) {
 }
 
 #[test]
+fn a_client_mod_whose_jar_has_content_is_marked() {
+    use std::io::Write as _;
+    let dir = TestDir::new("rdi-join-content");
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(dir.join("root"));
+    let mods = vec![mr("torch", 1, Side::Client), mr("hud", 2, Side::Client), mr("both", 3, Side::Both), mr("data", 4, Side::Client)];
+    let entries = ["data/torch/loot_table/blocks/lamp.json", "assets/hud/lang/en_us.json", "data/both/recipes/a.json", "data/data/tags/block/a.json"];
+    for (m, entry) in mods.iter().zip(entries) {
+        cache_jar(&cache, m);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(cache_file(&cache, &m.digest().unwrap())).unwrap());
+        zip.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"{}").unwrap();
+        zip.finish().unwrap();
+    }
+    let id = drafts.insert_read(loaded("neoforge", mods), &cache);
+    let view = drafts.with(&id, |d| Ok(d.view())).unwrap();
+    let marked: Vec<bool> = view["mods"].as_array().unwrap().iter().map(|m| m["client_with_content"] == true).collect();
+    assert_eq!(marked, [true, false, false, false]);
+}
+
+#[test]
 fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
     let dir = TestDir::new("rdi-a6d-input");
     let cache = dir.join("cache");
@@ -224,8 +331,8 @@ fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
     let (a, b) = (mr("alpha", 1, Side::Both), mr("beta", 2, Side::Client));
     let id = drafts.insert_read(loaded("forge", vec![a.clone(), b.clone()]), &cache);
     cache_jar(&cache, &a);
-    let error = drafts.test_input(&id, Target::Client).err().unwrap().to_string();
-    assert_eq!(error, "客户端测试需要先下载缺失Mod1个，请先用modpack_upload_draft_mod_download下载");
+    let error = drafts.test_input(&id, Target::Join).err().unwrap().to_string();
+    assert_eq!(error, "进服测试需要先下载缺失Mod1个，请先用modpack_upload_draft_mod_download下载");
     cache_jar(&cache, &b);
     let (input, _) = drafts.test_input(&id, Target::Server).unwrap();
     assert_eq!((input.mc_version.as_str(), input.mc_label.as_str(), input.loader.as_str()), ("1.20.1", "V201", "forge"));
@@ -236,7 +343,7 @@ fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
 }
 
 #[test]
-fn the_upload_needs_both_tests_passed_with_the_current_sides() {
+fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     let dir = TestDir::new("rdi-a6d-gate");
     let drafts = Drafts::new(dir.join("root"));
     let mods = vec![mr("alpha", 1, Side::Both), mr("beta", 2, Side::Client)];
@@ -246,27 +353,26 @@ fn the_upload_needs_both_tests_passed_with_the_current_sides() {
         let mods = drafts.with(&id, |d| Ok(d.pack.as_ref().unwrap().mods.clone())).unwrap();
         test_gate(&TestGate { has_server, mods, fabric: false }, &tests).err().map(|e| e.to_string())
     };
-    assert_eq!(gate(false).as_deref(), Some("请先完成客户端测试并通过"));
+    assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"));
     assert_eq!(gate(true), None, "a server pack needs no tests");
 
-    for target in [Target::Client, Target::Server] {
-        let run = tests.begin(target, signature(&mods)).unwrap();
-        assert_eq!(gate(true).as_deref(), Some(if target == Target::Client { "客户端测试进行中" } else { "服务端测试进行中" }));
-        let marker = if target == Target::Client { "开始运行客户端测试" } else { "Done (4.2s)! For help" };
-        tests.line(target, run, marker, "");
-        tests.end(target, run, Some(Some(0)), None);
-        if target == Target::Client {
-            assert_eq!(gate(false).as_deref(), Some("请先完成服务端测试并通过"));
-        }
-    }
+    let run = tests.begin(Target::Server, signature(&mods)).unwrap();
+    assert_eq!(gate(true).as_deref(), Some("服务端测试进行中"));
+    tests.line(Target::Server, run, "Done (4.2s)! For help", "");
+    tests.end(Target::Server, run, Some(Some(0)), None);
+    assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"), "the server alone is not enough");
+
+    let run = tests.begin(Target::Join, signature(&mods)).unwrap();
+    assert_eq!(gate(true).as_deref(), Some("进服测试进行中"));
+    tests.pass(Target::Join, run);
+    tests.end(Target::Join, run, None, None);
     assert_eq!(gate(false), None);
-    assert_eq!(tests.state(Target::Server).pass_seconds.as_deref(), Some("4.2"));
     let view = drafts.with(&id, |d| Ok(d.view())).unwrap();
-    assert_eq!(view["tests"]["client"]["status"], "passed");
+    assert_eq!(view["tests"]["join"]["status"], "passed");
 
     // A side change makes both passes count no more.
     drafts.with(&id, |d| d.set_sides(&[("beta".into(), Side::Both)])).unwrap();
-    assert_eq!(gate(false).as_deref(), Some("请先完成客户端测试并通过"));
+    assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"));
     assert_eq!(tests.state(Target::Server).status, Status::NotRun);
 }
 
@@ -282,4 +388,130 @@ fn a_draft_with_a_running_test_neither_expires_nor_uploads() {
     assert_eq!(drafts.take(&id, &form).err().unwrap().to_string(), "整合包测试进行中，请等测试结束或取消测试任务后再上传");
     tests.end(Target::Server, run, Some(Some(0)), None);
     assert!(drafts.take(&id, &form).is_ok());
+}
+
+/// Reads a pack, downloads its jars and runs the join test with the real server and game, without
+/// an account. `RDI_UPLOAD_SAMPLE` names the pack, `RDI_JOIN_SIDES` (`slug=client,...`) changes
+/// sides first, and `RDI_JOIN_EXPECT=failed` expects a failure.
+#[test]
+#[ignore = "opens the game with a real modpack named by RDI_UPLOAD_SAMPLE"]
+fn real_join_test() {
+    use crate::pack_install::{Deps, Running};
+    let sample = std::path::PathBuf::from(std::env::var("RDI_UPLOAD_SAMPLE").expect("RDI_UPLOAD_SAMPLE"));
+    let dir = TestDir::new("rdi-join-live");
+    let data = crate::paths::data_dir();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    crate::java_runtime::start(runtime.handle());
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
+    let tasks = crate::tasks::Manager::default();
+    let downloader = crate::download::Downloader { http: http.clone() };
+    let install = Deps {
+        server: crate::api::server::ServerApi::new("http://127.0.0.1:1".into()).unwrap(),
+        tasks: tasks.clone(),
+        store: crate::content_store::Store { root: data.join("dlc"), downloader: downloader.clone() },
+        catalog: Arc::new(crate::catalog::Catalog::new(http, &dir.join("catalog"))),
+        runtime: runtime.handle().clone(),
+        versions: dir.join("versions"),
+        prefer_mirror: true,
+        running: Running::default(),
+    };
+    let wait = |task: &str| loop {
+        let view = tasks.snapshot(task).unwrap();
+        match view["status"].as_i64() {
+            Some(0 | 1) | None => std::thread::sleep(Duration::from_secs(1)),
+            Some(_) => return eprintln!("[task] {view}"),
+        }
+    };
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (deps, work) = (install.clone(), dir.join("work"));
+    let task = tasks.submit(runtime.handle(), "读取".into(), "read".into(), move |ctx| {
+        let (loaded, warnings) = super::drafts::read(&deps, &ctx, &work, |c| super::prepare::client(c, &deps.store.root, &sample));
+        eprintln!("[read] warnings {warnings:?}");
+        sender.send(loaded).unwrap();
+        Ok(())
+    });
+    let loaded = receiver.recv().unwrap().unwrap();
+    wait(&task);
+    eprintln!("[read] {:?}, {} mods", loaded.summary, loaded.mods.len());
+
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(loaded, &install.store.root);
+    if let Ok(changes) = std::env::var("RDI_JOIN_SIDES") {
+        let changes: Vec<(String, Side)> = changes
+            .split(',')
+            .map(|change| {
+                let (slug, side) = change.split_once('=').unwrap();
+                let side = match side {
+                    "client" => Side::Client,
+                    "server" => Side::Server,
+                    _ => Side::Both,
+                };
+                (slug.to_owned(), side)
+            })
+            .collect();
+        drafts.with(&id, |d| d.set_sides(&changes)).unwrap();
+        eprintln!("[sides] {changes:?}");
+    }
+    if let Some((task, count)) = drafts.start_download(install.clone(), &id).unwrap() {
+        eprintln!("[download] {count}");
+        wait(&task);
+    }
+    let room = crate::play::room::RoomDeps {
+        play: crate::play::Deps {
+            sessions: Default::default(),
+            runtime: runtime.handle().clone(),
+            install: crate::mc_install::Deps {
+                downloader,
+                server_base: None,
+                auth_headers: Arc::new(|_| Default::default()),
+                prefer_mirror: true,
+                mc_dir: data.join("mc"),
+                java: Default::default(),
+                host: crate::mc_launch::manifest::Host::current(),
+            },
+            database: data.join("data.db"),
+            max_memory_mb: 0,
+            launcher_version: "6.8.0".into(),
+        },
+        install,
+        endpoint: crate::route::Endpoint::new("http://127.0.0.1:1"),
+        runtime_dir: crate::play::runtime::default_dir(),
+        tools: data.join("tools"),
+        account_name: "unused".into(),
+        uid: "000000000000000000000000".into(),
+        is_dav: false,
+    };
+    let started = Instant::now();
+    let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720) }).unwrap();
+    let tests = drafts.with(&id, |d| Ok(d.tests.clone())).unwrap();
+    let mut stage = String::new();
+    while tests.running(Target::Join) {
+        let view = tests.view()["join"].clone();
+        if view["stage"].as_str().is_some_and(|s| s != stage) {
+            stage = view["stage"].as_str().unwrap().to_owned();
+            eprintln!("[{:?}] stage {stage}, free {} MB", started.elapsed(), crate::play::free_memory_mb());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    wait(&task);
+    let state = tests.state(Target::Join);
+    for line in state.lines() {
+        eprintln!("| {line}");
+    }
+    eprintln!("[{:?}] {:?} {:?} stage {:?} seconds {:?}", started.elapsed(), state.status, state.error, state.stage, state.pass_seconds);
+    let view = drafts.with(&id, |d| Ok(d.view())).unwrap();
+    for m in view["mods"].as_array().unwrap().iter().filter(|m| m["client_with_content"] == true) {
+        eprintln!("[content] {} is client", m["slug"]);
+    }
+    // The folders go with the test: keep the logs of a failure.
+    if let Ok(keep) = std::env::var("RDI_JOIN_KEEP") {
+        for (n, file) in state.files.iter().enumerate() {
+            eprintln!("[file] {}", file.display());
+            std::fs::create_dir_all(&keep).unwrap();
+            std::fs::copy(file, std::path::Path::new(&keep).join(format!("{n}-{}", file.file_name().unwrap().to_string_lossy()))).unwrap();
+        }
+    }
+    let expected = if std::env::var_os("RDI_JOIN_EXPECT").is_some() { Status::Failed } else { Status::Passed };
+    assert_eq!(state.status, expected);
 }

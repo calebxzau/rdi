@@ -102,6 +102,15 @@ pub fn read(path: &Path) -> Option<JarMeta> {
     entry_text(&mut zip, LEGACY_CONFIG).and_then(|raw| from_legacy(&raw))
 }
 
+/// Whether a jar brings block drops or recipes: its mod likely has blocks or items, which a client
+/// alone is of no use for. Reads the entry names only.
+pub fn has_content(path: &Path) -> bool {
+    static CONTENT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^data/[^/]+/(loot_tables?/blocks|recipes?)/.+\.json$").unwrap());
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    zip::ZipArchive::new(file).is_ok_and(|zip| zip.file_names().any(|name| CONTENT.is_match(name)))
+}
+
 #[cfg(test)]
 pub(super) fn parse_for_test(kind: &str, raw: &str) -> Option<JarMeta> {
     match kind {

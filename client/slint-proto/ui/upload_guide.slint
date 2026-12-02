@@ -33,7 +33,7 @@ export component UploadGuideDialog inherits Rectangle {
                 GlassButton { label: "关闭"; clicked => { root.dismiss(); } }
                 GlassButton { label: "去绑定"; filled: true; clicked => { root.bind(); } }
             }
-            if root.allowed: Text { text: "上传由AI助手完成：它会检查整合包，分好客户端和服务端Mod，测试通过后再上传。"; color: Theme.ink; wrap: word-wrap; }
+            if root.allowed: Text { text: "上传由AI助手完成：它会检查整合包，自动开游戏进服测试，修好出错的Mod，通过后再上传。测试时会弹出游戏窗口，请不要关闭。"; color: Theme.ink; wrap: word-wrap; }
             if root.allowed: VerticalLayout { spacing: 6px;
                 HorizontalLayout { spacing: 8px;
                     Text { text: "① 连接AI助手"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }

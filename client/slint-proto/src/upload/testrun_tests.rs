@@ -41,7 +41,6 @@ fn names(dir: &Path) -> Vec<String> {
 
 #[test]
 fn lines_pass_or_fail_as_kotlin() {
-    assert_eq!(client_line("[Render thread/INFO] [net.minecraft.client.gui.components.ChatComponent/]: [CHAT] <Steve> 开始运行客户端测试"), Line::Passed(None));
     assert_eq!(client_line("org.spongepowered.asm.mixin.transformer.throwables.mixintransformererror: x"), Line::Crashed);
     assert_eq!(client_line("Mod Loading has failed"), Line::Crashed);
     assert_eq!(client_line("Done (3.2s)! For help"), Line::Other);
@@ -50,9 +49,9 @@ fn lines_pass_or_fail_as_kotlin() {
     assert_eq!(server_line("Error: could not open `libraries/net/minecraftforge/forge/1.20.1-47.4.29/win_args.txt'"), Line::MissingServerFiles);
     assert_eq!(server_line("---- Minecraft Crash Report ----"), Line::Crashed);
     assert_eq!(server_line("missing or unsupported MANDATORY dependencies:"), Line::Crashed);
-    assert_eq!(server_line("开始运行客户端测试"), Line::Other);
     assert_eq!(Target::parse(" Server ").unwrap(), Target::Server);
-    assert!(Target::parse("both").is_err());
+    assert_eq!(Target::parse("join").unwrap(), Target::Join);
+    assert!(Target::parse("client").is_err());
 }
 
 #[test]
@@ -196,4 +195,17 @@ fn two_different_jars_for_one_name_are_refused() {
     sources(&dir, std::slice::from_ref(&m));
     let error = prepare_server_content(&dir, &source, std::slice::from_ref(&m)).unwrap_err().to_string();
     assert!(error.starts_with(&format!("Mod文件目标冲突: 目标文件{}已存在", m.file_name())), "{error}");
+}
+
+#[test]
+fn log_files_name_the_log_then_the_newest_reports() {
+    let root = TestDir::new("rdi-join-logs");
+    assert!(log_files(&root).is_empty());
+    write(&root.join("logs/latest.log"), "log");
+    write(&root.join("logs/debug.log"), "debug");
+    write(&root.join("crash-reports/crash-1-client.txt"), "old");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write(&root.join("logs/hs_err_pid12.log"), "new");
+    let found: Vec<String> = log_files(&root).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(found, ["latest.log", "hs_err_pid12.log", "crash-1-client.txt"]);
 }

@@ -143,8 +143,8 @@ fn upload_draft_schema() -> Value {
 fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
-        "target": {"type": "string", "enum": ["client", "server"], "description": "Which test to start."}},
-        "required": ["draft_id", "target"], "additionalProperties": false})
+        "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
+        "required": ["draft_id"], "additionalProperties": false})
 }
 fn upload_edit_schema() -> Value {
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
@@ -261,7 +261,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_get",
-        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the client and server test runs (status not_run, running, passed, failed or stopped, with the error and the last 40 console lines of a failed or stopped one). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; modpack_upload_draft_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until modpack_upload_draft_mod_download; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are often wrong. Decide each side from the jar itself: inspect its classes with the JDK (javap, jar) or by reading the class files, for example whether its code needs client-only classes (net.minecraft.client, rendering, screens) or the server, then set the sides with modpack_upload_draft_edit.",
+        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the join and server test runs (status not_run, running, passed, failed or stopped; a failed or stopped one with its stage, its error, its log files on this computer and the last 40 console lines). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; modpack_upload_draft_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until modpack_upload_draft_mod_download; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The sides come from the mod authors' tags, which are sometimes wrong; the join test (modpack_upload_draft_test) finds most wrong ones, so do not inspect every jar. Where a failure does not make the side clear, look into the one jar it names with the JDK (javap, jar) or by reading its class files: whether its code needs client-only classes (net.minecraft.client, rendering, screens) or adds content the server needs. Then set the side with modpack_upload_draft_edit.",
         schema: upload_draft_schema,
     },
     Tool {
@@ -271,17 +271,17 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_mod_download",
-        description: "Download into the launcher's cache the jars of the draft's mods that are not on this computer yet, so that every jar can be inspected. Returns a task id to follow with task_get, or `complete` when nothing is missing.",
+        description: "Download into the launcher's cache the jars of the draft's mods that are not on this computer yet, which the tests need. Returns a task id to follow with task_get, or `complete` when nothing is missing.",
         schema: draft_id_schema,
     },
     Tool {
         name: "modpack_upload_draft_test",
-        description: "Start the client or the server test (客户端测试, 服务端测试) of an upload draft as a launcher task; every mod jar must be downloaded first. The server test installs the local test server the first time (a large download) and passes by itself once the server has started. The client test opens the modpack in a game window and passes only when the player creates a singleplayer world (单机存档) and sends 开始运行客户端测试 in chat: tell the player to do that, then poll modpack_upload_draft_get (without mods) until the client test is passed or failed. A crash fails a test; task_cancel stops one. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
+        description: "Start a test of an upload draft as a launcher task; every mod jar must be downloaded first. join (进服测试, the default, needed for the upload): starts the test server with the server mods and, once it is up, the game with the client mods, which joins that server by itself; it passes when the game entered the world and kept responding for 30 seconds without a disconnect or a crash. It needs no player, but opens a game window that nobody should close; tell the player first. server (服务端测试): only starts the server, a quicker check while the mod sides are still being sorted out. The first test installs the local test server (a large download). Poll modpack_upload_draft_get (without mods) until the test is passed or failed; task_cancel stops one. Start it without inspecting the jars first. A failed test names the stage, the cause and the log files on this computer: read them, find the mod, fix its side with modpack_upload_draft_edit and test again. Usual fixes: the server fails on a client class (net/minecraft/client, class_437 and the like, invalid dist DEDICATED_SERVER): that mod becomes client; a missing mandatory dependency: the missing mod becomes both; a disconnect over registry entries or channels: the mod they belong to becomes both. When the same failure survives two fixes, tell the player instead of trying on. A failure by timeout may be a screen of a mod that waits for a click: ask the player to look at the game window in the next run. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
         schema: upload_test_schema,
     },
     Tool {
         name: "modpack_upload_draft_submit",
-        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. Without a server pack the client and the server test (modpack_upload_draft_test) must have passed with the current mod sides. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
+        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. Without a server pack the join test (modpack_upload_draft_test) must have passed with the current mod sides. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
         schema: draft_id_schema,
     },
     Tool {
@@ -933,7 +933,10 @@ async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
 
 async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Value> {
     let id = draft_id(arguments)?.to_owned();
-    let target = crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?;
+    let target = match arguments.get("target").filter(|v| !v.is_null()) {
+        None => crate::upload::testrun::Target::Join,
+        Some(_) => crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?,
+    };
     // The draft is checked before asking the UI thread for the deps.
     context.drafts.with(&id, |_| Ok(()))?;
     let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;

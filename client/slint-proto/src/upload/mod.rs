@@ -14,6 +14,7 @@ pub mod draft;
 pub mod drafts;
 pub mod archive;
 pub mod jar_meta;
+pub mod join;
 pub mod manifest;
 pub mod media;
 pub mod mods;
@@ -31,6 +32,8 @@ pub mod testrun;
 mod archive_tests;
 #[cfg(test)]
 mod drafts_tests;
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod manifest_tests;
 #[cfg(test)]

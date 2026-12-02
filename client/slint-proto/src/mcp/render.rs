@@ -360,7 +360,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; inspect the jars and set the sides with modpack_upload_draft_edit; modpack_upload_draft_test for the server and the client test; modpack_upload_draft_submit once the player agreed.";
+const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; run the join test with modpack_upload_draft_test right away, without inspecting the jars first; when it fails, find the mod in the error and the logs, fix its side with modpack_upload_draft_edit and test again until it passes; check the client mods it then asks about; modpack_upload_draft_submit once the player agreed.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -421,7 +421,7 @@ fn mod_counts(v: &Value) -> Option<String> {
 fn tests_lines(out: &mut String, tests: &Value) {
     out.push_str("\nTests:");
     let mut logs = Vec::new();
-    for (key, label) in [("server", "server test"), ("client", "client test")] {
+    for (key, label) in [("join", "join test"), ("server", "server test")] {
         let t = &tests[key];
         let status = s(&t["status"]);
         let _ = write!(out, "\n  {label} {status}");
@@ -435,19 +435,26 @@ fn tests_lines(out: &mut String, tests: &Value) {
                 if let Some(task) = present(&t["task_id"]) {
                     let _ = write!(out, " (task_id={task})");
                 }
+                if let Some(stage) = present(&t["stage"]) {
+                    let _ = write!(out, ", stage {stage}");
+                }
             }
             "failed" | "stopped" => {
+                if let Some(stage) = present(&t["stage"]) {
+                    let _ = write!(out, " at stage {stage}");
+                }
                 if let Some(error) = present(&t["error"]) {
                     let _ = write!(out, ": {error}");
                 }
+                list(&t["files"]).iter().for_each(|file| { let _ = write!(out, "\n    log: {}", s(file)); });
                 if !list(&t["last_lines"]).is_empty() {
                     logs.push((label, list(&t["last_lines"])));
                 }
             }
             _ => {}
         }
-        if key == "client" && matches!(status, "not_run" | "running") {
-            out.push_str("; it passes once the player creates a singleplayer world (单机存档) in the game window and sends 开始运行客户端测试 in chat");
+        if key == "server" && status == "not_run" {
+            out.push_str(" (optional, the join test covers it)");
         }
     }
     for (label, lines) in logs {
@@ -488,6 +495,23 @@ fn draft_summary(out: &mut String, v: &Value) {
         }
     }
     tests_lines(out, &v["tests"]);
+    content_hint(out, v);
+}
+
+/// What the join test cannot see: a client-only mod that brings blocks or items.
+fn content_hint(out: &mut String, v: &Value) {
+    if v["tests"]["join"]["status"] != "passed" {
+        return;
+    }
+    let mods = list(&v["mods"]);
+    let names: Vec<String> = mod_names(&mods).into_iter().zip(&mods).filter(|(_, m)| m["client_with_content"] == true).map(|(name, _)| name).collect();
+    if !names.is_empty() {
+        let _ = write!(
+            out,
+            "\nMarked client, but with block drops or recipes in the jar, so possibly needed on the server too (the join test cannot tell): {}. Look at these jars only; set the side to both and test again where the mod adds blocks or items.",
+            names.join(", ")
+        );
+    }
 }
 
 /// How the agent names a mod: its slug when no other mod has it, else the full id. Both work in
@@ -604,9 +628,9 @@ fn downloads(v: &Value) -> String {
 
 fn test_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
-    if v["target"] == "client" {
+    if v["target"] == "join" {
         format!(
-            "Client test started, task_id={task}. A game window opens once the client is prepared.\nNext: ask the player to create a singleplayer world (单机存档) and send 开始运行客户端测试 in chat, then poll modpack_upload_draft_get (without mods) until the client test is passed or failed."
+            "Join test started, task_id={task}. It starts the test server, then a game window that joins it by itself; nobody has to play, and nobody should close the window.\nNext: poll modpack_upload_draft_get (without mods) until the join test is passed or failed."
         )
     } else {
         format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with task_get or modpack_upload_draft_get.")

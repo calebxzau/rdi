@@ -107,8 +107,8 @@ fn draft() -> Value {
         "upload_as": "new_modpack",
         "form": {"name": "甲包", "version": "1.0", "categories": ["tech", "magic"], "info": "", "icon_url": "https://x/icon.png", "source_url": ""},
         "problems": ["简介需要10到100个字"], "preflight": "not_run", "notice": null,
-        "tests": {"client": {"status": "failed", "pass_seconds": null, "error": "游戏崩溃", "task_id": "t52", "last_lines": ["boom"]},
-                  "server": {"status": "passed", "pass_seconds": 42, "error": null, "task_id": "t53", "last_lines": []}},
+        "tests": {"join": {"status": "failed", "pass_seconds": null, "error": "启动客户端阶段失败：测试客户端崩溃", "task_id": "t52", "stage": "client_start", "files": ["C:\\t\\logs\\latest.log"], "last_lines": ["boom"]},
+                  "server": {"status": "passed", "pass_seconds": 42, "error": null, "task_id": "t53", "stage": null, "files": [], "last_lines": []}},
         "mods": [
             {"id": "curseforge:1:11:aa", "slug": "jei", "platform": "curseforge", "side": "both", "side_locked": false, "mod_id": "jei", "mod_version": "19.0", "jar": jar("cache", "aa"), "file_in_pack": null, "client_only_override": false},
             {"id": "curseforge:2:22:bb", "slug": "tweaks", "platform": "curseforge", "side": "unknown", "side_locked": true, "mod_id": null, "mod_version": null, "jar": null, "file_in_pack": "tweaks-1.2.jar", "client_only_override": false},
@@ -131,8 +131,8 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
          Mods: 3; both 1, client 1, server 0, unknown 1; 1 jar missing; 1 side locked by the mod files\n\
          Resource and shader packs: 12; server pack: none\n\
          Warnings:\n  - 有1个Mod无法从平台下载\n\
-         Tests:\n  server test passed (42 s)\n  client test failed: 游戏崩溃\n\
-         Last 1 line of the client test:\nboom\n\
+         Tests:\n  join test failed at stage client_start: 启动客户端阶段失败：测试客户端崩溃\n    log: C:\\t\\logs\\latest.log\n  server test passed (42 s)\n\
+         Last 1 line of the join test:\nboom\n\
          For the mod rows, call modpack_upload_draft_get with mods=all, client, server, both, unknown, missing_jar."
     );
     let all = render("modpack_upload_draft_get", &json!({"mods": "all"}), &draft());
@@ -195,11 +195,21 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
 }
 
 #[test]
+fn client_mods_with_content_are_named_once_the_join_test_passed() {
+    let mut value = draft();
+    value["mods"][0]["client_with_content"] = json!(true);
+    assert!(!text("modpack_upload_draft_get", value.clone()).contains("Marked client"), "the test failed");
+    value["tests"]["join"] = json!({"status": "passed", "pass_seconds": "170.9"});
+    let out = text("modpack_upload_draft_get", value);
+    assert!(out.contains("\nMarked client, but with block drops or recipes in the jar") && out.contains("cannot tell): jei. Look"), "{out}");
+}
+
+#[test]
 fn upload_actions_are_one_sentence_and_a_next_step() {
     assert!(text("modpack_upload_draft_mod_download", json!({"result": "started", "task_id": "t51", "mods": 12})).starts_with("Downloading the jars of 12 mods, task_id=t51.\nNext: "));
     assert!(text("modpack_upload_draft_mod_download", json!({"result": "complete"})).starts_with("Every jar is on this computer."));
-    let client = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "client"}));
-    assert!(client.starts_with("Client test started, task_id=t52.") && client.contains("开始运行客户端测试"), "{client}");
+    let join = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "join"}));
+    assert!(join.starts_with("Join test started, task_id=t52.") && join.contains("joins it by itself"), "{join}");
     assert!(text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("Server test started, task_id=t53."));
     assert!(text("modpack_upload_draft_submit", json!({"result": "started", "task_id": "t54"})).starts_with("Upload started, task_id=t54:"));
     assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "The upload is already running, task_id=t54.");

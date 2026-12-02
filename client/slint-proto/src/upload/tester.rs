@@ -4,9 +4,11 @@
 //! (`ModpackTestAdapter.kt`) and `MinecraftLauncher.launchServer`.
 //!
 //! Each run is a launcher task (owner decision E6). The client starts like a room game with the
-//! game runtime (Kotlin `rdiRuntime = true`) and the RDI account, but without the RDI core, the
-//! room link or the window title; the server is the local test server of `mc_install::server`,
-//! installed first when it is missing (Kotlin's separate 下载测试服务端 task, inline here).
+//! game runtime (Kotlin `rdiRuntime = true`), but as an offline test player and without the RDI
+//! core, the room link or the window title; the server is the local test server of
+//! `mc_install::server`, installed first when it is missing (Kotlin's separate 下载测试服务端 task,
+//! inline here). The join test runs both and lets the client join the server (`upload::join`).
+use super::join::{self, Action, Join, Peer};
 use super::testrun::{self, Line, State, Status, Target};
 use crate::mc_install::server::{self as test_server, ServerRuntime};
 use crate::pack_install::extras::Content;
@@ -21,6 +23,11 @@ use std::time::{Duration, Instant};
 
 const FABRIC_STOP_WAIT: Duration = Duration::from_secs(20);
 const FORCE_STOP_WAIT: Duration = Duration::from_secs(5);
+/// Below this much free memory a join test is told to the agent as risky.
+const JOIN_MEMORY_MB: u64 = 8 * 1024;
+/// The client's heap when the player set none: the automatic value is all free memory, which the
+/// server next to it needs too.
+const CLIENT_MEMORY_MB: i32 = 8 * 1024;
 const POLL: Duration = Duration::from_millis(200);
 
 /// A started test process (`DesktopModpackTestProcess`).
@@ -35,6 +42,16 @@ impl Proc {
     pub(super) fn new(mut child: std::process::Child, graceful: bool) -> Self {
         let stdin = child.stdin.take();
         Self { child: Mutex::new(child), stdin: Mutex::new(stdin), graceful }
+    }
+
+    /// Writes a line to the server's console.
+    pub(super) fn send(&self, line: &str) -> Result<()> {
+        use std::io::Write;
+        let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+        let stdin = stdin.as_mut().ok_or_else(|| anyhow!("标准输入已关闭"))?;
+        stdin.write_all(format!("{line}\n").as_bytes())?;
+        stdin.flush()?;
+        Ok(())
     }
 
     /// `Some(code)` once the process has ended.
@@ -109,20 +126,22 @@ struct Slot {
     started: Option<Instant>,
     /// The run's mods signature, recorded when it passes.
     signature: String,
-    process: Option<Arc<Proc>>,
+    /// The server, and the client of a join test.
+    processes: Vec<Arc<Proc>>,
     cancel: Option<Cancellation>,
-    dir: Option<PathBuf>,
+    /// The folders of the latest run, the server's first.
+    dirs: Vec<PathBuf>,
 }
 
 impl Slot {
     fn running(&self) -> bool {
-        self.active || self.process.as_ref().is_some_and(|p| p.alive())
+        self.active || self.processes.iter().any(|p| p.alive())
     }
 }
 
 #[derive(Default)]
 struct Inner {
-    client: Slot,
+    join: Slot,
     server: Slot,
     closed: bool,
 }
@@ -130,13 +149,13 @@ struct Inner {
 impl Inner {
     fn slot(&mut self, target: Target) -> &mut Slot {
         match target {
-            Target::Client => &mut self.client,
+            Target::Join => &mut self.join,
             Target::Server => &mut self.server,
         }
     }
 }
 
-/// The client and server tests of one draft; cheap to clone.
+/// The join and server tests of one draft; cheap to clone.
 #[derive(Clone, Default)]
 pub struct Tests(Arc<Mutex<Inner>>);
 
@@ -154,20 +173,20 @@ impl Tests {
     }
 
     pub fn busy(&self) -> bool {
-        self.running(Target::Client) || self.running(Target::Server)
+        self.running(Target::Join) || self.running(Target::Server)
     }
 
     /// `onModsChanged` of both tests.
     pub fn mods_changed(&self) {
         let mut inner = self.lock();
-        inner.client.state.mods_changed();
+        inner.join.state.mods_changed();
         inner.server.state.mods_changed();
     }
 
     /// `replaceTesters`: a new server pack starts both tests over.
     pub fn reset(&self) {
         let mut inner = self.lock();
-        for target in [Target::Client, Target::Server] {
+        for target in [Target::Join, Target::Server] {
             let slot = inner.slot(target);
             let task = slot.state.task.take();
             slot.state = State::default();
@@ -177,7 +196,7 @@ impl Tests {
 
     pub fn view(&self) -> Value {
         let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        json!({"client": inner.client.state.view(), "server": inner.server.state.view()})
+        json!({"join": inner.join.state.view(), "server": inner.server.state.view()})
     }
 
     /// `close`: no new run starts, running ones are cancelled and their processes stopped.
@@ -186,15 +205,15 @@ impl Tests {
         let processes: Vec<Arc<Proc>> = {
             let mut inner = self.lock();
             inner.closed = true;
-            [Target::Client, Target::Server]
+            [Target::Join, Target::Server]
                 .into_iter()
-                .filter_map(|target| {
+                .flat_map(|target| {
                     let slot = inner.slot(target);
                     slot.stop_requested = true;
                     if let Some(cancel) = &slot.cancel {
                         cancel.cancel();
                     }
-                    slot.process.clone()
+                    slot.processes.clone()
                 })
                 .collect()
         };
@@ -215,18 +234,18 @@ impl Tests {
         let mut inner = self.lock();
         ensure!(!inner.closed, "整合包测试会话已关闭");
         let slot = inner.slot(target);
-        ensure!(!slot.running(), "{}", if target == Target::Client { "测试客户端已经在运行中" } else { "测试服务器已经在运行中" });
+        ensure!(!slot.running(), "{}", if target == Target::Join { "进服测试已经在运行中" } else { "测试服务器已经在运行中" });
         slot.run += 1;
         slot.active = true;
         slot.crashed = false;
         slot.stop_requested = false;
         slot.started = Some(Instant::now());
         slot.signature = signature;
-        slot.process = None;
+        slot.processes.clear();
         slot.cancel = None;
         slot.state = State::default();
         slot.state.status = Status::Running;
-        slot.state.push_line(if target == Target::Client { "[RDI] 启动客户端测试..." } else { "[RDI] 启动测试服务器..." });
+        slot.state.push_line(if target == Target::Join { "[RDI] 启动进服测试..." } else { "[RDI] 启动测试服务器..." });
         Ok(slot.run)
     }
 
@@ -242,6 +261,12 @@ impl Tests {
         cancel.check()?;
         ensure!(self.current(target, run) && !self.lock().slot(target).stop_requested, "整合包测试已结束");
         Ok(())
+    }
+
+    /// A line of the launcher's own, shown in the task too.
+    fn say(&self, target: Target, run: u64, ctx: &Context, line: String) {
+        self.log(target, run, &format!("[RDI] {line}"));
+        ctx.progress(line, None);
     }
 
     /// `emitLog`: only the current run reaches the console.
@@ -266,21 +291,51 @@ impl Tests {
         }
     }
 
-    /// The run's new folder; the target's folder of the run before goes first.
+    /// The target's folders of the run before go.
+    fn clear_dirs(&self, target: Target) {
+        let previous = std::mem::take(&mut self.lock().slot(target).dirs);
+        previous.iter().for_each(|dir| super::reader::remove_tree(dir));
+    }
+
+    /// A new folder of the run.
     fn new_dir(&self, target: Target, run: u64, make: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
-        let previous = self.lock().slot(target).dir.take();
-        if let Some(previous) = previous {
-            super::reader::remove_tree(&previous);
-        }
         let dir = make()?;
         let mut inner = self.lock();
         let slot = inner.slot(target);
-        slot.dir = Some(dir.clone());
+        slot.dirs.push(dir.clone());
         ensure!(slot.run == run && slot.active, "整合包测试已结束");
         Ok(dir)
     }
 
-    /// `handleClientLine` and `handleServerLine`.
+    #[cfg(test)]
+    pub(super) fn processes(&self, target: Target) -> Vec<Arc<Proc>> {
+        self.lock().slot(target).processes.clone()
+    }
+
+    /// The join test passed.
+    pub(super) fn pass(&self, target: Target, run: u64) {
+        let mut inner = self.lock();
+        let slot = inner.slot(target);
+        if slot.run != run || !slot.active || slot.state.status != Status::Running {
+            return;
+        }
+        let elapsed = slot.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or_default();
+        slot.state.status = Status::Passed;
+        slot.state.pass_seconds = Some(format!("{elapsed:.1}"));
+        slot.state.signature = Some(slot.signature.clone());
+        slot.state.error = None;
+        slot.state.push_line(&format!("[RDI] {}通过", target.label()));
+    }
+
+    fn set_stage(&self, target: Target, run: u64, stage: join::Stage) {
+        let mut inner = self.lock();
+        let slot = inner.slot(target);
+        if slot.run == run {
+            slot.state.stage = Some(stage.name());
+        }
+    }
+
+    /// `handleServerLine` of the server test.
     pub(super) fn line(&self, target: Target, run: u64, line: &str, hint: &str) {
         let verdict = {
             let mut inner = self.lock();
@@ -293,7 +348,7 @@ impl Tests {
             if slot.state.status != Status::Running {
                 return;
             }
-            let verdict = if target == Target::Client { testrun::client_line(line) } else { testrun::server_line(line) };
+            let verdict = testrun::server_line(line);
             match &verdict {
                 Line::Passed(seconds) => {
                     let elapsed = slot.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or_default();
@@ -301,9 +356,6 @@ impl Tests {
                     slot.state.pass_seconds = Some(seconds.clone().unwrap_or_else(|| format!("{elapsed:.1}")));
                     slot.state.signature = Some(slot.signature.clone());
                     slot.state.error = None;
-                    if target == Target::Client {
-                        slot.state.push_line("[RDI] 客户端测试通过");
-                    }
                 }
                 Line::Crashed => {
                     slot.crashed = true;
@@ -315,8 +367,7 @@ impl Tests {
             verdict
         };
         match verdict {
-            Line::Passed(_) => self.terminate_after(target, run, if target == Target::Client { 500 } else { 1000 }),
-            Line::Crashed => self.terminate_after(target, run, 1000),
+            Line::Passed(_) | Line::Crashed => self.terminate_after(target, run, 1000),
             _ => {}
         }
     }
@@ -326,15 +377,15 @@ impl Tests {
         let tests = self.clone();
         let spawned = std::thread::Builder::new().name("modpack-test-stop".into()).spawn(move || {
             std::thread::sleep(Duration::from_millis(millis));
-            let process = {
+            let processes = {
                 let mut inner = tests.lock();
                 let slot = inner.slot(target);
-                if slot.run == run { slot.process.clone() } else { None }
+                if slot.run == run { slot.processes.clone() } else { Vec::new() }
             };
-            if let Some(process) = process
-                && let Err(error) = process.stop()
-            {
-                tracing::warn!(error = %format!("{error:#}"), "终止整合包测试进程失败");
+            for process in processes {
+                if let Err(error) = process.stop() {
+                    tracing::warn!(error = %format!("{error:#}"), "终止整合包测试进程失败");
+                }
             }
         });
         if let Err(error) = spawned {
@@ -351,10 +402,10 @@ impl Tests {
             if closed || slot.run != run || !slot.active || slot.stop_requested {
                 return false;
             }
-            slot.process = Some(process);
+            slot.processes.push(process);
             slot.state.status != Status::Running
         };
-        // The marker or a crash line came before the process was registered.
+        // A passing or a crash line came before the process was registered.
         if decided {
             self.terminate_after(target, run, 500);
         }
@@ -372,7 +423,7 @@ impl Tests {
         if slot.state.status == Status::Running {
             slot.state.status = Status::Stopped;
         }
-        slot.state.push_line(if target == Target::Client { "[RDI] 已发送停止客户端测试指令" } else { "[RDI] 已发送停止测试服务器指令" });
+        slot.state.push_line(if target == Target::Join { "[RDI] 已发送停止进服测试指令" } else { "[RDI] 已发送停止测试服务器指令" });
     }
 
     /// `completeProcess` and the end of the job: the final state of the run.
@@ -382,7 +433,8 @@ impl Tests {
         if slot.run != run {
             return slot.state.clone();
         }
-        slot.process = None;
+        // A process that could not be stopped still counts as running.
+        slot.processes.retain(|p| p.alive());
         slot.cancel = None;
         slot.active = false;
         if let Some(message) = failure {
@@ -396,10 +448,14 @@ impl Tests {
                 && failed
                 && code != Some(0)
             {
-                let label = if target == Target::Client { "客户端测试异常退出" } else { "测试服务器异常退出" };
-                slot.state.error = Some(format!("{label}: {}", code.unwrap_or(-1)));
+                slot.state.error = Some(format!("测试服务器异常退出: {}", code.unwrap_or(-1)));
             }
             slot.state.status = if failed { Status::Failed } else { Status::Stopped };
+        }
+        if slot.state.status == Status::Passed {
+            slot.state.stage = None;
+        } else {
+            slot.state.files = slot.dirs.iter().flat_map(|dir| testrun::log_files(dir)).collect();
         }
         slot.state.clone()
     }
@@ -442,7 +498,7 @@ pub fn task_key(draft_id: &str, target: Target) -> String {
 
 fn steps(target: Target) -> &'static [&'static str] {
     match target {
-        Target::Client => &["准备测试客户端", "运行客户端测试"],
+        Target::Join => &["下载测试服务端", "准备服务端和客户端", "启动服务端", "启动客户端并进服", "停留"],
         Target::Server => &["下载测试服务端", "准备测试服务器", "运行服务端测试"],
     }
 }
@@ -457,18 +513,25 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
     let (tasks, handle) = (needs.room.install.tasks.clone(), needs.room.install.runtime.clone());
     let worker = tests.clone();
     let task = tasks.submit_steps(&handle, title, key, steps(target), move |ctx| {
-        let result = execute(&worker, run, &input, &mods, &needs, &ctx);
+        let result = match target {
+            Target::Join => execute_join(&worker, run, &input, &mods, &needs, &ctx),
+            Target::Server => execute_server(&worker, run, &input, &mods, &needs, &ctx),
+        };
         let cancelled = ctx.cancel.cancelled();
         let failure = match &result {
+            Ok(End::Failed(message)) => Some(message.clone()),
             Ok(_) => None,
             Err(_) if cancelled => None,
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "整合包测试失败");
-                let prefix = if target == Target::Client { "启动客户端测试失败" } else { "启动测试服务器失败" };
+                let prefix = if target == Target::Join { "启动进服测试失败" } else { "启动测试服务器失败" };
                 Some(format!("{prefix}: {error}"))
             }
         };
-        let exit = result.as_ref().ok().copied();
+        let exit = match &result {
+            Ok(End::Exited(code)) => Some(*code),
+            _ => None,
+        };
         if cancelled && result.is_err() {
             worker.request_stop(target, run);
         }
@@ -487,62 +550,73 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
     Ok(task)
 }
 
-/// The run up to the process exit; returns the exit code.
-fn execute(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, ctx: &Context) -> Result<Option<i32>> {
+/// How a run ended that was not cancelled.
+#[derive(Debug)]
+pub(super) enum End {
+    /// The server test's process exit; its lines decided the result.
+    Exited(Option<i32>),
+    Passed,
+    Failed(String),
+}
+
+/// The server's command, folder and whether it is stopped with `stop`; installs the test server
+/// when it is missing. Steps 0 and 1 of the task.
+fn prepare_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, install: &crate::mc_install::Deps, ctx: &Context) -> Result<(Vec<String>, PathBuf, bool)> {
     let target = input.target;
-    let deps = &needs.room;
-    let cancel = &ctx.cancel;
-    let handle = deps.install.runtime.clone();
-    let say = |line: String| {
-        tests.log(target, run, &format!("[RDI] {line}"));
-        ctx.progress(line, None);
-    };
+    let (deps, cancel) = (&needs.room, &ctx.cancel);
+    let handle = &deps.install.runtime;
+    let say = |line: String| tests.say(target, run, ctx, line);
+    ctx.step(0);
+    let runtime = ServerRuntime::resolve(&input.mc_version, &input.loader).ok_or_else(|| anyhow!("不支持{} {}测试服务端", input.mc_version, input.loader))?;
+    let (i, r) = (install.clone(), runtime);
+    if handle.block_on(tokio::task::spawn_blocking(move || test_server::installed(&i, &r)))? {
+        say("测试服务端已就绪".into());
+    } else {
+        say(runtime.task_title());
+        let titles = runtime.steps();
+        let step = |index: usize| say(format!("== {}", titles[index]));
+        handle.block_on(test_server::install(install, &runtime, cancel, &step, &say))?;
+        let (i, r) = (install.clone(), runtime);
+        ensure!(handle.block_on(tokio::task::spawn_blocking(move || test_server::installed(&i, &r)))?, "测试服务端下载后仍不完整，请重试");
+    }
     tests.check(target, run, cancel)?;
-    let jdk = handle.block_on(crate::java_runtime::resolved()).ok_or_else(|| anyhow!(crate::java_runtime::MISSING_MESSAGE))?;
+    ctx.step(1);
+    let unknown = mods.iter().filter(|m| m.side == crate::pack_install::mods::Side::Unknown).count();
+    if unknown > 0 {
+        say(format!("有{unknown}个Mod的端未知，没有参与测试，请先设置它们的端"));
+    }
+    let libraries = install.libraries();
+    let dir = tests.new_dir(target, run, || testrun::create_server_dir(&input.source, &input.work, &libraries))?;
+    materialize_mods(deps, &dir, mods, cancel, &say)?;
+    testrun::prepare_server_content(&dir, &input.source, mods)?;
+    tests.check(target, run, cancel)?;
+    let command = server_command(&runtime, install, &dir)?;
+    Ok((command, dir, runtime == ServerRuntime::Fabric))
+}
+
+/// The Java and the folders of a run.
+fn install_deps(deps: &RoomDeps) -> Result<crate::mc_install::Deps> {
+    let jdk = deps.install.runtime.block_on(crate::java_runtime::resolved()).ok_or_else(|| anyhow!(crate::java_runtime::MISSING_MESSAGE))?;
     let mut install = deps.play.install.clone();
     install.java = jdk.java();
+    Ok(install)
+}
 
-    let (command, dir, graceful) = match target {
-        Target::Client => {
-            ctx.step(0);
-            let dir = tests.new_dir(target, run, || testrun::create_client_dir(&input.source, &input.work, &input.mc_label))?;
-            materialize_mods(deps, &dir, mods, cancel, &say)?;
-            testrun::prepare_client_content(&dir, &input.source, mods, &input.mc_label)?;
-            materialize_extras(deps, &dir, &input.extras, cancel, &say)?;
-            testrun::write_options(&dir, &input.mc_label)?;
-            tests.check(target, run, cancel)?;
-            let command = client_command(input, needs, &install, &dir, cancel, &say)?;
-            (command, dir, false)
-        }
-        Target::Server => {
-            ctx.step(0);
-            let runtime = ServerRuntime::resolve(&input.mc_version, &input.loader)
-                .ok_or_else(|| anyhow!("不支持{} {}测试服务端", input.mc_version, input.loader))?;
-            let (i, r) = (install.clone(), runtime);
-            if handle.block_on(tokio::task::spawn_blocking(move || test_server::installed(&i, &r)))? {
-                say("测试服务端已就绪".into());
-            } else {
-                say(runtime.task_title());
-                let titles = runtime.steps();
-                let step = |index: usize| say(format!("== {}", titles[index]));
-                handle.block_on(test_server::install(&install, &runtime, cancel, &step, &say))?;
-                let (i, r) = (install.clone(), runtime);
-                ensure!(handle.block_on(tokio::task::spawn_blocking(move || test_server::installed(&i, &r)))?, "测试服务端下载后仍不完整，请重试");
-            }
-            tests.check(target, run, cancel)?;
-            ctx.step(1);
-            let libraries = install.libraries();
-            let dir = tests.new_dir(target, run, || testrun::create_server_dir(&input.source, &input.work, &libraries))?;
-            materialize_mods(deps, &dir, mods, cancel, &say)?;
-            testrun::prepare_server_content(&dir, &input.source, mods)?;
-            tests.check(target, run, cancel)?;
-            let command = server_command(&runtime, &install, &dir)?;
-            (command, dir, runtime == ServerRuntime::Fabric)
-        }
-    };
-    tracing::info!(command = %crate::mc_launch::mask_secrets(&command).join(" "), "整合包测试启动命令");
+fn log_command(command: &[String]) {
+    tracing::info!(command = %crate::mc_launch::mask_secrets(command).join(" "), "整合包测试启动命令");
+}
+
+/// The server test up to the process exit.
+fn execute_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, ctx: &Context) -> Result<End> {
+    let target = input.target;
+    let cancel = &ctx.cancel;
+    tests.check(target, run, cancel)?;
+    tests.clear_dirs(target);
+    let install = install_deps(&needs.room)?;
+    let (command, dir, graceful) = prepare_server(tests, run, input, mods, needs, &install, ctx)?;
+    log_command(&command);
     ctx.step(steps(target).len() - 1);
-    ctx.progress(if target == Target::Client { testrun::CLIENT_HINT } else { "测试服务器启动中" }, None);
+    ctx.progress("测试服务器启动中", None);
 
     let hint = format!("{}-{}缺少测试服务端文件，请重新开始服务端测试", input.mc_version, input.loader);
     let (lines, id) = (tests.clone(), run);
@@ -560,7 +634,7 @@ fn execute(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, 
     let mut stopping = false;
     loop {
         if let Some(code) = process.exited() {
-            return Ok(code);
+            return Ok(End::Exited(code));
         }
         if cancel.cancelled() && !stopping {
             stopping = true;
@@ -571,6 +645,154 @@ fn execute(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, 
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// The join test: both sides are prepared, then the server starts and the client joins it. Both
+/// processes have been stopped when this returns.
+fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, ctx: &Context) -> Result<End> {
+    let target = input.target;
+    let (deps, cancel) = (&needs.room, &ctx.cancel);
+    let say = |line: String| tests.say(target, run, ctx, line);
+    tests.check(target, run, cancel)?;
+    tests.clear_dirs(target);
+    let install = install_deps(deps)?;
+    let (server_command, server_dir, graceful) = prepare_server(tests, run, input, mods, needs, &install, ctx)?;
+    let client_dir = tests.new_dir(target, run, || testrun::create_client_dir(&input.source, &input.work, &input.mc_label))?;
+    materialize_mods(deps, &client_dir, mods, cancel, &say)?;
+    testrun::prepare_client_content(&client_dir, &input.source, mods, &input.mc_label)?;
+    materialize_extras(deps, &client_dir, &input.extras, cancel, &say)?;
+    join::write_client_settings(&client_dir, &input.loader)?;
+    tests.check(target, run, cancel)?;
+    // The port may be taken until the server binds it; the server then fails to start.
+    let port = join::free_port()?;
+    let client_command = client_command(input, needs, &install, &client_dir, port, cancel, &say)?;
+    join::write_server_properties(&server_dir, port)?;
+    let free = crate::play::free_memory_mb();
+    if free < JOIN_MEMORY_MB {
+        say(format!("可用内存只有{:.1}GB，服务端和客户端要同时运行，内存可能不够", free as f64 / 1024.0));
+    }
+    tests.check(target, run, cancel)?;
+
+    let machine = Arc::new(Mutex::new(Join::new(Instant::now())));
+    let mut processes = Processes::default();
+    let end = run_join(tests, run, target, ctx, &machine, &mut processes, |side| {
+        let (command, dir) = match side {
+            Peer::Server => (&server_command, &server_dir),
+            Peer::Client => (&client_command, &client_dir),
+        };
+        log_command(command);
+        let (lines, machine) = (tests.clone(), machine.clone());
+        let on_line = move |line: String| {
+            if !line.is_empty() {
+                lines.log(target, run, &format!("{} {line}", side.tag()));
+                machine.lock().unwrap_or_else(PoisonError::into_inner).line(side, &line, Instant::now());
+            }
+        };
+        let started = match side {
+            Peer::Server => crate::mc_launch::spawn_with_input(command, dir, on_line)?,
+            Peer::Client => crate::mc_launch::spawn(command, dir, on_line)?,
+        };
+        Ok(Proc::new(started.child, side == Peer::Server && graceful))
+    });
+    if matches!(end, Ok(End::Passed)) {
+        tests.pass(target, run);
+    }
+    processes.stop(matches!(end, Ok(End::Passed)));
+    end
+}
+
+/// The processes of a join run.
+#[derive(Default)]
+pub(super) struct Processes {
+    server: Option<Arc<Proc>>,
+    client: Option<Arc<Proc>>,
+}
+
+impl Processes {
+    /// The client first; a server that did nothing wrong may end by itself.
+    pub(super) fn stop(&self, ask_server: bool) {
+        if let Some(Err(error)) = self.client.as_ref().map(|p| p.stop()) {
+            tracing::warn!(error = %format!("{error:#}"), "停止测试客户端失败");
+        }
+        let Some(server) = &self.server else { return };
+        if ask_server && server.send("stop").is_ok() {
+            server.ended_within(FABRIC_STOP_WAIT);
+        }
+        if let Err(error) = server.stop() {
+            tracing::warn!(error = %format!("{error:#}"), "停止测试服务器失败");
+        }
+    }
+}
+
+/// Drives the processes as the rules say until the run passed, failed or was cancelled.
+pub(super) fn run_join(
+    tests: &Tests,
+    run: u64,
+    target: Target,
+    ctx: &Context,
+    machine: &Mutex<Join>,
+    processes: &mut Processes,
+    spawn: impl Fn(Peer) -> Result<Proc>,
+) -> Result<End> {
+    let lock = || machine.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = |side: Peer| -> Result<Arc<Proc>> {
+        let process = Arc::new(spawn(side)?);
+        if !tests.attach(target, run, process.clone()) {
+            process.stop()?;
+            bail!("整合包测试已取消");
+        }
+        Ok(process)
+    };
+    let mut shown = None;
+    processes.server = Some(start(Peer::Server)?);
+    loop {
+        if cancel_requested(tests, target, run, ctx) {
+            bail!("任务已取消");
+        }
+        let stage = lock().stage();
+        if shown != Some(stage) {
+            shown = Some(stage);
+            tests.set_stage(target, run, stage);
+            let (step, message) = match stage {
+                join::Stage::Server => (2, "测试服务器启动中"),
+                join::Stage::Client => (3, "测试客户端启动中，会自动进入测试服务器"),
+                join::Stage::Enter => (3, "已进服，等待客户端加载世界"),
+                join::Stage::Stay => (4, "已进入世界，检查客户端是否正常"),
+            };
+            ctx.step(step);
+            tests.say(target, run, ctx, message.into());
+        }
+        for (side, process) in [(Peer::Server, &processes.server), (Peer::Client, &processes.client)] {
+            if let Some(code) = process.as_ref().and_then(|p| p.exited()) {
+                lock().exited(side, code, Instant::now());
+            }
+        }
+        let action = lock().tick(Instant::now());
+        match action {
+            Action::Wait => {}
+            Action::StartClient => processes.client = Some(start(Peer::Client)?),
+            Action::Send(line) => {
+                if let Some(Err(error)) = processes.server.as_ref().map(|p| p.send(&line)) {
+                    // A server that ended is seen above; its exit names the cause.
+                    tracing::warn!(error = %format!("{error:#}"), "向测试服务器发送命令失败");
+                }
+            }
+            Action::Passed => {
+                tests.log(target, run, &format!("[RDI] 客户端回应最慢{}毫秒", lock().slowest().as_millis()));
+                return Ok(End::Passed);
+            }
+            Action::Failed(message) => {
+                let message = format!("{}阶段失败：{message}", lock().stage().label());
+                tests.log(target, run, &format!("[RDI] {message}"));
+                return Ok(End::Failed(message));
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn cancel_requested(tests: &Tests, target: Target, run: u64, ctx: &Context) -> bool {
+    ctx.cancel.cancelled() || !tests.current(target, run) || tests.lock().slot(target).stop_requested
 }
 
 /// `modpackTestModSourceResolver`: the run's mods linked from the content store.
@@ -607,8 +829,8 @@ fn materialize_extras(deps: &RoomDeps, dir: &Path, extras: &[Content], cancel: &
 }
 
 /// `prepareClientLoader` and `prepareClientLaunch`: the install, the game runtime and the
-/// command of a room game without the RDI core.
-fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, cancel: &Cancellation, say: &(dyn Fn(String) + Sync)) -> Result<Vec<String>> {
+/// command of a room game without the RDI core, joining the test server on `port` by itself.
+fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync)) -> Result<Vec<String>> {
     use crate::mc_launch;
     let deps = &needs.room;
     let handle = &deps.install.runtime;
@@ -634,12 +856,8 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
     };
     let dirs = install.directories();
     handle.block_on(crate::play::check_launch(&launch, dir, &dirs, &install.host))?;
-    let account = mc_launch::Account {
-        name: deps.account_name.clone(),
-        uuid: crate::play::room::uuid_of(&deps.uid)?,
-        access_token: deps.install.server.jwt().unwrap_or_default().to_owned(),
-        user_type: "msa".into(),
-    };
+    let account = crate::play::offline_account(join::PLAYER)?;
+    let join_args = ["--quickPlayMultiplayer".to_owned(), format!("127.0.0.1:{port}")];
     let java = install.java.to_string_lossy().into_owned();
     let classpath = runtime.classpath_for(selection);
     let free = || crate::play::free_memory_mb();
@@ -653,9 +871,9 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
             account: &account,
             window: needs.window,
             java_override: None,
-            max_memory_override: None,
+            max_memory_override: (deps.play.max_memory_mb <= 0).then_some(CLIENT_MEMORY_MB),
             extra_jvm_args: &[],
-            extra_game_args: &[],
+            extra_game_args: &join_args,
             rdi: Some(mc_launch::RdiRuntime { loader: &input.loader, classpath: &classpath, media_natives: natives.as_deref() }),
             gtnh_root: None,
         },
@@ -671,9 +889,10 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
     )
 }
 
-/// `MinecraftLauncher.launchServer` and `startServerDesktop`; writes `eula.txt`.
+/// `MinecraftLauncher.launchServer` and `startServerDesktop`; writes `eula.txt`. The heap starts
+/// small (Kotlin: 6 GiB at once), since the join test runs a client next to the server.
 pub fn server_command(runtime: &ServerRuntime, install: &crate::mc_install::Deps, dir: &Path) -> Result<Vec<String>> {
-    let mut command = vec![install.java.to_string_lossy().into_owned(), crate::mc_launch::JAVA4SHELL_MITIGATION.into(), "-Xmx6G".into(), "-Xms6G".into()];
+    let mut command = vec![install.java.to_string_lossy().into_owned(), crate::mc_launch::JAVA4SHELL_MITIGATION.into(), "-Xmx6G".into(), "-Xms1G".into()];
     command.extend(crate::mc_launch::UTF8_LOGGING.iter().map(|s| s.to_string()));
     match runtime {
         ServerRuntime::Fabric => {

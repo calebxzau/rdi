@@ -3,10 +3,10 @@
 //! (`client/modpack-test`): the test folders, the line rules that pass or fail a run, and the
 //! run state with its mods signature.
 //!
-//! The client test is as Kotlin's (owner decision E10): the pack starts without the RDI core,
-//! and it passes once the player has created a singleplayer world and sent
-//! `开始运行客户端测试` in chat, whose chat line reaches the game output. The server test passes on
-//! the dedicated server's `Done (<s>s)! For help`.
+//! The join test starts the server and a client without the RDI core that joins it by itself; its
+//! rules are in `upload::join` (owner decision 2026-12-02, in place of E10's client test that the
+//! player completed by hand). The server test passes on the dedicated server's
+//! `Done (<s>s)! For help`.
 //!
 //! Test folders live under the draft's work folder (Kotlin: `pack-proc` itself), so they go with
 //! the draft. Kotlin makes a new folder for every run and removes only the last one when the page
@@ -18,10 +18,6 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-/// `CLIENT_TEST_SUCCESS_MARKER`.
-pub const CLIENT_SUCCESS_MARKER: &str = "开始运行客户端测试";
-/// What the player is asked to do during the client test (the Compose page's hint).
-pub const CLIENT_HINT: &str = "创建单机存档，在聊天框发送开始运行客户端测试";
 const CLIENT_ONLY_MARK_PREFIX: &str = "C$$_";
 const CLIENT_VERSION_PREFIX: &str = "_rdi_client_test_";
 const SERVER_DIR_PREFIX: &str = "servertest-";
@@ -37,28 +33,30 @@ static SERVER_PASS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    Client,
+    /// The server, and a client that joins it: the test an upload needs.
+    Join,
+    /// The server alone.
     Server,
 }
 
 impl Target {
     pub fn parse(text: &str) -> Result<Self> {
         Ok(match text.trim().to_ascii_lowercase().as_str() {
-            "client" => Self::Client,
+            "join" => Self::Join,
             "server" => Self::Server,
-            other => bail!("测试类型必须是client或server：{other}"),
+            other => bail!("测试类型必须是join或server：{other}"),
         })
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Client => "client",
+            Self::Join => "join",
             Self::Server => "server",
         }
     }
-    /// `客户端测试`, `服务端测试`.
+    /// `进服测试`, `服务端测试`.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Client => "客户端测试",
+            Self::Join => "进服测试",
             Self::Server => "服务端测试",
         }
     }
@@ -103,11 +101,9 @@ fn contains_any(line: &str, words: &[&str]) -> bool {
     words.iter().any(|w| lower.contains(&w.to_lowercase()))
 }
 
-/// `handleClientLine`.
+/// `handleClientLine`; what passes a client is up to `upload::join`.
 pub fn client_line(line: &str) -> Line {
-    if line.contains(CLIENT_SUCCESS_MARKER) {
-        Line::Passed(None)
-    } else if contains_any(line, &CLIENT_CRASH_WORDS) {
+    if contains_any(line, &CLIENT_CRASH_WORDS) {
         Line::Crashed
     } else {
         Line::Other
@@ -137,6 +133,10 @@ pub struct State {
     pub error: Option<String>,
     /// The launcher task of the latest run.
     pub task: Option<String>,
+    /// Where a failed join test failed.
+    pub stage: Option<&'static str>,
+    /// Logs and crash reports of a run that did not pass, for the agent to read.
+    pub files: Vec<PathBuf>,
     lines: VecDeque<String>,
 }
 
@@ -173,6 +173,8 @@ impl State {
             "pass_seconds": self.pass_seconds,
             "error": self.error,
             "task_id": self.task,
+            "stage": self.stage,
+            "files": self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
             "last_lines": self.lines(),
         })
     }
@@ -506,6 +508,17 @@ pub fn prepare_server_content(dir: &Path, source: &Path, mods: &[Mod]) -> Result
         std::fs::remove_file(file)?;
     }
     Ok(())
+}
+
+/// The logs of a test folder that exist: `latest.log`, then crash reports and JVM crash logs with
+/// the newest first. The folder is new for every run.
+pub fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut reports: Vec<PathBuf> = children(&dir.join("crash-reports")).into_iter().filter(|f| has_extension(f, "txt")).collect();
+    let jvm = [dir.to_path_buf(), dir.join("logs")];
+    reports.extend(jvm.iter().flat_map(|d| children(d)).filter(|f| file_name(f).starts_with("hs_err_pid") && has_extension(f, "log")));
+    reports.sort_by_key(|f| std::cmp::Reverse(std::fs::metadata(f).and_then(|m| m.modified()).ok()));
+    let latest = dir.join("logs").join("latest.log");
+    latest.is_file().then_some(latest).into_iter().chain(reports).collect()
 }
 
 /// `createClientTestBaseDir`: `_rdi_client_test_<millis>_<n>` under `work`, with the pack's
