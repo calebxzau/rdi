@@ -363,6 +363,9 @@ impl App {
         let closet_ui = crate::closet_ui::ClosetUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
         let settings_ui = crate::settings_ui::SettingsUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone(), config.server.clone());
         let mcp_ui = crate::mcp_ui::McpUi::wire(ui, runtime.clone(), pack_ui.borrow().play.clone(), pack_ui.borrow().tasks());
+        if !config.gallery && !config.ui_proof {
+            mcp_ui.borrow_mut().start_by_itself(ui);
+        }
         let app = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
             runtime,

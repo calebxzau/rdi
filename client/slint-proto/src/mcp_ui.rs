@@ -1,5 +1,6 @@
 //! The AI assistant's title bar icon and menu (`LAUNCHER-MCP-PLAN.md`, player experience).
-//! Off after every launcher start; a click starts it and the Slint side copies the prompt.
+//! On after a launcher start unless the player turned it off; a click starts it and the Slint side
+//! copies the prompt.
 use crate::AppWindow;
 use crate::mcp::{self, Controller, State, bridge};
 use slint::ComponentHandle;
@@ -11,7 +12,7 @@ pub struct McpUi {
     /// The agent the title bar shows now.
     shown: Option<mcp::agent::Agent>,
     icons: std::collections::HashMap<mcp::agent::Brand, slint::Image>,
-    /// When the assistant was turned on, and whether an agent has come since.
+    /// When the assistant was turned on by hand or its texts were copied, and whether an agent has come since.
     started: Option<std::time::Instant>,
     connected_once: bool,
     hint: bool,
@@ -50,8 +51,12 @@ impl McpUi {
                 this.borrow_mut().stop(&ui);
             }
         });
+        let weak = Rc::downgrade(&this);
         let ui_weak = ui.as_weak();
         ui.on_mcp_copied(move || {
+            if let Some(this) = weak.upgrade() {
+                this.borrow_mut().started.get_or_insert_with(std::time::Instant::now);
+            }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.invoke_notify("已复制，去AI软件的对话框里粘贴并发送".into());
             }
@@ -59,6 +64,15 @@ impl McpUi {
         let row: Vec<slint::Image> = mcp::agent::Brand::ALL.iter().filter_map(|brand| this.borrow_mut().icon(*brand)).collect();
         ui.set_mcp_brand_icons(slint::ModelRc::new(slint::VecModel::from(row)));
         this
+    }
+
+    /// The launcher started: turns the assistant on without a word. A failure shows in the menu.
+    pub fn start_by_itself(&mut self, ui: &AppWindow) {
+        if self.controller.starts_by_itself() {
+            // `start` logs its own failure.
+            let _ = self.controller.start();
+            self.render(ui);
+        }
     }
 
     /// Starts the server and fills the prompt; the caller copies it when this returns true.
@@ -82,7 +96,10 @@ impl McpUi {
     }
 
     fn stop(&mut self, ui: &AppWindow) {
-        self.controller.stop();
+        if let Err(error) = self.controller.turn_off() {
+            tracing::error!(error = %format!("{error:#}"), "保存AI助手设置失败");
+        }
+        self.started = None;
         self.render(ui);
         ui.invoke_notify("AI助手已关闭".into());
     }

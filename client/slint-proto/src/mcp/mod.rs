@@ -35,6 +35,14 @@ pub enum State {
 struct Saved {
     port: u16,
     token: String,
+    /// Whether the launcher turns the assistant on when it starts; off once the player turned it
+    /// off (owner, 2026-12-02: on by default).
+    #[serde(default = "on")]
+    enabled: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// What a successful start tells the player.
@@ -91,6 +99,21 @@ impl Controller {
         }
     }
 
+    /// Whether the launcher start turns the assistant on.
+    pub fn starts_by_itself(&self) -> bool {
+        load(&self.settings).is_none_or(|saved| saved.enabled)
+    }
+
+    /// The player turned the assistant off: it stays off at the next launcher start, until the
+    /// player starts it again. The address and the token are kept.
+    pub fn turn_off(&mut self) -> Result<()> {
+        self.stop();
+        match load(&self.settings) {
+            Some(saved) if saved.enabled => save(&self.settings, &Saved { enabled: false, ..saved }),
+            _ => Ok(()),
+        }
+    }
+
     fn try_start(&mut self) -> Result<Started> {
         let saved = load(&self.settings);
         let token = match &saved {
@@ -113,7 +136,7 @@ impl Controller {
             None => std::net::TcpListener::bind(("127.0.0.1", 0)).context("AI助手无法开始监听")?,
         };
         let port = listener.local_addr().context("AI助手无法开始监听")?.port();
-        let fresh = Saved { port, token: token.clone() };
+        let fresh = Saved { port, token: token.clone(), enabled: true };
         if saved.as_ref() != Some(&fresh) {
             save(&self.settings, &fresh)?;
         }

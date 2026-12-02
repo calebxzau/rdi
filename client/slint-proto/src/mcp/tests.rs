@@ -287,7 +287,7 @@ fn port_and_token_are_saved_and_a_busy_port_is_replaced() {
     assert!(fallback.port_changed);
     assert_ne!(fallback.port, started.port);
     let resaved: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(resaved, Saved { port: fallback.port, token: saved.token.clone() }, "token kept, new port saved");
+    assert_eq!(resaved, Saved { port: fallback.port, token: saved.token.clone(), enabled: true }, "token kept, new port saved");
     drop(busy);
     moved.stop();
     let _ = std::fs::remove_dir_all(dir);
@@ -819,4 +819,38 @@ fn game_call_returns_the_game_result_unchanged() {
     ready_game(&context.sessions, "丁", &format!("http://127.0.0.1:{closed}/mcp"));
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "screenshot"}));
     assert!(error && message.as_str().unwrap().starts_with("无法连接游戏"), "{message}");
+}
+
+#[test]
+fn the_assistant_starts_by_itself_until_the_player_turns_it_off() {
+    let runtime = runtime();
+    let dir = temp();
+    let (context, _) = context_with_ui();
+    let file = dir.join(SETTINGS_FILE);
+    let make = || Controller::new(file.clone(), runtime.handle().clone(), context.clone());
+    let mut controller = make();
+    assert!(controller.starts_by_itself(), "a new player");
+    controller.start().unwrap();
+    // Closing the launcher is not turning the assistant off.
+    controller.stop();
+    assert!(make().starts_by_itself());
+
+    let mut controller = make();
+    controller.start().unwrap();
+    // The port may be another one: the stopped server lets go of its own a moment later.
+    let saved: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    controller.turn_off().unwrap();
+    assert_eq!(controller.state(), &State::Stopped);
+    assert!(!make().starts_by_itself());
+    let off: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(off, Saved { enabled: false, ..saved.clone() }, "address and token are kept");
+
+    let mut controller = make();
+    controller.start().unwrap();
+    controller.stop();
+    assert!(make().starts_by_itself(), "the player turned it on again");
+
+    // A file from before this setting.
+    std::fs::write(&file, serde_json::json!({"port": saved.port, "token": saved.token}).to_string()).unwrap();
+    assert!(make().starts_by_itself());
 }
