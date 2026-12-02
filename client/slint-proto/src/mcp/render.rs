@@ -418,7 +418,8 @@ fn mod_counts(v: &Value) -> Option<String> {
     Some(line)
 }
 
-fn tests_lines(out: &mut String, tests: &Value) {
+/// The tests; with `console`, also the last lines of the ones that did not pass.
+fn tests_lines(out: &mut String, tests: &Value, console: bool) {
     out.push_str("\nTests:");
     let mut logs = Vec::new();
     for (key, label) in [("join", "join test"), ("server", "server test")] {
@@ -427,7 +428,7 @@ fn tests_lines(out: &mut String, tests: &Value) {
         let _ = write!(out, "\n  {label} {status}");
         match status {
             "passed" => {
-                if let Some(seconds) = t["pass_seconds"].as_u64() {
+                if let Some(seconds) = present(&t["pass_seconds"]) {
                     let _ = write!(out, " ({seconds} s)");
                 }
             }
@@ -447,7 +448,7 @@ fn tests_lines(out: &mut String, tests: &Value) {
                     let _ = write!(out, ": {error}");
                 }
                 list(&t["files"]).iter().for_each(|file| { let _ = write!(out, "\n    log: {}", s(file)); });
-                if !list(&t["last_lines"]).is_empty() {
+                if console && !list(&t["last_lines"]).is_empty() {
                     logs.push((label, list(&t["last_lines"])));
                 }
             }
@@ -494,7 +495,7 @@ fn draft_summary(out: &mut String, v: &Value) {
             warnings.iter().for_each(|w| { let _ = write!(out, "\n  - {}", s(w)); });
         }
     }
-    tests_lines(out, &v["tests"]);
+    tests_lines(out, &v["tests"], true);
     content_hint(out, v);
 }
 
@@ -610,9 +611,10 @@ fn edited(v: &Value) -> String {
         let _ = write!(out, "\nReading the server pack, task_id={task}; both tests start over once it is read.");
     }
     if changed.is_some_and(|count| count > 0) {
-        out.push_str("\nTests that passed before the side change no longer count.");
+        out.push_str("\nThe test results below are from before the side change; a passed test no longer counts.");
     }
-    tests_lines(&mut out, &v["tests"]);
+    // The console of the failure this edit answers was already read.
+    tests_lines(&mut out, &v["tests"], false);
     out
 }
 

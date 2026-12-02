@@ -365,6 +365,8 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     let run = tests.begin(Target::Join, signature(&mods)).unwrap();
     assert_eq!(gate(true).as_deref(), Some("进服测试进行中"));
     tests.pass(Target::Join, run);
+    assert_eq!(tests.view()["join"]["status"], "running", "the game and the server are still closing");
+    assert_eq!(gate(false).as_deref(), Some("进服测试进行中"));
     tests.end(Target::Join, run, None, None);
     assert_eq!(gate(false), None);
     let view = drafts.with(&id, |d| Ok(d.view())).unwrap();

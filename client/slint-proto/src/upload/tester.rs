@@ -137,6 +137,15 @@ impl Slot {
     fn running(&self) -> bool {
         self.active || self.processes.iter().any(|p| p.alive())
     }
+
+    /// A passed run is shown as running until its processes are gone, as the upload waits for that.
+    fn view(&self) -> Value {
+        let mut view = self.state.view();
+        if self.state.status == Status::Passed && self.running() {
+            view["status"] = json!(Status::Running.name());
+        }
+        view
+    }
 }
 
 #[derive(Default)]
@@ -195,8 +204,8 @@ impl Tests {
     }
 
     pub fn view(&self) -> Value {
-        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        json!({"join": inner.join.state.view(), "server": inner.server.state.view()})
+        let inner = self.lock();
+        json!({"join": inner.join.view(), "server": inner.server.view()})
     }
 
     /// `close`: no new run starts, running ones are cancelled and their processes stopped.

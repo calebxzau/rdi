@@ -26,7 +26,8 @@ pub fn install_dir() -> Option<&'static Path> {
 
 pub fn data_dir() -> PathBuf {
     choose(
-        std::env::var_os("RDI_DATA_DIR").map(PathBuf::from),
+        // `/` in the variable becomes the separator of the system, as these paths are shown.
+        std::env::var_os("RDI_DATA_DIR").map(|dir| Path::new(&dir).components().collect()),
         install_dir().map(Path::to_path_buf),
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/run"),
     )

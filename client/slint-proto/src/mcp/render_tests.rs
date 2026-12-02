@@ -108,7 +108,7 @@ fn draft() -> Value {
         "form": {"name": "甲包", "version": "1.0", "categories": ["tech", "magic"], "info": "", "icon_url": "https://x/icon.png", "source_url": ""},
         "problems": ["简介需要10到100个字"], "preflight": "not_run", "notice": null,
         "tests": {"join": {"status": "failed", "pass_seconds": null, "error": "启动客户端阶段失败：测试客户端崩溃", "task_id": "t52", "stage": "client_start", "files": ["C:\\t\\logs\\latest.log"], "last_lines": ["boom"]},
-                  "server": {"status": "passed", "pass_seconds": 42, "error": null, "task_id": "t53", "stage": null, "files": [], "last_lines": []}},
+                  "server": {"status": "passed", "pass_seconds": "4.2", "error": null, "task_id": "t53", "stage": null, "files": [], "last_lines": []}},
         "mods": [
             {"id": "curseforge:1:11:aa", "slug": "jei", "platform": "curseforge", "side": "both", "side_locked": false, "mod_id": "jei", "mod_version": "19.0", "jar": jar("cache", "aa"), "file_in_pack": null, "client_only_override": false},
             {"id": "curseforge:2:22:bb", "slug": "tweaks", "platform": "curseforge", "side": "unknown", "side_locked": true, "mod_id": null, "mod_version": null, "jar": null, "file_in_pack": "tweaks-1.2.jar", "client_only_override": false},
@@ -131,7 +131,7 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
          Mods: 3; both 1, client 1, server 0, unknown 1; 1 jar missing; 1 side locked by the mod files\n\
          Resource and shader packs: 12; server pack: none\n\
          Warnings:\n  - 有1个Mod无法从平台下载\n\
-         Tests:\n  join test failed at stage client_start: 启动客户端阶段失败：测试客户端崩溃\n    log: C:\\t\\logs\\latest.log\n  server test passed (42 s)\n\
+         Tests:\n  join test failed at stage client_start: 启动客户端阶段失败：测试客户端崩溃\n    log: C:\\t\\logs\\latest.log\n  server test passed (4.2 s)\n\
          Last 1 line of the join test:\nboom\n\
          For the mod rows, call modpack_upload_draft_get with mods=all, client, server, both, unknown, missing_jar."
     );
@@ -188,10 +188,11 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
     edited["sides_changed"] = json!(2);
     let out = text("modpack_upload_draft_edit", edited);
     assert!(out.starts_with("Updated upload draft draft_id=d9: 2 mod sides changed.\nForm problems:"), "{out}");
-    assert!(out.contains("\nTests that passed before the side change no longer count.\nTests:"), "{out}");
+    assert!(out.contains("\nThe test results below are from before the side change; a passed test no longer counts.\nTests:"), "{out}");
+    assert!(out.contains("log: C:") && !out.contains("boom") && !out.contains("Last 1 line"), "the console was already read: {out}");
     assert!(!out.contains("jei |"), "no mod rows");
     let unchanged = text("modpack_upload_draft_edit", draft());
-    assert!(unchanged.starts_with("Updated upload draft draft_id=d9.\n") && !unchanged.contains("no longer count"), "{unchanged}");
+    assert!(unchanged.starts_with("Updated upload draft draft_id=d9.\n") && !unchanged.contains("no longer counts"), "{unchanged}");
 }
 
 #[test]
