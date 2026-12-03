@@ -1,10 +1,10 @@
-name: Slint prototype platforms
+name: Launcher platforms
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'client/slint-proto/**'
-      - '.github/workflows/slint-proto-platforms.yml'
+      - 'client/launcher/**'
+      - '.github/workflows/launcher-platforms.yml'
 permissions:
   contents: read
 jobs:
@@ -16,7 +16,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: client/slint-proto
+        working-directory: client/launcher
         shell: bash
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +46,7 @@ jobs:
           fi
       - name: Build application
         if: always()
-        run: cargo build --release -p rdi-slint-proto > evidence/ui-port/u1/platform/build.log 2>&1
+        run: cargo build --release -p rdi-launcher > evidence/ui-port/u1/platform/build.log 2>&1
       - name: Best effort window check without secrets
         continue-on-error: true
         run: |
@@ -59,14 +59,14 @@ jobs:
         if: always()
         with:
           name: slint-proof-${{ matrix.os }}
-          path: client/slint-proto/evidence/ui-port/u1/platform/
+          path: client/launcher/evidence/ui-port/u1/platform/
   mac-fallback:
     needs: platforms
     if: always()
     runs-on: macos-14
     defaults:
       run:
-        working-directory: client/slint-proto
+        working-directory: client/launcher
         shell: bash
     steps:
       - uses: actions/download-artifact@v4
@@ -94,10 +94,10 @@ jobs:
           cargo run -p rdi-renderer --example adapter_probe > evidence/ui-port/u1/platform/adapter.log 2>&1
           cargo test --workspace > evidence/ui-port/u1/platform/tests.log 2>&1
           cargo run --release -p rdi-renderer --example scene_preview -- evidence/ui-port/u1/platform 0 15 45 --crowd=50 --capture-only > evidence/ui-port/u1/platform/scene.log 2>&1
-          cargo build --release -p rdi-slint-proto > evidence/ui-port/u1/platform/build.log 2>&1
+          cargo build --release -p rdi-launcher > evidence/ui-port/u1/platform/build.log 2>&1
           python3 tools/u1-platform-window.py
       - uses: actions/upload-artifact@v4
         if: always() && steps.decide.outputs.retry == 'true'
         with:
           name: slint-proof-macos-14
-          path: client/slint-proto/evidence/ui-port/u1/platform/
+          path: client/launcher/evidence/ui-port/u1/platform/

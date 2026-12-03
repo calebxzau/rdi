@@ -13,7 +13,7 @@ import kotlin.test.*
 
 /** Generates the same real ZIP corpus consumed by Rust; contains only inert test data. */
 class J4bArchiveParityTest {
-    private val fixture = File("../../slint-proto/protocol/fixtures")
+    private val fixture = File("../../launcher/protocol/fixtures")
     private val cases = Json.parseToJsonElement(fixture.resolve("j4b.json").readText()).jsonObject
     private val catalog = object : ModpackArchiveCatalog {
         override suspend fun resolveCurseForgeFiles(refs: List<CurseForgeArchiveRef>) =

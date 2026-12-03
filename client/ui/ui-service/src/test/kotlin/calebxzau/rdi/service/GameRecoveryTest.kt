@@ -7,7 +7,7 @@ import kotlinx.serialization.json.*
 class GameRecoveryTest {
     @Test
     fun readsProcessIdentityFromSharedGoldenFixture() {
-        val fixtures = Json.parseToJsonElement(File("../slint-proto/protocol/fixtures/messages.json").readText()).jsonArray
+        val fixtures = Json.parseToJsonElement(File("../launcher/protocol/fixtures/messages.json").readText()).jsonArray
         val request = fixtures.first { it.jsonObject["method"]?.jsonPrimitive?.content == "game.restore" }.jsonObject
         val sessions = Json.decodeFromJsonElement<List<GameProcessSnapshot>>(request.getValue("params").jsonObject.getValue("sessions"))
         assertEquals("V211", sessions.single().mcVersion)

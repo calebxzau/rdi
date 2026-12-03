@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 /// J6a: `RDI_INSTALLER_PACKAGE` names another package to embed (the Slint launcher's
-/// `client.tar.zst` from `client/slint-proto/tools/release-pack.ps1`), so building that installer
+/// `client.tar.zst` from `client/launcher/tools/release-pack.ps1`), so building that installer
 /// leaves the Compose package in `assets/` alone. Unset, `app.rc` is compiled as it is.
 const PACKAGE_ENV: &str = "RDI_INSTALLER_PACKAGE";
 

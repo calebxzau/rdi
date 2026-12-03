@@ -22,7 +22,7 @@ import kotlin.test.assertTrue
 
 /**
  * J5b step 1 (J5 decision D6): the full launch command of a room game (`rdiRuntime = true`), written to
- * `slint-proto/protocol/fixtures/j5b-launch.json`. The account token is masked and the temporary root is
+ * `launcher/protocol/fixtures/j5b-launch.json`. The account token is masked and the temporary root is
  * `${ROOT}`. The runtime jars (Kotlin, zstd-jni, mediaproc) are recorded as `${RUNTIME}/<file>` in class
  * path order; the Rust test passes the same list, so the fixture checks how the command is assembled,
  * not which jar versions the `game-runtime` folder holds (that is the manifest test's job).
@@ -32,7 +32,7 @@ import kotlin.test.assertTrue
  */
 class J5bLaunchCommandFixtureTest {
     private val root = Files.createTempDirectory("rdi-j5b-fixture").toFile()
-    private val fixtures = File("../slint-proto/protocol/fixtures")
+    private val fixtures = File("../launcher/protocol/fixtures")
     private val fixture = fixtures.resolve("j5b-launch.json")
 
     private data class Case(

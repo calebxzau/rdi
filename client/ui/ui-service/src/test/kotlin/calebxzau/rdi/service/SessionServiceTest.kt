@@ -9,7 +9,7 @@ import kotlin.test.*
 class SessionServiceTest {
     @Test
     fun sharedSessionSetsIdentityAndTokenWithoutPassword() {
-        val frames = Json.parseToJsonElement(File("../slint-proto/protocol/fixtures/messages.json").readText()).jsonArray
+        val frames = Json.parseToJsonElement(File("../launcher/protocol/fixtures/messages.json").readText()).jsonArray
         val params = frames.first { it.jsonObject["method"]?.jsonPrimitive?.content == "session.set" }.jsonObject.getValue("params").jsonObject
         var account: RAccount? = null
         val result = SessionService { account = it }.set(params).getOrThrow()

@@ -10,11 +10,11 @@ import java.io.File
 import kotlin.test.*
 
 /**
- * Writes or checks `slint-proto/protocol/fixtures/j4c.json`, which the Rust room-pack install
+ * Writes or checks `launcher/protocol/fixtures/j4c.json`, which the Rust room-pack install
  * reads. Run with `RDI_WRITE_FIXTURES=1` to rewrite it after the Kotlin lists change.
  */
 class J4cModProcessingFixtureTest {
-    private val fixture = File("../../slint-proto/protocol/fixtures/j4c.json")
+    private val fixture = File("../../launcher/protocol/fixtures/j4c.json")
     private val pretty = Json { prettyPrint = true }
 
     @Suppress("UNCHECKED_CAST")

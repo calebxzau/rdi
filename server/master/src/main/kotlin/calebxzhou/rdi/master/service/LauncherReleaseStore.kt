@@ -17,7 +17,7 @@ import java.io.File
  * ```
  *
  * Blobs and patches are named by content, never change, and are shared by every platform.
- * `rdi-release publish` writes this tree; see `client/slint-proto/J6-PLAN.md` section 4.
+ * `rdi-release publish` writes this tree; see `client/launcher/J6-PLAN.md` section 4.
  */
 class LauncherReleaseStore(private val rootDir: File) {
     @Serializable

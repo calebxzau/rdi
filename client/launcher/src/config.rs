@@ -13,7 +13,7 @@ pub struct Config {
     /// Skip the glass underlay, to measure the renderer with real content but nothing of ours.
     pub no_scene: bool,
     pub gpu_setup: crate::gpu_setup::Mode,
-    pub scene: rdi_slint_proto::scene::diagnostics::Options,
+    pub scene: rdi_launcher::scene::diagnostics::Options,
     pub scale: Option<f32>,
     pub log: String,
     pub server: String,

@@ -70,7 +70,7 @@ mod upload;
 mod mcp_ui;
 mod update;
 mod update_ui;
-use rdi_slint_proto::scene;
+use rdi_launcher::scene;
 mod runtime_probe;
 mod window;
 mod ui_proof;
@@ -86,8 +86,8 @@ use std::{
 slint::include_modules!();
 #[cfg(feature = "allocation-probe")]
 #[global_allocator]
-static ALLOCATION_PROBE: rdi_slint_proto::allocation_probe::Counting =
-    rdi_slint_proto::allocation_probe::Counting;
+static ALLOCATION_PROBE: rdi_launcher::allocation_probe::Counting =
+    rdi_launcher::allocation_probe::Counting;
 fn main() -> std::process::ExitCode {
     // 2026-11-28: the crash watcher (`crash_watch`) runs nothing else.
     if std::env::args().nth(1).as_deref() == Some(crash_watch::WATCH_ARG) {

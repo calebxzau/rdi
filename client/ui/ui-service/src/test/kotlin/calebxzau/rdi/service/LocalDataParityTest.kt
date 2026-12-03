@@ -24,7 +24,7 @@ import kotlin.test.*
 
 /** J2: the Rust launcher reads the same files and must reach the same results (`src/pack_options.rs`, `src/local_packs.rs`). */
 class LocalDataParityTest {
-    private val fixtures = File("../slint-proto/protocol/fixtures")
+    private val fixtures = File("../launcher/protocol/fixtures")
     private val cases = Json.parseToJsonElement(fixtures.resolve("pack_options_cases.json").readText()).jsonObject
 
     @Test
@@ -84,7 +84,7 @@ class LocalDataParityTest {
     /** Rust refuses any other version (J2 D4), so a schema bump must update `pack_options.rs` too. */
     @Test
     fun `data db fixture is a current Kotlin database with the rows Rust expects`(): Unit = runBlocking {
-        assertEquals(5L, MinecraftInstallationDatabase.SCHEMA_VERSION, "Update SCHEMA_VERSION in slint-proto/src/pack_options.rs")
+        assertEquals(5L, MinecraftInstallationDatabase.SCHEMA_VERSION, "Update SCHEMA_VERSION in launcher/src/pack_options.rs")
         val fixture = fixtures.resolve("data_v5.db")
         if (!fixture.exists()) {
             MinecraftInstallationDatabase.open(fixture.toPath()).getOrThrow().use { database ->

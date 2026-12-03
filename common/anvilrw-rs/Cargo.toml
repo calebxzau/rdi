@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Strict save reading and player UUID remapping for importing Minecraft saves into RDI hosts (Rust port of common/anvilrw remap)"
 
-# Versions match client/slint-proto so the launcher builds one copy of each.
+# Versions match client/launcher so the launcher builds one copy of each.
 [dependencies]
 flate2 = "=1.1.11"
 crc32fast = "=1.5.6"

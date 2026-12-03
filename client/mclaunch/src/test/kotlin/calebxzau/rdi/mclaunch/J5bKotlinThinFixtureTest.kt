@@ -22,13 +22,13 @@ import kotlin.test.assertTrue
 
 /**
  * J5b step 1: what `GameKotlinRuntime.prepare` does to Kotlin mods in `mods`. The input jars live in
- * `slint-proto/protocol/fixtures/j5b-thin/`; the result is written to `j5b-thin.json` as each jar's entry
+ * `launcher/protocol/fixtures/j5b-thin/`; the result is written to `j5b-thin.json` as each jar's entry
  * list with content hashes (nested jars listed recursively, `META-INF/jarjar/metadata.json` as parsed
  * JSON), because the zip bytes themselves depend on the encoder. Rust thins the same inputs and must
  * produce the same description. Run with `RDI_WRITE_FIXTURES=1` to rewrite the inputs and the result.
  */
 class J5bKotlinThinFixtureTest {
-    private val fixtures = File("../slint-proto/protocol/fixtures")
+    private val fixtures = File("../launcher/protocol/fixtures")
     private val inputs = fixtures.resolve("j5b-thin")
     private val fixture = fixtures.resolve("j5b-thin.json")
     private val write = System.getenv("RDI_WRITE_FIXTURES") == "1"

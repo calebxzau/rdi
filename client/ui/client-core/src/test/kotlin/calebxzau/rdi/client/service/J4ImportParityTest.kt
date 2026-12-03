@@ -10,7 +10,7 @@ import kotlin.test.*
 
 /** The Rust port follows current runtime eligibility, including 1.20.1 Fabric. */
 class J4ImportParityTest {
-    private val cases = Json.parseToJsonElement(File("../../slint-proto/protocol/fixtures/j4a.json").readText()).jsonObject
+    private val cases = Json.parseToJsonElement(File("../../launcher/protocol/fixtures/j4a.json").readText()).jsonObject
 
     @Test
     fun `copy exclusions and unique names match shared cases`() {

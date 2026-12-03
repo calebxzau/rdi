@@ -22,9 +22,14 @@ Run Gradle commands from the corresponding module/project directory.
 
 Main modules:
 
+### `client/launcher/`
+
+The Rust + Slint launcher, which replaces the Compose launcher. Crate name `rdi-launcher`.
+Build and test with Cargo from this directory (Windows toolchain, through `pwsh.exe`).
+
 ### `client/ui/`
 
-Desktop launcher and UI.
+Desktop launcher and UI (Compose, being replaced by `client/launcher/`).
 
 Contains:
 - Compose for Desktop UI

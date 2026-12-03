@@ -17,7 +17,7 @@ import java.util.zip.ZipInputStream
 import kotlin.test.Test
 
 /**
- * Comparison aid for the Rust port of the upload (`client/slint-proto`, `upload::reader`): reads real
+ * Comparison aid for the Rust port of the upload (`client/launcher`, `upload::reader`): reads real
  * packs with [ModpackProcessor.loadLocalModpack] and writes the mod and extra lists as JSON, to compare
  * with the Rust reader's dump of the same packs.
  *

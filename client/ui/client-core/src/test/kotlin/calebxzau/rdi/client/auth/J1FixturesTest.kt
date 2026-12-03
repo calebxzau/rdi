@@ -10,7 +10,7 @@ import java.io.File
 import kotlin.test.*
 
 class J1FixturesTest {
-    private fun fixture(name: String) = File("../../slint-proto/protocol/fixtures/$name.json").readText()
+    private fun fixture(name: String) = File("../../launcher/protocol/fixtures/$name.json").readText()
 
     /** Rust parses this fixture, so it must stay exactly what Kotlin writes, bare nulls included. */
     @Test
@@ -19,7 +19,7 @@ class J1FixturesTest {
             AppConfig.serializer(),
             AppConfig(proxyConfig = ProxyConfig(enabled = true)),
         )
-        val expected = File("../../slint-proto/protocol/fixtures/config_kotlin.toml").readText()
+        val expected = File("../../launcher/protocol/fixtures/config_kotlin.toml").readText()
         assertEquals(expected.trim(), written.trim())
     }
 

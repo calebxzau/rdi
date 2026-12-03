@@ -7,7 +7,7 @@ use crate::{
     images::{self, HeadCache},
 };
 use anyhow::Result;
-use rdi_slint_proto::scene::player::{Appearance, Skin};
+use rdi_launcher::scene::player::{Appearance, Skin};
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,

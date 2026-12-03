@@ -1,4 +1,4 @@
-# rdi-slint-proto
+# rdi-launcher
 
 The Rust + Slint launcher, which replaces the Compose launcher. It is built with Cargo, outside Gradle; releases are
 made with `tools/release-pack.ps1` (`J6-PLAN.md`).
@@ -6,11 +6,11 @@ made with `tools/release-pack.ps1` (`J6-PLAN.md`).
 ## Build and run (Windows, MSVC toolchain)
 
 ```powershell
-cd C:\Users\calebxzhou\Documents\coding\rdi5\client\slint-proto
+cd C:\Users\calebxzhou\Documents\coding\rdi5\client\launcher
 cargo build --release
 $env:RDI_PROTO_USR = '<account>'
 $env:RDI_PROTO_PWD = '<password>'
-.\target\release\rdi-slint-proto.exe
+.\target\release\rdi-launcher.exe
 ```
 
 From WSL, wrap the same commands in `pwsh.exe -NoProfile -Command "..."`; don't build against `/mnt/c` with the
@@ -42,7 +42,7 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
 | `--no-scene` | Plain window color without the player parade (paired memory/startup comparison) |
 | `--gpu-setup=manual\|automatic` | Who creates the GPU device: the app (default) or Slint, for startup comparison |
 | `--no-glass` | Old name of `--no-scene`, kept for measurement scripts; the glass pass was removed on 2026-11-28 |
-| `--log <filter>` | `tracing` filter, default `info` (e.g. `info,rdi_slint_proto=debug`) |
+| `--log <filter>` | `tracing` filter, default `info` (e.g. `info,rdi_launcher=debug`) |
 
 ## Assets
 
@@ -90,7 +90,7 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
 - `examples/baseline.rs` — empty Slint window for measuring the renderer/driver floor:
   `cargo run --release --example baseline -- femtovg-wgpu` (or `software`; set `WGPU_BACKEND=dx12`).
 - `tools/release-pack.ps1` — installer and update files (`J6-PLAN.md`). `tools/u1-platform-window.py` — the
-  CI window smoke check (`.github/workflows/slint-proto-platforms.yml`). `evidence/` — local, git-ignored output
+  CI window smoke check (`.github/workflows/launcher-platforms.yml`). `evidence/` — local, git-ignored output
   (the CI checks, scene captures, gallery log exports); created when needed.
 
 See `REPORT.md` for results and `PROGRESS.md` for the work log.

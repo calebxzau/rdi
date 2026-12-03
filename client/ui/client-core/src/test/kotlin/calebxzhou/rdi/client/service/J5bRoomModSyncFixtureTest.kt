@@ -19,7 +19,7 @@ import kotlin.test.assertTrue
 
 /**
  * J5b step 1: the room mod rules the Rust launcher copies, written to
- * `slint-proto/protocol/fixtures/j5b-sync.json`: the extra-mod prefix, the removed-mod file matches of
+ * `launcher/protocol/fixtures/j5b-sync.json`: the extra-mod prefix, the removed-mod file matches of
  * `RemovedModCleanupService`, and for a few `mods` folders which files the base and extra sync delete
  * and which mods they download. Run with `RDI_WRITE_FIXTURES=1` to rewrite it; otherwise it is checked.
  *
@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
  * private; the shared parts (`prepareHostBaseModSyncInputs`, `missingHostBaseMods`, ...) are called.
  */
 class J5bRoomModSyncFixtureTest {
-    private val fixture = File("../../slint-proto/protocol/fixtures/j5b-sync.json")
+    private val fixture = File("../../launcher/protocol/fixtures/j5b-sync.json")
 
     private fun mod(slug: String, hash: String, side: Mod.Side = Mod.Side.BOTH, platform: String = "cf") =
         Mod(platform = platform, projectId = "p-$slug", slug = slug, fileId = "f-$slug", hash = hash, side = side)

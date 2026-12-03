@@ -24,7 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * J5 decision D6: the full launch command for local packs, written to `slint-proto/protocol/fixtures/j5a.json`
+ * J5 decision D6: the full launch command for local packs, written to `launcher/protocol/fixtures/j5a.json`
  * with the account token masked and the temporary root replaced by `${ROOT}`. The Rust launcher must build the
  * same list from the same inputs. Run with `RDI_WRITE_FIXTURES=1` to rewrite it; otherwise the test checks it.
  *
@@ -33,7 +33,7 @@ import kotlin.test.assertTrue
  */
 class J5aLaunchCommandFixtureTest {
     private val root = Files.createTempDirectory("rdi-j5a-fixture").toFile()
-    private val fixtures = File("../slint-proto/protocol/fixtures")
+    private val fixtures = File("../launcher/protocol/fixtures")
     private val fixture = fixtures.resolve("j5a.json")
 
     private data class Case(

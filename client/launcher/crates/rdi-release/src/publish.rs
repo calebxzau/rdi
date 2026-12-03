@@ -69,7 +69,7 @@ pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
     if let Some(newest) = previous.first() {
         ensure!(
             compare_versions(&installed.version, &newest.version)? == Ordering::Greater,
-            "版本{}不高于已发布的{}，请先改client/slint-proto/Cargo.toml的version",
+            "版本{}不高于已发布的{}，请先改client/launcher/Cargo.toml的version",
             installed.version,
             newest.version
         );

@@ -1,6 +1,6 @@
 /*
  * rdimedia: flat entry points to the two encoders of the modpack upload, for the launcher that
- * has no JVM (client/slint-proto, upload::media). Built by build-natives.sh against the FFmpeg
+ * has no JVM (client/launcher, upload::media). Built by build-natives.sh against the FFmpeg
  * libraries of the same jar and packed next to them.
  *
  * Both functions do what the Kotlin encoders do, call for call, so an upload from either

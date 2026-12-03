@@ -20,12 +20,12 @@ import kotlin.test.assertTrue
 
 /**
  * U4 batch c1: the Slint launcher reads the game rule table and checks its room request bodies against
- * `slint-proto/protocol/fixtures/game_rules.json` and `room_requests.json`. Run with `RDI_WRITE_FIXTURES=1`
+ * `launcher/protocol/fixtures/game_rules.json` and `room_requests.json`. Run with `RDI_WRITE_FIXTURES=1`
  * to rewrite them; otherwise the test checks they are current.
  */
 class HostRequestFixtureTest {
     private val fixtures: File = generateSequence(File("").absoluteFile) { it.parentFile }
-        .map { it.resolve("slint-proto/protocol/fixtures") }
+        .map { it.resolve("launcher/protocol/fixtures") }
         .first { it.isDirectory }
     private val pretty = Json { prettyPrint = true }
 

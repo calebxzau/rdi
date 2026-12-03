@@ -385,7 +385,7 @@ mod tests {
         write("game-runtime/stale-0.1.jar", "not in the manifest");
         Inputs {
             version: "6.8.0".into(),
-            launcher: write("rdi-slint-proto.exe", "exe"),
+            launcher: write("rdi-launcher.exe", "exe"),
             dxcompiler: write("dxcompiler.dll", "dll"),
             dxc_license: write("LICENSE-LLVM.txt", "llvm"),
             license: write("LICENSE", "gpl"),

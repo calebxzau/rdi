@@ -4340,55 +4340,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rdi-local-proxy"
-version = "0.1.0"
-dependencies = [
- "rdi-session-resume",
- "tokio",
-]
-
-[[package]]
-name = "rdi-release"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rdi-update-format",
- "serde",
- "serde_json",
- "sha1",
- "tar",
- "toml 0.9.12+spec-1.1.0",
- "zstd",
-]
-
-[[package]]
-name = "rdi-renderer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "glam",
- "half",
- "image",
- "naga",
- "pollster",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "wgpu",
-]
-
-[[package]]
-name = "rdi-session-resume"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.3.4",
- "tokio",
-]
-
-[[package]]
-name = "rdi-slint-proto"
+name = "rdi-launcher"
 version = "6.8.0"
 dependencies = [
  "aes-gcm",
@@ -4444,6 +4396,54 @@ dependencies = [
  "wmi",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "rdi-local-proxy"
+version = "0.1.0"
+dependencies = [
+ "rdi-session-resume",
+ "tokio",
+]
+
+[[package]]
+name = "rdi-release"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rdi-update-format",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tar",
+ "toml 0.9.12+spec-1.1.0",
+ "zstd",
+]
+
+[[package]]
+name = "rdi-renderer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "half",
+ "image",
+ "naga",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
+]
+
+[[package]]
+name = "rdi-session-resume"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "tokio",
 ]
 
 [[package]]

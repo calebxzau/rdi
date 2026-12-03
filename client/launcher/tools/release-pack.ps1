@@ -24,10 +24,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Updater -and -not $Mirror) { throw '-Updater needs -Mirror' }
 
-$proto = Split-Path -Parent $PSScriptRoot
-$client = Split-Path -Parent $proto
+$project = Split-Path -Parent $PSScriptRoot
+$client = Split-Path -Parent $project
 $repo = Split-Path -Parent $client
-$ship = Join-Path $proto 'target\ship'
+$ship = Join-Path $project 'target\ship'
 if (-not $Out) { $Out = Join-Path $ship 'out' }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -42,17 +42,17 @@ function Invoke-Step([string]$Name, [scriptblock]$Body) {
 
 # 1. The launcher. A static CRT, so players need no VC++ runtime (VCRUNTIME140.dll), as
 #    client/installer and client/updater. --target keeps the flag off build scripts and macros.
-Push-Location $proto
+Push-Location $project
 try {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
     Invoke-Step 'launcher' {
-        cargo build --release --locked --features release-layout --bin rdi-slint-proto --target $triple --target-dir $ship
+        cargo build --release --locked --features release-layout --bin rdi-launcher --target $triple --target-dir $ship
     }
 } finally {
     Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -ErrorAction SilentlyContinue
     Pop-Location
 }
-$launcher = Join-Path $ship "$triple\release\rdi-slint-proto.exe"
+$launcher = Join-Path $ship "$triple\release\rdi-launcher.exe"
 
 # 2. Game runtime jars (`:ui-service:gameRuntime` until J6 removes the service).
 $gameRuntime = Join-Path $client 'ui\ui-service\build\game-runtime'
@@ -66,14 +66,14 @@ if (-not $SkipGameRuntime) {
 }
 
 # 3. client.tar.zst with runtime\installed.json, checked after writing.
-Push-Location $proto
+Push-Location $project
 try {
     Invoke-Step 'package' {
         cargo run --release --locked -p rdi-release --target-dir $ship -- pack `
-            --cargo-toml (Join-Path $proto 'Cargo.toml') `
+            --cargo-toml (Join-Path $project 'Cargo.toml') `
             --launcher $launcher `
-            --dxcompiler (Join-Path $proto 'third_party\dxc\x64\dxcompiler.dll') `
-            --dxc-license (Join-Path $proto 'third_party\dxc\LICENSE-LLVM.txt') `
+            --dxcompiler (Join-Path $project 'third_party\dxc\x64\dxcompiler.dll') `
+            --dxc-license (Join-Path $project 'third_party\dxc\LICENSE-LLVM.txt') `
             --license (Join-Path $repo 'LICENSE') `
             --game-runtime $gameRuntime `
             --mod-catalog (Join-Path $client 'ui\mod-catalog\src\main\resources\mod_catalog.db') `
@@ -104,7 +104,7 @@ if ($Mirror) {
     if ($Updater) {
         $publishArgs += @('--updater', $Updater)
     }
-    Push-Location $proto
+    Push-Location $project
     try {
         Invoke-Step 'publish' {
             cargo run --release --locked -p rdi-release --target-dir $ship -- publish @publishArgs

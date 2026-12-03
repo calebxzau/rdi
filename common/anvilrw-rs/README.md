@@ -4,7 +4,7 @@ Rust port of the save import part of `common/anvilrw` (Kotlin package `calebxzau
 strict region and NBT reading, byte-level player UUID replacement, save snapshots and `session.lock`,
 the sync chunk list, the player scan, the two-player identity mapping and the marking copy identity.
 
-It is a standalone crate, like `common/session-resume-rs`, so the launcher (`client/slint-proto`) and
+It is a standalone crate, like `common/session-resume-rs`, so the launcher (`client/launcher`) and
 a future Rust server can both depend on it by path. All I/O is synchronous; run it on a blocking thread
 from async code. The server-only parts of the Kotlin module (`AnvilReader`, `Chunk`, builders) are not
 ported.

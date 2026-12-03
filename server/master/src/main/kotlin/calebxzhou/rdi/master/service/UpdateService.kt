@@ -135,7 +135,7 @@ object UpdateService {
     }
 }
 
-// J6b: Slint launcher updates (client/slint-proto/J6-PLAN.md section 4). /update stays as it is.
+// J6b: Slint launcher updates (client/launcher/J6-PLAN.md section 4). /update stays as it is.
 private val launcherReleaseStore = LauncherReleaseStore(CLIENT_LIBS_DIR.resolve("launcher"))
 
 fun Route.launcherUpdateRoutes(store: LauncherReleaseStore = launcherReleaseStore) = route("/update2") {

@@ -11,14 +11,14 @@ import kotlin.test.assertTrue
 
 /**
  * J5b step 1: `gameWindowTitle` cases for the Rust launcher, written to
- * `slint-proto/protocol/fixtures/j5b-window.json` (one JSON object per line, so long titles stay readable).
+ * `launcher/protocol/fixtures/j5b-window.json` (one JSON object per line, so long titles stay readable).
  * Run with `RDI_WRITE_FIXTURES=1` to rewrite it; otherwise it is checked.
  */
 class J5bWindowTitleFixtureTest {
     // The test working directory differs between Gradle and the IDE; find the repository's client folder.
     private val fixture = generateSequence(File("").absoluteFile) { it.parentFile }
-        .first { it.resolve("slint-proto/protocol/fixtures").isDirectory }
-        .resolve("slint-proto/protocol/fixtures/j5b-window.json")
+        .first { it.resolve("launcher/protocol/fixtures").isDirectory }
+        .resolve("launcher/protocol/fixtures/j5b-window.json")
 
     private val cases: List<Triple<String, String?, String>> = listOf(
         Triple("Prominence", "我的房间", "4.1.0"),

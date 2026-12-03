@@ -10,7 +10,7 @@ import java.io.File
 import kotlin.test.*
 
 class J4bCatalogParityTest {
-    private val fixtures = Json.parseToJsonElement(File("../../slint-proto/protocol/fixtures/j4b.json").readText()).jsonObject["catalog"]!!.jsonObject
+    private val fixtures = Json.parseToJsonElement(File("../../launcher/protocol/fixtures/j4b.json").readText()).jsonObject["catalog"]!!.jsonObject
 
     @Test
     fun `shared CurseForge batch request and response map identically`(): Unit = runBlocking {

@@ -25,7 +25,7 @@ import kotlin.test.assertTrue
 
 /**
  * J5c step 1 (J5 decision D6): launch commands for GTNH (1.7.10) and Fabric 1.20.1, as room games and as
- * local packs, written to `slint-proto/protocol/fixtures/j5c-launch.json`; plus Fabric profile validation
+ * local packs, written to `launcher/protocol/fixtures/j5c-launch.json`; plus Fabric profile validation
  * cases. Same conventions as [J5bLaunchCommandFixtureTest]: token masked, `${ROOT}` for the temporary root,
  * `${RUNTIME}/<file>` for runtime jars. The GTNH patches in `fixtures/j5c/gtnh/patches` are a real pack's.
  *
@@ -33,7 +33,7 @@ import kotlin.test.assertTrue
  */
 class J5cLaunchCommandFixtureTest {
     private val root = Files.createTempDirectory("rdi-j5c-fixture").toFile()
-    private val fixtures = File("../slint-proto/protocol/fixtures")
+    private val fixtures = File("../launcher/protocol/fixtures")
     private val fixture = fixtures.resolve("j5c-launch.json")
     private val fabricProfile = fixtures.resolve("j5c/fabric-loader-0.19.5-1.20.1.json")
     private val gtnhPatches = fixtures.resolve("j5c/gtnh/patches")

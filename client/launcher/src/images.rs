@@ -4,7 +4,7 @@ use crate::api::{
 };
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbaImage, imageops::FilterType};
-use rdi_slint_proto::scene::player::{Appearance, Skin, normalize};
+use rdi_launcher::scene::player::{Appearance, Skin, normalize};
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -36,7 +36,7 @@ pub fn head(skin: &RgbaImage) -> Result<RgbaImage> {
     // A legacy skin's opaque hat layer is hidden, as Minecraft does (`notch_transparency`).
     if skin.height() * 2 == skin.width() {
         let mut top = image::imageops::crop_imm(skin, 0, 0, skin.width(), skin.height()).to_image();
-        rdi_slint_proto::scene::player::notch_transparency(&mut top);
+        rdi_launcher::scene::player::notch_transparency(&mut top);
         hat = image::imageops::crop_imm(&top, 40, 8, 8, 8).to_image();
     }
     image::imageops::overlay(&mut face, &hat, 0, 0);

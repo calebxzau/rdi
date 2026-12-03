@@ -17,7 +17,7 @@ class ProtocolTest {
     @Test
     fun sharedGoldenFramesRoundTrip() {
         val fixtures = Json.parseToJsonElement(
-            File("../slint-proto/protocol/fixtures/messages.json").readText()
+            File("../launcher/protocol/fixtures/messages.json").readText()
         ).jsonArray.map { it.jsonObject }
         assertEquals(Protocol.VERSION, fixtures.first()["params"]!!.jsonObject["protocolVersion"]!!.jsonPrimitive.int)
         val output = ByteArrayOutputStream()
