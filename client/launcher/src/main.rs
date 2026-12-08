@@ -47,6 +47,7 @@ mod gallery;
 mod wardrobe;
 use rdi_renderer::background;
 mod gpu_setup;
+mod render_mode;
 mod hosts;
 mod images;
 mod image_cache;
@@ -96,7 +97,8 @@ fn main() -> std::process::ExitCode {
     // J6c: a staged launcher proves it can create its GPU device before it replaces this one.
     // Nothing else runs: no data folder, lock or log, since it starts from the staging folder.
     if std::env::args().nth(1).as_deref() == Some(update::SELF_CHECK_ARG) {
-        return match gpu_setup::self_check() {
+        let software = std::env::args().nth(2).as_deref() == Some(update::SELF_CHECK_SOFTWARE);
+        return match gpu_setup::self_check(software) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error:#}");
@@ -120,7 +122,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> anyhow::Result<()> {
     let started = Instant::now();
-    let config = config::Config::read()?;
+    let mut config = config::Config::read()?;
     paths::init()?;
     let data = paths::data_dir();
     let instance = startup::lock_instance(&data)?;
@@ -145,9 +147,18 @@ fn run() -> anyhow::Result<()> {
         update::relaunch(&launcher);
         return Ok(());
     }
+    // 兼容模式显示: decided before the update starts, as its self-check follows it.
+    let render = render_mode::start(
+        &data,
+        config.renderer_explicit.then_some(config.renderer.as_str()),
+        settings::compat_render(&settings::config_path()),
+        env!("RDI_APP_VERSION"),
+    );
+    config.renderer = render.renderer.clone();
+    let mut guarded = render.guarded;
     let update_status = match &install {
         Some(install) => match api::server::ServerApi::from_dir(config.server.clone(), &data) {
-            Ok(api) => update::start(install.clone(), route::Endpoint::new(&config.server), api.http),
+            Ok(api) => update::start(install.clone(), route::Endpoint::new(&config.server), api.http, render.software()),
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "Launcher update not started");
                 update::Status::disabled()
@@ -163,16 +174,41 @@ fn run() -> anyhow::Result<()> {
             "Startup stage"
         );
     };
-    let mut selector = slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name(config.renderer.clone());
-    if config.renderer == "femtovg-wgpu" {
-        selector = selector.require_wgpu_30(gpu_setup::configuration(config.gpu_setup));
+    // Development only: `crash` ends a guarded start where a driver would crash, `error` fails its
+    // window, to try the 兼容模式显示 fallback.
+    #[cfg(not(feature = "release-layout"))]
+    let fail_test = std::env::var("RDI_GPU_FAIL_TEST").ok().filter(|_| guarded);
+    #[cfg(feature = "release-layout")]
+    let fail_test: Option<String> = None;
+    if fail_test.as_deref() == Some("crash") {
+        tracing::warn!("RDI_GPU_FAIL_TEST=crash: ending before the first frame");
+        std::process::abort();
+    }
+    let mut selector = slint::BackendSelector::new().backend_name("winit".into());
+    if config.renderer == render_mode::GPU {
+        match gpu_setup::configuration(config.gpu_setup) {
+            Ok(configuration) => selector = selector.require_wgpu_30(configuration),
+            Err(error) => {
+                // This start only: the next one looks for a GPU again.
+                tracing::warn!(error = %format!("{error:#}"), "No usable GPU; using the software renderer");
+                config.renderer = render_mode::SOFTWARE.into();
+                if guarded {
+                    render_mode::confirm(&data);
+                    guarded = false;
+                }
+            }
+        }
         log_stage("gpu-configured");
     }
-    selector.select()?;
+    selector = selector.renderer_name(config.renderer.clone());
+    if let Err(error) = selector.select() {
+        return early_failure(guarded, &data, instance, error.into());
+    }
     log_stage("backend-selected");
-    let ui = AppWindow::new()?;
+    let ui = match AppWindow::new() {
+        Ok(ui) => ui,
+        Err(error) => return early_failure(guarded, &data, instance, error.into()),
+    };
     // 「RDI 6.8.0」 in every build (owner, 2026-11-28), as the task manager shows it.
     ui.set_window_title(concat!("RDI ", env!("RDI_APP_VERSION")).into());
     log_stage("window-created");
@@ -231,8 +267,16 @@ fn run() -> anyhow::Result<()> {
     let shell = shell::Shell::new(&ui, config.gallery, runtime.handle().clone());
     let app = app::App::new(&ui, config, runtime.handle().clone(), paused.clone())?;
     let _update_ui = update_ui::wire(&ui, update_status, app.borrow().tasks(), restart.clone());
+    if render.notice {
+        ui.invoke_notify(render_mode::NOTICE.into());
+    }
     log_stage("app-created");
     let confirm_install = install.clone();
+    // Set at the first frame; a guarded start that fails before it falls back.
+    let drawn = Rc::new(std::cell::Cell::new(false));
+    let render_drawn = drawn.clone();
+    let render_guarded = guarded;
+    let render_data = data.clone();
     let weak = ui.as_weak();
     let state = Rc::downgrade(&app);
     // U4e2: the skin preview's player, created on first use with the window's device. The room
@@ -470,6 +514,10 @@ fn run() -> anyhow::Result<()> {
                     if let Some(install) = &confirm_install {
                         update::pending::confirm(install);
                     }
+                    render_drawn.set(true);
+                    if render_guarded {
+                        render_mode::confirm(&render_data);
+                    }
                 }
             }
             slint::RenderingState::RenderingTeardown => {
@@ -485,10 +533,19 @@ fn run() -> anyhow::Result<()> {
             _ => {}
         })
         .or_else(|e| match e {
-            // The software renderer is only used for memory comparison; it runs without the parade.
+            // The software renderer (兼容模式显示) runs without the parade.
             slint::SetRenderingNotifierError::Unsupported => {
                 tracing::warn!("Renderer has no rendering notifier; the parade is disabled");
                 scene_enabled.store(false, Ordering::Relaxed);
+                // Nothing reports its first frame, so its window counts as open once the event
+                // loop runs; otherwise every update would roll back after three starts.
+                let install = install.clone();
+                slint::Timer::single_shot(Duration::from_secs(1), move || {
+                    tracing::info!(elapsed_ms = started.elapsed().as_millis(), "First frame (software renderer, assumed)");
+                    if let Some(install) = &install {
+                        update::pending::confirm(install);
+                    }
+                });
                 Ok(())
             }
             e => Err(anyhow::anyhow!("rendering notifier: {e:?}")),
@@ -578,13 +635,30 @@ fn run() -> anyhow::Result<()> {
             }
         },
     );
-    ui.run()?;
+    let ran = match fail_test.as_deref() {
+        Some("error") => Err(slint::PlatformError::from("RDI_GPU_FAIL_TEST=error: simulated window failure")),
+        _ => ui.run(),
+    };
+    let software_relaunch = match ran {
+        Ok(()) => false,
+        Err(error) if guarded && !drawn.get() => {
+            let error = anyhow::Error::from(error);
+            if !record_fallback(&data, &error) {
+                return Err(error);
+            }
+            true
+        }
+        Err(error) => return Err(error.into()),
+    };
     pacer.stop();
     timer.stop();
     app.borrow().shutdown_tasks();
     drop(app);
     runtime.shutdown_timeout(Duration::from_secs(2));
-    if restart.get()
+    if software_relaunch {
+        drop(instance);
+        update::relaunch(&std::env::current_exe()?);
+    } else if restart.get()
         && let Some(install) = &install
     {
         tracing::info!("Restarting the updated launcher");
@@ -599,4 +673,27 @@ use slint::winit_030::WinitWindowAccessor;
 /// (`frozen` off the home menu). The UI timer then releases its textures and frames do not recreate them.
 fn parade_unseen(ui: &AppWindow, frozen: bool) -> bool {
     ui.get_game_running() || ui.window().is_minimized() || (frozen && !ui.get_parade_visible())
+}
+
+/// 兼容模式显示: a guarded GPU start whose window failed before its first frame records the
+/// fallback and starts the launcher again, which then uses the software renderer.
+fn early_failure(guarded: bool, data: &std::path::Path, instance: startup::InstanceLock, error: anyhow::Error) -> anyhow::Result<()> {
+    if !guarded || !record_fallback(data, &error) {
+        return Err(error);
+    }
+    drop(instance);
+    update::relaunch(&std::env::current_exe()?);
+    Ok(())
+}
+
+/// False when the record cannot be written: a relaunch would then fail the same way again.
+fn record_fallback(data: &std::path::Path, error: &anyhow::Error) -> bool {
+    tracing::error!(error = %format!("{error:#}"), "Window failed before its first frame; starting again in 兼容模式显示");
+    match render_mode::fall_back(data, env!("RDI_APP_VERSION"), &format!("{error:#}")) {
+        Ok(()) => true,
+        Err(record_error) => {
+            tracing::error!(error = %format!("{record_error:#}"), "Recording the fallback failed");
+            false
+        }
+    }
 }

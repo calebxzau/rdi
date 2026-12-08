@@ -11,7 +11,8 @@ use std::{cell::RefCell, rc::Rc, sync::mpsc};
 use tokio::runtime::Handle;
 
 enum Reply {
-    Loaded(u64, Draft, i32),
+    /// The draft, total memory, and whether 兼容模式显示 shows on only because of a fallback.
+    Loaded(u64, Draft, i32, bool),
     Saved(u64, Result<()>, bool),
     Quota(u64, Result<Quota>),
     Node(u64, Result<String>),
@@ -30,6 +31,8 @@ pub struct SettingsUi {
     rx: mpsc::Receiver<Reply>,
     epoch: u64,
     loaded: Option<Draft>,
+    /// 兼容模式显示 shows on only because this version fell back (`render_mode`).
+    compat_from_fallback: bool,
     total_memory: i32,
     invalid: Vec<InvalidPack>,
     last_screen: i32,
@@ -54,6 +57,7 @@ impl SettingsUi {
             rx,
             epoch: 0,
             loaded: None,
+            compat_from_fallback: false,
             total_memory: 0,
             invalid: Vec::new(),
             last_screen: 0,
@@ -102,6 +106,7 @@ impl SettingsUi {
             proxy_usr: g.get_proxy_usr().to_string(),
             proxy_pwd: g.get_proxy_pwd().to_string(),
             solid_window: g.get_solid_window(),
+            compat_render: g.get_compat_render(),
         }
     }
 
@@ -116,6 +121,7 @@ impl SettingsUi {
         g.set_proxy_usr(d.proxy_usr.clone().into());
         g.set_proxy_pwd(d.proxy_pwd.clone().into());
         g.set_solid_window(d.solid_window);
+        g.set_compat_render(d.compat_render);
     }
 
     fn show_route(ui: &AppWindow) {
@@ -153,9 +159,16 @@ impl SettingsUi {
                 Self::show_route(&ui);
                 let (tx, epoch) = (self.tx.clone(), self.epoch);
                 self.runtime.spawn(async move {
-                    let loaded = tokio::task::spawn_blocking(|| (settings::load(&settings::config_path()), crate::pack_options::total_memory_mb())).await;
-                    if let Ok((draft, total)) = loaded {
-                        let _ = tx.send(Reply::Loaded(epoch, draft, total));
+                    let loaded = tokio::task::spawn_blocking(|| {
+                        let mut draft = settings::load(&settings::config_path());
+                        let from_fallback = !draft.compat_render
+                            && crate::render_mode::fallback_active(&crate::paths::data_dir(), env!("RDI_APP_VERSION"));
+                        draft.compat_render |= from_fallback;
+                        (draft, crate::pack_options::total_memory_mb(), from_fallback)
+                    })
+                    .await;
+                    if let Ok((draft, total, from_fallback)) = loaded {
+                        let _ = tx.send(Reply::Loaded(epoch, draft, total, from_fallback));
                     }
                 });
                 self.refresh_quota(&ui);
@@ -178,8 +191,18 @@ impl SettingsUi {
                 g.set_error("".into());
                 self.loaded = Some(draft.clone());
                 let (tx, epoch) = (self.tx.clone(), self.epoch);
+                let (compat_render, clear_fallback) = crate::render_mode::saved_setting(draft.compat_render, self.compat_from_fallback);
+                let draft = Draft { compat_render, ..draft };
+                // Once cleared, a switch turned on again is the player's own choice.
+                self.compat_from_fallback &= !clear_fallback;
                 self.runtime.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || settings::save(&settings::config_path(), &draft))
+                    let result = tokio::task::spawn_blocking(move || {
+                        settings::save(&settings::config_path(), &draft)?;
+                        if clear_fallback {
+                            crate::render_mode::clear_fallback(&crate::paths::data_dir())?;
+                        }
+                        Ok(())
+                    })
                         .await
                         .unwrap_or_else(|e| Err(e.into()));
                     let _ = tx.send(Reply::Saved(epoch, result, proxy_changed));
@@ -298,8 +321,9 @@ impl SettingsUi {
         while let Ok(reply) = self.rx.try_recv() {
             let g = global(&ui);
             match reply {
-                Reply::Loaded(epoch, draft, total) if epoch == self.epoch => {
+                Reply::Loaded(epoch, draft, total, from_fallback) if epoch == self.epoch => {
                     g.set_loading(false);
+                    self.compat_from_fallback = from_fallback;
                     self.total_memory = total;
                     g.set_total_memory(total);
                     Self::show(&ui, &draft);

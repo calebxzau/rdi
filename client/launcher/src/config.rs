@@ -8,8 +8,11 @@ pub struct Config {
     /// Measure scripted wheel scrolling on the real menu screen.
     pub menu_proof: bool,
     pub solid: bool,
-    /// Slint renderer name; glass needs `femtovg-wgpu`, `software` is for memory comparison only.
+    /// Slint renderer name: `femtovg-wgpu`, or `software` in 兼容模式显示 (`render_mode`), which
+    /// sets it at start unless `--renderer` was given.
     pub renderer: String,
+    /// `--renderer` was given: it decides alone, without the automatic fallback.
+    pub renderer_explicit: bool,
     /// Skip the glass underlay, to measure the renderer with real content but nothing of ours.
     pub no_scene: bool,
     pub gpu_setup: crate::gpu_setup::Mode,
@@ -39,7 +42,8 @@ impl Config {
             ui_proof_live_scene: false,
             menu_proof: false,
             solid: false,
-            renderer: "femtovg-wgpu".into(),
+            renderer: crate::render_mode::GPU.into(),
+            renderer_explicit: false,
             no_scene: false,
             gpu_setup: crate::gpu_setup::Mode::Manual,
             scene: Default::default(),
@@ -70,7 +74,10 @@ impl Config {
                     let name = args.next().context("--background需要背景名称")?;
                     anyhow::ensure!(name == "parade", "启动器仅支持parade背景：{name}");
                 }
-                "--renderer" => c.renderer = args.next().context("--renderer需要渲染器名称")?,
+                "--renderer" => {
+                    c.renderer = args.next().context("--renderer需要渲染器名称")?;
+                    c.renderer_explicit = true;
+                }
                 "--scale" => {
                     let s: f32 = args.next().context("--scale需要数值")?.parse()?;
                     anyhow::ensure!(

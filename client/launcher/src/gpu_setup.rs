@@ -25,7 +25,9 @@ impl Mode {
 
 /// DX12 on Windows: the lightest GPU path measured on the AMD iGPU (Vulkan and GL cost more).
 /// `WGPU_BACKEND` still overrides it for comparisons, and leaves device creation to Slint.
-pub fn configuration(mode: Mode) -> WGPUConfiguration {
+/// An error means no usable GPU (no DX12 device, or only the software adapter): the caller starts
+/// Slint's software renderer instead (兼容模式显示, `render_mode`).
+pub fn configuration(mode: Mode) -> Result<WGPUConfiguration> {
     let mut settings = WGPUSettings::default();
     settings.device_memory_hints = memory_hints();
     if cfg!(windows) {
@@ -34,36 +36,30 @@ pub fn configuration(mode: Mode) -> WGPUConfiguration {
             wgpu::Dx12SwapchainKind::from_env().unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
     }
     if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
-        return WGPUConfiguration::Automatic(settings);
+        return Ok(WGPUConfiguration::Automatic(settings));
     }
     settings.backends = wgpu::Backends::DX12;
     if mode == Mode::Automatic {
-        return WGPUConfiguration::Automatic(settings);
+        return Ok(WGPUConfiguration::Automatic(settings));
     }
-    let input = manual_input(&settings);
-    match rdi_renderer::gpu::create(&input, bundled_dxc().as_deref()) {
-        Ok(context) => {
-            // Slint's global platform keeps its copy until thread-local destructors after Windows
-            // ends the other threads. Device destruction then hangs 5s and crashes (0xC0000409).
-            // Keep one reference alive and let the OS reclaim it at process exit.
-            std::mem::forget((
-                context.instance.clone(),
-                context.adapter.clone(),
-                context.device.clone(),
-                context.queue.clone(),
-            ));
-            WGPUConfiguration::Manual {
-                instance: context.instance,
-                adapter: context.adapter,
-                device: context.device,
-                queue: context.queue,
-            }
-        }
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "Manual GPU setup failed, letting Slint try");
-            WGPUConfiguration::Automatic(settings)
-        }
-    }
+    // Slint's own switch for a software adapter, so comparisons with WARP keep working.
+    let input = manual_input(&settings, std::env::var_os("SLINT_WGPU_CPU").is_some());
+    let context = rdi_renderer::gpu::create(&input, bundled_dxc().as_deref())?;
+    // Slint's global platform keeps its copy until thread-local destructors after Windows
+    // ends the other threads. Device destruction then hangs 5s and crashes (0xC0000409).
+    // Keep one reference alive and let the OS reclaim it at process exit.
+    std::mem::forget((
+        context.instance.clone(),
+        context.adapter.clone(),
+        context.device.clone(),
+        context.queue.clone(),
+    ));
+    Ok(WGPUConfiguration::Manual {
+        instance: context.instance,
+        adapter: context.adapter,
+        device: context.device,
+        queue: context.queue,
+    })
 }
 
 /// Suballocation blocks of 4-8MiB, so every texture over 8MiB (all window-sized targets) gets a
@@ -75,7 +71,7 @@ fn memory_hints() -> wgpu::MemoryHints {
     wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 * MIB..8 * MIB }
 }
 
-fn manual_input(settings: &WGPUSettings) -> rdi_renderer::gpu::GpuSettings {
+fn manual_input(settings: &WGPUSettings, allow_software_adapter: bool) -> rdi_renderer::gpu::GpuSettings {
     rdi_renderer::gpu::GpuSettings {
         backends: settings.backends,
         instance_flags: settings.instance_flags,
@@ -87,19 +83,23 @@ fn manual_input(settings: &WGPUSettings) -> rdi_renderer::gpu::GpuSettings {
         device_required_limits: settings.device_required_limits.clone(),
         device_experimental_features: settings.device_experimental_features,
         device_memory_hints: settings.device_memory_hints.clone(),
+        allow_software_adapter,
     }
 }
 
 /// J6c `--self-check`: the device a start would create, without a window. A staged launcher runs
 /// this before it replaces the running one; a GPU or driver crash then keeps the old launcher.
-pub fn self_check() -> Result<()> {
-    if !cfg!(windows) {
+/// A launcher in 兼容模式显示 passes `software`: its starts create no device, and a driver that
+/// crashes would otherwise reject every update.
+pub fn self_check(software: bool) -> Result<()> {
+    if !cfg!(windows) || software {
         return Ok(());
     }
     let mut settings = WGPUSettings::default();
     settings.device_memory_hints = memory_hints();
     settings.backends = wgpu::Backends::DX12;
-    let context = rdi_renderer::gpu::create(&manual_input(&settings), bundled_dxc().as_deref())?;
+    // A software adapter passes: such a machine starts in software and only needs the exe to run.
+    let context = rdi_renderer::gpu::create(&manual_input(&settings, true), bundled_dxc().as_deref())?;
     // Same reason as in `configuration`: never destroy the device.
     std::mem::forget(context);
     Ok(())

@@ -16,6 +16,7 @@ export global Settings {
     in-out property <bool> prefer-mod-mirror;
     in-out property <bool> prefer-mc-mirror;
     in-out property <bool> solid-window;
+    in-out property <bool> compat-render;
     in-out property <string> max-memory;
     in-out property <int> total-memory;
     // 0 无代理, 1 系统代理, 2 自定义代理.
@@ -104,6 +105,10 @@ export component SettingsPage inherits Rectangle {
                     if Settings.category == 0: Row {
                         VerticalLayout { alignment: center; Switch { checked <=> Settings.solid-window; label: "实心窗口"; } }
                         Label { text: "使用实心窗口解决窗口不显示的问题（重启启动器后生效）"; wrap: word-wrap; }
+                    }
+                    if Settings.category == 0: Row {
+                        VerticalLayout { alignment: center; Switch { checked <=> Settings.compat-render; label: "兼容模式显示"; } }
+                        Label { text: "窗口黑屏、花屏或打开就闪退时打开，画面会简化（重启启动器后生效）"; wrap: word-wrap; }
                     }
                     if Settings.category == 0: Row {
                         VerticalLayout { alignment: center;

@@ -12,6 +12,9 @@ pub struct GpuSettings {
     pub device_required_limits: wgpu::Limits,
     pub device_experimental_features: wgpu::ExperimentalFeatures,
     pub device_memory_hints: wgpu::MemoryHints,
+    /// Take a software adapter (WARP) when nothing else is left. The launcher window does not:
+    /// Slint would refuse it anyway, and its own software renderer is lighter.
+    pub allow_software_adapter: bool,
 }
 pub struct GpuContext {
     pub instance: wgpu::Instance,
@@ -29,7 +32,7 @@ pub fn create(settings: &GpuSettings, dxc_path: Option<&Path>) -> Result<GpuCont
     for (index, compiler) in attempts.into_iter().enumerate() {
         let name = compiler_name(&compiler);
         let started = Instant::now();
-        match create_with_compiler(settings, compiler, index == last) {
+        match create_with_compiler(settings, compiler, index == last && settings.allow_software_adapter) {
             Ok(configuration) => {
                 tracing::info!(
                     compiler = name,
@@ -50,7 +53,7 @@ pub fn create(settings: &GpuSettings, dxc_path: Option<&Path>) -> Result<GpuCont
 fn create_with_compiler(
     settings: &GpuSettings,
     compiler: wgpu::Dx12Compiler,
-    last_attempt: bool,
+    accept_software: bool,
 ) -> Result<GpuContext> {
     let mut backend_options = settings.backend_options.clone();
     backend_options.dx12.shader_compiler = compiler;
@@ -80,7 +83,7 @@ fn create_with_compiler(
     })
     .context("no adapter")?;
     let device_type = adapter.get_info().device_type;
-    if !adapter_acceptable(device_type, last_attempt) {
+    if !adapter_acceptable(device_type, accept_software) {
         bail!("only a software adapter is available");
     }
     let (device, queue) = pollster::block_on(
@@ -127,9 +130,9 @@ fn compiler_attempts(
 }
 
 /// With DXC, wgpu hides GPUs without Shader Model 6, which can leave only the software adapter.
-/// Retry with the next compiler then; the last attempt takes what it gets.
-fn adapter_acceptable(device_type: wgpu::DeviceType, last_attempt: bool) -> bool {
-    last_attempt || device_type != wgpu::DeviceType::Cpu
+/// Retry with the next compiler then; only the last attempt may take it, when allowed.
+fn adapter_acceptable(device_type: wgpu::DeviceType, accept_software: bool) -> bool {
+    accept_software || device_type != wgpu::DeviceType::Cpu
 }
 
 fn compiler_name(compiler: &wgpu::Dx12Compiler) -> &'static str {

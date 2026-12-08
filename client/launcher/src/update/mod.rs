@@ -27,6 +27,8 @@ pub const PLATFORM: Option<&str> =
     if cfg!(all(windows, target_arch = "x86_64")) { Some(rdi_update_format::PLATFORM_WINDOWS_X64) } else { None };
 /// The argument a staged launcher is started with before it replaces the running one.
 pub const SELF_CHECK_ARG: &str = "--self-check";
+/// After [`SELF_CHECK_ARG`]: the running launcher is in 兼容模式显示, so the check creates no GPU device.
+pub const SELF_CHECK_SOFTWARE: &str = "--software";
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn now_ms() -> u128 {
@@ -100,8 +102,9 @@ pub fn relaunch(launcher: &std::path::Path) {
     }
 }
 
-/// Checks and installs on its own thread; the returned status is for the UI.
-pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::Client) -> Status {
+/// Checks and installs on its own thread; the returned status is for the UI. `software`: this
+/// launcher runs in 兼容模式显示, and so will the staged one.
+pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::Client, software: bool) -> Status {
     let Some(platform) = PLATFORM else { return Status::disabled() };
     let status = Status::default();
     let shared = status.clone();
@@ -115,7 +118,7 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
             }
         };
         let started = std::time::Instant::now();
-        if let Err(error) = runtime.block_on(check(&install, platform, &endpoint, http, &shared)) {
+        if let Err(error) = runtime.block_on(check(&install, platform, &endpoint, http, &shared, software)) {
             tracing::error!(error = %format!("{error:#}"), "启动器更新失败");
             shared.set(State::Failed(format!("{error:#}")));
         }
@@ -128,10 +131,10 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
     status
 }
 
-async fn check(install: &Install, platform: &str, endpoint: &crate::route::Endpoint, http: reqwest::Client, status: &Status) -> Result<()> {
+async fn check(install: &Install, platform: &str, endpoint: &crate::route::Endpoint, http: reqwest::Client, status: &Status, software: bool) -> Result<()> {
     status.set(State::Checking);
     let server = fetch::Server::discover(http, endpoint).await;
-    install_latest(install, platform, &server, status, &self_check).await
+    install_latest(install, platform, &server, status, &|exe| self_check(exe, software)).await
 }
 
 /// `self_check` runs a staged launcher; tests pass their own.
@@ -194,9 +197,10 @@ async fn install_latest(
 
 /// Starts the staged launcher with [`SELF_CHECK_ARG`]: it creates the GPU device without a
 /// window and exits 0. Anything else, or no answer within a minute, keeps the old launcher.
-fn self_check(exe: &std::path::Path) -> Result<()> {
+fn self_check(exe: &std::path::Path, software: bool) -> Result<()> {
     let mut child = std::process::Command::new(exe)
         .arg(SELF_CHECK_ARG)
+        .args(software.then_some(SELF_CHECK_SOFTWARE))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

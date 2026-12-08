@@ -414,8 +414,14 @@ Modpack changes that touch server-side logic must run `modpackServiceTest` from 
 - **No Compose fallback (owner, 2026-11-25).** Once the switch ships, the Compose launcher is no longer supported or offered.
 - **Launcher MCP is a release gate (owner, 2026-11-25).** Modpack upload has no Slint screen, so the switch waits for M4 of `LAUNCHER-MCP-PLAN.md` (upload through the launcher MCP).
 - After the switch the owner decides what happens to the Compose code. Archive, never delete.
+- **兼容模式显示 before the switch (owner, 2026-12-08).** No player may be stuck on a window that never shows, since Compose cannot be offered again. `src/render_mode.rs`:
+  - 设置 has a 兼容模式显示 switch (`compatRender` in `config.toml`): Slint's software renderer, without the parade and the 3D figures.
+  - Automatic fallback after **one** failed start (owner): a GPU start holds `render-guard.json` until its first frame. A start that still finds it uses the software renderer and writes `render-fallback.json` for this launcher version, with a one-time toast. A window error before the first frame records the same and relaunches at once.
+  - A new launcher version tries the GPU again. Only a software adapter (WARP) or no DX12 device: software for that start only, no record.
+  - The update self-check follows the mode (`--self-check --software` creates no device), and a software window confirms a pending update one second after the event loop runs (it has no rendering notifier).
+  - Dev builds take `RDI_GPU_FAIL_TEST=crash|error`.
 
-Packaging details get their own plan at this point. **Stop at GU5** before anything reaches players.
+Packaging details get their own plan at this point. **Stop at GU5** before anything reaches players. **GU5 approved by the owner 2026-12-08.**
 
 ## 9. Gates
 
@@ -425,7 +431,7 @@ Packaging details get their own plan at this point. **Stop at GU5** before anyth
 | **GU2** | U2 | Real game launch, service failure behavior, memory and startup numbers |
 | **GU3** | U3 | Component gallery |
 | **GU4a-e** (plus GU4b0) | U4 batches | Side-by-side screenshots, per-screen checklist |
-| **GU5** | U5 | Parity sign-off and the packaging plan |
+| **GU5** | U5 | Parity sign-off and the packaging plan (approved 2026-12-08) |
 
 Keep summaries short: numbers, what was verified, what was not, and the decisions needed.
 

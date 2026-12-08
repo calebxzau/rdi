@@ -29,6 +29,8 @@ pub struct Draft {
     pub proxy_usr: String,
     pub proxy_pwd: String,
     pub solid_window: bool,
+    /// 兼容模式显示 (`render_mode`): Slint's software renderer.
+    pub compat_render: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -52,10 +54,12 @@ struct AppConfig {
     proxy_config: Option<Proxy>,
     pinyin_name: bool,
     solid_window: bool,
+    /// Slint only; Compose ignores unknown keys (`serdesToml`).
+    compat_render: bool,
 }
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { prefer_mod_mirror: true, prefer_mc_mirror: true, max_memory: 0, proxy_config: None, pinyin_name: false, solid_window: false }
+        Self { prefer_mod_mirror: true, prefer_mc_mirror: true, max_memory: 0, proxy_config: None, pinyin_name: false, solid_window: false, compat_render: false }
     }
 }
 
@@ -96,12 +100,22 @@ pub fn load(path: &Path) -> Draft {
         proxy_usr: proxy.usr.unwrap_or_default(),
         proxy_pwd: proxy.pwd.unwrap_or_default(),
         solid_window: config.solid_window,
+        compat_render: config.compat_render,
     }
 }
 
 /// The saved 实心窗口 choice; the window reads it once at start.
 pub fn solid_window(path: &Path) -> bool {
     read(path).map(|c| c.solid_window).unwrap_or(false)
+}
+
+/// The player's 兼容模式显示 choice; read once at start. An unreadable file is off: the
+/// automatic fallback still protects the start.
+pub fn compat_render(path: &Path) -> bool {
+    read(path)
+        .inspect_err(|error| tracing::warn!(error = %format!("{error:#}"), "读取兼容模式显示设置失败"))
+        .map(|c| c.compat_render)
+        .unwrap_or(false)
 }
 
 /// `SettingsService.validateMemory` then `validateProxyPort`.
@@ -141,11 +155,12 @@ fn render(draft: &Draft, pinyin_name: bool) -> String {
     let memory: i64 = draft.max_memory_text.trim().parse().unwrap_or(0);
     let port: i64 = draft.proxy_port_text.trim().parse().unwrap_or(10808);
     format!(
-        "preferModMirror = {}\npreferMcMirror = {}\nmaxMemory = {memory}\npinyinName = {pinyin_name}\nsolidWindow = {}\n\n\
+        "preferModMirror = {}\npreferMcMirror = {}\nmaxMemory = {memory}\npinyinName = {pinyin_name}\nsolidWindow = {}\ncompatRender = {}\n\n\
          [proxyConfig]\nenabled = {}\nsystemProxy = {}\nhost = {}\nport = {port}\nusr = {}\npwd = {}\n",
         draft.prefer_mod_mirror,
         draft.prefer_mc_mirror,
         draft.solid_window,
+        draft.compat_render,
         draft.proxy_enabled,
         draft.proxy_system,
         quoted(&draft.proxy_host),
@@ -358,11 +373,11 @@ mod tests {
     #[test]
     fn defaults_and_kotlin_files() {
         let d = draft();
-        assert!(d.prefer_mod_mirror && d.prefer_mc_mirror && !d.proxy_enabled && !d.solid_window);
+        assert!(d.prefer_mod_mirror && d.prefer_mc_mirror && !d.proxy_enabled && !d.solid_window && !d.compat_render);
         assert_eq!((d.proxy_host.as_str(), d.proxy_port_text.as_str(), d.max_memory_text.as_str()), ("127.0.0.1", "10808", ""));
-        let text = "preferModMirror = false\npreferMcMirror = false\nmaxMemory = 6000\npinyinName = true\nsolidWindow = true\n\n[proxyConfig]\nenabled = true\nsystemProxy = false\nhost = \"10.0.0.1\"\nport = 7890\nusr = null\npwd = \"p\\\"w\"\n";
+        let text = "preferModMirror = false\npreferMcMirror = false\nmaxMemory = 6000\npinyinName = true\nsolidWindow = true\ncompatRender = true\n\n[proxyConfig]\nenabled = true\nsystemProxy = false\nhost = \"10.0.0.1\"\nport = 7890\nusr = null\npwd = \"p\\\"w\"\n";
         let config = parse(text).unwrap();
-        assert!(config.pinyin_name && config.solid_window);
+        assert!(config.pinyin_name && config.solid_window && config.compat_render);
         let p = config.proxy_config.unwrap();
         assert_eq!((p.host.as_deref(), p.port, p.usr, p.pwd.as_deref()), (Some("10.0.0.1"), Some(7890), None, Some("p\"w")));
     }
@@ -372,8 +387,9 @@ mod tests {
         d.max_memory_text = "6000".into();
         d.proxy_enabled = true;
         d.proxy_pwd = "p\"w".into();
+        d.compat_render = true;
         let text = render(&d, true);
-        assert!(text.starts_with("preferModMirror = true\npreferMcMirror = true\nmaxMemory = 6000\npinyinName = true\nsolidWindow = false\n\n[proxyConfig]\n"));
+        assert!(text.starts_with("preferModMirror = true\npreferMcMirror = true\nmaxMemory = 6000\npinyinName = true\nsolidWindow = false\ncompatRender = true\n\n[proxyConfig]\n"));
         assert!(text.contains("usr = null\n"));
         let path = std::env::temp_dir().join(format!("rdi-settings-{}.toml", std::process::id()));
         std::fs::write(&path, &text).unwrap();
