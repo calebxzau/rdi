@@ -247,3 +247,27 @@ decision for the switch (see the 2026-12-08 readiness check), not part of this p
     both, working set DXC +7 MB (137 vs 130). No ERROR or WARN in either log. The log confirms
     `compiler="dxc"` and `compiler="fxc"` per arm.
   - **S0 done.** Next: S1, push the rewritten workflow after the owner approves.
+- 2026-12-08 S1, first run [48015654666](https://github.com/calebxzau/rdi/actions/runs/48015654666)
+  (push of b1803670):
+  - `build-linux` pass (17 min): newest glibc symbol 2.35; 650 tests pass, 11 ignored.
+    `build-macos` pass (27 min): 650 pass, 11 ignored.
+  - `window` 22.04 X11, 24.04 X11 and 24.04 Wayland green, macOS red. Screenshots: Chinese text
+    correct on all four; the stub saw only `POST /player/login`.
+  - The run exposed four script faults, none in the launcher:
+    1. The ERROR check never matched: tracing colours the level (`\x1b[31mERROR`), so `\bERROR`
+       has no word boundary. With colours stripped, X11, macOS and Windows logs are clean; Wayland
+       has two winit lines `XDG Settings Portal did not return response in time` (headless Weston
+       has no xdg-desktop-portal). They are now on the allow list. The old `(?i)update` entry
+       matched nothing (dev builds do no update check) and would have hidden any line with that
+       word; removed.
+    2. `--ui-proof` dialog open and close (section 6 row 6) was missing; added. Slint MCP leaves
+       out invisible elements, so `确定` disappearing proves the dialog closed.
+    3. macOS: 最大化 works (the log shows the window resized to the 1024x684 visible frame and
+       back to 1280x653), but Slint MCP reports `isMaximized` false. Maximize and restore are now
+       judged by the window size.
+    4. Windows with a real monitor: clicking 关闭 on a minimized window never reaches the button
+       (S0 passed only because the monitors were off). Minimize moved to the end of the
+       `--ui-proof` run; close now runs on a normal window, as a player would use it.
+  - Fixed script: 12/12 pass on Windows (`target/ci` preview build, monitors on).
+  - Observation for the gate, not a fix: on a Linux desktop without xdg-desktop-portal, winit
+    waits 2 x 100 ms at window creation.

@@ -28,10 +28,14 @@ from pathlib import Path
 
 # Log lines that are expected in this setup, each with the reason.
 ALLOWED_ERRORS = [
-    # The stub answers every GET with 404, so the update check at start fails by design (J6c:
-    # it must never block the window).
-    re.compile(r"(?i)update"),
+    # Headless Weston runs without xdg-desktop-portal. winit asks the portal for the colour scheme
+    # and logs an ERROR after its 100 ms timeout; desktop sessions normally have the portal.
+    re.compile(r"XDG Settings Portal did not return response in time"),
 ]
+
+# tracing colours its level names, so a raw line reads `\x1b[31mERROR`, where `\bERROR` never
+# matches.
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -161,6 +165,18 @@ class Run:
                 raise RuntimeError(f"no element labelled {label!r}")
             time.sleep(0.5)
 
+    def gone(self, label: str, timeout: float = 5) -> None:
+        """Waits until nothing visible carries [label]; Slint MCP leaves out invisible elements."""
+        deadline = time.time() + timeout
+        while True:
+            found = self.mcp.call_json("query_element_descendants", elementHandle=self.root(), findAll=False,
+                                       queryStack=[{"matchDescendants": True}, {"matchElementAccessibleLabel": label}])
+            if not (found or {}).get("elementHandles"):
+                return
+            if time.time() > deadline:
+                raise RuntimeError(f"{label!r} is still shown")
+            time.sleep(0.5)
+
     def properties(self, handle: dict) -> dict:
         return self.mcp.call_json("get_element_properties", elementHandle=handle) or {}
 
@@ -196,7 +212,8 @@ class Run:
         self.log.close()
 
     def unexpected_errors(self) -> list[str]:
-        lines = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        text = ANSI_ESCAPE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace"))
+        lines = text.splitlines()
         bad = [l for l in lines if re.search(r"\bERROR\b|panicked", l)]
         return [l for l in bad if not any(p.search(l) for p in ALLOWED_ERRORS)]
 
@@ -269,26 +286,30 @@ def login_run(binary: Path, out: Path, server: str, checks: Checks) -> None:
         checks.run("注册 opens and closes", page("注册", "register", None))
         checks.run("忘记密码 opens and closes", page("忘记密码", "forgot", "返回"))
 
-        def window_actions():
-            run.click("最大化")
-            time.sleep(1)
-            maximized = run.window_state().get("isMaximized")
-            run.click("最大化")
-            time.sleep(1)
-            restored = not run.window_state().get("isMaximized")
-            run.click("最小化")
-            time.sleep(1)
-            minimized = run.window_state().get("isMinimized")
-            # Wayland gives a client no way to learn that it was minimized.
-            if os.environ.get("RDI_CI_NO_MINIMIZE_STATE") == "1" and not minimized:
-                minimized, note = True, "minimize clicked, state not reported on this platform"
-            else:
-                note = "maximize, restore, minimize"
-            if not (maximized and restored and minimized):
-                raise RuntimeError(f"maximized={maximized} restored={restored} minimized={minimized}")
-            return note
+        def maximize_restore():
+            # The window size is the evidence: on macOS Slint MCP reports isMaximized false even
+            # while the window fills the screen.
+            def size(state: dict) -> tuple:
+                value = state.get("size") or {}
+                return value.get("width"), value.get("height")
 
-        checks.run("title bar window actions", window_actions)
+            before = size(run.window_state())
+            run.click("最大化")
+            time.sleep(1)
+            state = run.window_state()
+            maximized = size(state)
+            if not state.get("isMaximized") and maximized == before:
+                raise RuntimeError(f"最大化 left the window at {before}")
+            run.click("最大化")
+            time.sleep(1)
+            state = run.window_state()
+            restored = size(state)
+            if state.get("isMaximized") or restored != before:
+                raise RuntimeError(f"second 最大化 left the window at {restored}, maximized={state.get('isMaximized')}, "
+                                   f"started at {before}")
+            return f"{before} -> {maximized} -> {restored}"
+
+        checks.run("title bar maximize and restore", maximize_restore)
 
         def close():
             run.click("关闭")
@@ -328,6 +349,30 @@ def proof_run(binary: Path, out: Path, server: str, checks: Checks) -> None:
             return run.screenshot("proof-scrolled")
 
         checks.run("--ui-proof list scrolls", scroll)
+
+        def dialog():
+            run.click("打开对话框")
+            run.find("确定", timeout=5)
+            shot = run.screenshot("proof-dialog")
+            run.click("确定")
+            run.gone("确定")
+            return shot
+
+        checks.run("--ui-proof dialog opens and closes", dialog)
+
+        # Last, because Slint MCP cannot bring the window back, and on Windows a click on the
+        # minimized window's 关闭 does not reach the button. This run is stopped afterwards anyway.
+        def minimize():
+            run.click("最小化")
+            time.sleep(1)
+            if run.window_state().get("isMinimized"):
+                return "minimized"
+            # Wayland gives a client no way to learn that it was minimized.
+            if os.environ.get("RDI_CI_NO_MINIMIZE_STATE") == "1":
+                return "minimize clicked, state not reported on this platform"
+            raise RuntimeError("isMinimized is false after 最小化")
+
+        checks.run("title bar minimize", minimize)
     finally:
         run.stop()
         checks.run("no unexpected ERROR or panic in the proof run log", lambda: _no_errors(run))
