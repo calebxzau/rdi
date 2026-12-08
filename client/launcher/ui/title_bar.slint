@@ -19,6 +19,8 @@ export component TitleBar inherits Rectangle {
     in property <int> game-dot;
     /// Games starting or running.
     in property <int> games-alive;
+    /// A task runs (install, upload, the launcher's own download); the 任务 button shows a dot.
+    in property <bool> tasks-running;
     callback navigate(string);
     callback mcp();
     callback games();
@@ -78,7 +80,14 @@ export component TitleBar inherits Rectangle {
                 if root.game-dot != 0: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px;
                     background: root.game-dot == 2 ? #28c840 : #febc2e; border-width: 1px; border-color: #ffffffcc; }
             }
-            GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f0ae}"; accessible-label: "任务"; hint: "任务"; clicked => {root.navigate("tasks");} }
+            // The amber dot matches a starting game: work in progress.
+            Rectangle { width: 28px; height: 28px;
+                GlassButton { width: 28px; height: 28px; circle: true; glyph: "\u{f0ae}";
+                    accessible-label: root.tasks-running ? "任务（进行中）" : "任务"; hint: self.accessible-label;
+                    clicked => {root.navigate("tasks");} }
+                if root.tasks-running: Rectangle { x: 20px; y: 0px; width: 8px; height: 8px; border-radius: 4px;
+                    background: #febc2e; border-width: 1px; border-color: #ffffffcc; }
+            }
         }
         HorizontalLayout { padding-top: 2px; padding-bottom: 2px;
             head := HeadButton { width: 116px; source: root.head; player-name: root.player-name; clicked => {root.account();} }

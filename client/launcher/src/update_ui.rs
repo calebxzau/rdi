@@ -34,10 +34,13 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
         let Some(ui) = weak.upgrade() else { return };
         match status.get() {
             State::Idle | State::Checking | State::UpToDate => settled.set(status.settled()),
-            State::Downloading { done, total, .. } => {
+            State::Downloading { version, done, total } => {
                 let mut task = task.borrow_mut();
                 if task.is_none() {
                     *task = tasks.begin(TASK_TITLE.into(), TASK_KEY.into());
+                    if let Some(notice) = download_notice(&version, env!("RDI_APP_VERSION")) {
+                        ui.invoke_notify(notice.into());
+                    }
                 }
                 if let Some(task) = task.as_ref() {
                     let fraction = (total > 0).then(|| (done as f64 / total as f64) as f32);
@@ -101,13 +104,26 @@ impl Texts {
     }
 }
 
+/// The toast when a download starts. Only when this version's own files are missing, as at a
+/// Compose player's first start: games cannot start until they arrive, and nothing else on screen
+/// says why. A newer version downloads quietly; the 任务 button's dot shows it.
+fn download_notice(version: &str, running: &str) -> Option<&'static str> {
+    (version == running).then_some("正在下载游戏运行库，进度可在右上角的任务里查看")
+}
+
 fn size(bytes: u64) -> String {
     format!("{:.1}MB", bytes as f64 / 1024.0 / 1024.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Texts;
+    use super::{Texts, download_notice};
+
+    #[test]
+    fn only_filling_the_running_version_shows_a_notice() {
+        assert_eq!(download_notice("6.8.0", "6.8.0"), Some("正在下载游戏运行库，进度可在右上角的任务里查看"));
+        assert_eq!(download_notice("6.8.1", "6.8.0"), None);
+    }
 
     #[test]
     fn a_new_version_says_the_launcher_was_updated() {

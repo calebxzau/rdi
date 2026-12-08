@@ -355,7 +355,7 @@ export component AppWindow inherits Window {
     Image { y: parent.height - root.parade-height; width: parent.width; height: root.parade-height; source: root.parade-revision >= 0 ? root.parade : root.parade; image-fit: fill; }
     title-bar := TitleBar { y: 0px; width: parent.width; player-name: root.player-name; head: root.player-head; account => {if !root.login-visible {root.account-menu = !root.account-menu;}} action(a) => {root.window-action(a);} can-back: root.can-back; host-list-visible: root.host-list-visible; gallery-enabled: root.gallery-enabled; navigate(s) => {root.navigate(s);}
         mcp-state: root.mcp-state;
-        game-dot: root.game-dot; games-alive: root.games-alive;
+        game-dot: root.game-dot; games-alive: root.games-alive; tasks-running: root.tasks-running;
         games => {root.game-menu = !root.game-menu;}
         mcp-agent: root.mcp-agent; mcp-agent-icon: root.mcp-agent-icon; mcp-agent-has-icon: root.mcp-agent-has-icon;
         mcp => {
