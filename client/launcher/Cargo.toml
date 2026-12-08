@@ -5,7 +5,7 @@ resolver = "3"
 [package]
 name = "rdi-launcher"
 # Decision D8 (J6-PLAN.md): the Slint launcher has its own version, from 6.8.0.
-version = "6.8.0"
+version = "6.8.1"
 edition = "2024"
 
 [features]
