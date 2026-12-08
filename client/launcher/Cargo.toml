@@ -131,3 +131,13 @@ panic = "abort"
 inherits = "release"
 lto = false
 codegen-units = 16
+# 2026-12-08: a one-file edit took 68s without this cache and 10-32s with it. Preview builds use
+# slint/live-preview, so the generated UI code is small (436KB, not 32MB) and the cache stays near
+# 0.8GB, unlike [profile.dev]. Each feature set keeps its own folder, never collected: delete
+# target/preview/incremental when it grows.
+incremental = true
+
+# Small units, so an edit rebuilds little of this crate (16 units: 38s, 256 units: 10s).
+# Named, not `package."*"`: that also covers build scripts and proc macros and rebuilds every dependency.
+[profile.preview.package.rdi-launcher]
+codegen-units = 256
