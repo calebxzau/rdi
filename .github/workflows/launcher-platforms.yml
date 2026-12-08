@@ -184,9 +184,13 @@ jobs:
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
       - name: Game runtime jars
-        # FfmpegNativePlatform.current decides the media natives, so each OS writes its own.
+        # FfmpegNativePlatform.current decides the media natives, so each OS writes its own. The
+        # export runs on ui-service's class path, which holds the local proxy natives jar, but
+        # game-runtime never ships that jar, so its Zig cross build is skipped.
         working-directory: client/ui
-        run: bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
+        run: >-
+          bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
+          -x :local-proxy-natives:buildLocalProxy
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.artifact }}
