@@ -10,6 +10,11 @@ on:
         description: Also run the game join tests
         type: boolean
         default: true
+      os:
+        description: Only these platforms
+        type: choice
+        options: [all, macos, linux]
+        default: all
   schedule:
     # Mondays 02:00 Beijing time.
     - cron: '0 18 * * 0'
@@ -30,7 +35,39 @@ env:
   # Slint MCP sees element ids and labels only in builds with Slint debug info.
   SLINT_EMIT_DEBUG_INFO: '1'
 jobs:
+  plan:
+    # The window and game matrices: every platform on push and schedule, a dispatch may pick one.
+    # A job-level `if` cannot read `matrix`, and an excluded entry comes back through `include`.
+    runs-on: ubuntu-24.04
+    outputs:
+      window: ${{ steps.pick.outputs.window }}
+      game: ${{ steps.pick.outputs.game }}
+    steps:
+      - id: pick
+        env:
+          PICK: ${{ inputs.os || 'all' }}
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os
+          window = [
+              {"name": "macos", "os": "macos-15", "artifact": "launcher-macos-arm64", "display": "native"},
+              {"name": "ubuntu-22.04-x11", "os": "ubuntu-22.04", "artifact": "launcher-linux-x64", "display": "x11"},
+              {"name": "ubuntu-24.04-x11", "os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "display": "x11"},
+              {"name": "ubuntu-24.04-wayland", "os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "display": "wayland"},
+          ]
+          game = [
+              {"os": "macos-15", "artifact": "launcher-macos-arm64", "platform": "macos-arm64"},
+              {"os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "platform": "linux-x64"},
+          ]
+          pick = os.environ["PICK"]
+          def keep(entry):
+              return pick == "all" or entry["artifact"].startswith(f"launcher-{pick}-")
+          print("window=" + json.dumps([e for e in window if keep(e)]))
+          print("game=" + json.dumps([e for e in game if keep(e)]))
+          EOF
+
   build-linux:
+    if: inputs.os != 'macos'
     # Built on Ubuntu 22.04 so the binary needs at most glibc 2.35, the floor of the FFmpeg natives.
     runs-on: ubuntu-24.04
     container: ubuntu:22.04
@@ -76,6 +113,7 @@ jobs:
           path: client/launcher/target/ci-out/
 
   build-macos:
+    if: inputs.os != 'linux'
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -106,15 +144,13 @@ jobs:
           path: client/launcher/target/ci-out/
 
   window:
-    needs: [build-linux, build-macos]
+    needs: [plan, build-linux, build-macos]
+    # A build skipped by `os` is fine; a failed one stops both platforms, as before.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macos, os: macos-15, artifact: launcher-macos-arm64, display: native }
-          - { name: ubuntu-22.04-x11, os: ubuntu-22.04, artifact: launcher-linux-x64, display: x11 }
-          - { name: ubuntu-24.04-x11, os: ubuntu-24.04, artifact: launcher-linux-x64, display: x11 }
-          - { name: ubuntu-24.04-wayland, os: ubuntu-24.04, artifact: launcher-linux-x64, display: wayland }
+        include: ${{ fromJSON(needs.plan.outputs.window) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -162,14 +198,14 @@ jobs:
           path: client/launcher/target/ci-out/
 
   game:
-    needs: [build-linux, build-macos]
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.game)
+    needs: [plan, build-linux, build-macos]
+    if: >-
+      ${{ !cancelled() && !contains(needs.*.result, 'failure')
+      && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.game)) }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, artifact: launcher-macos-arm64, platform: macos-arm64 }
-          - { os: ubuntu-24.04, artifact: launcher-linux-x64, platform: linux-x64 }
+        include: ${{ fromJSON(needs.plan.outputs.game) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -205,6 +241,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri libglx-mesa0 openbox
+      - name: Software OpenGL shim
+        # The macOS runner has no GPU, only the Apple Software Renderer, and GLFW insists on an
+        # accelerated pixel format (tools/ci/macos-swgl/swgl.c). The game client loads this agent.
+        if: runner.os == 'macOS'
+        run: |
+          clang -dynamiclib -O2 -Wall -Werror -o "$RUNNER_TEMP/swgl.dylib" tools/ci/macos-swgl/swgl.c -lobjc
+          echo "JDK_JAVA_OPTIONS=-agentpath:$RUNNER_TEMP/swgl.dylib" >> "$GITHUB_ENV"
       - name: Join tests
         env:
           RDI_GAME_RUNTIME_DIR: ${{ github.workspace }}/client/ui/ui-service/build/game-runtime

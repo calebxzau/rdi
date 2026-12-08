@@ -271,3 +271,21 @@ decision for the switch (see the 2026-12-08 readiness check), not part of this p
   - Fixed script: 12/12 pass on Windows (`target/ci` preview build, monitors on).
   - Observation for the gate, not a fix: on a Linux desktop without xdg-desktop-portal, winit
     waits 2 x 100 ms at window creation.
+- 2026-12-08 S1 second run [48024267172](https://github.com/calebxzau/rdi/actions/runs/48024267172):
+  all four window targets pass. Both game jobs failed before the game:
+  `:ui-service:gameRuntime` pulled `:local-proxy-natives:buildLocalProxy` (a Zig cross build the
+  runners lack); the job now skips it, as game-runtime never ships that jar. **S1 done.**
+- 2026-12-08 S2, run [48033154459](https://github.com/calebxzau/rdi/actions/runs/48033154459)
+  (`game=true`): builds and all four window targets pass again.
+  - Linux: Forge 1.20.1 and NeoForge 1.21.1 join tests pass (xvfb, Mesa llvmpipe).
+  - macOS: everything up to the game window works (game and loader install, Java, natives, test
+    server, ModLauncher), then GLFW stops at "NSGL: Failed to find a suitable pixel format" for
+    every profile, as on NoMac: the VM has only the Apple Software Renderer and GLFW asks for an
+    accelerated format. The test then waits out its 15 minutes per pack.
+  - Stop rule hit; owner chose the CI-only shim (2026-12-08): `tools/ci/macos-swgl/swgl.c`, the
+    NoMac agent rewritten (its source was lost with NoMac). It drops `NSOpenGLPFAAccelerated`,
+    only in the JVM that starts with `-XstartOnFirstThread` (the client), loaded through
+    `JDK_JAVA_OPTIONS` in the macOS game job. A pass then proves the game runs on macOS, not that
+    a player's GPU opens the window; real Macs have hardware OpenGL.
+  - The workflow gained a dispatch input `os` (all, macos, linux) and a `plan` job that builds
+    the window and game matrices from it.
