@@ -192,7 +192,7 @@ These notes are 2-3 weeks old, so record a fresh baseline on the current tree be
 
 ### Environment for U2 (still applies to U3)
 
-- `client/ui` Gradle through IntelliJ MCP needs `executeInShell: true` for `.\gradlew.bat`, and MCP truncates long output, so redirect to a log and read that. Do not use the Gradle daemon under a WSL `pwsh.exe` pipe: it holds the pipe open until timeout even though the work succeeded.
+- Run `client/ui` Gradle through `pwsh.exe` with `.\gradlew.bat`, redirect to a log and read that. Do not use the Gradle daemon under a WSL `pwsh.exe` pipe: it holds the pipe open until timeout even though the work succeeded.
 - Do not compile `client/ui` while the owner's Compose hot reload app is running; both write `build/classes`.
 - If tests throw `NoClassDefFoundError` for a `:mclaunch` class, the jar is stale: run `:mclaunch:jar --rerun` with the tests.
 - Game launch tests need the monitor on. If a screen named `WinDisc` is present, or the game exits with `Failed to find a primary monitor`, ask the owner to turn it on. Do not debug the game.
@@ -246,7 +246,7 @@ Additional rules:
 
 - **Never push without the owner's approval.** The repository is public. Before a push, scan the outgoing diff for credentials and personal details.
 - `AGENTS.md` at the repository root and `client/ui/AGENTS.md` apply to Kotlin work. New Kotlin packages use `calebxzau.*`; files moved to another module keep their existing package.
-- Gradle: run from `client/ui` through IntelliJ MCP first, otherwise Windows `pwsh.exe` with `gradlew.bat`. Never use WSL Gradle. Never run master and client Gradle in parallel. Do not run `packageUiRelease` to validate; it replaces the release directory.
+- Gradle: run from `client/ui` through Windows `pwsh.exe` with `gradlew.bat`. Never use WSL Gradle. Never run master and client Gradle in parallel. Do not run `packageUiRelease` to validate; it replaces the release directory.
 - `client/ui` and `common` often contain the owner's uncommitted work. Never stage it. Check `git status` before touching a file there.
 - Fidelity: match the behavior, the Chinese text and the look of the Compose screen. A screen is not done until its error, empty and loading states work.
 
@@ -409,7 +409,7 @@ Modpack changes that touch server-side logic must run `modpackServiceTest` from 
 ## 8. U5: switch
 
 - ~~Parity checklist across all screens~~ Dropped by the owner 2026-11-25: no screen-by-screen comparison with Compose before the switch.
-- Real-Mac and real-GPU Linux tests, including IME and game launch.
+- ~~Real-Mac and real-GPU Linux tests, including IME and game launch.~~ Replaced by the owner 2026-12-08: GitHub Actions window and game tests, plan `UNIX-CI-PLAN.md` (gate GCI); IME and real drivers are checked by a Mac or Linux player after release.
 - Packaging: native binary, `dxcompiler.dll` and `LICENSE-LLVM.txt`, Slint GPL notices, game runtime jars per platform. **Changed 2026-11-25:** no separate bootstrapper; the Slint launcher ships as `start.exe` and updates itself. See "Release layout" under J6 in `JVM-REMOVAL-PLAN.md`.
 - **No Compose fallback (owner, 2026-11-25).** Once the switch ships, the Compose launcher is no longer supported or offered.
 - **Launcher MCP is a release gate (owner, 2026-11-25).** Modpack upload has no Slint screen, so the switch waits for M4 of `LAUNCHER-MCP-PLAN.md` (upload through the launcher MCP).

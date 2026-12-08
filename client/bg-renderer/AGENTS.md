@@ -227,7 +227,7 @@ are under `build/bg-preview/valley`; the logs are `build/hill-lap-validation.log
 `build/hill-lap-preview.log`. This checks the standalone
 render pipeline, not live API loading or the launcher's complete Compose frame path.
 
-Run Gradle on Windows from `client/ui` (IntelliJ MCP `execute_terminal_command` with `executeInShell=true`, or `pwsh.exe`). Do not use the WSL Gradle environment.
+Run Gradle on Windows from `client/ui` through `pwsh.exe`. Do not use the WSL Gradle environment.
 
 ```powershell
 .\gradlew.bat :render-core:test :bg-renderer:test :player-model:test :compileKotlin

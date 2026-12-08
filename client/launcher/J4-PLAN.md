@@ -291,7 +291,7 @@ Logout stays refused while any task runs, now including Rust tasks.
 
 ## 6. Validation and gates
 
-Run builds on Windows through `pwsh.exe` or IntelliJ MCP, never with the WSL
+Run builds on Windows through `pwsh.exe`, never with the WSL
 toolchain. There is no root `gradlew`; use the wrapper in `client/ui`. If the
 owner has `cargo preview-run` open it locks `target/release/rdi-slint-proto.exe`
 and its JVM holds the jars under `ui-service/build/install`; ask the owner to

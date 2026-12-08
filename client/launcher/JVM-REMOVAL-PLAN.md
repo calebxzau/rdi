@@ -281,7 +281,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
 ```
 
-From `client/ui`, redirecting output to a log. Use IntelliJ MCP first (`executeInShell: true`), with `pwsh.exe` as the fallback:
+From `client/ui`, through `pwsh.exe`, redirecting output to a log:
 
 ```powershell
 .\gradlew.bat :ui-logic:test :ui-service:test :client-core:test :compileKotlin :ui-service:installDist --no-daemon

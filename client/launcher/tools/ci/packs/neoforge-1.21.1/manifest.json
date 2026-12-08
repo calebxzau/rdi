@@ -1,0 +1,13 @@
+{
+  "manifestType": "minecraftModpack",
+  "manifestVersion": 1,
+  "name": "CI NeoForge 1.21.1",
+  "version": "1",
+  "author": "rdi-ci",
+  "minecraft": {
+    "version": "1.21.1",
+    "modLoaders": [{ "id": "neoforge-21.1.250", "primary": true }]
+  },
+  "files": [],
+  "overrides": "overrides"
+}

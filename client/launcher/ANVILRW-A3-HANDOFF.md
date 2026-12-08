@@ -66,6 +66,6 @@ around line 143-160); add a field there. Errors before the room pack is installe
 - `cd common/anvilrw-rs && cargo test` must stay green if the crate changes; regenerate the Kotlin
   reference data as its README says if Kotlin changes.
 - Live test on the local master (recipe in memory `ui-port-rooms-c1`); 1.20.1 Forge only.
-- Gradle: IntelliJ MCP first, `pwsh.exe` + module-local `gradlew.bat` as fallback. A bash pipe around
+- Gradle: `pwsh.exe` + module-local `gradlew.bat`. A bash pipe around
   `pwsh.exe ... gradlew.bat` can hang after the build (the daemon keeps the pipe): redirect with
   `< /dev/null > file`.

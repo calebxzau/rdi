@@ -394,13 +394,15 @@ fn a_draft_with_a_running_test_neither_expires_nor_uploads() {
 
 /// Reads a pack, downloads its jars and runs the join test with the real server and game, without
 /// an account. `RDI_UPLOAD_SAMPLE` names the pack, `RDI_JOIN_SIDES` (`slug=client,...`) changes
-/// sides first, and `RDI_JOIN_EXPECT=failed` expects a failure.
+/// sides first, and `RDI_JOIN_EXPECT=failed` expects a failure. `RDI_PREFER_MIRROR=0` downloads
+/// from the official sources instead of the mirror (CI runners are far from it).
 #[test]
 #[ignore = "opens the game with a real modpack named by RDI_UPLOAD_SAMPLE"]
 fn real_join_test() {
     use crate::pack_install::{Deps, Running};
     let sample = std::path::PathBuf::from(std::env::var("RDI_UPLOAD_SAMPLE").expect("RDI_UPLOAD_SAMPLE"));
     let dir = TestDir::new("rdi-join-live");
+    let prefer_mirror = std::env::var("RDI_PREFER_MIRROR").map_or(true, |value| value != "0");
     let data = crate::paths::data_dir();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     crate::java_runtime::start(runtime.handle());
@@ -414,7 +416,7 @@ fn real_join_test() {
         catalog: Arc::new(crate::catalog::Catalog::new(http, &dir.join("catalog"))),
         runtime: runtime.handle().clone(),
         versions: dir.join("versions"),
-        prefer_mirror: true,
+        prefer_mirror,
         running: Running::default(),
     };
     let wait = |task: &str| loop {
@@ -467,7 +469,7 @@ fn real_join_test() {
                 downloader,
                 server_base: None,
                 auth_headers: Arc::new(|_| Default::default()),
-                prefer_mirror: true,
+                prefer_mirror,
                 mc_dir: data.join("mc"),
                 java: Default::default(),
                 host: crate::mc_launch::manifest::Host::current(),

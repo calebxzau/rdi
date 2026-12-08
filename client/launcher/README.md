@@ -89,8 +89,9 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
   `examples/p1_precision_audit.rs` retains the original off-grid source examples that motivated approval.
 - `examples/baseline.rs` — empty Slint window for measuring the renderer/driver floor:
   `cargo run --release --example baseline -- femtovg-wgpu` (or `software`; set `WGPU_BACKEND=dx12`).
-- `tools/release-pack.ps1` — installer and update files (`J6-PLAN.md`). `tools/u1-platform-window.py` — the
-  CI window smoke check (`.github/workflows/launcher-platforms.yml`). `evidence/` — local, git-ignored output
-  (the CI checks, scene captures, gallery log exports); created when needed.
+- `tools/release-pack.ps1` — installer and update files (`J6-PLAN.md`). `tools/ci/` — the macOS and Linux CI
+  checks of `.github/workflows/launcher-platforms.yml` (`UNIX-CI-PLAN.md`): `ui_smoke.py` drives the window
+  through Slint MCP against a local stub server, `sample_pack.py` and `packs/` feed the game join test.
+  `evidence/` — local, git-ignored output (scene captures, gallery log exports); created when needed.
 
 See `REPORT.md` for results and `PROGRESS.md` for the work log.

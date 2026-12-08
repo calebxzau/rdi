@@ -1,103 +1,229 @@
+# macOS and Linux checks for the Slint launcher (client/launcher/UNIX-CI-PLAN.md).
+# No account and no production server: the window job talks to a local stub, the game job joins a
+# local server. Build and window run on every push; the game job runs by hand, weekly, and before
+# a release.
 name: Launcher platforms
 on:
   workflow_dispatch:
+    inputs:
+      game:
+        description: Also run the game join tests
+        type: boolean
+        default: true
+  schedule:
+    # Mondays 02:00 Beijing time.
+    - cron: '0 18 * * 0'
   push:
     paths:
       - 'client/launcher/**'
+      - 'client/local-proxy-rs/**'
+      - 'common/session-resume-rs/**'
+      - 'common/anvilrw-rs/**'
       - '.github/workflows/launcher-platforms.yml'
 permissions:
   contents: read
+concurrency:
+  group: launcher-platforms-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  # Slint MCP sees element ids and labels only in builds with Slint debug info.
+  SLINT_EMIT_DEBUG_INFO: '1'
 jobs:
-  platforms:
+  build-linux:
+    # Built on Ubuntu 22.04 so the binary needs at most glibc 2.35, the floor of the FFmpeg natives.
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: client/launcher
+        shell: bash
+    steps:
+      - name: Build tools
+        working-directory: /
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config binutils python3 \
+            libfontconfig1-dev libxkbcommon-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libwayland-dev libvulkan-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace tests
+        run: |
+          mkdir -p target/ci-out
+          cargo test --workspace > target/ci-out/tests.log 2>&1
+      - name: Launcher with Slint MCP
+        run: cargo build --profile preview -p rdi-launcher --features slint/mcp > target/ci-out/build.log 2>&1
+      - name: Join test binary
+        run: |
+          cargo test --bin rdi-launcher --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "rdi-launcher" and m["profile"]["test"]]' \
+            | head -1 | xargs -I{} cp {} target/ci-out/join-test
+      - name: glibc floor 2.35
+        run: |
+          newest=$(objdump -T target/preview/rdi-launcher target/ci-out/join-test | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          echo "newest glibc symbol: $newest" | tee target/ci-out/glibc.txt
+          test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
+      - name: Collect
+        if: always()
+        run: cp target/preview/rdi-launcher target/ci-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-linux-x64
+          path: client/launcher/target/ci-out/
+
+  build-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: client/launcher
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace tests
+        run: |
+          mkdir -p target/ci-out
+          cargo test --workspace > target/ci-out/tests.log 2>&1
+      - name: Launcher with Slint MCP
+        run: cargo build --profile preview -p rdi-launcher --features slint/mcp > target/ci-out/build.log 2>&1
+      - name: Join test binary
+        run: |
+          cargo test --bin rdi-launcher --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "rdi-launcher" and m["profile"]["test"]]' \
+            | head -1 | xargs -I{} cp {} target/ci-out/join-test
+      - name: Collect
+        if: always()
+        run: cp target/preview/rdi-launcher target/ci-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-macos-arm64
+          path: client/launcher/target/ci-out/
+
+  window:
+    needs: [build-linux, build-macos]
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        include:
+          - { name: macos, os: macos-15, artifact: launcher-macos-arm64, display: native }
+          - { name: ubuntu-22.04-x11, os: ubuntu-22.04, artifact: launcher-linux-x64, display: x11 }
+          - { name: ubuntu-24.04-x11, os: ubuntu-24.04, artifact: launcher-linux-x64, display: x11 }
+          - { name: ubuntu-24.04-wayland, os: ubuntu-24.04, artifact: launcher-linux-x64, display: wayland }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: client/launcher
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Linux graphics dependencies
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: client/launcher/target/ci-bin
+      - name: Build-time paths
+        # The Linux binary was built in a container, where the workspace is under /__w; dev builds
+        # read a few repository files (mod catalog, fixtures) by that path.
+        if: runner.os == 'Linux'
+        run: sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
+      - name: Linux display packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libfontconfig1-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev xvfb x11-apps wmctrl openbox
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Probe primary adapter first
-        id: probe
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 \
+            libfontconfig1 xvfb openbox weston
+      - name: Window smoke test
+        env:
+          # Runners have no GPU; a CPU adapter (llvmpipe) is allowed here only.
+          SLINT_WGPU_CPU: ${{ runner.os == 'Linux' && '1' || '' }}
+          RDI_CI_NO_MINIMIZE_STATE: ${{ matrix.display == 'wayland' && '1' || '' }}
         run: |
-          mkdir -p evidence/ui-port/u1/platform
-          status=0
-          cargo run -p rdi-renderer --example adapter_probe > evidence/ui-port/u1/platform/adapter.log 2>&1 || status=$?
-          echo "$status" > evidence/ui-port/u1/platform/adapter.exit
-          echo "usable=$status" >> "$GITHUB_OUTPUT"
-      - name: Compile and test workspace
-        run: cargo test --workspace > evidence/ui-port/u1/platform/tests.log 2>&1
-      - name: Draw scene
-        if: always() && steps.probe.outputs.usable == '0'
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a cargo run --release -p rdi-renderer --example scene_preview -- evidence/ui-port/u1/platform 0 15 45 --crowd=50 --capture-only > evidence/ui-port/u1/platform/scene.log 2>&1
-          else
-            cargo run --release -p rdi-renderer --example scene_preview -- evidence/ui-port/u1/platform 0 15 45 --crowd=50 --capture-only > evidence/ui-port/u1/platform/scene.log 2>&1
-          fi
-      - name: Build application
-        if: always()
-        run: cargo build --release -p rdi-launcher > evidence/ui-port/u1/platform/build.log 2>&1
-      - name: Best effort window check without secrets
-        continue-on-error: true
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a sh -c 'openbox >/tmp/openbox.log 2>&1 & python3 tools/u1-platform-window.py'
-          else
-            python3 tools/u1-platform-window.py
-          fi
+          chmod +x target/ci-bin/rdi-launcher
+          out=target/ci-out/window-${{ matrix.name }}
+          case "${{ matrix.display }}" in
+            native) python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher "$out" ;;
+            x11) xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher $out" ;;
+            wayland)
+              export XDG_RUNTIME_DIR=$(mktemp -d) && chmod 700 "$XDG_RUNTIME_DIR"
+              weston --backend=headless --width=1920 --height=1080 --socket=wayland-ci >/tmp/weston.log 2>&1 &
+              sleep 3
+              env -u DISPLAY WAYLAND_DISPLAY=wayland-ci python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher "$out" ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: slint-proof-${{ matrix.os }}
-          path: client/launcher/evidence/ui-port/u1/platform/
-  mac-fallback:
-    needs: platforms
-    if: always()
-    runs-on: macos-14
+          name: window-${{ matrix.name }}
+          path: client/launcher/target/ci-out/
+
+  game:
+    needs: [build-linux, build-macos]
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.game)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, artifact: launcher-macos-arm64, platform: macos-arm64 }
+          - { os: ubuntu-24.04, artifact: launcher-linux-x64, platform: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: client/launcher
         shell: bash
     steps:
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: slint-proof-macos-15
-          path: ${{ runner.temp }}/macos-15
-      - name: Retry only when macos-15 had no usable adapter
-        id: decide
-        working-directory: .
-        run: |
-          if [ "$(tr -d '[:space:]' < "$RUNNER_TEMP/macos-15/adapter.exit" 2>/dev/null)" = 0 ]; then
-            echo "retry=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "retry=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v4
-        if: steps.decide.outputs.retry == 'true'
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.decide.outputs.retry == 'true'
-      - name: One macos-14 retry
-        if: steps.decide.outputs.retry == 'true'
-        run: |
-          mkdir -p evidence/ui-port/u1/platform
-          cargo run -p rdi-renderer --example adapter_probe > evidence/ui-port/u1/platform/adapter.log 2>&1
-          cargo test --workspace > evidence/ui-port/u1/platform/tests.log 2>&1
-          cargo run --release -p rdi-renderer --example scene_preview -- evidence/ui-port/u1/platform 0 15 45 --crowd=50 --capture-only > evidence/ui-port/u1/platform/scene.log 2>&1
-          cargo build --release -p rdi-launcher > evidence/ui-port/u1/platform/build.log 2>&1
-          python3 tools/u1-platform-window.py
-      - uses: actions/upload-artifact@v4
-        if: always() && steps.decide.outputs.retry == 'true'
+      - uses: actions/setup-java@v4
         with:
-          name: slint-proof-macos-14
-          path: client/launcher/evidence/ui-port/u1/platform/
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Game runtime jars
+        # FfmpegNativePlatform.current decides the media natives, so each OS writes its own.
+        working-directory: client/ui
+        run: bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: client/launcher/target/ci-bin
+      - name: Build-time paths
+        # The Linux binary was built in a container, where the workspace is under /__w; dev builds
+        # read a few repository files (mod catalog, fixtures) by that path.
+        if: runner.os == 'Linux'
+        run: sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
+      - name: Linux display packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri libglx-mesa0 openbox
+      - name: Join tests
+        env:
+          RDI_GAME_RUNTIME_DIR: ${{ github.workspace }}/client/ui/ui-service/build/game-runtime
+          RDI_PREFER_MIRROR: '0'
+        run: |
+          chmod +x target/ci-bin/join-test
+          status=0
+          for pack in forge-1.20.1 neoforge-1.21.1; do
+            out="$PWD/target/ci-out/game-$pack"
+            mkdir -p "$out"
+            python3 tools/ci/sample_pack.py "tools/ci/packs/$pack" "$RUNNER_TEMP/packs/$pack.zip"
+            export RDI_DATA_DIR="$RUNNER_TEMP/rdi-data" RDI_UPLOAD_SAMPLE="$RUNNER_TEMP/packs/$pack.zip" RDI_JOIN_KEEP="$out/keep"
+            command=(target/ci-bin/join-test --ignored --exact upload::tester_tests::real_join_test --nocapture)
+            if [ "$RUNNER_OS" = Linux ]; then
+              xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & ${command[*]}" > "$out/join.log" 2>&1 || status=1
+            else
+              "${command[@]}" > "$out/join.log" 2>&1 || status=1
+            fi
+            tail -5 "$out/join.log"
+          done
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-${{ matrix.platform }}
+          path: client/launcher/target/ci-out/

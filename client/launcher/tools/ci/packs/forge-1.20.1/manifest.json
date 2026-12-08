@@ -1,0 +1,13 @@
+{
+  "manifestType": "minecraftModpack",
+  "manifestVersion": 1,
+  "name": "CI Forge 1.20.1",
+  "version": "1",
+  "author": "rdi-ci",
+  "minecraft": {
+    "version": "1.20.1",
+    "modLoaders": [{ "id": "forge-47.4.13", "primary": true }]
+  },
+  "files": [],
+  "overrides": "overrides"
+}
