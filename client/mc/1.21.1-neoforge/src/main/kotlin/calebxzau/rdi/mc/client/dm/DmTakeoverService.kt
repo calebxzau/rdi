@@ -32,7 +32,7 @@ object DmTakeoverService {
     private const val OFFLINE_WAIT_MILLIS = 60_000L
     /**
      * The gateway reports a crashed host after dropping its guests, and a host that silently lost its
-     * network only after 45s, against about 30s for the guest's own timeout; a failed report is retried 10s later.
+     * network after 20s, dropping the guests first too; a failed report is retried 10s later.
      */
     internal const val ONLINE_GRACE_MILLIS = 30_000L
     private const val POLL_MILLIS = 1_000L

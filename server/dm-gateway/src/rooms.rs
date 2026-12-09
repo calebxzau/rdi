@@ -27,8 +27,10 @@ const CONTROL_CAPACITY: usize = 128;
 const MAX_CONNECTIONS: usize = 128;
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(15);
-const PONG_TIMEOUT: Duration = Duration::from_secs(45);
+/// A host that silently lost its network is dropped 15-20s later, so guests can take over sooner;
+/// the host's own control timeout (`DmHostTunnel`) must stay above the ping interval.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const PONG_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub enum GatewayEvent {
     Register {

@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 private const val MAX_TICKET_REFUSALS = 3
+/** The gateway pings every 5s and drops a host after 20s of silence; the host gives up on the gateway as fast. */
+private const val CONTROL_SILENCE_MILLIS = 20_000L
 
 class DmHostTunnel(
     private val endpoint: DmEndpoint,
@@ -137,7 +139,7 @@ class DmHostTunnel(
                 attempt.session = reply.session
                 claimId = null
                 ticketRefusals = 0
-                control.soTimeout = 45000
+                control.soTimeout = CONTROL_SILENCE_MILLIS.toInt()
                 attempt.lastControlActivity.set(System.nanoTime())
                 listener.onReady(reply.session, reply.gamePort)
             }
@@ -352,7 +354,7 @@ class DmHostTunnel(
                             remove(it)
                             closeQuietly(it)
                         }
-                        if (controlExpired || now - lastControlActivity.get() > TimeUnit.SECONDS.toNanos(45)) {
+                        if (controlExpired || now - lastControlActivity.get() > TimeUnit.MILLISECONDS.toNanos(CONTROL_SILENCE_MILLIS)) {
                             logger.warn("DM control deadline expired for host {}", hostId)
                             close()
                             return@submit
