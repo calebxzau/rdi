@@ -6,25 +6,18 @@ use std::sync::{
 };
 pub fn wire(ui: &AppWindow, paused: Arc<AtomicBool>, probe_unfocused: bool) {
     let close_ui = ui.as_weak();
+    // Alt+F4 and the taskbar close as the red dot does; the window goes once closing ended (`closing`).
     ui.window().on_close_requested(move || {
-        if let Some(ui) = close_ui.upgrade() && (ui.get_game_running() || ui.get_tasks_running()) {
-            ui.set_confirm_exit(true);
-            slint::CloseRequestResponse::KeepWindowShown
-        } else {
-            slint::CloseRequestResponse::HideWindow
+        if let Some(ui) = close_ui.upgrade() {
+            close(&ui, false);
         }
+        slint::CloseRequestResponse::KeepWindowShown
     });
     let weak = ui.as_weak();
     ui.on_window_action(move |action| {
         if let Some(ui) = weak.upgrade() {
-            if action == 3 && (ui.get_game_running() || ui.get_tasks_running()) {
-                ui.set_confirm_exit(true);
-                return;
-            }
             if action == 3 || action == 4 {
-                if let Err(e) = slint::quit_event_loop() {
-                    tracing::error!(error=?e,"Closing window failed");
-                }
+                close(&ui, action == 4);
                 return;
             }
             ui.window().with_winit_window(|w| match action {
@@ -83,4 +76,18 @@ pub fn wire(ui: &AppWindow, paused: Arc<AtomicBool>, probe_unfocused: bool) {
         });
         slint::winit_030::EventResult::Propagate
     });
+}
+
+/// The red dot, Alt+F4 and the taskbar ask first while games or tasks run; `confirmed` is the
+/// answer 终止并退出. Once closing began, nothing more is asked.
+fn close(ui: &AppWindow, confirmed: bool) {
+    if !ui.get_closing_text().is_empty() {
+        return;
+    }
+    if !confirmed && (ui.get_game_running() || ui.get_tasks_running()) {
+        ui.set_confirm_exit(true);
+        return;
+    }
+    ui.set_confirm_exit(false);
+    ui.invoke_close_launcher();
 }

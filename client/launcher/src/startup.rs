@@ -3,8 +3,16 @@
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 const LOCK_FILE: &str = "launcher.lock";
+/// Written by a launcher that began closing (`closing`): one started meanwhile waits for its lock.
+const CLOSING_FILE: &str = "launcher.closing";
+/// A closing launcher keeps the lock while games end, background work stops (up to 3s) and its
+/// async runtime shuts down (up to 2s); a launcher started meanwhile waits this long for it.
+const CLOSING_WAIT: Duration = Duration::from_secs(8);
+/// A mark this old is left by a launcher that died while closing, not one closing now.
+const CLOSING_STALE: Duration = Duration::from_secs(30);
 const LOG_DIR: &str = "logs";
 pub(crate) const LOG_FILE: &str = "launcher.log";
 const PREVIOUS_LOG_FILE: &str = "launcher.1.log";
@@ -13,6 +21,10 @@ const PREVIOUS_LOG_FILE: &str = "launcher.1.log";
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
+    /// How long this launcher waited for a closing one to let go; zero when the lock was free.
+    pub waited: Duration,
+    /// The previous launcher's closing mark could not be removed; logged once logging runs.
+    pub mark_left: Option<std::io::Error>,
 }
 
 /// Another launcher already runs on this data folder.
@@ -30,8 +42,29 @@ impl std::fmt::Display for AlreadyRunning {
 impl std::error::Error for AlreadyRunning {}
 
 /// Locks `<data>/launcher.lock`. Two launchers on one data folder would both write `data.db`,
-/// `config.toml` and, from J6c on, the launcher's own files.
+/// `config.toml` and, from J6c on, the launcher's own files. While the holder says it is closing
+/// (`mark_closing`), this waits for it instead of reporting that the launcher already runs.
 pub fn lock_instance(data: &Path) -> Result<InstanceLock> {
+    lock_instance_waiting(data, CLOSING_WAIT, CLOSING_STALE)
+}
+
+/// Tells launchers started from now on that this one is closing; see `lock_instance`. Whoever
+/// takes the lock next removes the mark.
+pub fn mark_closing(data: &Path) -> Result<()> {
+    let path = data.join(CLOSING_FILE);
+    File::create(&path).with_context(|| format!("写入启动器关闭标记失败: {}", path.display()))?;
+    Ok(())
+}
+
+fn closing_now(data: &Path, stale: Duration) -> bool {
+    let Ok(modified) = std::fs::metadata(data.join(CLOSING_FILE)).and_then(|m| m.modified()) else {
+        return false;
+    };
+    // A mark from the future (clock change) counts as fresh; waiting ends after `CLOSING_WAIT` anyway.
+    SystemTime::now().duration_since(modified).map_or(true, |age| age < stale)
+}
+
+fn lock_instance_waiting(data: &Path, wait: Duration, stale: Duration) -> Result<InstanceLock> {
     std::fs::create_dir_all(data).with_context(|| format!("创建数据目录失败: {}", data.display()))?;
     let path = data.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -41,11 +74,26 @@ pub fn lock_instance(data: &Path) -> Result<InstanceLock> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("打开启动器锁文件失败: {}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(InstanceLock { _file: file }),
-        Err(TryLockError::WouldBlock) => Err(AlreadyRunning { data: data.to_path_buf() }.into()),
-        Err(TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("锁定启动器锁文件失败: {}", path.display()))
+    let started = Instant::now();
+    let mut waited = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let mark_left = match std::fs::remove_file(data.join(CLOSING_FILE)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Some(error),
+                    _ => None,
+                };
+                let waited = if waited { started.elapsed() } else { Duration::ZERO };
+                return Ok(InstanceLock { _file: file, waited, mark_left });
+            }
+            Err(TryLockError::WouldBlock) if started.elapsed() < wait && closing_now(data, stale) => {
+                waited = true;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => return Err(AlreadyRunning { data: data.to_path_buf() }.into()),
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("锁定启动器锁文件失败: {}", path.display()));
+            }
         }
     }
 }
@@ -160,10 +208,51 @@ mod tests {
     fn second_lock_on_one_data_folder_is_refused_until_the_first_is_dropped() {
         let dir = crate::test_dir::TestDir::new("startup-lock");
         let first = lock_instance(&dir).unwrap();
+        assert_eq!(first.waited, Duration::ZERO, "a free lock is not waited for");
         let second = lock_instance(&dir).unwrap_err();
         assert!(second.downcast_ref::<AlreadyRunning>().is_some(), "{second:#}");
         drop(first);
         lock_instance(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_launcher_started_while_another_closes_waits_for_it() {
+        let dir = crate::test_dir::TestDir::new("startup-lock-closing");
+        let first = lock_instance(&dir).unwrap();
+        mark_closing(&dir).unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        let second = lock_instance_waiting(&dir, Duration::from_secs(10), CLOSING_STALE).unwrap();
+        closer.join().unwrap();
+        assert!(second.waited >= Duration::from_millis(200), "{:?}", second.waited);
+        assert!(second.mark_left.is_none());
+        assert!(!dir.join(CLOSING_FILE).exists(), "the next launcher removes the mark");
+    }
+
+    #[test]
+    fn a_launcher_that_stays_closing_too_long_counts_as_running() {
+        let dir = crate::test_dir::TestDir::new("startup-lock-closing-long");
+        let _first = lock_instance(&dir).unwrap();
+        mark_closing(&dir).unwrap();
+        let started = Instant::now();
+        let error = lock_instance_waiting(&dir, Duration::from_millis(300), CLOSING_STALE).unwrap_err();
+        assert!(error.downcast_ref::<AlreadyRunning>().is_some(), "{error:#}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn an_old_closing_mark_does_not_delay_the_running_answer() {
+        let dir = crate::test_dir::TestDir::new("startup-lock-closing-stale");
+        let _first = lock_instance(&dir).unwrap();
+        mark_closing(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        File::options().write(true).open(dir.join(CLOSING_FILE)).unwrap().set_modified(old).unwrap();
+        let started = Instant::now();
+        let error = lock_instance_waiting(&dir, Duration::from_secs(10), CLOSING_STALE).unwrap_err();
+        assert!(error.downcast_ref::<AlreadyRunning>().is_some(), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

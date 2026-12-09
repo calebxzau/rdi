@@ -74,6 +74,7 @@ mod update_ui;
 use rdi_launcher::scene;
 mod runtime_probe;
 mod window;
+mod closing;
 mod ui_proof;
 use slint::ComponentHandle;
 use std::{
@@ -127,6 +128,12 @@ fn run() -> anyhow::Result<()> {
     let data = paths::data_dir();
     let instance = startup::lock_instance(&data)?;
     startup::init_logging(&config.log, &data)?;
+    if !instance.waited.is_zero() {
+        tracing::info!(waited_ms = instance.waited.as_millis(), "Waited for the closing launcher to let go");
+    }
+    if let Some(error) = &instance.mark_left {
+        tracing::warn!(%error, "The previous launcher's closing mark stays");
+    }
     crash_watch::start(startup::log_dir(&data).as_deref());
     #[cfg(not(feature = "release-layout"))]
     crash_watch::self_test()?;
@@ -267,6 +274,15 @@ fn run() -> anyhow::Result<()> {
     let shell = shell::Shell::new(&ui, config.gallery, runtime.handle().clone());
     let app = app::App::new(&ui, config, runtime.handle().clone(), paused.clone())?;
     let _update_ui = update_ui::wire(&ui, update_status, app.borrow().tasks(), restart.clone());
+    let closing = closing::Closing::new(data.clone());
+    {
+        let (weak, state, restart) = (ui.as_weak(), Rc::downgrade(&app), restart.clone());
+        ui.on_close_launcher(move || {
+            if let (Some(ui), Some(app)) = (weak.upgrade(), state.upgrade()) {
+                closing.begin(&ui, &app.borrow(), restart.get());
+            }
+        });
+    }
     if render.notice {
         ui.invoke_notify(render_mode::NOTICE.into());
     }
@@ -637,7 +653,9 @@ fn run() -> anyhow::Result<()> {
     );
     let ran = match fail_test.as_deref() {
         Some("error") => Err(slint::PlatformError::from("RDI_GPU_FAIL_TEST=error: simulated window failure")),
-        _ => ui.run(),
+        // Not `ui.run()`, which hides the window as the loop ends: it stays, saying 正在关闭启动器,
+        // until the lock is released below.
+        _ => ui.show().and_then(|()| slint::run_event_loop()),
     };
     let software_relaunch = match ran {
         Ok(()) => false,
@@ -652,17 +670,23 @@ fn run() -> anyhow::Result<()> {
     };
     pacer.stop();
     timer.stop();
+    // Done already when the closing screen ran (`closing`); kept for a loop that ended otherwise.
     app.borrow().shutdown_tasks();
     drop(app);
     runtime.shutdown_timeout(Duration::from_secs(2));
+    // Nothing touches the data folder from here on. The window goes only after the lock, so a
+    // launcher started once it went never finds this one still running.
+    drop(instance);
+    tracing::info!("Launcher lock released");
+    if let Err(error) = ui.hide() {
+        tracing::warn!(?error, "Hiding the closed window failed");
+    }
     if software_relaunch {
-        drop(instance);
         update::relaunch(&std::env::current_exe()?);
     } else if restart.get()
         && let Some(install) = &install
     {
         tracing::info!("Restarting the updated launcher");
-        drop(instance);
         update::relaunch(&install.root.join("start.exe"));
     }
     Ok(())

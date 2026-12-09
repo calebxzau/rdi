@@ -231,6 +231,9 @@ export component AppWindow inherits Window {
     // J6c: the restart question after an update installed while idle (text from update_ui.rs).
     in-out property <string> update-restart;
     callback restart-launcher();
+    // 正在关闭启动器 while the launcher closes (src/closing.rs); covers everything and takes all input.
+    in property <string> closing-text;
+    callback close-launcher();
     in property <bool> ui-proof;
     in property <[ProofRow]> proof-rows;
     in property <bool> proof-busy;
@@ -344,6 +347,7 @@ export component AppWindow inherits Window {
         clip: true;
     shell-focus := FocusScope { x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(e) => {
+            if root.closing-text != "" {return accept;}
             if e.text == Key.Escape && root.account-menu {root.account-menu = false; return accept;}
             if e.text == Key.Escape && root.mcp-menu {root.mcp-menu = false; return accept;}
             if e.text == Key.Escape && root.upload-guide {root.upload-guide = false; return accept;}
@@ -837,6 +841,14 @@ export component AppWindow inherits Window {
     // Above every screen and dialog; takes no input.
     HintLayer { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if !root.window-maximized: ResizeHandles { x: 0px; y: 0px; width: parent.width; height: parent.height; start(edge) => { root.window-resize(edge); } }
+    // Above the title bar too: nothing more can be clicked once the launcher closes.
+    if root.closing-text != "": Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009;
+        TouchArea { mouse-cursor: wait; }
+        Rectangle { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: closing-label.preferred-width + 64px; height: 72px; border-radius: 24px; background: #f3f4ec;
+            closing-label := Text { text: root.closing-text; font-size: 20px; color: Theme.ink; }
+        }
+    }
 
     }
     }

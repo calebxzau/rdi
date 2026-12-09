@@ -17,10 +17,11 @@ pub struct UpdateUi {
 
 /// `restart` is set when the player chose 立即重启; `main` starts the new launcher after exit.
 pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restart: Rc<Cell<bool>>) -> UpdateUi {
+    let closer = ui.as_weak();
     ui.on_restart_launcher(move || {
         restart.set(true);
-        if let Err(error) = slint::quit_event_loop() {
-            tracing::error!(error = ?error, "重启启动器失败");
+        if let Some(ui) = closer.upgrade() {
+            ui.invoke_close_launcher();
         }
     });
     let weak = ui.as_weak();

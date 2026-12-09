@@ -1196,9 +1196,12 @@ impl App {
         self.pack_ui.borrow().tasks()
     }
     pub fn shutdown_tasks(&self) {
-        // The exit dialog says running games end with the launcher.
-        self.pack_ui.borrow().play.stop_all(true);
+        self.end_games();
         self.pack_ui.borrow().shutdown_tasks();
+    }
+    /// The exit dialog says running games end with the launcher.
+    pub fn end_games(&self) {
+        self.pack_ui.borrow().play.stop_all(true);
     }
     /// The 游戏 menu, its title bar dot, the running flag and the install guard from the Rust
     /// sessions. A game being restarted counts as alive.
