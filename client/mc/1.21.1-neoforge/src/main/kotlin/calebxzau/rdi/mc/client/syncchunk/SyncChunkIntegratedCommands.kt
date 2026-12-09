@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.syncchunk
 
 import com.mojang.authlib.GameProfile
 import com.mojang.brigadier.arguments.IntegerArgumentType
+import net.minecraft.client.Minecraft
 import net.minecraft.commands.Commands
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
@@ -62,7 +63,7 @@ object SyncChunkIntegratedCommands {
         }
         // Owners the server cannot name are asked of the RDI master off the server thread; the page
         // follows once they are named or the lookup times out, still in order.
-        ownerNames.lookup(missing) { id -> fetchName(server, id) }.thenAccept { fetched ->
+        ownerNames.lookup(missing, ::fetchName).thenAccept { fetched ->
             server.execute {
                 if (!server.isRunning) return@execute
                 fetched.forEach { (id, name) -> server.profileCache?.add(GameProfile(id, name)) }
@@ -79,9 +80,12 @@ object SyncChunkIntegratedCommands {
     private fun localName(server: MinecraftServer, id: UUID): String? =
         server.playerList.getPlayer(id)?.gameProfile?.name ?: server.profileCache?.get(id)?.orElse(null)?.name
 
-    /** Blocks on the RDI master: call it off the server thread only. */
-    private fun fetchName(server: MinecraftServer, id: UUID): Result<String> = runCatching {
-        server.sessionService.fetchProfile(id, false)?.profile()?.name ?: error("no profile for $id")
+    /**
+     * Blocks on the RDI master: call it off the server thread only. The game's own session service asks
+     * the RDI master; the integrated server's `sessionService` is vanilla's and would ask Mojang.
+     */
+    private fun fetchName(id: UUID): Result<String> = runCatching {
+        Minecraft.getInstance().minecraftSessionService.fetchProfile(id, false)?.profile()?.name ?: error("no profile for $id")
     }
 
     private fun send(player: ServerPlayer, header: String, shown: List<DmSyncChunkEntry>, names: Map<UUID, String>) {
