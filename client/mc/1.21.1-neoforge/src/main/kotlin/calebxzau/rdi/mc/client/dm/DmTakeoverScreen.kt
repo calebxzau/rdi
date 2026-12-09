@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
+import net.minecraft.client.gui.components.MultiLineLabel
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 
@@ -28,6 +29,8 @@ class DmTakeoverScreen(private val parent: Screen) : Screen(Component.literal(Dm
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
         guiGraphics.drawCenteredString(font, Component.literal(DmTakeoverService.title), width / 2, height / 2 - 40, 0xFFFFFF)
-        guiGraphics.drawCenteredString(font, Component.literal(DmTakeoverService.status), width / 2, height / 2 - 10, 0xAAAAAA)
+        // Wrapped: the longer messages do not fit on one line in a narrow window.
+        MultiLineLabel.create(font, Component.literal(DmTakeoverService.status), width - 40)
+            .renderCentered(guiGraphics, width / 2, height / 2 - 10, font.lineHeight, 0xAAAAAA)
     }
 }

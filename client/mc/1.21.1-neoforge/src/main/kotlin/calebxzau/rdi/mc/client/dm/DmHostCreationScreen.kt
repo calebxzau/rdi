@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
+import net.minecraft.client.gui.components.MultiLineLabel
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
@@ -42,8 +43,11 @@ class DmHostCreationScreen : Screen(Component.literal("创建DM房间")) {
         hostId = stateHostId
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
-        guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 55, 0xFFFFFF)
-        guiGraphics.drawCenteredString(font, message, width / 2, height / 2 - 30, 0xFFFFFF)
+        // Wrapped for narrow windows; a message of more than two lines grows upwards, away from the progress bar.
+        val label = MultiLineLabel.create(font, message, width - 40)
+        val top = minOf(height / 2 - 30, height / 2 - 12 - label.lineCount * font.lineHeight)
+        guiGraphics.drawCenteredString(font, title, width / 2, minOf(height / 2 - 55, top - 16), 0xFFFFFF)
+        label.renderCentered(guiGraphics, width / 2, top, font.lineHeight, 0xFFFFFF)
         val barWidth = 220
         guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 + barWidth / 2, height / 2 + 3, 0xFF444444.toInt())
         guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 - barWidth / 2 + (barWidth * progress.coerceIn(0f, 1f)).toInt(), height / 2 + 3, 0xFF55AA55.toInt())
