@@ -283,22 +283,23 @@ switch.
 3. **Publish.** `tools\release-pack.ps1 -Mirror <m>\launcher -Updater <m>\updaters`. This writes
    only the local mirrors.
 4. **`/update2` first.** Sync `<m>\launcher` to the server's `client-libs/launcher`: blobs and
-   patches, then `<version>.json`, `latest.txt` last. Check with a Slint install (the new
-   `rdi-installer.exe` in a test folder): up to date; a folder with only `start.exe` fills
-   `runtime/`.
+   patches, then `<version>.json`, `latest.txt` last (`tools\release-sync-launcher.ps1`). Check
+   with a Slint install (the new `rdi-installer.exe` in a test folder): up to date; a folder with
+   only `start.exe` fills `runtime/`.
 5. **Then `/update/updater`.** Sync `<m>\updaters` to the server's `client-libs/updaters`:
-   `updater.exe.zst` first, `updater.exe.sha1` last. From now on every Compose player that opens
-   Compose (Windows) downloads the Slint exe (18.1MB) as `start.exe`; the next start runs Slint,
-   which downloads the other 16 files whole (25.2MB). So each moving player costs about 43MB of
-   server traffic, since no patch base exists on a Compose install.
+   `updater.exe.zst` first, `updater.exe.sha1` last (`tools\release-sync-updater.ps1`). From now
+   on every Compose player that opens Compose (Windows) downloads the Slint exe (18.1MB) as
+   `start.exe`; the next start runs Slint, which downloads the other 16 files whole (25.2MB). So
+   each moving player costs about 43MB of server traffic, since no patch base exists on a Compose
+   install.
 6. **Fresh installs.** Replace the downloadable installer with `target\ship\out\rdi-installer.exe`.
 7. **Every later release.** Same command; sync `launcher` before `updaters`, so late Compose players
    always get the current exe.
 
 **Rollback.** Copy `<m>\updaters\archive\<Compose sha1>\updater.exe.zst`, then `updater.exe.sha1`,
-back to the server. Compose players stop moving. Players already on Slint stay on Slint, as
-decided (no Compose fallback). A Compose that is open at that moment and still has the old
-`start.exe` keeps it.
+back to the server (`tools\release-sync-updater.ps1 -Mirror <m>\updaters\archive\<Compose sha1>`).
+Compose players stop moving. Players already on Slint stay on Slint, as decided (no Compose
+fallback). A Compose that is open at that moment and still has the old `start.exe` keeps it.
 
 Checked on Windows 2026-11-25 (spike before J6c, a copied `pwsh.exe` that loaded
 `dxcompiler.dll`): a running exe and a loaded DLL cannot be deleted but can be renamed; new files
@@ -369,3 +370,27 @@ Defender reported nothing. Still open for GJ6bc: antivirus on the real self-repl
   `--jvmArg=-Drdi.noHttps=true`; after a failed update check the game launch text still says the
   launcher is downloading (F1). Owner 2026-11-26: F1 text acceptable as it is, F2 (Compose and
   Slint side by side on one folder) accepted; committed.
+- 2026-12-08 GU5 approved; 兼容模式显示 (software renderer fallback) added before the switch
+  (`UI-PORT-PLAN.md` section 8).
+- 2026-12-08/09 **switch on production**, runbook steps 1-6, each on the owner's word:
+  - Step 1 (12-08): master with J6b deployed and restarted; `/update2/windows-x64/latest` answered
+    「该平台暂无启动器版本」, `/update/updater/hash` still the Compose-era `1d738f5c…`.
+  - Steps 2-4 (12-08): mirrors in `Documents\rdi-release` (`launcher`, `updaters`, `installers`);
+    6.8.0 published and synced. Checked against production: a full install is up to date; a
+    folder with only `start.exe` fills `runtime/` (16 files, 25.2MB).
+  - 6.8.1 (version bump only) was published too; 6.8.0 → 6.8.1 by the 964KB patch passed on two
+    installs; withdrawn the same night before anyone had it (json, blob and patch moved to
+    `client-libs/launcher-archive/withdrawn-6.8.1` on the server and in the mirror). 6.8.1 can be
+    used again: `publish` compares only with the mirror's `windows-x64/*.json`, clients plan by
+    file sha1, and no install skips 6.8.1.
+  - Step 5 (12-09 09:34): `client-libs/updaters` = the 6.8.0 pair (exe sha1 `78fba95d…`, the same
+    exe as `/update2` 6.8.0). Checked through production: `/update/updater/hash` and the
+    downloaded `/update/updater` both give `78fba95d…`. Windows Compose players move at their next
+    Compose start; macOS and Linux stay on Compose.
+  - Step 6 (12-09): the owner replaced the downloadable installer
+    (`installers\6.8.0\rdi-installer.exe`).
+  - The sync steps are `tools\release-sync-launcher.ps1` and `tools\release-sync-updater.ps1`;
+    rollback passes `-Mirror <m>\updaters\archive\1d738f5ce535ecfc3b0c6a78ea234f4da2d73788`.
+  - Not checked before the switch (owner accepted): 360/火绒 on the self-replacing exe, the
+    signed-in pages in 兼容模式显示, the owner checklist (restart dialog, a host game during an
+    update).
