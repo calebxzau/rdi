@@ -56,7 +56,7 @@ class DmClientEvents {
                     )
                     .then(
                         Commands.literal("status").executes { context ->
-                            context.source.sendSuccess({ Component.literal(DmHostService.status()) }, false)
+                            context.source.sendSuccess({ DmHostService.status() }, false)
                             1
                         }
                     )

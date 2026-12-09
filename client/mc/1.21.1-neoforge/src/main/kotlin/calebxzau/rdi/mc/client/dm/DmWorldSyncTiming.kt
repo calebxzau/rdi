@@ -18,6 +18,12 @@ object DmWorldSyncTiming {
     /** Bound on waiting for the NeoForge save tasks captured for this cycle. */
     const val SAVE_WAIT_NANOS: Long = 30L * 1_000_000_000L
 
+    /**
+     * Retry delay while the sync chunk list is not loaded yet, e.g. right after a takeover: the
+     * cycle tries again soon instead of waiting (and showing the error) for a whole interval.
+     */
+    const val KEEP_SET_RETRY_NANOS: Long = 2L * 1_000_000_000L
+
     /** Bound on the whole background WorldData scan, copy, and digest pass. */
     const val WORLD_CAPTURE_NANOS: Long = 60L * 1_000_000_000L
 

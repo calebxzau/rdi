@@ -162,7 +162,12 @@ object DmWorldCheckpointService {
         if (event.server !== current.owner || current.owner.isStopped || current.running != null || System.nanoTime() < current.nextDue) return
         current.nextDue = DmWorldSyncTiming.nextDue(current.nextDue, System.nanoTime(), current.intervalNanos)
         if (current.owner.allLevels.any { it.noSave }) { current.status = "世界同步暂停：自动保存已关闭"; return }
-        val keep = keepSet(current).getOrElse { error -> current.status = "世界同步等待同步区块列表"; current.lastError = error.message ?: "同步区块列表不可用"; return }
+        val keep = keepSet(current).getOrElse { error ->
+            current.status = "世界同步等待同步区块列表"
+            current.lastError = error.message ?: "同步区块列表不可用"
+            current.nextDue = System.nanoTime() + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
+            return
+        }
         DmRegionChangeLog.setKeep(keep)
         val saveStarted = System.nanoTime()
         val saved = runCatching { current.owner.saveEverything(true, false, false) }.getOrElse { error -> current.status = "世界checkpoint失败"; current.lastError = error.message ?: "世界保存失败"; return }

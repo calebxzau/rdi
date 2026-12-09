@@ -5,6 +5,8 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.MutableComponent
 import net.minecraft.util.HttpUtil
 import net.minecraft.world.level.storage.LevelResource
 import org.slf4j.LoggerFactory
@@ -115,7 +117,7 @@ object DmHostService {
             }
             connect(minecraft, hosting, client)
         }
-        sendMessage(minecraft, "正在连接DM房间 ${hostId}")
+        sendMessage(minecraft, Component.literal("正在连接DM房间 ").append(copyableHostId(hostId)))
         return Result.success(Unit)
     }
 
@@ -287,15 +289,18 @@ object DmHostService {
         if (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner) stop()
     }
 
-    fun status(): String {
-        val current = active ?: return "DM房主：未运行"
+    /** `/dm status`; the room ID in it can be clicked to copy. */
+    fun status(): Component {
+        val current = active ?: return Component.literal("DM房主：未运行")
         val state = when (current.state) {
             State.Connecting -> "连接中"
             State.Retrying -> "重试中"
             State.Connected -> "已连接"
         }
         val join = current.endpoint?.let { endpoint -> current.gamePort?.let(endpoint::gameAddress) }?.let { "，加入地址：$it" } ?: ""
-        return "DM房主：${state}，房间：${current.hostId}${join}；${DmWorldCheckpointService.status()}"
+        return Component.literal("DM房主：${state}，房间：")
+            .append(copyableHostId(current.hostId))
+            .append("${join}；${DmWorldCheckpointService.status()}")
     }
 
     private fun isCurrent(hosting: Hosting): Boolean = active === hosting &&
@@ -304,8 +309,26 @@ object DmHostService {
         Minecraft.getInstance().getSingleplayerServer() === hosting.owner
 
     private fun clickableAddress(address: String): Component =
-        Component.literal("DM加入地址：${address}").withStyle(ChatFormatting.UNDERLINE).withStyle { style ->
-            style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, address))
+        copyable("DM加入地址：${address}", address, "点此复制加入地址").withStyle(ChatFormatting.UNDERLINE)
+
+    /**
+     * The room ID underlined, then a green 「[点此复制]」; a click on either copies the ID that guests
+     * type into 「加入DM房间」. The parts hang off an unstyled root, because appended parts take on
+     * the style of the part they are appended to.
+     */
+    private fun copyableHostId(hostId: UUID): Component {
+        val id = hostId.toString()
+        return Component.empty()
+            .append(copyable(id, id, "点此复制房间ID").withStyle(ChatFormatting.UNDERLINE))
+            .append(" ")
+            .append(copyable("[点此复制]", id, "点此复制房间ID").withStyle(ChatFormatting.GREEN))
+    }
+
+    /** [text] that copies [value] when clicked and shows [hint] on hover. */
+    private fun copyable(text: String, value: String, hint: String): MutableComponent =
+        Component.literal(text).withStyle { style ->
+            style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, value))
+                .withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint)))
         }
 
     private fun formatHost(value: String): String = when {
