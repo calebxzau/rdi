@@ -44,11 +44,14 @@ class DmHostTunnel(
         TicketRefused("账号验证失败，请重启RDI启动器后再试"),
         LoginExpired("登录已过期，请重启RDI启动器后再试"),
         NotOwner("房间已由其他玩家接管，请通过「加入DM房间」进入"),
+        TakenOver("房间已由其他玩家接管，你断线后的改动不会进入房间。请保存并退出，再通过「加入DM房间」进入"),
     }
 
     private class TerminalException(val failure: TerminalFailure) : IOException(failure.message)
 
     private var ticketRefusals = 0
+    /** Set once the gateway accepted this host; see [afterRefusal]. */
+    @Volatile private var wasReady = false
 
     private val logger = LoggerFactory.getLogger(DmHostTunnel::class.java)
     private val closed = AtomicBoolean(false)
@@ -92,7 +95,7 @@ class DmHostTunnel(
             } catch (error: Throwable) {
                 if (!closed.get()) {
                     if (error is TerminalException) {
-                        listener.onTerminal(error.failure)
+                        listener.onTerminal(afterRefusal(error.failure, wasReady))
                         break
                     }
                     retry++
@@ -139,6 +142,7 @@ class DmHostTunnel(
                 attempt.session = reply.session
                 claimId = null
                 ticketRefusals = 0
+                wasReady = true
                 control.soTimeout = CONTROL_SILENCE_MILLIS.toInt()
                 attempt.lastControlActivity.set(System.nanoTime())
                 listener.onReady(reply.session, reply.gamePort)
@@ -409,6 +413,16 @@ class DmHostTunnel(
     }
 
     companion object {
+        private val ROOM_REFUSALS = setOf(TerminalFailure.Busy, TerminalFailure.ClaimRefused, TerminalFailure.NotOwner)
+
+        /**
+         * A host the gateway accepted before is refused on reconnecting only because someone else
+         * hosts the room now, or is taking it over (the gateway answers Busy for a room it already
+         * has a host for, before asking the master); its player is told so, not that the room is busy.
+         */
+        internal fun afterRefusal(failure: TerminalFailure, wasReady: Boolean): TerminalFailure =
+            if (wasReady && failure in ROOM_REFUSALS) TerminalFailure.TakenOver else failure
+
         private fun newVirtualExecutor(name: String): ExecutorService =
             Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name(name + "-", 0).factory())
 

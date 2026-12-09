@@ -5,8 +5,8 @@ import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 
-/** Shown while this player waits for, or performs, a takeover of a room whose host left. */
-class DmTakeoverScreen(private val parent: Screen) : Screen(Component.literal("房主已离线")) {
+/** Shown from the moment a guest loses its host, while it checks the host, waits for or performs a takeover. */
+class DmTakeoverScreen(private val parent: Screen) : Screen(Component.literal(DmTakeoverService.title)) {
     private var button: Button? = null
 
     override fun init() {
@@ -27,7 +27,7 @@ class DmTakeoverScreen(private val parent: Screen) : Screen(Component.literal("�
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
-        guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 40, 0xFFFFFF)
+        guiGraphics.drawCenteredString(font, Component.literal(DmTakeoverService.title), width / 2, height / 2 - 40, 0xFFFFFF)
         guiGraphics.drawCenteredString(font, Component.literal(DmTakeoverService.status), width / 2, height / 2 - 10, 0xAAAAAA)
     }
 }

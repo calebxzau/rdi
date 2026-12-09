@@ -42,6 +42,8 @@ object DmTakeoverService {
     private const val HOSTING_START_MILLIS = 5 * 60_000L
     private const val MAX_CLAIM_FAILURES = 10
     private const val LEAVE_WORLD_MILLIS = 5 * 60_000L
+    private const val CHECKING_TITLE = "与房主的连接已中断"
+    private const val OFFLINE_TITLE = "房主已离线"
 
     enum class Step { WaitForHost, Claim, Reconnect, Abort }
 
@@ -86,6 +88,8 @@ object DmTakeoverService {
     @Volatile private var flow: Flow? = null
     @Volatile var status: String = ""
         private set
+    @Volatile var title: String = OFFLINE_TITLE
+        private set
 
     /** True when the takeover screen should offer "back" rather than "cancel". */
     val isFinished: Boolean get() = flow?.finished ?: true
@@ -96,12 +100,15 @@ object DmTakeoverService {
     /** The claim the gateway must see for this player to host [hostId], if this player was elected. */
     fun claimFor(hostId: UUID): UUID? = flow?.takeIf { it.participant.hostId == hostId }?.attempt?.claimId
 
+    /** Client thread, while the disconnect screen is up: the takeover screen replaces it at once. */
     fun begin(participant: DmParticipantSession.Participant) {
         cancel()
         val current = Flow(generation.incrementAndGet(), participant)
         flow = current
-        status = "正在检查房主状态…"
+        title = CHECKING_TITLE
+        status = "正在确认房主状态…"
         logger.info("Lost the connection to DM host {}; checking whether it went offline", participant.hostId)
+        showScreen(current)
         executor.submit { run(current) }
     }
 
@@ -111,6 +118,7 @@ object DmTakeoverService {
         val candidateId = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
         val current = Flow(generation.incrementAndGet(), DmParticipantSession.Participant(hostId, config, candidateId), parent)
         flow = current
+        title = OFFLINE_TITLE
         status = "正在申请接管房间…"
         logger.info("Taking over offline DM host {} from the join screen", hostId)
         Minecraft.getInstance().setScreen(DmTakeoverScreen(parent))
@@ -150,7 +158,7 @@ object DmTakeoverService {
         try {
             if (current.parent == null) {
                 if (!waitForOffline(current, client)) return
-                showScreen(current)
+                title = OFFLINE_TITLE
             }
             claimLoop(current, client)
         } catch (_: InterruptedException) {
@@ -172,7 +180,7 @@ object DmTakeoverService {
                     Step.Claim -> return true
                     Step.Abort -> {
                         logger.info("DM host {} is still online; not taking over", current.participant.hostId)
-                        abandon(current)
+                        finish(current, "房主仍在线，是你和房间的连接中断了。请通过「加入DM房间」重新进入")
                         return false
                     }
                     else -> {}
@@ -181,7 +189,7 @@ object DmTakeoverService {
             Thread.sleep(POLL_MILLIS)
         }
         if (isCurrent(current)) logger.info("DM host {} was not reported offline in time; not taking over", current.participant.hostId)
-        abandon(current)
+        finish(current, "没能确认房主是否离线，请稍后通过「加入DM房间」重新进入")
         return false
     }
 
