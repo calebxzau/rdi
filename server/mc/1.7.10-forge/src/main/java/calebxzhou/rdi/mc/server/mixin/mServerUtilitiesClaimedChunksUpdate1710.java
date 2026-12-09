@@ -12,7 +12,7 @@ public class mServerUtilitiesClaimedChunksUpdate1710 {
     @Inject(method = "getMaxClaimedChunks", at = @At("RETURN"), cancellable = true, remap = false)
     private void rdi$lockDisplayedMaxClaimChunks(ServerUtilitiesTeamData teamData, ForgePlayer player, CallbackInfoReturnable<Integer> cir) {
         if (cir.getReturnValueI() >= 0) {
-            cir.setReturnValue(128);
+            cir.setReturnValue(512);
         }
     }
 }
