@@ -9,40 +9,53 @@ When designing user-facing features, prefer Minecraft/player terminology over in
 For example:
 - Prefer `host`（房间） over `Docker container`.
 - Do not expose backend orchestration or deployment details unless the user specifically needs them.
+- User-facing text should describe what the feature means to a Minecraft player rather than how the backend implements it.
+
+In English (identifiers, docs, chat), 房间 is **host**, not "room". Do not rename existing `room` modules unless asked.
+
+---
 
 ## 1. Agent Workflow
-Before making code changes Explain the proposed changes and provide a concrete implementation plan.
+
+Before making code changes, explain the proposed changes and provide a concrete implementation plan.
+
+Execute and validate within the approved scope; revisit the plan only when new evidence requires a material change.
+
+Production (the live master and `\\rdi6`) changes only on the owner's explicit word. Test operations that change data (modpacks, hosts, accounts) against a local master, never against production.
+
 ---
 
 ## 2. Project Structure
 
-There is no root `gradlew` for the entire repository.
+There is no root `gradlew` for the entire repository. Run Gradle from the module's own directory (see section 9), and Cargo from the crate's own directory.
 
-Run Gradle commands from the corresponding module/project directory.
-
-Main modules:
+Some modules have their own `AGENTS.md` (for example `client/ui/`, `client/bg-renderer/`, `server/mc/1.20.1-forge/`). Read it when working there.
 
 ### `client/launcher/`
 
-The Rust + Slint launcher, which replaces the Compose launcher. Crate name `rdi-launcher`.
+The Rust + Slint launcher, crate `rdi-launcher`. Windows players run it as `start.exe` since 2026-12-09. New launcher features go here.
 Build and test with Cargo from this directory (Windows toolchain, through `pwsh.exe`).
+Releases follow the switch runbook in `client/launcher/J6-PLAN.md`.
 
 ### `client/ui/`
 
-Desktop launcher and UI (Compose, being replaced by `client/launcher/`).
+The Compose launcher. Windows players moved to `client/launcher/` on 2026-12-09; macOS and Linux players still run it. No new features. The owner decides what happens to the code: archive, never delete.
 
-Contains:
-- Compose for Desktop UI
-- Game installation logic
-- Game launching logic
-- Screens
-- Reusable UI components
+`:ui-service:gameRuntime` still builds the game runtime jars that the Slint launcher ships.
 
 UI assets and icons are located under:
 
 ```text
 client/ui/assets/src/main/resources/assets
-````
+```
+
+### `client/installer/`
+
+Rust `rdi-installer.exe` for fresh installs. It embeds the launcher package.
+
+### `client/mc/` and `server/mc/`
+
+The RDI mods per Minecraft version and loader (`1.7.10-forge`, `1.20.1-forge`, `1.20.1-fabric`, `1.21.1-neoforge`): the client side in `client/mc/`, the host side in `server/mc/`. Each version folder has its own `gradlew.bat`.
 
 ### `common/`
 
@@ -56,6 +69,8 @@ Contains:
 * Parsing services
 * Shared utilities
 
+Rust crates shared by several programs live here too (`anvilrw-rs`, `session-resume-rs`).
+
 When changing a shared DTO or model:
 
 1. Update `common` first.
@@ -68,91 +83,48 @@ Main backend.
 Technologies include:
 
 * Ktor
-* MongoDB
+* MongoDB and PostgreSQL (Exposed + Flyway)
 * Host orchestration
 
 ### `server/proxy-rs/`
 
 Rust game proxy service. Build and test with Cargo from this directory.
 
-### Standard Source Layout
+`server/proxy2` is obsolete, replaced by `proxy-rs`. Leave it alone unless asked.
 
-Gradle Kotlin modules generally use:
+### `server/dm-master/` and `server/dm-gateway/`
 
-```text
-src/main/kotlin
-src/main/resources
-src/test/kotlin
-```
+Rust services for DM (Distributed Multiplayer): a player hosts from their own game and others join through the gateway. See their `README.md`.
 
 ---
 
 ## 3. UI Guidelines
 
-### Material
+### Slint launcher (`client/launcher/ui`)
 
-Always use Material 3.
+* For icon-based actions, consider `CircleIconButton` (`ui/components/glass_button.slint`) before introducing another button style.
+* Hover hints use `hint: "...";` (drawn by `HintLayer`), never Slint's `Tooltip`: its delay cannot be shortened.
+* Paged lists load the next page on scroll with `AutoLoad` (`ui/components/auto_load.slint`). No 加载更多 button; a retry button appears only after a failed page.
+* Times in lists use `crate::human_time::relative_now` (昨天14:37, 3天前), phrased `{time}安装` / `{time}上传`. Detail views keep exact times.
+* Test the UI through the `slint-ui` MCP with `cargo preview-run` or `cargo preview-ship` (aliases in `client/launcher/.cargo/config.toml`), not with native mouse and keyboard scripts.
+* Launcher MCP tool names are `[namespace_]resource_action` in snake_case, verb last (`modpack_version_mod_add`).
+* Check macOS and Linux builds with `cargo-zigbuild` locally; anything it cannot build goes to GitHub Actions.
 
-Do not introduce or use Material 2 components.
+### Compose launcher (`client/ui/`)
 
-### Buttons
-
-Prefer `CircleIconButton` whenever it is suitable for the interaction.
-
-For icon-based actions, consider `CircleIconButton` before introducing another button style.
-
-### User-Facing Terminology
-
-Avoid exposing technical implementation details to users unless necessary.
-
-For example:
-
-Prefer:
-
-```text
-Host
-```
-
-instead of:
-
-```text
-Docker container
-```
-
-User-facing text should describe what the feature means to a Minecraft player rather than how the backend implements it.
+* Always use Material 3. Do not introduce or use Material 2 components.
+* Prefer `CircleIconButton` for icon-based actions.
+* Names: screens `*Screen.kt`, reusable cards `*Card.kt`, reusable buttons `*Button.kt`; other reusable components follow the same descriptive style.
 
 ---
 
 ## 4. Kotlin Style and Naming
 
-Use:
+Use UTF-8, 4-space indentation and the standard Kotlin naming conventions.
 
-* Kotlin
-* UTF-8
-* 4-space indentation
+Enum entries use `UpperCamelCase` (`ContentPlatform.CurseForge`), not `UPPER_SNAKE_CASE`.
 
-Naming conventions:
-
-| Element      | Convention         | Example            |
-| ------------ | ------------------ | ------------------ |
-| Class / type | `PascalCase`       | `HostManager`      |
-| File         | `PascalCase`       | `HostManager.kt`   |
-| Enum type    | `UpperCamelCase`   | `ContentPlatform`  |
-| Enum entry   | `UpperCamelCase`   | `CurseForge`       |
-| Function     | `camelCase`        | `createHost()`     |
-| Variable     | `camelCase`        | `hostId`           |
-| Constant     | `UPPER_SNAKE_CASE` | `MAX_PLAYER_COUNT` |
-
-Compose naming:
-
-* Screens: `*Screen.kt`
-* Reusable cards: `*Card.kt`
-* Reusable buttons: `*Button.kt`
-* Other reusable components should follow the same descriptive naming style.
-
----
-
-## 5. Kotlin Package Names
+### Package Names
 
 Only newly created packages should use the prefix:
 
@@ -164,17 +136,7 @@ When adding or modifying a class in an existing package, preserve that package's
 name, including existing `calebxzhou.*` packages. Do not migrate existing packages
 as part of this rule.
 
----
-
-## 6. UUIDs
-
-When introducing a model that requires a UUID, use UUIDv7.
-
-Do not introduce UUIDv4 for new model identifiers unless there is a specific compatibility requirement.
-
----
-
-## 7. Kotlin String Templates
+### String Templates
 
 When a Kotlin string template variable directly touches surrounding text, always use braces.
 
@@ -194,7 +156,15 @@ Simple unambiguous templates separated by whitespace may remain unbraced.
 
 ---
 
-## 8. Fallible Kotlin Operations
+## 5. UUIDs
+
+When introducing a model that requires a UUID, use UUIDv7.
+
+Do not introduce UUIDv4 for new model identifiers unless there is a specific compatibility requirement.
+
+---
+
+## 6. Fallible Kotlin Operations
 
 Functions that can reasonably fail should normally expose that failure explicitly.
 
@@ -253,30 +223,14 @@ Do not silently swallow meaningful failures.
 
 ---
 
-## 9. Line Endings
+## 7. Line Endings
 
 All text files use LF, except `*.bat` and `*.cmd`, which use CRLF.
 The root `.gitattributes` enforces this. Do not commit line-ending-only changes.
 
 ---
 
-## 10. WSL and Windows
-
-When running inside WSL:
-
-### Gradle Cache
-
-If Gradle cache contents need to be inspected, use the Windows host Gradle cache.
-
-Do not inspect the WSL `~/.gradle` cache as the authoritative project cache.
-
-### Running Gradle
-
-Run Gradle through Windows `pwsh.exe` and the module-local `gradlew.bat`. There is no repository-wide root `gradlew`.
-
----
-
-## 11. Chinese Text Formatting
+## 8. Chinese Text Formatting
 
 Do not add unnecessary spaces between Chinese characters and numbers or Latin letters.
 
@@ -296,7 +250,23 @@ Follow the same convention for user-facing Chinese text unless spacing is requir
 
 ---
 
-## 12. Minecraft Source Code References
+## 9. WSL and Windows
+
+When running inside WSL:
+
+### Gradle Cache
+
+If Gradle cache contents need to be inspected, use the Windows host Gradle cache.
+
+Do not inspect the WSL `~/.gradle` cache as the authoritative project cache.
+
+### Running Gradle
+
+Run Gradle through Windows `pwsh.exe` and the module-local `gradlew.bat`.
+
+---
+
+## 10. Minecraft Source Code References
 
 Minecraft/loader source code is available locally and may be inspected when implementation behavior needs to be verified.
 
@@ -320,33 +290,9 @@ Prefer consulting these sources when behavior depends on Minecraft, Forge, or Ne
 
 ---
 
-## 13. Testing
+## 11. Testing
 
-Testing stack:
-
-* Kotlin Test
-* JUnit Platform
-
-Test files should use the `*Test.kt` suffix.
-
-Examples:
-
-```text
-HostTest.kt
-ModpackTest.kt
-```
-
-Prefer focused unit tests for:
-
-* Parsing
-* Mapping
-* Service logic
-* Data transformations
-* Business rules
-
-Avoid network-dependent tests unless external dependencies are mocked.
-
----
+Kotlin tests use Kotlin Test on the JUnit Platform, in files named `*Test.kt`.
 
 ### Modpack Changes
 
@@ -360,19 +306,3 @@ module-local wrapper:
 
 If the task cannot run, report the exact blocker and do not claim that
 ModpackService validation passed.
-
-
-## 14. Change Priorities
-
-When implementing a feature that touches multiple modules, generally use this order:
-
-1. Shared model/DTO changes in `common`
-2. Backend/service changes
-3. Client integration
-4. UI changes
-5. Focused tests
-
-Adjust the order when dependencies make another sequence more appropriate.
-
-Follow the approval rules above. Execute and validate within the
-approved scope; revisit the plan only when new evidence requires a material change.
