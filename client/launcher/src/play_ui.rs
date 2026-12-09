@@ -329,7 +329,7 @@ impl PackUi {
     /// deps off the UI thread. Also makes the last room game's end stop the room connection.
     pub fn room_deps(&self, primary: &str) -> Option<impl FnOnce() -> crate::play::room::RoomDeps + Send + 'static> {
         let api = self.api.as_ref()?;
-        let (uid, account_name, is_dav) = (api.uid().ok()?, api.account_name.clone(), api.is_dav);
+        let (uid, account_name, dm_tester) = (api.uid().ok()?, api.account_name.clone(), api.is_dm_tester);
         let install = self.install_deps()?;
         let play = self.play_deps()?;
         let runtime = self.runtime.clone();
@@ -345,7 +345,7 @@ impl PackUi {
             tools: crate::paths::data_dir().join("tools"),
             account_name,
             uid,
-            is_dav,
+            dm_tester,
         })
     }
 

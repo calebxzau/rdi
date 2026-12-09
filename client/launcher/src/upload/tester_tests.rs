@@ -484,7 +484,7 @@ fn real_join_test() {
         tools: data.join("tools"),
         account_name: "unused".into(),
         uid: "000000000000000000000000".into(),
-        is_dav: false,
+        dm_tester: false,
     };
     let started = Instant::now();
     let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720) }).unwrap();

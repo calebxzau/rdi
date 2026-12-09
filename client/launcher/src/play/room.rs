@@ -78,7 +78,8 @@ pub struct RoomDeps {
     pub account_name: String,
     /// The account's ObjectId.
     pub uid: String,
-    pub is_dav: bool,
+    /// The game's DM entry is on ([`is_dm_tester`]).
+    pub dm_tester: bool,
 }
 
 pub struct RoomStart {
@@ -122,9 +123,18 @@ pub fn active_base_mods(version_mods: &[Mod], disabled: &[Mod]) -> Vec<Mod> {
         .collect()
 }
 
-/// `dmGameJvmArgs`: the game's DM entry is only on for the test account.
-pub fn dm_jvm_args(is_dav: bool, server_base: &str) -> Vec<String> {
-    if !is_dav {
+/// Accounts, by name or QQ, that test DM rooms (rdi7) with real players.
+const DM_TESTERS: [&str; 2] = ["davickk", "11111"];
+
+/// Whether the account is one of [`DM_TESTERS`]. Separate from `is_dav`, which also manages
+/// packs and rooms.
+pub fn is_dm_tester(name: &str, qq: &str) -> bool {
+    DM_TESTERS.iter().any(|tester| *tester == name || *tester == qq)
+}
+
+/// `dmGameJvmArgs`: the game's DM entry is only on for the DM test accounts.
+pub fn dm_jvm_args(dm_tester: bool, server_base: &str) -> Vec<String> {
+    if !dm_tester {
         return vec![];
     }
     let host = reqwest::Url::parse(server_base).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
@@ -605,7 +615,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.extend(dm_jvm_args(deps.is_dav, &deps.install.server.base()));
+    jvm.extend(dm_jvm_args(deps.dm_tester, &deps.install.server.base()));
     if stopped() {
         return Ok(());
     }
@@ -693,6 +703,8 @@ mod tests {
         assert_eq!(with_game_addr("one line", "x").unwrap_err().to_string(), "RDI参数错误，请重新启动房间");
         assert_eq!(dm_jvm_args(true, "https://rdi.example:443"), ["-Drdi.dm.server=http://rdi.example:15566"]);
         assert!(dm_jvm_args(false, "https://rdi.example:443").is_empty());
+        assert!(is_dm_tester("davickk", "") && is_dm_tester("11111", "") && is_dm_tester("玩家甲", "11111"));
+        assert!(!is_dm_tester("玩家甲", "22222") && !is_dm_tester("", "") && !is_dm_tester("111111", "1111"));
         assert!(supports_forgeguard("某某GTO") && !supports_forgeguard("GTO包"));
         assert!(has_game_tools("1.21.1") && has_game_tools("1.20.1") && !has_game_tools("1.7.10"));
         assert_eq!(forgeguard_jvm_arg(Path::new("C:/rdi/lib/forgeguard.jar")), "-javaagent:C:/rdi/lib/forgeguard.jar");
