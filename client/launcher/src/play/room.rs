@@ -132,13 +132,16 @@ pub fn is_dm_tester(name: &str, qq: &str) -> bool {
     DM_TESTERS.iter().any(|tester| *tester == name || *tester == qq)
 }
 
+/// dm-master for the DM test. The closed test runs inside the owner's LAN, so the testers reach
+/// the server machine by its LAN name; a test over the internet needs the RDI master's host again.
+const DM_TEST_SERVER: &str = "http://rdi6:15566";
+
 /// `dmGameJvmArgs`: the game's DM entry is only on for the DM test accounts.
-pub fn dm_jvm_args(dm_tester: bool, server_base: &str) -> Vec<String> {
+pub fn dm_jvm_args(dm_tester: bool) -> Vec<String> {
     if !dm_tester {
         return vec![];
     }
-    let host = reqwest::Url::parse(server_base).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
-    vec![format!("-Drdi.dm.server=http://{host}:15566")]
+    vec![format!("-Drdi.dm.server={DM_TEST_SERVER}")]
 }
 
 /// `Modpack.supportForgeGuard`.
@@ -615,7 +618,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.extend(dm_jvm_args(deps.dm_tester, &deps.install.server.base()));
+    jvm.extend(dm_jvm_args(deps.dm_tester));
     if stopped() {
         return Ok(());
     }
@@ -701,8 +704,8 @@ mod tests {
         assert_eq!(arg, "https://rdi.example:65331\n127.0.0.1:55667\n我的房间\n20001\nu\n玩家甲");
         assert_eq!(with_game_addr(&arg, "127.0.0.1:61234").unwrap().lines().nth(1), Some("127.0.0.1:61234"));
         assert_eq!(with_game_addr("one line", "x").unwrap_err().to_string(), "RDI参数错误，请重新启动房间");
-        assert_eq!(dm_jvm_args(true, "https://rdi.example:443"), ["-Drdi.dm.server=http://rdi.example:15566"]);
-        assert!(dm_jvm_args(false, "https://rdi.example:443").is_empty());
+        assert_eq!(dm_jvm_args(true), ["-Drdi.dm.server=http://rdi6:15566"]);
+        assert!(dm_jvm_args(false).is_empty());
         assert!(is_dm_tester("davickk", "") && is_dm_tester("11111", "") && is_dm_tester("玩家甲", "11111"));
         assert!(!is_dm_tester("玩家甲", "22222") && !is_dm_tester("", "") && !is_dm_tester("111111", "1111"));
         assert!(supports_forgeguard("某某GTO") && !supports_forgeguard("GTO包"));
