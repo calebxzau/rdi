@@ -1,0 +1,224 @@
+#!/bin/bash
+# rdi-deploy: the only thing the rdi-deploy SSH key may run on rdi6 (forced command in
+# ~rdi-deploy/.ssh/authorized_keys). It replaces RDI jars that the master serves, atomically and
+# only after checking their sha1, keeps the replaced versions, and logs every change.
+#
+#   core <version> <sha1>          stdin -> /opt/rdi/master/client-libs/rdi-5-mc-client-<version>.jar
+#   server-mod <version> <sha1>    stdin -> /opt/rdi/master/game-libs/<version>/mods/rdi-5-mc-server-<version>.jar
+#   list                           live jars with size, sha1 and time
+#   history <kind> <version>       kept versions of one jar, newest first
+#   rollback <kind> <version> [sha1-prefix]
+#                                  back to the newest kept version that differs from the live one, or
+#                                  to the kept version matching the prefix; the live one is kept first
+#
+# sshd passes the client's command in SSH_ORIGINAL_COMMAND. It is split into words and checked
+# against fixed lists; it is never evaluated. Install and usage: README.md next to this file.
+set -euo pipefail
+export LC_ALL=C
+umask 022
+
+VERSIONS=(1.7.10-forge 1.20.1-forge 1.20.1-fabric 1.21.1-neoforge)
+KEEP=10
+MAX_BYTES=$((64 * 1024 * 1024))
+ROOT=""
+# Test hooks only: sshd sets SSH_CONNECTION in every session, so a client can never use them.
+if [ -z "${SSH_CONNECTION:-}" ]; then
+    ROOT=${RDI_DEPLOY_ROOT:-}
+    MAX_BYTES=${RDI_DEPLOY_MAX_BYTES:-$MAX_BYTES}
+fi
+MASTER_DIR="$ROOT/opt/rdi/master"
+STATE_DIR="$ROOT/var/lib/rdi-deploy"
+ARCHIVE_DIR="$STATE_DIR/archive"
+LOG_FILE="$STATE_DIR/deploy.log"
+
+COMMAND_TEXT=""
+TMP=""
+trap '[ -z "$TMP" ] || rm -f -- "$TMP"' EXIT
+
+log() {
+    local from=${SSH_CLIENT:-local}
+    printf '%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "${from%% *}" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+fail() {
+    log "FAIL [$COMMAND_TEXT] $*"
+    printf 'ERROR %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat >&2 <<'EOF'
+用法:
+  core <版本> <sha1>              从stdin读入客户端core jar并发布
+  server-mod <版本> <sha1>        从stdin读入房间服务端mod jar并发布
+  list                            线上的jar
+  history <core|server-mod> <版本>
+  rollback <core|server-mod> <版本> [sha1前缀]
+版本: 1.7.10-forge 1.20.1-forge 1.20.1-fabric 1.21.1-neoforge
+EOF
+    exit 2
+}
+
+sha1_of() { sha1sum -- "$1" | cut -c1-40; }
+
+# Sets DIR, NAME, TARGET (the live jar) and KEPT (its archive folder) for a kind and version.
+locate() {
+    local version ok=""
+    for version in "${VERSIONS[@]}"; do [ "$version" = "$2" ] && ok=1; done
+    [ -n "$ok" ] || fail "不支持的版本：$2"
+    case "$1" in
+        core) DIR="$MASTER_DIR/client-libs"; NAME="rdi-5-mc-client-$2.jar" ;;
+        server-mod) DIR="$MASTER_DIR/game-libs/$2/mods"; NAME="rdi-5-mc-server-$2.jar" ;;
+        *) fail "未知类型：$1" ;;
+    esac
+    TARGET="$DIR/$NAME"
+    KEPT="$ARCHIVE_DIR/$1/$2"
+}
+
+lock() {
+    mkdir -p -- "$STATE_DIR"
+    exec 9>>"$STATE_DIR/lock"
+    flock -w 120 9 || fail "另一个发布正在进行"
+}
+
+# Keeps a copy of the live jar: one entry per sha1, named <time>-<sha1>.jar, newest KEEP entries.
+keep_live() {
+    [ -f "$TARGET" ] || return 0
+    local sha1 stamp old
+    sha1=$(sha1_of "$TARGET")
+    mkdir -p -- "$KEPT"
+    rm -f -- "$KEPT"/*-"$sha1".jar
+    stamp=$(date -u +%Y%m%dT%H%M%S%3NZ)
+    # A hard link costs nothing, but the kernel only allows it for files this user may write;
+    # files someone else put there are copied.
+    if ! ln -- "$TARGET" "$KEPT/$stamp-$sha1.jar" 2>/dev/null; then
+        cp --preserve=timestamps -- "$TARGET" "$KEPT/.$stamp.tmp"
+        mv -f -- "$KEPT/.$stamp.tmp" "$KEPT/$stamp-$sha1.jar"
+    fi
+    kept_files | tail -n +$((KEEP + 1)) | while read -r old; do
+        rm -f -- "${KEPT:?}/$old"
+    done
+}
+
+# Makes TMP (inside DIR) the live jar. rename(2) within one folder is atomic: the master and
+# players see either the old file or the new one, never a partly written one.
+replace_live() {
+    chmod 644 -- "$TMP"
+    sync -- "$TMP" 2>/dev/null || true
+    keep_live
+    mv -f -- "$TMP" "$TARGET"
+    TMP=""
+    sync -- "$DIR" 2>/dev/null || true
+}
+
+# Kept jars of KEPT, newest first.
+kept_files() {
+    find "$KEPT" -maxdepth 1 -type f -name '*-*.jar' -printf '%f\n' 2>/dev/null | sort -r
+}
+
+new_tmp() {
+    TMP=$(mktemp -p "$DIR" --suffix=.part .rdi-deploy.XXXXXX)
+}
+
+cmd_deploy() {
+    [ "$#" -eq 3 ] || usage
+    locate "$1" "$2"
+    [[ "$3" =~ ^[0-9a-f]{40}$ ]] || fail "sha1格式不对：$3"
+    [ -d "$DIR" ] || fail "目标目录不存在：$DIR"
+    lock
+    new_tmp
+    head -c $((MAX_BYTES + 1)) > "$TMP"
+    local size old=""
+    size=$(stat -c %s -- "$TMP")
+    [ "$size" -le "$MAX_BYTES" ] || fail "文件超过${MAX_BYTES}字节上限"
+    [ "$(sha1_of "$TMP")" = "$3" ] || fail "收到的文件sha1不是$3（收到${size}字节，上传可能不完整）"
+    [ "$(head -c 4 -- "$TMP" | od -An -tx1 | tr -d ' \n')" = 504b0304 ] || fail "不是jar文件"
+    [ -f "$TARGET" ] && old=$(sha1_of "$TARGET")
+    if [ "$old" = "$3" ]; then
+        log "UNCHANGED $1 $2 $3"
+        printf 'UNCHANGED %s %s %s\n' "$1" "$2" "${3:0:8}"
+        return 0
+    fi
+    replace_live
+    log "OK $1 $2 ${old:-new} -> $3 ${size}B"
+    old=${old:0:8}
+    printf 'OK %s %s %s -> %s (%s bytes)\n' "$1" "$2" "${old:-new}" "${3:0:8}" "$size"
+}
+
+cmd_list() {
+    [ "$#" -eq 0 ] || usage
+    local kind version
+    for kind in core server-mod; do
+        for version in "${VERSIONS[@]}"; do
+            locate "$kind" "$version"
+            if [ -f "$TARGET" ]; then
+                printf '%-10s %-16s %10s  %s  %s\n' "$kind" "$version" "$(stat -c %s -- "$TARGET")" \
+                    "$(sha1_of "$TARGET")" "$(date -u -r "$TARGET" +%FT%TZ)"
+            else
+                printf '%-10s %-16s %10s\n' "$kind" "$version" missing
+            fi
+        done
+    done
+}
+
+cmd_history() {
+    [ "$#" -eq 2 ] || usage
+    locate "$1" "$2"
+    local file
+    if [ -d "$KEPT" ]; then
+        kept_files | while read -r file; do
+            printf '%s  %10s\n' "$file" "$(stat -c %s -- "$KEPT/$file")"
+        done
+    fi
+    [ -n "$(kept_files)" ] || echo "（没有保留的版本）"
+}
+
+cmd_rollback() {
+    { [ "$#" -ge 2 ] && [ "$#" -le 3 ]; } || usage
+    locate "$1" "$2"
+    local prefix=${3:-} live="" pick="" file sha
+    [ -z "$prefix" ] || [[ "$prefix" =~ ^[0-9a-f]{8,40}$ ]] || fail "sha1前缀要8到40位十六进制"
+    lock
+    [ -f "$TARGET" ] && live=$(sha1_of "$TARGET")
+    [ -d "$KEPT" ] || fail "没有保留的版本"
+    while read -r file; do
+        sha=${file#*-}
+        sha=${sha%.jar}
+        if [ -n "$prefix" ]; then
+            if [[ "$sha" == "$prefix"* ]]; then pick=$file; break; fi
+        elif [ "$sha" != "$live" ]; then
+            pick=$file; break
+        fi
+    done < <(kept_files)
+    [ -n "$pick" ] || fail "找不到可回滚的版本"
+    sha=${pick#*-}
+    sha=${sha%.jar}
+    if [ "$sha" = "$live" ]; then
+        printf 'UNCHANGED %s %s %s\n' "$1" "$2" "${sha:0:8}"
+        return 0
+    fi
+    new_tmp
+    cp -- "$KEPT/$pick" "$TMP"
+    [ "$(sha1_of "$TMP")" = "$sha" ] || fail "保留的文件已损坏：$pick"
+    replace_live
+    log "ROLLBACK $1 $2 ${live:-none} -> $sha"
+    live=${live:0:8}
+    printf 'OK rollback %s %s %s -> %s\n' "$1" "$2" "${live:-none}" "${sha:0:8}"
+}
+
+if [ -n "${SSH_ORIGINAL_COMMAND+set}" ]; then
+    COMMAND_TEXT=$SSH_ORIGINAL_COMMAND
+    case "$COMMAND_TEXT" in *[![:print:]]*) usage ;; esac
+    read -r -a ARGS <<< "$COMMAND_TEXT"
+else
+    ARGS=("$@")
+    COMMAND_TEXT="$*"
+fi
+
+case "${ARGS[0]:-}" in
+    core|server-mod) cmd_deploy "${ARGS[@]}" ;;
+    list) cmd_list "${ARGS[@]:1}" ;;
+    history) cmd_history "${ARGS[@]:1}" ;;
+    rollback) cmd_rollback "${ARGS[@]:1}" ;;
+    *) usage ;;
+esac

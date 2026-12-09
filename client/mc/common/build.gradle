@@ -1,5 +1,6 @@
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 plugins {
     id('java')
@@ -18,15 +19,21 @@ dependencies {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = "UTF-8"
 }
-static void registerClientCopyTask(String taskName, Project project, List<String> extraDestinations = []) {
+/**
+ * Copies the built jar to the local master and launcher run folders. With [release] it is then
+ * published to rdi6 through the rdi-deploy SSH account (server/deploy/README.md), which checks
+ * its sha1 and swaps it in atomically. All the work is inside doLast and uses only local values,
+ * as the configuration cache requires.
+ */
+static void registerClientCopyTask(String taskName, Project project, boolean release) {
     project.tasks.register(taskName) {
         dependsOn project.tasks.named('build')
         def artifact = project.layout.buildDirectory.file("libs/rdi-${project.version}.jar")
-        def baseDestinations = [
+        def mcVersionSlug = project.version.toString().replace("5-mc-client-", "")
+        def destinationDirs = [
                 project.layout.projectDirectory.dir('..\\..\\..\\server\\master\\run\\client-libs'),
                 project.layout.projectDirectory.dir('..\\..\\ui\\run\\dl-mods')
         ]
-        def destinationDirs = baseDestinations + extraDestinations.collect { project.layout.projectDirectory.dir(it) }
 
         doLast {
             def jarFile = artifact.get().asFile
@@ -43,10 +50,28 @@ static void registerClientCopyTask(String taskName, Project project, List<String
                         StandardCopyOption.REPLACE_EXISTING
                 )
             }
+            if (release) {
+                def digest = MessageDigest.getInstance("SHA-1")
+                jarFile.eachByte(65536) { byte[] buffer, int length -> digest.update(buffer, 0, length) }
+                def sha1 = digest.digest().encodeHex().toString()
+                def key = System.getenv("RDI_DEPLOY_KEY") ?: new File(System.getProperty("user.home"), ".ssh/rdi-deploy").path
+                def host = System.getenv("RDI_DEPLOY_HOST") ?: "rdi-deploy@rdi6"
+                def ssh = new ProcessBuilder("ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                        "-o", "ConnectTimeout=15", host, "core", mcVersionSlug, sha1)
+                        .redirectInput(jarFile)
+                        .redirectErrorStream(true)
+                        .start()
+                def output = ssh.inputStream.getText("UTF-8").trim()
+                def exit = ssh.waitFor()
+                println(output)
+                if (exit != 0 || !output.readLines().any { it.startsWith("OK ") || it.startsWith("UNCHANGED ") }) {
+                    throw new GradleException("发布到rdi6失败（ssh退出码${exit}）")
+                }
+            }
         }
     }
 }
 ext.registerClientCopyTask = { Project targetProject ->
-    registerClientCopyTask("出core-local", targetProject,[])
-    registerClientCopyTask("出core-release", targetProject,["\\\\rdi6\\rdi\\master\\client-libs\\"])
+    registerClientCopyTask("出core-local", targetProject, false)
+    registerClientCopyTask("出core-release", targetProject, true)
 }
