@@ -1,17 +1,23 @@
 package calebxzau.rdi.mc.client.syncchunk
 
+import com.mojang.authlib.GameProfile
 import com.mojang.brigadier.arguments.IntegerArgumentType
 import net.minecraft.commands.Commands
 import net.minecraft.network.chat.Component
+import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerPlayer
 import net.neoforged.api.distmarker.Dist
 import net.neoforged.bus.api.SubscribeEvent
 import net.neoforged.fml.common.EventBusSubscriber
 import net.neoforged.neoforge.event.RegisterCommandsEvent
+import org.slf4j.LoggerFactory
+import java.util.UUID
 
 @EventBusSubscriber(modid = "rdi", value = [Dist.CLIENT])
 object SyncChunkIntegratedCommands {
     private const val PAGE_SIZE = 10
+    private val logger = LoggerFactory.getLogger(SyncChunkIntegratedCommands::class.java)
+    private val ownerNames = SyncChunkOwnerNames()
 
     @SubscribeEvent
     @JvmStatic
@@ -44,12 +50,45 @@ object SyncChunkIntegratedCommands {
             player.sendSystemMessage(Component.literal("页码超出范围，有效页码：1-$pages"))
             return 0
         }
-        val from = (page - 1) * PAGE_SIZE
-        player.sendSystemMessage(Component.literal("同步区块：${entries.size}/${limits.maxTotal}，第${page}/${pages}页"))
-        entries.drop(from).take(PAGE_SIZE).forEach { entry ->
-            val owner = player.server.playerList.getPlayer(entry.ownerId)?.gameProfile?.name ?: entry.ownerId.toString()
-            player.sendSystemMessage(Component.literal("${entry.key.dimensionId} ${entry.key.chunkX},${entry.key.chunkZ}（$owner）"))
+        val shown = entries.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE)
+        val header = "同步区块：${entries.size}/${limits.maxTotal}，第${page}/${pages}页"
+        val server = player.server
+        val owners = shown.map { it.ownerId }.distinct()
+        val local = owners.mapNotNull { id -> localName(server, id)?.let { id to it } }.toMap()
+        val missing = owners.filterNot(local::containsKey)
+        if (missing.isEmpty()) {
+            send(player, header, shown, local)
+            return 1
+        }
+        // Owners the server cannot name are asked of the RDI master off the server thread; the page
+        // follows once they are named or the lookup times out, still in order.
+        ownerNames.lookup(missing) { id -> fetchName(server, id) }.thenAccept { fetched ->
+            server.execute {
+                if (!server.isRunning) return@execute
+                fetched.forEach { (id, name) -> server.profileCache?.add(GameProfile(id, name)) }
+                if (!player.hasDisconnected()) send(player, header, shown, local + fetched)
+            }
+        }.exceptionally { error ->
+            logger.error("Cannot list the sync chunks of page {}", page, error)
+            null
         }
         return 1
+    }
+
+    /** An online player's name, or one the server's user cache remembers; both are in memory. */
+    private fun localName(server: MinecraftServer, id: UUID): String? =
+        server.playerList.getPlayer(id)?.gameProfile?.name ?: server.profileCache?.get(id)?.orElse(null)?.name
+
+    /** Blocks on the RDI master: call it off the server thread only. */
+    private fun fetchName(server: MinecraftServer, id: UUID): Result<String> = runCatching {
+        server.sessionService.fetchProfile(id, false)?.profile()?.name ?: error("no profile for $id")
+    }
+
+    private fun send(player: ServerPlayer, header: String, shown: List<DmSyncChunkEntry>, names: Map<UUID, String>) {
+        player.sendSystemMessage(Component.literal(header))
+        shown.forEach { entry ->
+            val owner = names[entry.ownerId] ?: entry.ownerId.toString()
+            player.sendSystemMessage(Component.literal("${entry.key.dimensionId} ${entry.key.chunkX},${entry.key.chunkZ}（$owner）"))
+        }
     }
 }
