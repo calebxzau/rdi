@@ -59,6 +59,7 @@ enum Reply {
     Resolved(u64, Result<std::collections::BTreeMap<String, Value>>),
     Directory(u64, PathBuf, Result<Vec<crate::import::scanner::Candidate>>),
     Packs(u64, PackList),
+    PackDeleted(u64, Result<()>),
     OptionsLoaded(u64, Result<pack_options::Loaded>),
     OptionsSaved(u64, Draft, bool, Result<()>),
     Pick(u64, String, Result<Option<String>>),
@@ -108,6 +109,7 @@ pub struct PackUi {
     pack_dirs: HashMap<String, PathBuf>,
     /// U4e1: the installed packs by version id, for the 模组/材质/光影 pages.
     installed: HashMap<String, InstalledPack>,
+    delete_target: Option<InstalledPack>,
     options: OptionsState,
     java_was_enabled: bool,
     candidates: Rc<VecModel<CandidateRow>>,
@@ -177,6 +179,7 @@ impl PackUi {
             loaded_packs: None,
             pack_dirs: Default::default(),
             installed: Default::default(),
+            delete_target: None,
             options: OptionsState::default(),
             java_was_enabled: false,
             candidates,
@@ -248,6 +251,7 @@ impl PackUi {
         self.loaded_packs = None;
         self.pack_dirs.clear();
         self.installed.clear();
+        self.delete_target = None;
         self.installer = Value::Null;
         self.archive_cancel.cancel();
         self.import_generation += 1;
@@ -259,6 +263,7 @@ impl PackUi {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_local_play(false);
             ui.set_pack_menu(false);
+            ui.set_pack_delete(false);
             ui.set_install_editor(false);
             ui.set_install_missing(false);
             ui.set_install_prompt(false);
@@ -604,6 +609,25 @@ impl PackUi {
             let _ = tx.send(Reply::Packs(generation, list));
         });
     }
+
+    fn confirm_delete(&mut self, ui: &AppWindow) {
+        let Some(pack) = self.delete_target.take() else {
+            return;
+        };
+        ui.set_pack_delete_busy(true);
+        let (tasks, play) = (self.native_tasks.clone(), self.play.clone());
+        let (tx, generation) = (self.tx.clone(), self.generation);
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::pack_install::trash_installed(&tasks, &play, &pack.directory, &pack.id)
+            })
+            .await
+            .context("删除整合包的任务失败")
+            .and_then(|result| result);
+            let _ = tx.send(Reply::PackDeleted(generation, result));
+        });
+    }
+
     fn open_options(&mut self, ui: &AppWindow) {
         let version_id = ui.get_pack_selected_id().to_string();
         self.options = OptionsState {
@@ -785,6 +809,21 @@ impl PackUi {
                 self.import_command(command,json!({"action":command,"value":value,"index":value.parse::<usize>().unwrap_or(0)}));
             }
             "packs.refresh" => self.refresh_packs(),
+            "delete.ask" if !ui.get_pack_delete_busy() => {
+                ui.set_pack_menu(false);
+                let Some(pack) = self.installed.get(value).cloned() else {
+                    ui.set_action_error("找不到这个整合包，请刷新列表".into());
+                    return;
+                };
+                ui.set_pack_delete_name(options_title(&pack.id, &pack.name, &pack.version).into());
+                self.delete_target = Some(pack);
+                ui.set_pack_delete(true);
+            }
+            "delete.cancel" if !ui.get_pack_delete_busy() => {
+                self.delete_target = None;
+                ui.set_pack_delete(false);
+            }
+            "delete.confirm" => self.confirm_delete(&ui),
             "menu" => {
                 ui.set_pack_menu(false);
                 match value {
@@ -1027,6 +1066,23 @@ impl PackUi {
                         .collect();
                     self.installed = list.packs.iter().map(|p| (p.id.clone(), p.clone())).collect();
                     self.loaded_packs = Some(list.packs);
+                }
+                Reply::PackDeleted(generation, result) => {
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_pack_delete_busy(false);
+                        ui.set_pack_delete(false);
+                        match result {
+                            Ok(()) if generation == self.generation => ui.invoke_notify("已将整合包移入回收站".into()),
+                            Ok(()) => {}
+                            Err(error) => {
+                                tracing::warn!(error = %format!("{error:#}"), "删除本地整合包失败");
+                                if generation == self.generation {
+                                    ui.set_action_error(format!("{error:#}").into());
+                                }
+                            }
+                        }
+                    }
+                    self.refresh_packs();
                 }
                 Reply::OptionsLoaded(g, result) if g == self.options.generation => {
                     let Some(ui) = self.ui.upgrade() else {

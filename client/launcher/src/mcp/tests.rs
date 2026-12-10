@@ -344,11 +344,11 @@ fn status_reports_player_games_and_active_tasks() {
 
     let server = crate::api::server::ServerApi::with_token("http://127.0.0.1:9", "jwt");
     *ui.account.lock().unwrap() = Some((crate::api::Client::for_test(server, "66a000000000000000000001", "acc"), "玩家甲".into()));
-    let local = context.sessions.admit("单机 - A", "local_a", false).unwrap();
-    let room = context.sessions.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let local = context.sessions.admit("单机 - A", "local_a", false).unwrap().unwrap();
+    let room = context.sessions.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     context.sessions.expect_game_tools(&room);
     context.sessions.game_line(&room, "[12:00:01] [Render thread/INFO] [RDI/]: AI MCP URL: http://127.0.0.1:61234/mcp");
-    let ended = context.sessions.admit("单机 - B", "local_b", false).unwrap();
+    let ended = context.sessions.admit("单机 - B", "local_b", false).unwrap().unwrap();
     context.sessions.mark_exited(&ended, Some("已停止".into()));
     let task = context.tasks.submit(runtime.handle(), "完整下载整合包 甲".into(), "k".into(), |c| {
         while !c.cancel.cancelled() {
@@ -395,7 +395,7 @@ fn game_address_is_exact_first_and_cleared_on_exit() {
         assert_eq!(game_mcp_url(bad), None, "{bad}");
     }
     let sessions = crate::play::Sessions::default();
-    let id = sessions.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let id = sessions.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     let ai = |s: &crate::play::Sessions| s.views().into_iter().find(|v| v.id == id).unwrap().ai;
     sessions.game_line(&id, "AI MCP URL: http://127.0.0.1:5000/mcp");
     assert_eq!(ai(&sessions), GameAi::Unsupported, "only games started with the RDI core take an address");
@@ -612,7 +612,7 @@ fn game_log_and_stop_pick_the_right_game() {
     let (context, _) = context_with_ui();
     let (error, message) = call(&context, &runtime, "game_log_get", json!({}));
     assert_eq!((error, message), (true, json!("还没有启动过游戏")));
-    let first = context.sessions.admit("单机 - A", "local_a", false).unwrap();
+    let first = context.sessions.admit("单机 - A", "local_a", false).unwrap().unwrap();
     for i in 0..600 {
         context.sessions.append(&first, format!("line {i}"));
     }
@@ -629,7 +629,7 @@ fn game_log_and_stop_pick_the_right_game() {
         assert!(error, "tail {bad}");
     }
 
-    let second = context.sessions.admit("单机 - B", "local_b", false).unwrap();
+    let second = context.sessions.admit("单机 - B", "local_b", false).unwrap().unwrap();
     let (error, message) = call(&context, &runtime, "game_log_get", json!({}));
     assert!(error && message.as_str().unwrap().contains(&second), "lists the games: {message}");
     let (_, log) = call(&context, &runtime, "game_log_get", json!({"session": second}));
@@ -743,7 +743,7 @@ fn fake_game() -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 fn ready_game(sessions: &crate::play::Sessions, title: &str, url: &str) -> String {
-    let id = sessions.admit_room(title, &format!("pack_{title}"), false).unwrap();
+    let id = sessions.admit_room(title, &format!("pack_{title}"), false).unwrap().unwrap();
     sessions.expect_game_tools(&id);
     sessions.game_line(&id, format!("[main/INFO]: AI MCP URL: {url}"));
     id
@@ -756,13 +756,13 @@ fn game_tools_pick_the_game_with_an_address() {
     let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!((error, message), (true, json!("没有正在运行的游戏")));
 
-    let local = context.sessions.admit("单机 - A", "local_a", false).unwrap();
+    let local = context.sessions.admit("单机 - A", "local_a", false).unwrap().unwrap();
     let (_, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(message, "这个游戏不支持AI操作");
     let (_, message) = call(&context, &runtime, "game_tool_list", json!({"session": local}));
     assert_eq!(message, "这个游戏不支持AI操作");
 
-    let starting = context.sessions.admit_room("游玩 甲", "pack_a", false).unwrap();
+    let starting = context.sessions.admit_room("游玩 甲", "pack_a", false).unwrap().unwrap();
     context.sessions.expect_game_tools(&starting);
     let (_, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(message, "游戏还在启动，请稍后再试");

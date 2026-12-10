@@ -231,7 +231,7 @@ pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Adm
     let server = deps.install.server.base();
     let play_arg = play_arg(&server, "127.0.0.1:55667", &pack.detail.name, pack.detail.port, &uuid, &name);
     let title = format!("标记要保留的区块 {}", pack.detail.name);
-    let Some(session) = deps.play.sessions.admit_room(&title, &pack.version_id, request.allow_duplicate) else {
+    let Some(session) = deps.play.sessions.admit_room(&title, &pack.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
     };
     let prepared = Prepared {
@@ -279,7 +279,7 @@ pub async fn start(deps: &RoomDeps, request: RoomStart) -> Result<RoomOutcome> {
         tracing::warn!(error = %format!("{error:#}"), "记录游玩次数失败");
     }
     let title = format!("游玩 {}", detail.name);
-    let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate) else {
+    let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate)? else {
         return Ok(RoomOutcome::Admitted(Admitted::Duplicate));
     };
     deps.play.sessions.set_relaunch(&session, super::Relaunch::Room { host_id: host.clone() });
@@ -435,7 +435,7 @@ pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted>
     let uuid = uuid_of(&deps.uid)?;
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
     let title = format!("单机 - {}", pack.name);
-    let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate) else {
+    let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
     };
     deps.play.sessions.set_relaunch(&session, super::Relaunch::Solo { version_id: request.version_id.clone() });

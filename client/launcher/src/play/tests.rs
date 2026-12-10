@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn pack_removal_and_game_admission_exclude_each_other() {
+    let sessions = Sessions::default();
+    let id = sessions.admit("单机", "local_a", false).unwrap().unwrap();
+    assert!(sessions.reserve_pack_removal("local_a").is_err());
+    sessions.mark_exited(&id, None);
+
+    let removal = sessions.reserve_pack_removal("local_a").unwrap();
+    assert!(sessions.reserve_pack_removal("local_a").is_err());
+    assert!(sessions.admit("单机", "local_a", true).is_err());
+    assert!(sessions.admit_room("游玩", "local_a", true).is_err());
+    assert!(sessions.admit("单机", "local_b", false).unwrap().is_some());
+
+    drop(removal);
+    assert!(sessions.admit("单机", "local_a", false).unwrap().is_some());
+}
+
+#[test]
 fn offline_accounts_match_java_name_uuids() {
     // UUID.nameUUIDFromBytes("OfflinePlayer:Steve") in Java.
     assert_eq!(offline_account(" Steve ").unwrap().uuid, "5627dd98-e6be-3c21-b8a8-e92344183641");
@@ -14,9 +31,9 @@ fn offline_accounts_match_java_name_uuids() {
 #[test]
 fn duplicate_check_counts_running_sessions() {
     let s = Sessions::default();
-    let first = s.admit("单机 - A", "local_a", false).unwrap();
-    assert!(s.admit("单机 - A", "local_a", false).is_none());
-    let second = s.admit("单机 - A", "local_a", true).unwrap();
+    let first = s.admit("单机 - A", "local_a", false).unwrap().unwrap();
+    assert!(s.admit("单机 - A", "local_a", false).unwrap().is_none());
+    let second = s.admit("单机 - A", "local_a", true).unwrap().unwrap();
     assert_eq!(s.alive_count("local_a"), 2);
     s.stop(&first, false).unwrap();
     s.stop(&second, true).unwrap();
@@ -37,13 +54,13 @@ fn stop_kills_a_running_process_and_attach_after_stop_kills_it_too() {
             std::process::Command::new("sleep").arg("30").spawn().unwrap()
         }
     };
-    let id = s.admit("t", "v", false).unwrap();
+    let id = s.admit("t", "v", false).unwrap().unwrap();
     let child = s.attach(&id, sleeper(), None).unwrap();
     assert!(s.views()[0].running);
     s.stop(&id, true).unwrap();
     assert!(child.lock().unwrap().wait().is_ok());
     assert_eq!(s.alive_count("v"), 0);
-    let late = s.admit("t", "v", false).unwrap();
+    let late = s.admit("t", "v", false).unwrap().unwrap();
     s.stop(&late, false).unwrap();
     assert!(s.attach(&late, sleeper(), None).is_none());
 }
@@ -67,9 +84,9 @@ fn running_games_are_recorded_recovered_and_stopped() {
     let journal = dir.join("running_games.json");
     let first = Sessions::default();
     first.set_journal(journal.clone());
-    let room = first.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let room = first.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     let child = first.attach(&room, sleeper(), Some(55668)).unwrap();
-    let local = first.admit("单机 - A", "local_a", false).unwrap();
+    let local = first.admit("单机 - A", "local_a", false).unwrap().unwrap();
     let local_child = first.attach(&local, sleeper(), Some(1)).unwrap();
     let recorded = recovery::read(&journal).unwrap();
     assert_eq!(recorded.len(), 2);
@@ -86,7 +103,7 @@ fn running_games_are_recorded_recovered_and_stopped() {
     assert_eq!(second.alive_count("pack_1"), 1);
     assert_eq!(second.recovered_room_port(), Some(55668));
     assert!(second.lines(&room)[0].starts_with("[RDI] 已恢复对此游戏的管理"));
-    assert!(second.admit_room("游玩 房间", "pack_1", false).is_none(), "a recovered game counts as running");
+    assert!(second.admit_room("游玩 房间", "pack_1", false).unwrap().is_none(), "a recovered game counts as running");
 
     second.stop(&room, true).unwrap();
     assert!(child.lock().unwrap().wait().is_ok());
@@ -110,7 +127,7 @@ fn running_games_are_recorded_recovered_and_stopped() {
 #[test]
 fn console_lines_are_capped_and_cleared() {
     let s = Sessions::default();
-    let id = s.admit("t", "v", false).unwrap();
+    let id = s.admit("t", "v", false).unwrap().unwrap();
     for i in 0..(MAX_LOG_LINES + 10) {
         s.append(&id, format!("line {i}"));
     }
@@ -156,9 +173,9 @@ fn restart_keeps_the_room_connection_and_the_place_in_the_list() {
     s.set_rooms_idle(Arc::new(move || {
         counter.fetch_add(1, SeqCst);
     }));
-    let first = s.admit("单机 - A", "local_a", false).unwrap();
-    let room = s.admit_room("游玩 房间", "pack_1", false).unwrap();
-    let last = s.admit("单机 - B", "local_b", false).unwrap();
+    let first = s.admit("单机 - A", "local_a", false).unwrap().unwrap();
+    let room = s.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
+    let last = s.admit("单机 - B", "local_b", false).unwrap().unwrap();
     assert!(s.views().iter().all(|v| !v.can_restart), "nothing to repeat yet");
     assert_eq!(s.begin_restart(&room).unwrap_err().to_string(), "这个游戏不能重新启动");
     assert_eq!(s.begin_restart("nope").unwrap_err().to_string(), "找不到这个游戏");
@@ -179,7 +196,7 @@ fn restart_keeps_the_room_connection_and_the_place_in_the_list() {
     assert!(s.views()[1].can_restart && !s.views()[1].restarting);
 
     assert_eq!(s.begin_restart(&room).unwrap(), (relaunch.clone(), false), "an ended game is not stopped again");
-    let new = s.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let new = s.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     s.set_relaunch(&new, relaunch);
     s.replace(&room, &new);
     let ids: Vec<String> = s.views().into_iter().map(|v| v.id).collect();
@@ -188,7 +205,7 @@ fn restart_keeps_the_room_connection_and_the_place_in_the_list() {
     assert_eq!(s.successor(&room).as_deref(), Some(new.as_str()));
     s.begin_restart(&new).unwrap();
     s.stop(&new, false).unwrap();
-    let newer = s.admit_room("游玩 房间", "pack_1", false).unwrap();
+    let newer = s.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     s.replace(&new, &newer);
     assert_eq!(s.successor(&room).as_deref(), Some(newer.as_str()), "a console on the first game follows twice");
     assert_eq!(idle.load(SeqCst), 1);
@@ -203,7 +220,7 @@ fn restart_keeps_the_room_connection_and_the_place_in_the_list() {
 #[test]
 fn local_starts_remember_how_to_start_again() {
     let s = Sessions::default();
-    let id = s.admit("单机 - A", "local_a", false).unwrap();
+    let id = s.admit("单机 - A", "local_a", false).unwrap().unwrap();
     let relaunch = Relaunch::Local {
         version_id: "local_a".into(),
         name: "A".into(),

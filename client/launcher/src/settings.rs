@@ -243,13 +243,6 @@ pub async fn invalid_packs(api: &Client, versions: PathBuf) -> Result<Vec<Invali
     Ok(refs.into_iter().map(|(dir, version_id, _, _)| InvalidPack { dir, version_id }).collect())
 }
 
-/// Blocking `ModpackService.deleteLocalPack`: to the recycle bin, then its options.
-pub fn trash_pack(pack: &InvalidPack) -> Result<()> {
-    trash::delete(&pack.dir).map_err(|e| anyhow::anyhow!("移入回收站失败：{e}"))?;
-    ensure!(!pack.dir.exists(), "无法确认整合包目录已移入回收站");
-    crate::pack_options::forget(&crate::pack_options::database_path(), &pack.version_id)
-}
-
 /// One cache entry: `<value>.<sha1|sha256|murmur2>` directly in the cache directory.
 fn cache_entry(name: &str) -> Option<Digest> {
     let (value, suffix) = name.rsplit_once('.')?;

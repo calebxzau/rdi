@@ -165,16 +165,18 @@ export component SharedDialog inherits GlassSurface {
     in property <string> message;
     in property <string> confirm-label: "确定";
     in property <bool> cancel-visible: true;
+    in property <bool> destructive;
+    in property <bool> busy;
     callback confirmed();
     callback dismissed();
     // Size to the message like Compose AlertDialog; callers may still set an explicit height.
     width: 480px; height: min(480px, max(160px, content.preferred-height)); tint: #f3f4ecf2; background: #f3f4ec; border-radius: 24px;
     out property <bool> contains-focus: confirm.focused || cancel.focused;
-    public function focus-dialog() { confirm.focus(); }
+    public function focus-dialog() { if root.destructive && root.cancel-visible {cancel.focus();} else {confirm.focus();} }
     FocusScope {
     forward-focus: confirm;
     key-pressed(e) => {
-        if e.text == Key.Escape {root.dismissed(); return accept;}
+        if e.text == Key.Escape {if !root.busy {root.dismissed();} return accept;}
         if e.text == Key.Tab {if root.cancel-visible && confirm.focused {cancel.focus();} else {confirm.focus();} return accept;}
         return reject;
     }
@@ -182,8 +184,8 @@ export component SharedDialog inherits GlassSurface {
         Text { text: root.title; font-size: 22px; font-weight: 600; color: Theme.ink; }
         Text { text: root.message; wrap: word-wrap; overflow: elide; color: Theme.ink; vertical-stretch: 1; }
         HorizontalLayout { alignment: end; spacing: 12px;
-            cancel := GlassButton { visible: root.cancel-visible; label: "取消"; clicked => {root.dismissed();} }
-            confirm := GlassButton { filled: true; label: root.confirm-label; clicked => {root.confirmed();} }
+            cancel := GlassButton { visible: root.cancel-visible; enabled: !root.busy; label: "取消"; clicked => {root.dismissed();} }
+            confirm := GlassButton { filled: true; enabled: !root.busy; destructive: root.destructive; label: root.confirm-label; clicked => {root.confirmed();} }
         }
     }
     }

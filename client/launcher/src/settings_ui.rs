@@ -272,15 +272,12 @@ impl SettingsUi {
                 }
                 g.set_invalid_busy(true);
                 let (tx, epoch, play) = (self.tx.clone(), self.epoch, self.play.clone());
+                let tasks = self.tasks.clone();
                 self.runtime.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         let (mut done, mut failures) = (0, Vec::new());
                         for pack in &packs {
-                            let result = if play.alive_count(&pack.version_id) > 0 {
-                                Err(anyhow::anyhow!("整合包正在运行，不能删除"))
-                            } else {
-                                settings::trash_pack(pack)
-                            };
+                            let result = crate::pack_install::trash_installed(&tasks, &play, &pack.dir, &pack.version_id);
                             match result {
                                 Ok(()) => done += 1,
                                 Err(error) => {

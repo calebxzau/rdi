@@ -3,7 +3,7 @@ import { NameInitialIcon } from "name_initial_icon.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
 
 // The right-click menu of a local modpack tile: play first, then its content, then less common actions.
-// Actions: "room", "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail".
+// Actions: "room", "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail", "delete".
 export component PackMenuDialog inherits Rectangle {
     in property <TileData> pack;
     in property <bool> has-detail;
@@ -60,8 +60,10 @@ export component PackMenuDialog inherits Rectangle {
                     hint: "打开文件夹"; }
                 CircleIconButton { enabled: root.has-detail; background: self.pressed ? #446c4960 : self.hovered ? #ffffff70 : transparent; glyph: "\u{f093}"; accessible-label: "导出"; clicked => { root.action("export"); }
                     hint: "导出"; }
-                CircleIconButton { enabled: root.has-detail; background: self.pressed ? #446c4960 : self.hovered ? #ffffff70 : transparent; glyph: "\u{f449}"; accessible-label: "详情"; clicked => { root.action("detail"); }
-                    hint: "详情"; }
+                CircleIconButton { enabled: root.has-detail; background: self.pressed ? #446c4960 : self.hovered ? #ffffff70 : transparent; glyph: "\u{f449}"; accessible-label: "整合广场详情"; clicked => { root.action("detail"); }
+                    hint: "整合广场详情"; }
+                CircleIconButton { glyph: "\u{ea81}"; destructive: true; accessible-label: "删除本地整合包";
+                    hint: "删除本地整合包"; clicked => { root.action("delete"); } }
             }
         }
     }

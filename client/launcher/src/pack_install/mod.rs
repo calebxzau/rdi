@@ -122,6 +122,20 @@ pub fn state_in(tasks: &tasks::Manager, versions: &Path, modpack_id: &str, versi
     }
 }
 
+pub fn trash_installed(
+    tasks: &tasks::Manager,
+    sessions: &crate::play::Sessions,
+    directory: &Path,
+    version_id: &str,
+) -> Result<()> {
+    let _removal = sessions.reserve_pack_removal(version_id)?;
+    let _commit = COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((pack, version)) = crate::local_packs::remote_name(version_id) {
+        ensure!(tasks.active(&task_key(&pack, &version)).is_none(), "整合包正在安装，安装结束后才能删除");
+    }
+    crate::local_packs::trash_pack(directory, version_id)
+}
+
 /// Kotlin `Modpack.BriefVo`. The server omits fields equal to their defaults, so they are
 /// restored here: `未知整合包`, `V211`, `neoforge`.
 #[derive(Deserialize)]

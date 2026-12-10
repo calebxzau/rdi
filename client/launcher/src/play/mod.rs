@@ -126,6 +126,7 @@ pub struct SessionView {
 #[derive(Default)]
 struct Inner {
     list: Vec<Session>,
+    deleting_packs: std::collections::HashSet<String>,
     revision: u64,
     /// Called once no room game is alive any more (`stopLocalMcProxy`).
     rooms_idle: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -138,6 +139,17 @@ struct Inner {
 /// The Rust session store; cheap to clone.
 #[derive(Clone, Default)]
 pub struct Sessions(Arc<Mutex<Inner>>);
+
+pub struct PackRemoval {
+    sessions: Sessions,
+    version_id: String,
+}
+
+impl Drop for PackRemoval {
+    fn drop(&mut self) {
+        self.sessions.0.lock().unwrap().deleting_packs.remove(&self.version_id);
+    }
+}
 
 impl Sessions {
     fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
@@ -153,20 +165,21 @@ impl Sessions {
     }
 
     /// `McPlayStore.admitSession`: `None` when the version already runs and no duplicate is allowed.
-    pub fn admit(&self, title: &str, version_id: &str, allow_duplicate: bool) -> Option<String> {
+    pub fn admit(&self, title: &str, version_id: &str, allow_duplicate: bool) -> Result<Option<String>> {
         self.admit_kind(title, version_id, allow_duplicate, false)
     }
 
     /// `admit` for a room game, which keeps the room connection alive.
-    pub fn admit_room(&self, title: &str, version_id: &str, allow_duplicate: bool) -> Option<String> {
+    pub fn admit_room(&self, title: &str, version_id: &str, allow_duplicate: bool) -> Result<Option<String>> {
         self.admit_kind(title, version_id, allow_duplicate, true)
     }
 
-    fn admit_kind(&self, title: &str, version_id: &str, allow_duplicate: bool, room: bool) -> Option<String> {
+    fn admit_kind(&self, title: &str, version_id: &str, allow_duplicate: bool, room: bool) -> Result<Option<String>> {
         self.with(|inner| {
+            ensure!(!inner.deleting_packs.contains(version_id), "整合包正在移入回收站");
             let alive = inner.list.iter().filter(|s| s.version_id == version_id && s.alive()).count();
             if !allow_duplicate && alive > 0 {
-                return None;
+                return Ok(None);
             }
             let id = uuid::Uuid::now_v7().to_string();
             inner.list.push(Session {
@@ -186,8 +199,18 @@ impl Sessions {
                 restarting: false,
                 started_at: chrono::Utc::now().timestamp_millis(),
             });
-            Some(id)
+            Ok(Some(id))
         })
+    }
+
+    pub fn reserve_pack_removal(&self, version_id: &str) -> Result<PackRemoval> {
+        let mut inner = self.0.lock().unwrap();
+        ensure!(
+            !inner.list.iter().any(|s| s.version_id == version_id && (s.alive() || s.restarting)),
+            "整合包正在运行，结束游戏后才能删除"
+        );
+        ensure!(inner.deleting_packs.insert(version_id.into()), "整合包正在移入回收站");
+        Ok(PackRemoval { sessions: self.clone(), version_id: version_id.into() })
     }
 
     pub fn append(&self, id: &str, line: impl Into<String>) {
@@ -476,6 +499,7 @@ impl Sessions {
     fn begin_restart(&self, id: &str) -> Result<(Relaunch, bool)> {
         self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id).context("找不到这个游戏")?;
+            ensure!(!inner.deleting_packs.contains(&s.version_id), "整合包正在移入回收站");
             ensure!(!s.restarting, "这个游戏正在重新启动");
             let relaunch = s.relaunch.clone().context("这个游戏不能重新启动")?;
             s.restarting = true;
@@ -696,6 +720,11 @@ pub fn start_local(deps: &Deps, mut request: LocalStart) -> Result<Admitted> {
         None => (offline_account(&request.nickname)?, false),
     };
     crate::mc_install::meta::runtime(&request.mc_version, &request.loader)?;
+    ensure!(request.version_dir.is_dir(), "未找到整合包目录");
+    let title = format!("单机 - {}", request.name);
+    let Some(id) = deps.sessions.admit(&title, &request.version_id, request.allow_duplicate)? else {
+        return Ok(Admitted::Duplicate);
+    };
     let saved = if online {
         remember_online(&request.version_dir)
     } else {
@@ -704,10 +733,6 @@ pub fn start_local(deps: &Deps, mut request: LocalStart) -> Result<Admitted> {
     if let Err(error) = saved {
         tracing::warn!(error = %format!("{error:#}"), version = %request.version_id, "保存整合包的游玩方式失败");
     }
-    let title = format!("单机 - {}", request.name);
-    let Some(id) = deps.sessions.admit(&title, &request.version_id, request.allow_duplicate) else {
-        return Ok(Admitted::Duplicate);
-    };
     deps.sessions.set_relaunch(
         &id,
         Relaunch::Local {

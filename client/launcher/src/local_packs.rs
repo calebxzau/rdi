@@ -1,6 +1,6 @@
 //! J2: the installed pack list, read from `mc/versions` like Kotlin `ModpackService.getLocalPackDirs`.
 use crate::api::Client;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -92,6 +92,31 @@ struct Scan {
 pub fn versions_dir() -> PathBuf {
     let dir = crate::paths::data_dir().join("mc").join("versions");
     std::path::absolute(&dir).unwrap_or(dir)
+}
+
+/// Moves a scanned version directory to the system recycle bin, then removes its launch options.
+pub fn trash_pack(directory: &Path, version_id: &str) -> Result<()> {
+    ensure!(
+        directory.parent() == Some(versions_dir().as_path())
+            && directory.file_name().and_then(|name| name.to_str()) == Some(version_id),
+        "整合包目录无效"
+    );
+    let metadata = directory.symlink_metadata().context("读取整合包目录失败")?;
+    ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(), "整合包目录无效");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        ensure!(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "整合包目录无效");
+    }
+
+    trash::delete(directory).context("移入回收站失败")?;
+    match directory.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => anyhow::bail!("无法确认整合包目录已移入回收站"),
+    }
+    crate::pack_options::forget(&crate::pack_options::database_path(), version_id)
+        .context("整合包已移入回收站，清除启动设置失败")
 }
 
 pub async fn load(api: &Client) -> PackList {
