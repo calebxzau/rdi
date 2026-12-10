@@ -48,6 +48,43 @@ pub async fn uploadable(api: &Client) -> Result<Vec<Uploadable>> {
         .collect())
 }
 
+/// The plaza lists these independently of the player's upload permissions.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlazaPack {
+    id: String,
+    name: String,
+    author_name: String,
+}
+
+pub async fn match_plaza(api: &Client, name: &str, confirmed_new: bool) -> Result<Option<String>> {
+    anyhow::ensure!(!name.is_empty(), "整合包清单缺少名称，请填写name再检查广场");
+    let packs: Vec<PlazaPack> = api.get("/modpack").await.context("读取整合广场失败，请重试")?;
+    let exact: Vec<_> = packs.iter().filter(|pack| pack.name == name).collect();
+    if let [pack] = exact.as_slice() {
+        return Ok(Some(pack.id.clone()));
+    }
+    let candidates = if exact.is_empty() {
+        if confirmed_new {
+            return Ok(None);
+        }
+        let query = name.to_lowercase();
+        packs.iter().filter(|pack| {
+            let other = pack.name.trim().to_lowercase();
+            !other.is_empty() && (query.contains(&other) || other.contains(&query))
+        }).collect()
+    } else {
+        exact
+    };
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let choices = candidates.iter().map(|pack| {
+        format!("{}（作者{}，update_modpack_id={}）", pack.name, pack.author_name, pack.id)
+    }).collect::<Vec<_>>().join("\n");
+    bail!("请玩家确认目标整合包：\n{choices}\n更新已有包时传对应的update_modpack_id。仅在名称不同且玩家确认独立首发时传confirmed_new=true。")
+}
+
 /// The pack a new version goes to (`loadUpdateTarget`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
@@ -61,6 +98,10 @@ pub struct Target {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
+    mc_ver: String,
+    modloader: String,
+    #[serde(default)]
+    versions: Vec<PackVersion>,
     name: String,
     #[serde(default)]
     icon: Option<String>,
@@ -81,7 +122,7 @@ pub fn check_pack_id(id: &str) -> Result<()> {
 }
 
 /// `GET modpack/{id}/detail`; only a pack the player may add versions to.
-pub async fn target(api: &Client, id: &str) -> Result<Target> {
+pub async fn target(api: &Client, id: &str, summary: &super::source::Summary, version: &str) -> Result<Target> {
     check_pack_id(id)?;
     let detail: Detail = match api.get(&format!("/modpack/{id}/detail")).await {
         Ok(detail) => detail,
@@ -91,8 +132,15 @@ pub async fn target(api: &Client, id: &str) -> Result<Target> {
         }
     };
     if !detail.can_upload_version {
-        bail!("没有上传新版本的权限");
+        bail!("没有上传「{}」新版本的权限，请联系整合包作者", detail.name);
     }
+    if detail.mc_ver != summary.mc_version || detail.modloader != summary.loader {
+        let label = crate::import::scanner::version_label;
+        bail!("「{}」与本地文件不兼容：广场为Minecraft {} {}，本地为Minecraft {} {}",
+            detail.name, label(&detail.mc_ver), detail.modloader, label(&summary.mc_version), summary.loader);
+    }
+    anyhow::ensure!(!detail.versions.iter().any(|v| v.name.eq_ignore_ascii_case(version)),
+        "「{}」已有版本{}，请核对本地版本号", detail.name, version);
     Ok(Target {
         id: id.to_ascii_lowercase(),
         name: detail.name,

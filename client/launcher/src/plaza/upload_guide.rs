@@ -28,6 +28,7 @@ pub fn request(target: &Target) -> String {
     format!(
         "Use the RDI launcher's tools (the ones starting with modpack_upload_) to {goal}.\n\
 First ask me where {location} is on this computer (a CurseForge or Modrinth export .zip, or its unpacked folder). \
+Call modpack_upload_draft_create with the path and any selected pack ID as update_modpack_id. Otherwise let the tool match the plaza by name. Tell me the target and version, ask me to choose if names are similar, and ask for an introduction, categories and an icon only for a new pack. \
 Then follow the tools' instructions step by step: check the pack, run the join test, fix the client and server sides of the mods it fails on, upload. \
 Tell me whenever you need me to do something.\n{}",
         crate::mcp::MANDARIN
@@ -50,7 +51,7 @@ mod tests {
         assert!(text.contains("to upload a modpack to the RDI modpack plaza"));
         assert!(text.contains("First ask me where the modpack is"));
         assert!(text.ends_with(crate::mcp::MANDARIN));
-        assert!(!text.contains("modpack_id"));
+        assert!(text.contains("match the plaza by name"));
         assert_eq!(title(&Target::NewPack), "上传整合包");
     }
 

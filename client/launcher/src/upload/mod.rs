@@ -71,14 +71,11 @@ pub struct Request {
     pub path: std::path::PathBuf,
     pub draft: draft::Draft,
     pub update_modpack_id: Option<String>,
+    pub confirmed_new: bool,
 }
 
 /// `loadClientPack` up to the draft, then `submitUpload` up to the preflight, uploading nothing.
 pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> {
-    let update = match &request.update_modpack_id {
-        Some(id) => Some(api::target(api, id).await?),
-        None => None,
-    };
     let path = request.path.clone();
     let summary = tokio::task::spawn_blocking(move || source::summary(&path))
         .await
@@ -90,19 +87,24 @@ pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> 
             *value = default.to_owned();
         }
     };
-    match &update {
-        // An update keeps the pack's name and fields (`loadClientPack` with a target).
-        Some(target) => {
-            draft.name = target.name.clone();
-            draft.categories = target.categories.clone();
-            draft.icon_url = target.icon.clone();
-            draft.info = target.info.clone();
-        }
-        None => fill(&mut draft.name, &summary.name),
-    }
+    fill(&mut draft.name, &summary.name);
+    draft.name = draft.name.trim().to_owned();
     fill(&mut draft.version, &summary.version);
     draft.version = draft::version_name(draft.version.trim());
-    draft.name = draft.name.trim().to_owned();
+    let id = match request.update_modpack_id {
+        Some(id) => Some(id),
+        None => api::match_plaza(api, &draft.name, request.confirmed_new).await?,
+    };
+    let update = match id {
+        Some(id) => Some(api::target(api, &id, &summary, &draft.version).await?),
+        None => None,
+    };
+    if let Some(target) = &update {
+        draft.name = target.name.clone();
+        draft.categories = target.categories.clone();
+        draft.icon_url = target.icon.clone();
+        draft.info = target.info.clone();
+    }
     let (problems, preflight) = validate(api, &draft, &summary, update.as_ref()).await;
     Ok(Check { summary, draft, update, problems, preflight })
 }

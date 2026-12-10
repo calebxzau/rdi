@@ -150,6 +150,7 @@ fn check_fills_the_form_and_runs_the_preflight_for_an_update() {
     let path = zip(&dir, "cf.zip", &[("manifest.json", &cf("1.20.1", "forge-47.4.0")), ("overrides/", b"")]);
     let pack = "66d000000000000000000003";
     let server = FakeServer::new(vec![
+        ("/modpack".into(), json!([])),
         (format!("/modpack/{pack}/detail"), json!({"_id": pack, "name": "已有包", "icon": "https://modrinth.com/i.png",
             "info": "已有的简介文字已有的简介", "categories": ["MAGIC"], "canUploadVersion": true, "modCount": 0,
             "modloader": "forge", "mcVer": "V201", "authorId": pack})),
@@ -160,6 +161,7 @@ fn check_fills_the_form_and_runs_the_preflight_for_an_update() {
         path: path.clone(),
         draft: Draft { name: "别的名字".into(), version: "2.0 rc".into(), ..Default::default() },
         update_modpack_id: Some(pack.into()),
+        ..Default::default()
     };
     let check = runtime.block_on(super::check(&api, request)).unwrap();
     assert!(check.problems.is_empty(), "{:?}", check.problems);
@@ -169,24 +171,55 @@ fn check_fills_the_form_and_runs_the_preflight_for_an_update() {
     assert_eq!(check.draft.categories, ["MAGIC"]);
     assert!(server.hits.lock().unwrap().iter().any(|h| h == "/modpack/preflight"));
 
-    // A new pack with an incomplete form: problems, and no request to the server.
+    // A new pack with an incomplete form: only the plaza lookup runs.
     let before = server.hits.lock().unwrap().len();
     let check = runtime
-        .block_on(super::check(&api, super::Request { path, draft: Draft::default(), update_modpack_id: None }))
+        .block_on(super::check(&api, super::Request { path, draft: Draft::default(), ..Default::default() }))
         .unwrap();
     assert_eq!(check.draft.name, "CF包");
     assert_eq!(check.draft.version, "1.0");
     assert_eq!(check.problems, ["简介不能为空", "图标链接不能为空", "至少选择1个分类"]);
     assert_eq!(check.preflight, None);
-    assert_eq!(server.hits.lock().unwrap().len(), before);
+    assert_eq!(server.hits.lock().unwrap().len(), before + 1);
 
     // A pack the player may not add versions to.
     let locked = "66d000000000000000000004";
-    let server = FakeServer::new(vec![(format!("/modpack/{locked}/detail"), json!({"_id": locked, "name": "别人的包", "canUploadVersion": false}))]);
-    let request = super::Request { path: dir.join("cf.zip"), draft: Draft::default(), update_modpack_id: Some(locked.into()) };
+    let server = FakeServer::new(vec![(format!("/modpack/{locked}/detail"), json!({"_id": locked, "name": "别人的包", "mcVer":"V201","modloader":"forge", "canUploadVersion": false}))]);
+    let request = super::Request { path: dir.join("cf.zip"), draft: Draft::default(), update_modpack_id: Some(locked.into()), ..Default::default() };
     let error = runtime.block_on(super::check(&server.client(), request)).unwrap_err();
-    assert_eq!(error.to_string(), "没有上传新版本的权限");
+    assert!(error.to_string().contains("没有上传「别人的包」新版本的权限"));
     assert_eq!(super::api::check_pack_id("../x").unwrap_err().to_string(), "整合包编号无效：../x");
+}
+
+#[test]
+fn plaza_match_routes_the_draft_before_asking_for_metadata() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = TestDir::new("rdi-upload-match");
+    let path = zip(&dir, "cf.zip", &[("manifest.json", &cf("1.20.1", "forge-47.4.0")), ("overrides/", b"")]);
+    let id = "66d000000000000000000003";
+    let check = |name: &str, allowed: bool, loader: &str, confirmed_new: bool, versions: Value| {
+        let server = FakeServer::new(vec![
+            ("/modpack".into(), json!([{"id":id, "name":name, "authorName":"玩家甲"}])),
+            (format!("/modpack/{id}/detail"), json!({"name":name, "mcVer":"V201", "modloader":loader,
+                "versions":versions, "canUploadVersion":allowed})),
+            ("/modpack/preflight".into(), Value::Null),
+        ]);
+        runtime.block_on(super::check(&server.client(), super::Request {
+            path: path.clone(), confirmed_new, ..Default::default()
+        }))
+    };
+    let updated = check("CF包", true, "forge", false, json!([])).unwrap();
+    assert_eq!(updated.update.unwrap().id, id);
+    assert_eq!(updated.preflight, Some(Ok(())));
+    assert!(check("CF包", false, "forge", true, json!([])).unwrap_err().to_string().contains("权限"));
+    assert!(check("CF包", true, "Fabric", false, json!([])).unwrap_err().to_string().contains("不兼容"));
+    assert!(check("CF包", true, "forge", false, json!([{"name":"1.0"}])).unwrap_err().to_string().contains("已有版本"));
+    let ambiguous = check("CF包拓展", true, "forge", false, json!([])).unwrap_err().to_string();
+    assert!(ambiguous.contains(id) && ambiguous.contains("玩家甲"));
+    assert!(check("CF包拓展", true, "forge", true, json!([])).unwrap().update.is_none());
+    let missing = FakeServer::new(vec![]);
+    let error = runtime.block_on(super::check(&missing.client(), super::Request { path, ..Default::default() })).unwrap_err();
+    assert!(error.to_string().contains("读取整合广场失败"));
 }
 
 #[test]

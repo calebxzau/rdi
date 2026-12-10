@@ -81,7 +81,8 @@ fn upload_check_schema() -> Value {
         "info": {"type": "string", "description": "Short introduction (简介) of a new pack, 10 to 100 characters."},
         "icon_url": {"type": "string", "description": "Icon image address of a new pack, on the pack's publishing site (CurseForge, Modrinth, MC百科, bilibili and similar)."},
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
-        "update_modpack_id": {"type": "string", "description": "Upload a new version of this existing pack (an id from modpack_uploadable_list) instead of a new pack."}},
+        "confirmed_new": {"type": "boolean", "description": "Set only after the player confirms a separate new pack when similar names were found."},
+        "update_modpack_id": {"type": "string", "description": "The existing plaza pack selected by the player. Omit to match by name."}},
         "required": ["path"], "additionalProperties": false})
 }
 fn draft_id_schema() -> Value {
@@ -256,7 +257,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_create",
-        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. A new check replaces the previous draft.",
+        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: call first with the path and any player-selected update_modpack_id. Otherwise the tool checks the plaza by name and targets an exact match for a new version. Tell the player the target and version. Ask them to choose among similar names. Request introduction, icon and categories only for a new pack. The tool fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. A new check replaces the previous draft.",
         schema: upload_check_schema,
     },
     Tool {
@@ -792,7 +793,8 @@ async fn upload_modpack_check(context: &Context, arguments: &Value) -> Result<Va
         info: optional_string(arguments, "info")?.unwrap_or_default().to_owned(),
     };
     let account = signed_in(context).await?;
-    let check = crate::upload::check(&account.api, crate::upload::Request { path: path.clone(), draft, update_modpack_id: update }).await?;
+    let confirmed_new = arguments.get("confirmed_new").map(|v| v.as_bool().context("confirmed_new必须是布尔值")).transpose()?.unwrap_or(false);
+    let check = crate::upload::check(&account.api, crate::upload::Request { path: path.clone(), draft, update_modpack_id: update, confirmed_new }).await?;
     let deps = install_deps(context).await?;
     let (id, dropped) = context.drafts.create(check, path, deps.store.root.clone());
     cancel_dropped(context, dropped);
