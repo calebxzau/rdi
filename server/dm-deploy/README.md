@@ -1,7 +1,7 @@
 # DM服务部署（dm-master + dm-gateway）
 
 用于DM房间（rdi7）的封闭测试，目前只在局域网内测试，服务装在rdi6上。两个程序都是Linux x86_64静态二进制，服务器上不需要装其他依赖。
-只有启动器名单里的测试账号能在游戏里看到DM入口（`client/launcher/src/play/room.rs`的`DM_TESTERS`），它们的游戏连接`http://rdi6:15566`（同一文件的`DM_TEST_SERVER`）。
+启动器为所有账号启用DM，沿用当前RServer的主机和HTTP/HTTPS协议，端口为15566。
 TLS、限流和流式下载还没做，公网正式开放前要补上（见`DM_issues.md`）。
 
 ## 构建（Windows）
@@ -32,7 +32,7 @@ pwsh server\dm-deploy\build-linux.ps1
 
 ## 改成公网测试
 
-`dm.env`的`DM_PUBLIC_HOST`改成公网主机名，路由器转发上面的端口，启动器的`DM_TEST_SERVER`改回公网地址并发版。
+`dm.env`的`DM_PUBLIC_HOST`改成公网主机名，路由器转发上面的端口。使用HTTPS的RServer时，在该主机的15566端口提供TLS入口并转发至dm-master。
 
 ## 更新
 

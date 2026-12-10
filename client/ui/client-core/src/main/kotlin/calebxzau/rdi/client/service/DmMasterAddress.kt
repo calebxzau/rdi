@@ -1,9 +1,12 @@
 package calebxzau.rdi.client.service
 
+import java.net.URI
+
 private const val DM_MASTER_PORT = 15566
 
-fun dmMasterUrl(serverHost: String): String = "http://${serverHost}:${DM_MASTER_PORT}"
+fun dmMasterUrl(serverBase: String): String {
+    val server = URI(serverBase)
+    return URI(server.scheme, null, requireNotNull(server.host), DM_MASTER_PORT, null, null, null).toString()
+}
 
-/** The game's DM entry stays off for everyone except the test account until DM opens to players. */
-fun dmGameJvmArgs(isTestAccount: Boolean, serverHost: String): List<String> =
-    if (isTestAccount) listOf("-Drdi.dm.server=${dmMasterUrl(serverHost)}") else emptyList()
+fun dmGameJvmArgs(serverBase: String): List<String> = listOf("-Drdi.dm.server=${dmMasterUrl(serverBase)}")

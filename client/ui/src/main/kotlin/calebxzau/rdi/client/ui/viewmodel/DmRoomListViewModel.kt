@@ -49,7 +49,7 @@ class RdiDmRoomGateway : DmRoomGateway {
         val ticket = apiTicket()
         val response = try {
             httpRequest {
-                url("${dmMasterUrl(server.ip)}/$path")
+                url("${dmMasterUrl(server.hqUrl)}/$path")
                 method = requestMethod
                 bearerAuth(ticket)
             }
@@ -57,7 +57,7 @@ class RdiDmRoomGateway : DmRoomGateway {
             throw cancel
         } catch (cause: Exception) {
             lgr.warn(cause) { "dm-master request failed: $requestMethod $path" }
-            throw RequestError("无法连接测试房间服务")
+            throw RequestError("无法连接DM房间服务")
         }
         val result = response.rdiResponse<T>()
         if (!result.ok) throw RequestError(result.msg)

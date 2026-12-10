@@ -78,8 +78,6 @@ pub struct RoomDeps {
     pub account_name: String,
     /// The account's ObjectId.
     pub uid: String,
-    /// The game's DM entry is on ([`is_dm_tester`]).
-    pub dm_tester: bool,
 }
 
 pub struct RoomStart {
@@ -123,25 +121,10 @@ pub fn active_base_mods(version_mods: &[Mod], disabled: &[Mod]) -> Vec<Mod> {
         .collect()
 }
 
-/// Accounts, by name or QQ, that test DM rooms (rdi7) with real players.
-const DM_TESTERS: [&str; 2] = ["davickk", "11111"];
-
-/// Whether the account is one of [`DM_TESTERS`]. Separate from `is_dav`, which also manages
-/// packs and rooms.
-pub fn is_dm_tester(name: &str, qq: &str) -> bool {
-    DM_TESTERS.iter().any(|tester| *tester == name || *tester == qq)
-}
-
-/// dm-master for the DM test. The closed test runs inside the owner's LAN, so the testers reach
-/// the server machine by its LAN name; a test over the internet needs the RDI master's host again.
-const DM_TEST_SERVER: &str = "http://rdi6:15566";
-
-/// `dmGameJvmArgs`: the game's DM entry is only on for the DM test accounts.
-pub fn dm_jvm_args(dm_tester: bool) -> Vec<String> {
-    if !dm_tester {
-        return vec![];
-    }
-    vec![format!("-Drdi.dm.server={DM_TEST_SERVER}")]
+fn dm_jvm_arg(server_base: &str) -> Result<String> {
+    let url = reqwest::Url::parse(server_base)?;
+    let host = url.host_str().context("RDI服务器地址缺少主机名")?;
+    Ok(format!("-Drdi.dm.server={}://{host}:15566", url.scheme()))
 }
 
 /// `Modpack.supportForgeGuard`.
@@ -618,7 +601,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.extend(dm_jvm_args(deps.dm_tester));
+    jvm.push(dm_jvm_arg(&deps.install.server.base())?);
     if stopped() {
         return Ok(());
     }
@@ -704,10 +687,8 @@ mod tests {
         assert_eq!(arg, "https://rdi.example:65331\n127.0.0.1:55667\n我的房间\n20001\nu\n玩家甲");
         assert_eq!(with_game_addr(&arg, "127.0.0.1:61234").unwrap().lines().nth(1), Some("127.0.0.1:61234"));
         assert_eq!(with_game_addr("one line", "x").unwrap_err().to_string(), "RDI参数错误，请重新启动房间");
-        assert_eq!(dm_jvm_args(true), ["-Drdi.dm.server=http://rdi6:15566"]);
-        assert!(dm_jvm_args(false).is_empty());
-        assert!(is_dm_tester("davickk", "") && is_dm_tester("11111", "") && is_dm_tester("玩家甲", "11111"));
-        assert!(!is_dm_tester("玩家甲", "22222") && !is_dm_tester("", "") && !is_dm_tester("111111", "1111"));
+        assert_eq!(dm_jvm_arg("https://backup.example:443").unwrap(), "-Drdi.dm.server=https://backup.example:15566");
+        assert_eq!(dm_jvm_arg("http://127.0.0.1:65231").unwrap(), "-Drdi.dm.server=http://127.0.0.1:15566");
         assert!(supports_forgeguard("某某GTO") && !supports_forgeguard("GTO包"));
         assert!(has_game_tools("1.21.1") && has_game_tools("1.20.1") && !has_game_tools("1.7.10"));
         assert_eq!(forgeguard_jvm_arg(Path::new("C:/rdi/lib/forgeguard.jar")), "-javaagent:C:/rdi/lib/forgeguard.jar");

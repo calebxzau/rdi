@@ -118,7 +118,7 @@ private const val HOST_LOAD_MORE_THRESHOLD = MENU_TILE_ROWS * 2
 
 private const val DM_MESSAGE_MILLIS = 3_000L
 
-/** 一张房间瓷砖：普通房间，或只有测试账号能看到的rdi7测试房间。 */
+/** 一张房间瓷砖：普通房间或DM房间。 */
 private sealed interface MenuHostTile {
     val key: String
 
@@ -406,13 +406,11 @@ fun MenuScreen(
                         label = if (hostState.showOtherHosts) "隐藏其他房间" else "显示其他房间",
                         onClick = hostListViewModel::toggleOtherHosts,
                     )
-                    if (loggedAccount.isDav) {
-                        GlassIconButton(
-                            icon = if (dmState.shown) "" else "",
-                            label = "rdi7测试房间",
-                            onClick = dmRoomListViewModel::toggle,
-                        )
-                    }
+                    GlassIconButton(
+                        icon = if (dmState.shown) "" else "",
+                        label = "DM房间",
+                        onClick = dmRoomListViewModel::toggle,
+                    )
                 }
             }
         }

@@ -15,8 +15,6 @@ pub struct Client {
     pub http: reqwest::Client,
     uid: String,
     pub is_dav: bool,
-    /// The game's DM entry is on for this account ([`crate::play::room::is_dm_tester`]).
-    pub is_dm_tester: bool,
     server: ServerApi,
     /// J5a local play: the default offline name and whether a Microsoft profile is bound.
     pub account_name: String,
@@ -29,15 +27,13 @@ impl Client {
         let uid = session.uid()?.to_owned();
         let is_dav = session.account["name"].as_str() == Some("davickk");
         let account_name = session.account["name"].as_str().unwrap_or_default().to_owned();
-        let qq = session.account["qq"].as_str().unwrap_or_default();
-        let is_dm_tester = crate::play::room::is_dm_tester(&account_name, qq);
         let msid = session.account["msid"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
-        Ok(Self { http: server.http.clone(), server, uid, is_dav, is_dm_tester, account_name, has_msid: msid.is_some(), msid })
+        Ok(Self { http: server.http.clone(), server, uid, is_dav, account_name, has_msid: msid.is_some(), msid })
     }
     /// A signed-in client for tests against a local server.
     #[cfg(test)]
     pub fn for_test(server: ServerApi, uid: &str, name: &str) -> Self {
-        Self { http: server.http.clone(), server, uid: uid.into(), is_dav: false, is_dm_tester: false, account_name: name.into(), has_msid: false, msid: None }
+        Self { http: server.http.clone(), server, uid: uid.into(), is_dav: false, account_name: name.into(), has_msid: false, msid: None }
     }
     pub fn server(&self) -> &ServerApi {
         &self.server
