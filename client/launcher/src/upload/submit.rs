@@ -40,33 +40,6 @@ pub fn check_runtime(mc_version: &str, loader: &str) -> Result<()> {
     Ok(())
 }
 
-/// What the test checks of `submitUpload` look at.
-pub struct TestGate {
-    pub has_server: bool,
-    pub mods: Vec<crate::pack_install::mods::Mod>,
-    pub fabric: bool,
-}
-
-/// `uploadDisabledReason` (tests running) and the test checks of `submitUpload`: without a server
-/// pack the join test, which covers both sides, must have passed with the current mods and sides
-/// (`testedModsSignature`).
-pub fn test_gate(gate: &TestGate, tests: &super::tester::Tests) -> Result<()> {
-    use super::testrun::Target;
-    if tests.running(Target::Server) {
-        bail!("服务端测试进行中");
-    }
-    if tests.running(Target::Join) {
-        bail!("进服测试进行中");
-    }
-    if gate.has_server {
-        return Ok(());
-    }
-    if !tests.state(Target::Join).passed_for(&gate.mods, gate.fabric) {
-        bail!("请先完成进服测试并通过");
-    }
-    Ok(())
-}
-
 /// What `modpack_upload_draft_submit` needs beyond the draft.
 pub struct Needs {
     pub api: crate::api::Client,
@@ -84,24 +57,18 @@ pub enum Started {
 
 /// `submitUpload` from the draft checks on, then `queueUpload`.
 pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
-    let (form, summary, update, gate, tests) = drafts.with(id, |draft| {
+    let waived = tests_waived();
+    let (form, summary, update) = drafts.with(id, |draft| {
+        let update = draft.update.is_some();
+        let problems = super::draft::problems(&draft.form, update);
+        if let Some(first) = problems.first() {
+            bail!("{first}");
+        }
+        let tests = draft.tests.clone();
         let pack = draft.pack_mut()?;
-        let gate = TestGate { has_server: pack.server.is_some(), mods: pack.mods.clone(), fabric: pack.fabric };
-        Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone(), gate, draft.tests.clone()))
+        tests.check_upload(pack.server.is_some(), &pack.mods, pack.fabric, waived, false)?;
+        Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone()))
     })?;
-    if form.name.trim().is_empty() {
-        bail!("整合包名称不能为空");
-    }
-    if form.version.trim().is_empty() {
-        bail!("版本号不能为空");
-    }
-    let problems = super::draft::problems(&form, update.is_some());
-    if let Some(first) = problems.first() {
-        bail!("{first}");
-    }
-    if !tests_waived() {
-        test_gate(&gate, &tests)?;
-    }
     let key = task_key(update.as_ref().map(|t| t.id.as_str()), &form.name, &form.version);
     if let Some(running) = needs.deps.tasks.active(&key) {
         return Ok(Started::Running(running));
@@ -117,7 +84,7 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     if let Some(Err(message)) = preflight {
         bail!("{message}");
     }
-    let draft = drafts.take(id, &form)?;
+    let draft = drafts.take(id, &form, waived)?;
     Ok(Started::Task(queue(draft, needs, encoders, key)))
 }
 

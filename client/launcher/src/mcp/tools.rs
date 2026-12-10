@@ -281,7 +281,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_submit",
-        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. Without a server pack the join test (modpack_upload_draft_test) must have passed with the current mod sides. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
+        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. A server pack may skip the join test only if no join test has started on this draft. Otherwise the join test must pass with the current mod sides. After a failure, fix the draft and rerun the join test before submitting. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
         schema: draft_id_schema,
     },
     Tool {

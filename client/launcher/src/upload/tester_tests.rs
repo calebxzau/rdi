@@ -3,7 +3,6 @@
 use super::drafts::Drafts;
 use super::reader::Loaded;
 use super::source::{Kind, Summary};
-use super::submit::{TestGate, test_gate};
 use super::join::{Join, Peer};
 use super::tester::{End, Proc, Processes, Tests, run_join, server_command};
 use super::testrun::{Status, Target, signature};
@@ -351,7 +350,7 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     let tests = drafts.with(&id, |d| Ok(d.tests.clone())).unwrap();
     let gate = |has_server: bool| {
         let mods = drafts.with(&id, |d| Ok(d.pack.as_ref().unwrap().mods.clone())).unwrap();
-        test_gate(&TestGate { has_server, mods, fabric: false }, &tests).err().map(|e| e.to_string())
+        tests.check_upload(has_server, &mods, false, false, false).err().map(|e| e.to_string())
     };
     assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"));
     assert_eq!(gate(true), None, "a server pack needs no tests");
@@ -361,6 +360,16 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     tests.line(Target::Server, run, "Done (4.2s)! For help", "");
     tests.end(Target::Server, run, Some(Some(0)), None);
     assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"), "the server alone is not enough");
+
+    let run = tests.begin(Target::Join, signature(&mods)).unwrap();
+    tests.end(Target::Join, run, None, Some("客户端崩溃".into()));
+    assert_eq!(gate(true).as_deref(), Some("进服测试失败，请修复后重新测试并通过"));
+    tests.reset();
+    assert!(gate(true).is_some(), "replacing the server pack cannot clear the need to retest");
+    let run = tests.begin(Target::Join, signature(&mods)).unwrap();
+    tests.request_stop(Target::Join, run);
+    tests.end(Target::Join, run, None, None);
+    assert!(gate(true).is_some(), "a stopped retry cannot clear a failed test");
 
     let run = tests.begin(Target::Join, signature(&mods)).unwrap();
     assert_eq!(gate(true).as_deref(), Some("进服测试进行中"));
@@ -375,6 +384,16 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     // A side change makes both passes count no more.
     drafts.with(&id, |d| d.set_sides(&[("beta".into(), Side::Both)])).unwrap();
     assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"));
+    assert!(gate(true).is_some());
+    let form = drafts.with(&id, |d| Ok(d.form.clone())).unwrap();
+    assert!(drafts.take(&id, &form, false).is_err(), "handoff rechecks the changed sides");
+    let current = drafts.with(&id, |d| Ok(d.pack.as_ref().unwrap().mods.clone())).unwrap();
+    let run = tests.begin(Target::Join, signature(&current)).unwrap();
+    tests.pass(Target::Join, run);
+    tests.end(Target::Join, run, None, None);
+    assert_eq!(gate(true), None);
+    assert!(drafts.take(&id, &form, false).is_ok());
+    assert!(tests.begin(Target::Join, signature(&current)).is_err(), "a pending start cannot reopen the handed-off draft");
     assert_eq!(tests.state(Target::Server).status, Status::NotRun);
 }
 
@@ -387,9 +406,9 @@ fn a_draft_with_a_running_test_neither_expires_nor_uploads() {
     let run = tests.begin(Target::Server, "sig".into()).unwrap();
     drafts.age(super::drafts::IDLE + Duration::from_secs(1));
     assert!(drafts.with(&id, |_| Ok(())).is_ok(), "not expired while the test runs");
-    assert_eq!(drafts.take(&id, &form).err().unwrap().to_string(), "整合包测试进行中，请等测试结束或取消测试任务后再上传");
+    assert_eq!(drafts.take(&id, &form, true).err().unwrap().to_string(), "服务端测试进行中");
     tests.end(Target::Server, run, Some(Some(0)), None);
-    assert!(drafts.take(&id, &form).is_ok());
+    assert!(drafts.take(&id, &form, true).is_ok());
 }
 
 /// Reads a pack, downloads its jars and runs the join test with the real server and game, without

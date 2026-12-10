@@ -173,6 +173,27 @@ impl Tests {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Recheck the live run and its mod signature. At handoff, close the idle session
+    /// under the same lock so a pending test start cannot race the upload.
+    pub(super) fn check_upload(&self, has_server: bool, mods: &[Mod], fabric: bool, waived: bool, handoff: bool) -> Result<()> {
+        let mut inner = self.lock();
+        ensure!(!inner.server.running(), "服务端测试进行中");
+        ensure!(!inner.join.running(), "进服测试进行中");
+        // reset() clears the displayed result, but the run counter lasts for the whole draft.
+        let untested_server_pack = has_server && inner.join.run == 0;
+        if !waived && !untested_server_pack && !inner.join.state.passed_for(mods, fabric) {
+            if inner.join.state.status == Status::Failed {
+                bail!("进服测试失败，请修复后重新测试并通过");
+            }
+            bail!("请先完成进服测试并通过");
+        }
+        if handoff {
+            inner.closed = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn state(&self, target: Target) -> State {
         self.lock().slot(target).state.clone()
     }

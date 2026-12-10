@@ -389,19 +389,17 @@ impl Drafts {
 
     /// Hands a ready draft to the upload task, which owns its work folder from then on. `form`
     /// is the form the caller checked (`isCurrentUploadSubmission`).
-    pub fn take(&self, id: &str, form: &draft::Draft) -> Result<Draft> {
+    pub fn take(&self, id: &str, form: &draft::Draft, waived: bool) -> Result<Draft> {
         let mut slot = self.lock();
         match slot.as_mut() {
             Some(draft) if draft.id == id => {
-                draft.pack_mut()?;
                 if draft.form != *form {
                     bail!("上传信息已更改，请重新提交");
                 }
-                // The upload task removes the work folder, test folders included.
-                ensure!(!draft.tests.busy(), "整合包测试进行中，请等测试结束或取消测试任务后再上传");
-                let draft = slot.take().expect("checked above");
-                draft.tests.close(Duration::ZERO);
-                Ok(draft)
+                let tests = draft.tests.clone();
+                let pack = draft.pack_mut()?;
+                tests.check_upload(pack.server.is_some(), &pack.mods, pack.fabric, waived, true)?;
+                Ok(slot.take().expect("checked above"))
             }
             _ => bail!(GONE),
         }
