@@ -19,3 +19,5 @@ CODEREF/
 *.salive
 __pycache__/
 *.~*~
+
+/.rdi-deploy.key

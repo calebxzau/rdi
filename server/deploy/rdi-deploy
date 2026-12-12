@@ -51,6 +51,8 @@ usage() {
 用法:
   core <版本> <sha1>              从stdin读入客户端core jar并发布
   server-mod <版本> <sha1>        从stdin读入房间服务端mod jar并发布
+  dm-release <四个sha1>            发布已上传的DM文件
+  dm-stage <文件名> <sha1>         从stdin接收DM发布文件
   list                            线上的jar
   history <core|server-mod> <版本>
   rollback <core|server-mod> <版本> [sha1前缀]
@@ -206,6 +208,49 @@ cmd_rollback() {
     printf 'OK rollback %s %s %s -> %s\n' "$1" "$2" "${live:-none}" "${sha:0:8}"
 }
 
+cmd_dm_stage() {
+    [ "$#" -eq 2 ] || usage
+    case "$1" in dm-master|dm-gateway|start-dm-master.sh|start-dm-gateway.sh) ;; *) fail "未知DM文件" ;; esac
+    [[ "$2" =~ ^[0-9a-f]{40}$ ]] || fail "sha1格式不对"
+    lock
+    DIR="$STATE_DIR/dm-stage/$2"
+    mkdir -p -- "$DIR"
+    new_tmp
+    head -c $((MAX_BYTES + 1)) > "$TMP"
+    local size
+    size=$(stat -c %s -- "$TMP")
+    [ "$size" -gt 0 ] && [ "$size" -le "$MAX_BYTES" ] || fail "DM文件大小无效"
+    [ "$(sha1_of "$TMP")" = "$2" ] || fail "DM文件sha1不匹配"
+    chmod 644 "$TMP"
+    mv -fT -- "$TMP" "$DIR/$1"
+    TMP=""
+    log "STAGED dm $1 $2"
+    printf 'OK dm-stage %s %s\n' "$1" "$2"
+}
+
+cmd_dm_release() (
+    [ "$#" -eq 4 ] || usage
+    lock
+    local base="$ROOT/opt/rdi/dm"
+    cd "$base" || fail "发布目录不存在"
+    local work name
+    local names=(dm-master dm-gateway start-dm-master.sh start-dm-gateway.sh)
+    work=$(mktemp -d .dm-publish.XXXXXXXX)
+    trap 'rm -rf -- "$work"' EXIT
+    for name in "${names[@]}"; do
+        [[ "$1" =~ ^[0-9a-f]{40}$ ]] || fail "sha1格式不对"
+        [[ ! -d "$name" ]] || fail "目标是目录：$name"
+        install -m 755 "$STATE_DIR/dm-stage/$1/$name" "$work/$name"
+        [[ $(sha1_of "$work/$name") == "$1" ]] || fail "DM文件sha1不匹配"
+        shift
+    done
+    for name in "${names[@]}"; do
+        mv -Tf -- "$work/$name" "$name"
+    done
+    log "OK dm-release /opt/rdi/dm"
+    echo "OK dm-release /opt/rdi/dm"
+)
+
 if [ -n "${SSH_ORIGINAL_COMMAND+set}" ]; then
     COMMAND_TEXT=$SSH_ORIGINAL_COMMAND
     case "$COMMAND_TEXT" in *[![:print:]]*) usage ;; esac
@@ -216,6 +261,8 @@ else
 fi
 
 case "${ARGS[0]:-}" in
+    dm-release) cmd_dm_release "${ARGS[@]:1}" ;;
+    dm-stage) cmd_dm_stage "${ARGS[@]:1}" ;;
     core|server-mod) cmd_deploy "${ARGS[@]}" ;;
     list) cmd_list "${ARGS[@]:1}" ;;
     history) cmd_history "${ARGS[@]:1}" ;;

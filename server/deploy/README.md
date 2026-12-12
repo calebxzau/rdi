@@ -14,6 +14,8 @@ rdi6上发布RDI jar的SSH入口，取代原来通过SMB（`\\rdi6\rdi\master\..
 |---|---|
 | `core <版本> <sha1>` | 从stdin读入客户端core，发布到`/opt/rdi/master/client-libs/rdi-5-mc-client-<版本>.jar` |
 | `server-mod <版本> <sha1>` | 从stdin读入房间服务端mod，发布到`/opt/rdi/master/game-libs/<版本>/mods/rdi-5-mc-server-<版本>.jar`。已经在运行的房间下次启动才会用上 |
+| `dm-release <四个sha1>` | 发布已暂存的DM程序与启动脚本 |
+| `dm-stage <文件名> <sha1>` | 暂存DM二进制和启动脚本，部署步骤见[DM部署说明](../dm-deploy/README.md) |
 | `list` | 线上所有jar的大小、sha1、时间 |
 | `history <core\|server-mod> <版本>` | 保留的旧版本，新的在前 |
 | `rollback <core\|server-mod> <版本> [sha1前缀]` | 回到上一个不同的版本，或回到前缀对应的版本。当前版本先保留，所以回滚也能再回滚 |
@@ -75,4 +77,4 @@ bash server/deploy/rdi-deploy-test.sh
 
 ## 还走SMB的发布
 
-master本体（`ihq.jar`）、Slint启动器和updater（`client/launcher/tools/release-sync-*.ps1`）、Compose启动器、DM服务。以后逐个改成`rdi-deploy`的子命令，全部改完再关掉Samba写入。
+master本体（`ihq.jar`）、Slint启动器和updater（`client/launcher/tools/release-sync-*.ps1`）、Compose启动器。以后逐个改成`rdi-deploy`的子命令，全部改完再关掉Samba写入。
