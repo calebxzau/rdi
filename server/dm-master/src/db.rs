@@ -20,17 +20,38 @@ struct ChunkRow {
 }
 
 impl PgHostRepo {
-    pub async fn connect_and_migrate(url: &str) -> Result<Self> {
+    pub async fn connect(options: sqlx::postgres::PgConnectOptions) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
-            .connect(url)
+            .connect_with(options)
             .await
             .context("connect DM PostgreSQL")?;
+        // The runtime role has no DDL privileges. Require every embedded migration.
+        for migration in sqlx::migrate!("./migrations")
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+        {
+            let checksum: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT checksum FROM _sqlx_migrations WHERE version=$1 AND success",
+            )
+            .bind(migration.version)
+            .fetch_optional(&pool)
+            .await
+            .context("check DM schema and runtime grants (run dm-master migrate first)")?;
+            if checksum.as_deref() != Some(migration.checksum.as_ref()) {
+                bail!("missing or changed DM migration {}", migration.version)
+            }
+        }
+        Ok(Self(pool))
+    }
+
+    pub async fn migrate(url: &str) -> Result<()> {
+        let pool = PgPoolOptions::new().max_connections(1).connect(url).await?;
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
             .context("migrate DM database")?;
-        Ok(Self(pool))
+        Ok(())
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<HostRecord>, sqlx::Error> {

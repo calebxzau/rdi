@@ -7,19 +7,10 @@ game reverse proxy.
 ## Run
 
 Use PostgreSQL 18 with the RDI master's Flyway account migration applied.
-Set `DATABASE_URL` to the same PostgreSQL database or pass `--database-url`.
-On startup, dm-master applies its own SQLx migrations. Hosts, members, Mod
-fingerprints and Sync Chunks are stored in PostgreSQL. World files stay under
-`--data-dir`.
-
-```text
-cargo run -- --http-listen 0.0.0.0:15566 \
-  --data-dir ./data \
-  --max-upload-mib 256 \
-  --sync-chunk-max-total 256 \
-  --public-host dm.example.com \
-  --tunnel-port 25566
-```
+Follow the [deployment guide](../dm-deploy/README.md) to apply DM migrations with
+`dm-master migrate`, grant runtime access and prepare `config.toml`.
+Run `cargo run -- --config config.toml`. Startup verifies migration checksums.
+World files stay under `master.data_dir`.
 
 Logs go to the console and to `logs/dm-master.<date>.log` in the working
 directory: one file per UTC day, 14 kept. `DM_LOG_DIR` changes the directory and
@@ -45,7 +36,7 @@ Only `GET /info` is public. Player routes use an API ticket. `GET /hosts`
 lists the player's own and invited hosts newest first. `POST /hosts` accepts
 multipart `name`, `modpackId`, `packVer` and optional `modFingerprint` before
 the `worldInit` ZIP. A player can create one host per modpack, within
-`--max-hosts-per-player` (default 5).
+`master.max_hosts_per_player` (default 5).
 
 Members can read host details, the Mod fingerprint and the world, and take over
 an offline host. The owner can rename via `PATCH /hosts/{hostId}`, invite by QQ
@@ -105,8 +96,8 @@ Session-authenticated inspection routes are:
 - `GET /hosts/{hostId}/world-checkpoint/regions`
 - `GET /hosts/{hostId}/world-checkpoint/regions/{regionPath}`
 
-The limits are published in status and can be changed with `--max-upload-mib`,
-`--max-world-mib` (default8192), and `--max-journal-mib` (default1024). Region
+The limits are published in status and can be changed with `master.max_upload_mib`,
+`master.max_world_mib` (default8192), and `master.max_journal_mib` (default1024). Region
 compression bytes are opaque to the master; the client only taps vanilla
 `RegionFile` writes. If the host exits abnormally, the playable world can lag by
 about one minute, with small item duplication or loss windows. A second copy of
@@ -128,11 +119,11 @@ unknown-route response.
 
 Authentication: player routes need `Authorization: Bearer <api ticket>` from the
 RDI master's `POST /player/dm-ticket`. dm-master holds only the Ed25519 public key
-(`DM_TICKET_PUBLIC_KEYS`, base64 of the raw 32 bytes, comma separated during a key
+(`auth.ticket_public_keys`, base64 of the raw 32 bytes, as an array during a key
 change). Routes that check `X-DM-Session` need no ticket: only a host that passed
 registration knows its session. `/gateway/*` needs `Authorization: Bearer
-$DM_GATEWAY_TOKEN`. dm-master and dm-gateway refuse to start without these. One
-player may create `--max-hosts-per-player` rooms (default 5).
+<auth.gateway_token>`. dm-master and dm-gateway refuse to start without these. One
+player may create `master.max_hosts_per_player` hosts (default 5).
 
 Gateway routes are `POST /gateway/heartbeat`, `PUT` and `DELETE
 /gateway/hosts/{hostId}`, and `PUT /gateway/sessions`. Presence is in memory;

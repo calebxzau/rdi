@@ -1,0 +1,31 @@
+# Copy to config.toml and restrict access to the service account.
+[database]
+host = '127.0.0.1'
+port = 5432
+name = 'rdi'
+username = 'rdi_dm'
+password = ''
+
+[master]
+port = 15566
+data_dir = './data'
+max_upload_mib = 256
+max_world_mib = 8192
+max_journal_mib = 1024
+max_hosts_per_player = 5
+max_sync_chunks = 256
+
+[gateway]
+public_host = 'rdi6'
+port = 15567
+# Defaults to http://127.0.0.1:<master.port>. Set this for TLS.
+# master_url = 'https://rdi.calebxzhou.cn:15566'
+
+[auth]
+# Generate once with openssl rand -hex 32
+gateway_token = ''
+ticket_public_keys = ['mTa7w4O1Al1wF2Cc8ZrYja2MkVdSTiyJA2LPEhJLWWg=']
+
+# [tls]
+# cert = '/opt/rdi/dm/certs/fullchain.pem'
+# key = '/opt/rdi/dm/certs/privkey.pem'

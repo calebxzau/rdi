@@ -14,26 +14,33 @@ const LOG_FILES_KEPT: usize = 14;
 #[tokio::main]
 async fn main() -> Result<()> {
     let _log_guard = init_logging()?;
-    let Some(config) = Config::parse_args()? else {
-        Config::usage();
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "migrate").is_some() {
+        anyhow::ensure!(args.next().is_none(), "migrate uses DM_MIGRATION_URL only");
+        let url = std::env::var("DM_MIGRATION_URL")
+            .context("set DM_MIGRATION_URL for this command only")?;
+        return dm_master::db::PgHostRepo::migrate(&url).await;
+    }
+    let Some(path) = dm_config::config_path(args)? else {
+        println!(
+            "dm-master [--config PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL)"
+        );
         return Ok(());
     };
+    let mut config = Config::from_settings(dm_config::Settings::load(&path)?)?;
     let listen = config.http_listen;
-    let cert = std::env::var_os("DM_TLS_CERT").filter(|p| !p.is_empty());
-    let key = std::env::var_os("DM_TLS_KEY").filter(|p| !p.is_empty());
-    let tls = match (cert, key) {
-        (None, None) => None,
-        (Some(cert), Some(key)) => {
+    let tls = match config.tls.take() {
+        None => None,
+        Some((cert, key)) => {
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .map_err(|_| anyhow::anyhow!("TLS provider already configured"))?;
             Some(
                 axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
                     .await
-                    .context("load DM_TLS_CERT and DM_TLS_KEY")?,
+                    .context("load tls.cert and tls.key")?,
             )
         }
-        _ => anyhow::bail!("DM_TLS_CERT and DM_TLS_KEY must be configured together"),
     };
     let app = router(AppState::new(config).await?);
     let listener = tokio::net::TcpListener::bind(listen).await?;

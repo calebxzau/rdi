@@ -16,17 +16,9 @@ cargo build --release
 
 ## 运行
 
-以下命令假设网关服务器的可执行文件已经可用。
+按[部署说明](../dm-deploy/README.md)准备共享配置，执行`./dm-gateway`或`./dm-gateway --config PATH`。服务器网络需允许访问网关TCP端口。
 
-服务器：
-
-```sh
-DM_GATEWAY_TOKEN=<和dm-master相同的密钥> ./dm-gateway --master http://127.0.0.1:15566 --tunnel-listen 0.0.0.0:25566
-```
-
-这些参数均可省略，以上是默认值。无参数启动会使用默认配置，也保留`dm-gateway serve ...`写法。服务器网络需允许访问网关TCP端口。
-
-房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`--master`确认房间存在和接管资格，访问`/gateway/*`时带上`DM_GATEWAY_TOKEN`。控制隧道注册时发送hostId的16字节UUID，接管房间时还会发送claimId，最后是2字节长度加玩家的`tunnel`票据。
+房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`gateway.master_url`确认房间存在和接管资格，访问`/gateway/*`时带上`auth.gateway_token`。控制隧道注册时发送hostId的16字节UUID，接管房间时还会发送claimId，最后是2字节长度加玩家的`tunnel`票据。
 
 注册成功后，聊天栏显示可点击复制的房间ID。访客通过多人游戏界面的DM入口输入永久房间ID加入。房主继续在自己的世界里游玩，通过`/dm status`查看连接状态；退出世界会停止托管。
 

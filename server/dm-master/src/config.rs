@@ -1,6 +1,7 @@
 use crate::tickets::TicketKeys;
 use anyhow::{Context, Result, bail};
-use std::{env, net::SocketAddr, path::PathBuf};
+use sqlx::postgres::PgConnectOptions;
+use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +37,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub max_upload_bytes: u64,
     pub sync_chunk_max_total: usize,
-    pub database_url: String,
+    pub database: Option<PgConnectOptions>,
+    pub tls: Option<(PathBuf, PathBuf)>,
     pub world_checkpoint: WorldCheckpointLimits,
     pub public_host: Option<String>,
     pub tunnel_port: u16,
@@ -53,7 +55,8 @@ impl Default for Config {
             data_dir: PathBuf::from("./data"),
             max_upload_bytes: 256 * 1024 * 1024,
             sync_chunk_max_total: 256,
-            database_url: String::new(),
+            database: None,
+            tls: None,
             world_checkpoint: WorldCheckpointLimits::default(),
             public_host: None,
             tunnel_port: 25566,
@@ -65,115 +68,51 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn parse_args() -> Result<Option<Self>> {
-        let mut config = Self::default();
-        config.database_url = env::var("DATABASE_URL").unwrap_or_default();
-        let mut args = env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => return Ok(None),
-                "--database-url" => {
-                    config.database_url = args.next().context("--database-url requires a URL")?;
-                }
-                "--http-listen" => {
-                    config.http_listen = args
-                        .next()
-                        .context("--http-listen requires an address")?
-                        .parse()
-                        .context("invalid HTTP listen address")?
-                }
-                "--data-dir" => {
-                    config.data_dir =
-                        PathBuf::from(args.next().context("--data-dir requires a path")?)
-                }
-                "--max-upload-mib" => {
-                    let mib: u64 = args
-                        .next()
-                        .context("--max-upload-mib requires a number")?
-                        .parse()
-                        .context("invalid upload limit")?;
-                    config.max_upload_bytes = mib
-                        .checked_mul(1024 * 1024)
-                        .context("upload limit overflow")?;
-                    config.world_checkpoint.max_upload_bytes = config.max_upload_bytes;
-                }
-                "--sync-chunk-max-total" => {
-                    config.sync_chunk_max_total = args
-                        .next()
-                        .context("--sync-chunk-max-total requires a number")?
-                        .parse()
-                        .context("invalid SyncChunk total limit")?;
-                    if config.sync_chunk_max_total == 0 {
-                        bail!("SyncChunk total limit must be greater than zero");
-                    }
-                }
-                "--max-world-mib" => {
-                    let mib: u64 = args
-                        .next()
-                        .context("--max-world-mib requires a number")?
-                        .parse()
-                        .context("invalid world limit")?;
-                    config.world_checkpoint.max_world_bytes = mib
-                        .checked_mul(1024 * 1024)
-                        .context("world limit overflow")?;
-                }
-                "--max-journal-mib" => {
-                    let mib: u64 = args
-                        .next()
-                        .context("--max-journal-mib requires a number")?
-                        .parse()
-                        .context("invalid journal limit")?;
-                    config.world_checkpoint.max_journal_bytes = mib
-                        .checked_mul(1024 * 1024)
-                        .context("journal limit overflow")?;
-                }
-                "--public-host" => {
-                    config.public_host = Some(args.next().context("--public-host requires a host")?)
-                }
-                "--tunnel-port" => {
-                    config.tunnel_port = args
-                        .next()
-                        .context("--tunnel-port requires a port")?
-                        .parse()
-                        .context("invalid tunnel port")?
-                }
-                "--ticket-public-key" => config
-                    .ticket_keys
-                    .add_base64(&args.next().context("--ticket-public-key requires a key")?)?,
-                "--max-hosts-per-player" => {
-                    config.max_hosts_per_player = args
-                        .next()
-                        .context("--max-hosts-per-player requires a number")?
-                        .parse()
-                        .context("invalid room limit")?;
-                }
-                other => bail!("unknown option '{other}' (use --help for usage)"),
-            }
+    pub fn from_settings(settings: dm_config::Settings) -> Result<Self> {
+        let db = settings.database;
+        let master = settings.master;
+        let mut keys = TicketKeys::default();
+        for key in settings.auth.ticket_public_keys {
+            keys.add_base64(&key)?;
         }
-        // Secrets stay out of the process list; several public keys are allowed during a key change.
-        if let Ok(keys) = env::var("DM_TICKET_PUBLIC_KEYS") {
-            for key in keys.split(',').filter(|key| !key.trim().is_empty()) {
-                config.ticket_keys.add_base64(key)?;
-            }
+        let mib = |value: u64| {
+            value
+                .checked_mul(1024 * 1024)
+                .filter(|n| *n > 0)
+                .context("invalid MiB limit")
+        };
+        let max_upload_bytes = mib(master.max_upload_mib.unwrap_or(256))?;
+        let sync_chunk_max_total = master.max_sync_chunks.unwrap_or(256);
+        let max_hosts_per_player = master.max_hosts_per_player.unwrap_or(5);
+        if sync_chunk_max_total == 0 || max_hosts_per_player == 0 {
+            bail!("host and sync chunk limits must be positive");
         }
-        config.gateway_token = env::var("DM_GATEWAY_TOKEN")
-            .ok()
-            .filter(|token| !token.is_empty());
-        if config.ticket_keys.is_empty() {
-            bail!("no ticket public key: set DM_TICKET_PUBLIC_KEYS or --ticket-public-key");
-        }
-        if config.gateway_token.is_none() {
-            bail!("no gateway credential: set DM_GATEWAY_TOKEN");
-        }
-        if config.database_url.trim().is_empty() {
-            bail!("no PostgreSQL URL: set DATABASE_URL or --database-url");
-        }
-        Ok(Some(config))
-    }
-    pub fn usage() {
-        println!(
-            "dm-master\n\nOptions:\n  --database-url URL               PostgreSQL URL (also DATABASE_URL)\n  --http-listen ADDR                HTTP listen address (default 0.0.0.0:15566)\n  --data-dir PATH                   persistent data directory (default ./data)\n  --max-upload-mib N                max world-init/checkpoint upload (default 256)\n  --sync-chunk-max-total N          max SyncChunk entries per host (default 256)\n  --max-world-mib N                 max playable checkpoint world (default 8192)\n  --max-journal-mib N               max unapplied checkpoint journal (default 1024)\n  --public-host HOST                public gateway host returned by /info\n  --tunnel-port PORT                gateway tunnel port (default 25566)\n  --ticket-public-key KEY           base64 Ed25519 key that verifies player tickets (repeatable; also DM_TICKET_PUBLIC_KEYS, comma separated)\n  --max-hosts-per-player N          rooms one player may create (default 5)\n\nRequired environment:\n  DM_GATEWAY_TOKEN                  shared secret dm-gateway presents on /gateway/*"
-        );
+        Ok(Self {
+            http_listen: ([0, 0, 0, 0], master.port).into(),
+            data_dir: master.data_dir,
+            max_upload_bytes,
+            sync_chunk_max_total,
+            max_hosts_per_player,
+            world_checkpoint: WorldCheckpointLimits {
+                max_upload_bytes,
+                max_world_bytes: mib(master.max_world_mib.unwrap_or(8192))?,
+                max_journal_bytes: mib(master.max_journal_mib.unwrap_or(1024))?,
+                ..Default::default()
+            },
+            database: Some(
+                PgConnectOptions::new()
+                    .host(&db.host)
+                    .port(db.port)
+                    .username(&db.username)
+                    .password(&db.password)
+                    .database(&db.name),
+            ),
+            tls: settings.tls.map(|t| (t.cert, t.key)),
+            public_host: Some(settings.gateway.public_host),
+            tunnel_port: settings.gateway.port,
+            ticket_keys: keys,
+            gateway_token: Some(settings.auth.gateway_token),
+        })
     }
 }
 

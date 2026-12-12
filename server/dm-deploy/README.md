@@ -21,26 +21,39 @@ sudo mkdir -p /opt/rdi/dm
 sudo setfacl -m u:rdi-deploy:rwx /opt/rdi/dm
 ```
 
-## 首次配置
+## 首次配置与旧版升级
 
-1. 确认`uname -m`为`x86_64`。
-2. 按仓库的`dm.env.example`创建`dm.env`，用`openssl rand -hex 32`生成`DM_GATEWAY_TOKEN`填进去，再`chmod 600 dm.env`。
-3. RDI master配置加上`[dmTicket]`，`privateKey`填与`DM_TICKET_PUBLIC_KEYS`配对的私钥（base64 PKCS#8 DER），然后重启master。
-   两边不配对时，房主会拒绝所有访客。
-4. 局域网内要能访问这些TCP端口（`dm.env`里的值）：
-   - `15566`：dm-master HTTP。
-   - `15567`：房主隧道和访客游戏连接共用的入口。rdi6的25566已经有一个Minecraft服务器在用。
-5. 在`/opt/rdi/dm`中先运行`./start-dm-master.sh`，再运行`./start-dm-gateway.sh`，用nohup、screen或systemd让它们常驻。
-   数据在`data/`，日志在`logs/`（按UTC日期每天一个文件，保留14个）。
+两个服务默认读取工作目录的`config.toml`，也可传`--config PATH`。相对路径基于工作目录。新版不再读取`dm.env`、运行时`DATABASE_URL`和原来的服务参数。先准备配置和权限，再切换程序与启动脚本。发布脚本只发送两个程序和启动脚本，模板和SQL请从本仓库单独取用。
+
+1. 确认主站已在同一PostgreSQL 18库完成Flyway迁移并创建`account`表。老账号继续在MongoDB维护。
+2. 管理员在该库用psql执行以下命令，为DM创建独立的运行账号。已有同名角色时先核对权限。不要让运行账号拥有表或继承主站权限。
+
+```sql
+CREATE ROLE rdi_dm LOGIN;
+\password rdi_dm
+```
+
+3. 使用具有建表权限和`account(id)`引用权限的迁移账号。已有DM库使用原DM表所有者。只在迁移进程中传入连接URL，密码特殊字符需要百分号编码。执行成功后用管理员身份运行[授权脚本](grant-runtime.sql)。下面的命令在Bash中执行，`psql`连接参数应指向同一数据库。
+
+```bash
+read -rsp 'Migration URL> ' migration_url
+DM_MIGRATION_URL="$migration_url" ./dm-master migrate
+unset migration_url
+psql -v ON_ERROR_STOP=1 -f grant-runtime.sql
+```
+
+4. 从[配置模板](config.example.toml)创建`/opt/rdi/dm/config.toml`，设置文件权限600并确保服务账号可读。填入`database`里的主机、端口、库名、运行用户名和原始密码。不要把迁移凭据写入此文件。两个进程都能读到文件内的运行密码。
+5. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与主站`[dmTicket]`私钥及游戏客户端公钥匹配。
+6. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。默认15566用于HTTP，15567供房主和访客共用。原有存档要保持`master.data_dir`指向原目录。
+7. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径，同时把`gateway.master_url`设置为网关可访问且证书匹配的HTTPS地址。省略TLS段时默认使用HTTP。
+8. 在`/opt/rdi/dm`先启动`./start-dm-master.sh`，再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。启动时核对迁移版本及校验和，升级涉及数据库时先重复第3步。
 
 ## 检查
 
-- `curl http://rdi6:15566/info`返回`{"code":0,...,"data":{"publicHost":"rdi6","tunnelPort":15567,...}}`。
-- `logs/`里有`dm-master.<日期>.log`和`dm-gateway.<日期>.log`，没有报错。
-
-## 改成公网测试
-
-`dm.env`的`DM_PUBLIC_HOST`改成公网主机名，路由器转发上面的端口。在 dm.env 配置 `DM_TLS_CERT`（PEM完整证书链）、`DM_TLS_KEY`（对应的PEM私钥）和 `DM_MASTER_URL=https://rdi.calebxzhou.cn:15566`。域名需与证书匹配，且网关能访问。MCSManager运行账号需能读取证书和私钥。两项证书路径都留空时使用HTTP。更新证书后重启dm-master以重新读取文件。
+- 请求`/info`，核对返回的`publicHost`与`tunnelPort`。
+- 核对`logs/`中两个进程的日志，确认网关心跳正常。
+- 主站在MongoDB的`account_mirror_pending`中保存待同步账号ID、版本和到期时间。正常每2秒处理最多100条，失败的记录延迟60秒，连接失败15秒后重试。启动及每小时从MongoDB全量核对并修复缺失或过期的账号。检查主站日志中`Account mirror full scan`的统计，冲突按账号ID及字段排查。PG中多出的账号不会自动删除。
+- 同步有延迟。恢复后在邀请好友前确认队列已消化，尤其注意更换QQ和账号冲突。
 
 ## 更新
 

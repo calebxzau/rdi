@@ -67,8 +67,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn new(config: Config) -> anyhow::Result<Self> {
-        let repo = PgHostRepo::connect_and_migrate(&config.database_url).await?;
+    pub async fn new(mut config: Config) -> anyhow::Result<Self> {
+        let repo = PgHostRepo::connect(
+            config
+                .database
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing database configuration"))?,
+        )
+        .await?;
         let store = HostDiskStore::open(&config.data_dir)?;
         let world_checkpoints = WorldCheckpointStore::new(store.clone(), config.world_checkpoint);
         let state = Self::with_storage(config, repo, store, world_checkpoints);
