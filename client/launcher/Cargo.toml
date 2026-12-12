@@ -23,7 +23,7 @@ md-5 = "=0.10.6"
 regex = "=1.13.2"
 sha2 = "=0.10.9"
 encoding_rs = "=0.8.44"
-uuid = { version = "=1.29.3", features = ["v7"] }
+uuid = { version = "=1.29.3", features = ["v7", "serde"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 # J4c: client pack archives are tar.zst; the zstd C library builds through zigbuild.
 tar = { version = "=0.4.46", default-features = false }

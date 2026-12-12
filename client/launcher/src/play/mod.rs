@@ -60,6 +60,7 @@ struct Session {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Relaunch {
     Room { host_id: String },
+    DmHost { host_id: uuid::Uuid },
     /// An installed RDI pack played alone (`room::start_solo`).
     Solo { version_id: String },
     /// A local pack (`start_local`); `online` resolves the Microsoft identity again.

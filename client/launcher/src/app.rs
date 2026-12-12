@@ -27,6 +27,25 @@ const ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the 游戏 menu's 5分钟前启动 is brought up to date while no game changes.
 const GAME_TIMES_REFRESH: Duration = Duration::from_secs(30);
 
+type DmHosts = Vec<(crate::api::dm::Host, Option<crate::play::room::Brief>)>;
+
+async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
+    let hosts = api.dm_hosts().await?;
+    if hosts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: HashSet<_> = hosts.iter().filter_map(|host| crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string())).collect();
+    let packs: Vec<crate::play::room::Brief> = api.post("/modpack/infos", &serde_json::json!(ids)).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "DM房间整合包信息加载失败");
+        Vec::new()
+    });
+    let packs: HashMap<_, _> = packs.into_iter().map(|pack| (pack.id.to_ascii_lowercase(), pack)).collect();
+    Ok(hosts.into_iter().map(|host| {
+        let pack = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned());
+        (host, pack)
+    }).collect())
+}
+
 struct Loaded {
     api: Client,
     player: PlayerInfo,
@@ -58,6 +77,7 @@ enum ArtJob {
 }
 enum Event {
     Loaded(u64, Result<Loaded>),
+    DmHosts(u64, u64, Result<DmHosts>),
     Started(Result<serde_json::Value>),
     /// J4c: a room's pack is not ready; `Ok(run)` is a running install, `Err(prompt)` the dialog data.
     NeedPack(Result<String, serde_json::Value>),
@@ -270,6 +290,7 @@ pub struct App {
     rx: mpsc::Receiver<Event>,
     config: Config,
     hosts: Hosts,
+    dm_hosts: DmHosts,
     packs: Vec<crate::packs::InstalledPack>,
     api: Option<Client>,
     /// The signed-in session, also while the menu is still loading and `api` is empty.
@@ -373,6 +394,7 @@ impl App {
             rx,
             config,
             hosts: Hosts::default(),
+            dm_hosts: Vec::new(),
             packs: vec![],
             api: None,
             session: None,
@@ -699,6 +721,7 @@ impl App {
         self.stop_jobs();
         self.api = None;
         self.hosts = Hosts::default();
+        self.dm_hosts.clear();
         self.host_list_rows.clear();
         ui.set_page_error("".into());
         ui.set_loading_more(false);
@@ -774,6 +797,7 @@ impl App {
             None
         };
         self.hosts = Hosts::default();
+        self.dm_hosts.clear();
         self.packs.clear();
         self.pack_ui.borrow_mut().connect(None);
         self.api = None;
@@ -825,9 +849,29 @@ impl App {
             .map(|p| p.version.clone())
             .unwrap_or_default()
     }
+    fn dm_entries(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.dm_hosts.iter().map(|(host, pack)| {
+            let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
+            Entry {
+                name: format!("{}.dm", host.name),
+                detail: format!("{pack_name} · {}", host.state.label()),
+                version: host.pack_ver.clone(),
+                playable: true,
+                initial: host_placeholder(&host.name, pack_name),
+                art: ArtSource {
+                    id: host.id.to_string(),
+                    url: pack.as_ref().and_then(|pack| pack.icon.clone()),
+                    owner: crate::rooms_ui::uuid_object_id(&host.creator_id.to_string()),
+                    heads: Vec::new(),
+                },
+                status: host.state.indicator(),
+            }
+        })
+    }
+
     fn entries(&self, tab: usize) -> Vec<Entry> {
         if tab == 0 {
-            self.hosts
+            self.dm_entries().chain(self.hosts
                 .shown(false)
                 .into_iter()
                 .cloned()
@@ -849,7 +893,7 @@ impl App {
                         _ => 0,
                     },
                 })
-                .collect()
+                ).collect()
         } else {
             self.packs
                 .iter()
@@ -879,7 +923,7 @@ impl App {
         let (Some(api), Some(ui)) = (self.api.clone(), self.ui.upgrade()) else {
             return;
         };
-        if ui.get_loading() || !self.hosts.items.get(id).is_some_and(|host| host.playable) {
+        if ui.get_loading() || !(uuid::Uuid::parse_str(id).is_ok() || self.hosts.items.get(id).is_some_and(|host| host.playable)) {
             return;
         }
         let _ = api;
@@ -920,7 +964,12 @@ impl App {
             let id = request.host_id.clone();
             let versions = crate::local_packs::versions_dir();
             let java = crate::java_runtime::state();
-            let event = match crate::play::room::enter(&api, &tasks, &versions, java, builder, request).await {
+            let entered = if uuid::Uuid::parse_str(&id).is_ok() {
+                crate::play::room::enter_dm(&api, &tasks, &versions, java, builder, request).await
+            } else {
+                crate::play::room::enter(&api, &tasks, &versions, java, builder, request).await
+            };
+            let event = match entered {
                 Ok(Entered::Started(_)) => Event::Started(Ok(serde_json::json!({"accepted": true}))),
                 Ok(Entered::Duplicate) => Event::Started(Ok(serde_json::json!({"duplicateVersion": true, "hostId": id}))),
                 // J4c 4.3: the room's pack must be installed first.
@@ -947,8 +996,16 @@ impl App {
         tracing::debug!(reset, seq = self.mine_seq, "Asking /host/my again");
         let (tx, epoch, seq) = (self.tx.clone(), self.epoch, self.mine_seq);
         self.mine_job = Some(self.runtime.spawn(async move {
-            let result = api.get("/host/my").await;
-            let _ = tx.send(Event::Mine { epoch, seq, reset, result });
+            tokio::join!(
+                async {
+                    let result = api.get("/host/my").await;
+                    let _ = tx.send(Event::Mine { epoch, seq, reset, result });
+                },
+                async {
+                    let result = fetch_dm_hosts(&api).await;
+                    let _ = tx.send(Event::DmHosts(epoch, seq, result));
+                }
+            );
         }));
     }
     fn load_page(&mut self) {
@@ -987,31 +1044,32 @@ impl App {
                 ui.get_host_list_first_room() as usize..ui.get_host_list_end_room() as usize;
             // What each room showed, kept while its new art loads.
             let shown: HashMap<_, _> = self.host_list_rows.iter().map(|row| (row.id.clone(), row)).collect();
-            let rows = self
-                .hosts
-                .shown(true)
-                .into_iter()
-                .enumerate()
-                .map(|(index, host)| {
+            let entries: Vec<_> = self.dm_entries().chain(self.hosts.shown(true).into_iter().map(|host| Entry {
+                name: host.name.clone(),
+                detail: host.modpack_name.clone(),
+                version: host.pack_ver.clone().unwrap_or_default(),
+                initial: host_placeholder(&host.name, &host.modpack_name),
+                playable: host.playable,
+                status: 0,
+                art: ArtSource {
+                    id: host.id.clone(),
+                    url: host.icon_url.clone(),
+                    owner: None,
+                    heads: host.online_player_ids.iter().take(5).cloned().collect(),
+                },
+            })).collect();
+            let rows = entries.into_iter().enumerate().map(|(index, entry)| {
                     let mut row = HostListRow {
-                        id: host.id.as_str().into(),
-                        name: host.name.as_str().into(),
-                        modpack: match host.pack_ver.as_deref().map(str::trim) {
-                            Some(version) if !version.is_empty() => {
-                                format!("{} · {version}", host.modpack_name).into()
-                            }
-                            _ => host.modpack_name.as_str().into(),
+                        id: entry.art.id.as_str().into(),
+                        name: entry.name.into(),
+                        modpack: if entry.version.trim().is_empty() { entry.detail.into() } else {
+                            format!("{} · {}", entry.detail, entry.version).into()
                         },
-                        initial: host_placeholder(&host.name, &host.modpack_name),
+                        initial: entry.initial,
                         ..Default::default()
                     };
                     if visible.contains(&index) {
-                        let source = ArtSource {
-                            id: host.id.clone(),
-                            url: host.icon_url.clone(),
-                            owner: None,
-                            heads: host.online_player_ids.iter().take(5).cloned().collect(),
-                        };
+                        let source = entry.art;
                         let art = lookup_art(
                             &mut self.icons,
                             &mut self.people,
@@ -1349,6 +1407,7 @@ impl App {
                             self.mine_refresh.sent(Instant::now());
                             self.packs = data.packs;
                             self.api = Some(data.api.clone());
+                            self.fetch_mine(false);
                             self.pack_ui.borrow_mut().connect(Some(data.api.clone()));
                             // J5b B3: the node entry at sign-in; a failure keeps the current route.
                             let (server, endpoint) = (data.api.server().clone(), crate::route::Endpoint::new(&self.config.server));
@@ -1458,6 +1517,19 @@ impl App {
                     match result {
                         Ok(ids) => self.refresh_online_crowd(ids),
                         Err(error) => tracing::warn!(?error, "Online player poll failed"),
+                    }
+                }
+                Event::DmHosts(epoch, seq, result) if epoch == self.epoch && seq == self.mine_seq => {
+                    match result {
+                        Ok(hosts) => {
+                            let changed = self.dm_hosts.iter().map(|(host, pack)| (host, pack.as_ref().map(|pack| (&pack.name, &pack.icon))))
+                                .ne(hosts.iter().map(|(host, pack)| (host, pack.as_ref().map(|pack| (&pack.name, &pack.icon)))));
+                            if changed {
+                                self.dm_hosts = hosts;
+                                dirty = true;
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "DM房间列表加载失败"),
                     }
                 }
                 Event::Mine { epoch, seq, reset, result } if epoch == self.epoch && seq == self.mine_seq => {

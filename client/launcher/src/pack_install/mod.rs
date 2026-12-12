@@ -85,7 +85,7 @@ pub fn task_key(modpack_id: &str, version: &str) -> String {
 pub fn version_id(modpack_id: &str, version: &str) -> String {
     format!("{}_{version}", modpack_id.to_ascii_lowercase())
 }
-fn check_ids(modpack_id: &str, version: &str) -> Result<()> {
+pub(crate) fn check_ids(modpack_id: &str, version: &str) -> Result<()> {
     ensure!(
         modpack_id.len() == 24 && modpack_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "整合包编号无效"

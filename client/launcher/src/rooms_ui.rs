@@ -42,6 +42,7 @@ enum Op {
     Kick,
     Quit,
     Delete,
+    Rename,
 }
 impl Op {
     fn fallback(self) -> &'static str {
@@ -52,12 +53,14 @@ impl Op {
             Op::Kick => "踢出失败",
             Op::Quit => "退出失败",
             Op::Delete => "删除房间失败",
+            Op::Rename => "重命名失败",
         }
     }
 }
 
 enum Reply {
     Detail(u64, Result<HostDetail>),
+    DmDetail(u64, Result<(crate::api::dm::Host, Option<crate::play::room::Brief>, Vec<crate::api::dm::Member>)>),
     Members(u64, Result<Vec<Member>>),
     Player(String, Result<(String, image::RgbaImage)>),
     /// A member's whole player for the 3D card.
@@ -96,6 +99,7 @@ pub struct RoomsUi {
     host: String,
     detail: Option<HostDetail>,
     members: Vec<Member>,
+    dm_members: Vec<crate::api::dm::Member>,
     detail_epoch: u64,
     members_epoch: u64,
     op_epoch: u64,
@@ -159,6 +163,11 @@ async fn member(api: &Client, uid: &str) -> Result<(String, image::RgbaImage, Ap
 
 /// A player's name and head from the cache: 「…」 while the request runs, 「未知玩家」 for a
 /// missing id. A failed request is cached as 「未知玩家」 by `Reply::Player`.
+fn dm_member_key(member: &crate::api::dm::Member) -> String {
+    let uuid = member.id.to_string();
+    uuid_object_id(&uuid).unwrap_or(uuid)
+}
+
 fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, fallback: &slint::Image) -> (String, slint::Image) {
     if uid.trim().is_empty() {
         return ("未知玩家".into(), fallback.clone());
@@ -204,6 +213,7 @@ impl RoomsUi {
             host: String::new(),
             detail: None,
             members: Vec::new(),
+            dm_members: Vec::new(),
             detail_epoch: 0,
             members_epoch: 0,
             op_epoch: 0,
@@ -274,6 +284,7 @@ impl RoomsUi {
         self.host.clear();
         self.detail = None;
         self.members.clear();
+        self.dm_members.clear();
         self.players.clear();
         self.requested.clear();
         self.figure_requested.clear();
@@ -300,6 +311,7 @@ impl RoomsUi {
             g.set_confirm_title("".into());
             g.set_alert_title("".into());
             g.set_delete_open(false);
+            g.set_rename_open(false);
             g.set_invite_open(false);
             g.set_friend_open(false);
             g.set_custom_open(false);
@@ -345,11 +357,21 @@ impl RoomsUi {
             "guide" => g.set_guide(true),
             "guide-go" => {
                 g.set_guide(false);
-                self.navigate("plaza");
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_navigate("packs".into());
+                    }
+                });
             }
-            "play" if hex_id(value) && self.api.is_some() && !g.get_entering() => self.play = Some(value.into()),
-            "open" if hex_id(value) && self.api.is_some() => {
+            "play" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() && !g.get_entering() => self.play = Some(value.into()),
+            "open" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() => {
                 self.host = value.into();
+                self.op_epoch += 1;
+                self.dm_members.clear();
+                g.set_deleting(false);
+                g.set_renaming(false);
+                g.set_can_invite(false);
                 self.detail = None;
                 self.members.clear();
                 self.member_rows.clear();
@@ -361,12 +383,29 @@ impl RoomsUi {
             }
             "retry" => self.load_detail(&ui),
             "pack" => {
-                if let Some(detail) = &self.detail {
+                if g.get_info().is_dm {
+                    let pack = g.get_info().mid;
+                    if !pack.is_empty() {
+                        ui.invoke_plaza_action("pack".into(), pack);
+                    }
+                } else if let Some(detail) = &self.detail {
                     ui.invoke_plaza_action("pack".into(), detail.modpack.id.as_str().into());
                 }
             }
             "settings" => self.open_edit(&ui),
-            "delete" if self.detail.is_some() => {
+            "rename" if g.get_info().is_dm && g.get_info().is_owner => {
+                g.set_rename_text(g.get_info().name);
+                g.set_rename_open(true);
+            }
+            "rename-cancel" => g.set_rename_open(false),
+            "rename-ok" if g.get_rename_open() && !g.get_renaming() => {
+                let Ok(host) = uuid::Uuid::parse_str(&self.host) else { return };
+                let name = g.get_rename_text().trim().to_owned();
+                if name.is_empty() { return; }
+                g.set_renaming(true);
+                self.run_op(Op::Rename, move |api| async move { api.dm_rename(host, &name).await });
+            }
+            "delete" if self.detail.is_some() || (g.get_info().is_dm && g.get_info().is_owner) => {
                 g.set_delete_name("".into());
                 g.set_delete_world(false);
                 g.set_delete_open(true);
@@ -374,9 +413,16 @@ impl RoomsUi {
             "delete-cancel" => g.set_delete_open(false),
             "delete-confirm" => self.delete(&ui),
             "menu" => {
-                let Some(((me, dav), detail)) = self.me().zip(self.detail.as_ref()) else { return };
-                let Some(member) = self.members.iter().find(|m| m.id == value) else { return };
-                let entries = Pane::new(detail, &self.members, Me { id: &me, is_dav: dav }).menu(member);
+                let (entries, member_id) = if g.get_info().is_dm {
+                    let Some(member) = self.dm_members.iter().find(|member| dm_member_key(member) == value) else { return };
+                    let entries = self.dm_member_menu(member, g.get_info().is_owner);
+                    (entries, member.id.to_string())
+                } else {
+                    let Some(((me, dav), detail)) = self.me().zip(self.detail.as_ref()) else { return };
+                    let Some(member) = self.members.iter().find(|m| m.id == value) else { return };
+                    let entries = Pane::new(detail, &self.members, Me { id: &me, is_dav: dav }).menu(member);
+                    (entries, member.id.clone())
+                };
                 if entries.is_empty() {
                     return;
                 }
@@ -390,7 +436,7 @@ impl RoomsUi {
                     })
                     .collect();
                 g.set_menu_entries(VecModel::from_slice(&rows));
-                self.menu_member = Some(member.id.clone());
+                self.menu_member = Some(member_id);
                 g.set_menu_open(true);
             }
             "menu-close" => {
@@ -430,7 +476,12 @@ impl RoomsUi {
                 }
                 g.set_invite_open(false);
                 let host = self.host.clone();
-                self.run_op(Op::Invite, move |api| async move { requests::invite(api.server(), &host, &qq).await });
+                self.run_op(Op::Invite, move |api| async move {
+                    match uuid::Uuid::parse_str(&host) {
+                        Ok(id) => api.dm_invite(id, &qq).await,
+                        Err(_) => requests::invite(api.server(), &host, &qq).await,
+                    }
+                });
             }
             "alert-ok" => {
                 g.set_alert_title("".into());
@@ -481,6 +532,8 @@ impl RoomsUi {
             self.form_action(ui, "rules-close", "");
         } else if g.get_invite_open() {
             g.set_invite_open(false);
+        } else if g.get_rename_open() && !g.get_renaming() {
+            g.set_rename_open(false);
         } else if g.get_delete_open() {
             g.set_delete_open(false);
         } else if g.get_guide() {
@@ -500,17 +553,127 @@ impl RoomsUi {
         g.set_error("".into());
         let (epoch, host, tx) = (self.detail_epoch, self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
-            let _ = tx.send(Reply::Detail(epoch, requests::detail(api.server(), &host).await));
+            if let Ok(id) = uuid::Uuid::parse_str(&host) {
+                let result = async {
+                    let (host, members) = tokio::try_join!(api.dm_host(id), api.dm_members(id))?;
+                    let pack = match uuid_object_id(&host.modpack_id.to_string()) {
+                        Some(pack_id) => match api.post::<Vec<crate::play::room::Brief>>("/modpack/infos", &serde_json::json!([pack_id])).await {
+                            Ok(packs) => packs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(&pack_id)),
+                            Err(error) => {
+                                tracing::warn!(%error, "DM房间整合包信息加载失败");
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    Ok((host, pack, members))
+                }.await;
+                let _ = tx.send(Reply::DmDetail(epoch, result));
+            } else {
+                let _ = tx.send(Reply::Detail(epoch, requests::detail(api.server(), &host).await));
+            }
         });
     }
 
     fn load_members(&mut self, ui: &AppWindow) {
+        if uuid::Uuid::parse_str(&self.host).is_ok() {
+            self.load_detail(ui);
+            return;
+        }
         self.members_epoch += 1;
         let Some(api) = self.api.clone() else { return };
         rooms(ui).set_members_loading(true);
         let (epoch, host, tx) = (self.members_epoch, self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             let _ = tx.send(Reply::Members(epoch, requests::members(api.server(), &host).await));
+        });
+    }
+
+    fn show_dm_detail(&mut self, ui: &AppWindow, host: crate::api::dm::Host, pack: Option<crate::play::room::Brief>, members: Vec<crate::api::dm::Member>) {
+        let g = rooms(ui);
+        let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
+        let modpack = uuid_object_id(&host.modpack_id.to_string()).unwrap_or_default();
+        let previous = g.get_info();
+        let same_pack = previous.mid == modpack.as_str() && previous.has_pack_icon;
+        g.set_info(RoomInfo {
+            name: host.name.into(), pack_name: pack_name.into(), pack_version: host.pack_ver.into(),
+            pack_initial: name_placeholder(pack_name), hid: host.id.to_string().into(), mid: modpack.into(),
+            pack_icon: if same_pack { previous.pack_icon } else { Default::default() }, has_pack_icon: same_pack,
+            is_dm: true, dm_status: host.state.label().into(), is_owner: host.role == crate::api::dm::Role::Owner,
+            can_view_members: true, can_play: true, needs_name: true, ..Default::default()
+        });
+        if !same_pack && let Some((api, icon)) = self.api.clone().zip(pack.and_then(|pack| pack.icon)) {
+            let (epoch, tx) = (self.detail_epoch, self.tx.clone());
+            let size = (36.0 * ui.window().scale_factor()).ceil().max(1.0) as u32;
+            self.runtime.spawn(async move {
+                match images::icon(&api.http, &icon, size).await {
+                    Ok(icon) => { let _ = tx.send(Reply::PackIcon(epoch, icon)); }
+                    Err(error) => tracing::warn!(%error, "DM房间整合包图标加载失败"),
+                }
+            });
+        }
+        self.dm_members = members;
+        self.render_dm_members(ui);
+    }
+
+    fn dm_member_menu(&self, member: &crate::api::dm::Member, owner: bool) -> Vec<MenuEntry> {
+        let me = self.api.as_ref().and_then(|api| api.uid().ok()).and_then(|uid| crate::play::room::uuid_of(&uid).ok());
+        if member.role == crate::api::dm::Role::Owner {
+            Vec::new()
+        } else if owner {
+            vec![MenuEntry::Kick]
+        } else if me.as_deref() == Some(member.id.to_string().as_str()) {
+            vec![MenuEntry::Quit]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn render_dm_members(&mut self, ui: &AppWindow) {
+        let g = rooms(ui);
+        let owner = g.get_info().is_owner;
+        g.set_can_invite(owner && self.dm_members.len() < 20);
+        g.set_members_note("".into());
+        let drawn: HashMap<_, _> = self.member_rows.iter().filter(|row| row.has_figure).map(|row| (row.id, row.figure)).collect();
+        let rows = self.dm_members.iter().map(|member| {
+            let id = dm_member_key(member);
+            let (_, head) = cached_player(&self.players, &id, &self.fallback);
+            let id: SharedString = id.into();
+            let figure = drawn.get(&id).cloned();
+            let role = if member.role == crate::api::dm::Role::Owner { Role::Owner } else { Role::Member };
+            RoomMember {
+                id, name: member.name.as_str().into(), head, role: role.level(), label: role.label().into(),
+                menu: !self.dm_member_menu(member, owner).is_empty(),
+                has_figure: figure.is_some(), figure: figure.unwrap_or_default(),
+            }
+        }).collect::<Vec<_>>();
+        let members = self.dm_members.clone();
+        sync_rows(&self.member_rows, rows);
+        for member in members {
+            self.request_dm_player(member);
+        }
+    }
+
+    fn request_dm_player(&mut self, member: crate::api::dm::Member) {
+        let key = dm_member_key(&member);
+        if !self.figure_requested.insert(key.clone()) {
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let cloth = crate::api::model::Cloth {
+                skin: Some(member.skin),
+                cape: None,
+                is_slim: Some(member.is_slim),
+            };
+            let result = async {
+                let appearance = images::background_appearance(&api.http, Some(cloth)).await?;
+                let head = images::head(&appearance.skin.pixels)?;
+                let _ = tx.send(Reply::Figure(key.clone(), appearance));
+                Ok((member.name, head))
+            }.await;
+            let _ = tx.send(Reply::Player(key, result));
         });
     }
 
@@ -577,6 +740,7 @@ impl RoomsUi {
             can_play: permissions::can_play(&detail, me),
             needs_name: detail.version >= 2,
             is_dav: dav,
+            ..Default::default()
         });
         if !same_pack
             && let Some((api, url)) = self.api.clone().zip(pack.icon.clone().filter(|u| !u.trim().is_empty()))
@@ -604,6 +768,10 @@ impl RoomsUi {
 
     fn render_members(&mut self, ui: &AppWindow) {
         let g = rooms(ui);
+        if g.get_info().is_dm {
+            self.render_dm_members(ui);
+            return;
+        }
         let Some(((me, dav), detail)) = self.me().zip(self.detail.as_ref()) else { return };
         let pane = Pane::new(detail, &self.members, Me { id: &me, is_dav: dav });
         g.set_can_invite(pane.can_view && pane.me_admin);
@@ -654,6 +822,11 @@ impl RoomsUi {
 
     fn member_op(&mut self, entry: MenuEntry, uid: String) {
         let host = self.host.clone();
+        if let (Ok(host), Ok(member)) = (uuid::Uuid::parse_str(&host), uuid::Uuid::parse_str(&uid)) {
+            let op = if entry == MenuEntry::Quit { Op::Quit } else { Op::Kick };
+            self.run_op(op, move |api| async move { api.dm_remove_member(host, member).await });
+            return;
+        }
         match entry {
             MenuEntry::Transfer => self.run_op(Op::Transfer, move |api| async move {
                 requests::transfer(api.server(), &host, &uid).await
@@ -685,6 +858,16 @@ impl RoomsUi {
 
     fn delete(&mut self, ui: &AppWindow) {
         let g = rooms(ui);
+        if let Ok(host) = uuid::Uuid::parse_str(&self.host) {
+            let info = g.get_info();
+            if !info.is_owner || g.get_deleting() || g.get_delete_name() != info.name {
+                return;
+            }
+            g.set_delete_open(false);
+            g.set_deleting(true);
+            self.run_op(Op::Delete, move |api| async move { api.dm_delete(host).await });
+            return;
+        }
         let Some(detail) = &self.detail else { return };
         if g.get_deleting() || (detail.version >= 2 && g.get_delete_name() != detail.name.as_str()) {
             return;
@@ -702,8 +885,17 @@ impl RoomsUi {
         if let Op::Delete = op {
             rooms(ui).set_deleting(false);
         }
+        if let Op::Rename = op {
+            rooms(ui).set_renaming(false);
+        }
         match result {
             Ok(()) => match op {
+                Op::Rename => {
+                    rooms(ui).set_rename_open(false);
+                    self.hosts_changed = true;
+                    self.load_detail(ui);
+                }
+
                 Op::Invite | Op::Role | Op::Kick => {
                     ui.invoke_notify(
                         match op {
@@ -713,6 +905,7 @@ impl RoomsUi {
                         }
                         .into(),
                     );
+                    if rooms(ui).get_info().is_dm { self.hosts_changed = true; }
                     self.load_members(ui);
                 }
                 Op::Transfer => {
@@ -1135,7 +1328,7 @@ impl RoomsUi {
         let screen = rooms(&ui).get_screen();
         if screen != self.last_screen {
             // Coming back to the details page may follow a change to the room, so reload it (D7).
-            if screen == 1 && !self.just_opened && self.detail.is_some() {
+            if screen == 1 && !self.just_opened && (self.detail.is_some() || rooms(&ui).get_info().is_dm) {
                 self.load_detail(&ui);
             }
             if self.last_screen == 2 && screen != 2 {
@@ -1150,6 +1343,15 @@ impl RoomsUi {
         self.sync_figures(&ui, screen);
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
+                Reply::DmDetail(epoch, result) if epoch == self.detail_epoch => {
+                    let g = rooms(&ui);
+                    g.set_loading(false);
+                    g.set_members_loading(false);
+                    match result {
+                        Ok((host, pack, members)) => self.show_dm_detail(&ui, host, pack, members),
+                        Err(error) => g.set_error(message(&error).into()),
+                    }
+                }
                 Reply::Detail(epoch, result) if epoch == self.detail_epoch => {
                     let g = rooms(&ui);
                     g.set_loading(false);

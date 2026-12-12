@@ -20,6 +20,7 @@ export struct RoomInfo {
     can-play: bool,
     // The test account; only it sees 后台 (owner, 2026-11-27).
     is-dav: bool,
+    is-dm: bool, dm-status: string,
 }
 // role: 0 owner, 1 admin, 2 member.
 // figure: the member as a 3D player, drawn by the render loop (src/member_figures.rs).
@@ -67,6 +68,9 @@ export global Rooms {
     in-out property <string> alert-title;
     in-out property <string> alert-message;
     in-out property <bool> delete-open;
+    in-out property <bool> rename-open;
+    in-out property <bool> renaming;
+    in-out property <string> rename-text;
     in-out property <string> delete-name;
     in-out property <bool> delete-world;
     in-out property <bool> invite-open;
@@ -97,7 +101,7 @@ export global Rooms {
     in-out property <string> world-draft;
     in-out property <bool> world-can-confirm;
     // A dialog that a confirmation or alert can stack on.
-    out property <bool> under: self.delete-open || self.invite-open || self.friend-open || self.custom-open || self.rules-open || self.world-open;
+    out property <bool> under: self.delete-open || self.rename-open || self.invite-open || self.friend-open || self.custom-open || self.rules-open || self.world-open;
     // Every dialog except the member menu, which does not dim the window (a Compose dropdown).
     out property <bool> dialog: self.guide || self.confirm-title != "" || self.alert-title != "" || self.under;
     out property <bool> modal: self.dialog || self.menu-open;
@@ -195,7 +199,7 @@ export component RoomDetails inherits Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height; enabled: root.enabled;
         HorizontalLayout {
             x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
-            Text { text: root.info.name != "" ? root.info.name : "房间详情"; color: Theme.ink; font-size: 22px; font-weight: 600;
+            Text { text: root.info.name != "" ? root.info.name + (root.info.is-dm ? ".dm" : "") : "房间详情"; color: Theme.ink; font-size: 22px; font-weight: 600;
                 vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
             if root.ready: pack-card := Rectangle {
                 width: 250px; border-radius: 12px; background: pack-touch.has-hover ? #ffffff : #ffffffb8;
@@ -213,11 +217,16 @@ export component RoomDetails inherits Rectangle {
             if root.ready: VerticalLayout { width: 150px; alignment: center; spacing: 1px;
                 CopyText { label: "hid"; value: root.info.hid; }
                 CopyText { label: "mid"; value: root.info.mid; }
-                CopyText { label: "wid"; value: root.info.wid; }
+                if !root.info.is-dm: CopyText { label: "wid"; value: root.info.wid; }
             }
             if root.ready && root.info.can-manage: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{eaf8}"; accessible-label: "设置"; clicked => { Rooms.action("settings", ""); }
                     hint: "设置"; }
+            }
+            if root.ready && root.info.is-dm: Text { text: root.info.dm-status; color: Theme.ink; vertical-alignment: center; }
+            if root.ready && root.info.is-dm && root.info.is-owner: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f303}"; accessible-label: "重命名"; hint: "重命名";
+                    clicked => { Rooms.action("rename", ""); } }
             }
             if root.ready && root.info.is-owner: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除房间"; destructive: true; enabled: !Rooms.deleting;
@@ -247,7 +256,7 @@ export component RoomDetails inherits Rectangle {
             property <length> block-y: max(0px, (self.height - self.grid-height - 112px) / 2);
             title := HorizontalLayout { x: members.block-x; y: members.block-y; width: members.block-width; height: 28px; spacing: 8px; alignment: start;
                 SectionTitle { text: "成员列表"; vertical-alignment: center; }
-                Text { text: "仅房间成员可随时启动房间"; color: #5b625b; font-size: 13px; vertical-alignment: center; }
+                if !root.info.is-dm: Text { text: "仅房间成员可随时启动房间"; color: #5b625b; font-size: 13px; vertical-alignment: center; }
             }
             if Rooms.members-loading && Rooms.members.length == 0: LoadingState { x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: 48px; }
             if Rooms.members-note != "": Text { x: members.block-x; y: members.block-y + 40px; text: Rooms.members-note; color: #ba3434; font-size: 14px; }
@@ -330,16 +339,16 @@ export component RoomDetails inherits Rectangle {
             // 开始游玩 enters the game as a host tile does (owner, 2026-11-27); 启动 only starts the room.
             actions := HorizontalLayout {
                 x: members.block-x; y: chips.y + chips.height + 12px; width: self.preferred-width; height: 64px; spacing: 16px; alignment: start;
-                for page in [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f145b}", label: "存档", key: "world" }]: PageButton {
+                for page in (root.info.is-dm ? [] : [{ glyph: "\u{f14d3}", label: "模组", key: "mods" }, { glyph: "\u{f145b}", label: "存档", key: "world" }]): PageButton {
                     glyph: page.glyph; label: page.label; clicked => { RoomPages.action("open-" + page.key, root.info.hid); }
                 }
-                if root.info.is-dav: PageButton { glyph: "\u{f018d}"; label: "后台"; clicked => { RoomPages.action("open-backend", root.info.hid); } }
-                if root.info.can-view-members || root.info.can-play: VerticalLayout { alignment: start; padding-top: 4px;
+                if !root.info.is-dm && root.info.is-dav: PageButton { glyph: "\u{f018d}"; label: "后台"; clicked => { RoomPages.action("open-backend", root.info.hid); } }
+                if !root.info.is-dm && (root.info.can-view-members || root.info.can-play): VerticalLayout { alignment: start; padding-top: 4px;
                     Rectangle { width: 1px; height: 32px; background: #d5dad2; }
                 }
                 if root.info.can-play: PageButton { glyph: "\u{f04b}"; label: "开始游玩"; filled: true; busy: Rooms.entering;
                     clicked => { Rooms.action("play", root.info.hid); } }
-                if root.info.can-view-members: PageButton { glyph: "\u{f011}"; label: "启动";
+                if !root.info.is-dm && root.info.can-view-members: PageButton { glyph: "\u{f011}"; label: "启动";
                     clicked => { RoomPages.action("room-runtime", root.info.hid + "|start"); } }
                 if root.info.can-manage: PageButton { glyph: "\u{f120}"; label: "发送命令";
                     clicked => { RoomPages.action("room-command", root.info.hid); } }
@@ -479,12 +488,13 @@ export component RoomDialogs inherits Rectangle {
         TouchArea { clicked => { Rooms.guide = false; } }
         DialogCard { width: min(420px, root.width - 48px); height: guide-body.preferred-height; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             guide-body := VerticalLayout { padding: 24px; spacing: 12px;
-                DialogTitle { text: "创建多人房间"; }
-                Text { text: "1.前往整合广场"; color: Theme.ink; }
-                Text { text: "2.选择喜欢玩的包"; color: Theme.ink; }
-                Text { text: "3.在最新版本上点创建房间"; color: Theme.ink; }
+                DialogTitle { text: "创建DM房间"; }
+                Text { text: "1.在「整合包」启动对应整合包的单机模式"; color: Theme.ink; wrap: word-wrap; }
+                Text { text: "2.创建或进入想要联机的单人存档"; color: Theme.ink; wrap: word-wrap; }
+                Text { text: "3.在世界内输入 /rdi host create"; color: Theme.ink; wrap: word-wrap; }
+                Text { text: "建好后回到启动器管理房间、邀请好友"; color: Theme.ink; wrap: word-wrap; }
                 HorizontalLayout { alignment: end; padding-top: 4px;
-                    GlassButton { label: "立刻前往"; filled: true; clicked => { Rooms.action("guide-go", ""); } }
+                    GlassButton { label: "前往整合包"; filled: true; clicked => { Rooms.action("guide-go", ""); } }
                 }
             }
         }
@@ -571,6 +581,19 @@ export component RoomDialogs inherits Rectangle {
             HorizontalLayout { alignment: end; spacing: 12px;
                 GlassButton { label: "取消"; clicked => { Rooms.action("invite-cancel", ""); } }
                 GlassButton { label: "邀请"; filled: true; clicked => { Rooms.action("invite-ok", ""); } }
+            }
+        }
+    }
+    if Rooms.rename-open: DialogCard { width: min(460px, root.width - 48px); height: rename-body.preferred-height;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        rename-body := VerticalLayout { padding: 24px; spacing: 12px;
+            DialogTitle { text: "重命名房间"; }
+            TextField { label: "房间名称"; reserve-error: false; text <=> Rooms.rename-text;
+                init => { self.focus(); } accepted => { Rooms.action("rename-ok", ""); } }
+            HorizontalLayout { alignment: end; spacing: 12px;
+                GlassButton { label: "取消"; enabled: !Rooms.renaming; clicked => { Rooms.action("rename-cancel", ""); } }
+                GlassButton { label: "保存"; filled: true; enabled: !Rooms.renaming && Rooms.rename-text != "";
+                    clicked => { Rooms.action("rename-ok", ""); } }
             }
         }
     }

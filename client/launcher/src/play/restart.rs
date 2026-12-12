@@ -118,6 +118,7 @@ async fn start_again(
         Relaunch::Room { host_id } => match room::start(&deps, room::RoomStart { host_id, window, allow_duplicate: true }).await? {
             room::RoomOutcome::Admitted(admitted) => admitted,
         },
+        Relaunch::DmHost { host_id } => room::start_dm(&deps, api.dm_host(host_id).await?, window, true).await?,
         Relaunch::Solo { version_id } => room::start_solo(&deps, room::SoloStart { version_id, window, allow_duplicate: true }).await?,
         Relaunch::Local { version_id, name, mc_version, loader, version_dir, nickname, .. } => super::start_local(
             &deps.play,

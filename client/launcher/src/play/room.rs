@@ -121,13 +121,16 @@ pub fn active_base_mods(version_mods: &[Mod], disabled: &[Mod]) -> Vec<Mod> {
         .collect()
 }
 
-fn dm_jvm_arg(server_base: &str) -> Result<String> {
+pub fn dm_master_base(server_base: &str) -> Result<String> {
     let url = reqwest::Url::parse(server_base)?;
     let host = url.host_str().context("RDI服务器地址缺少主机名")?;
-    Ok(format!("-Drdi.dm.server={}://{host}:15566", url.scheme()))
+    Ok(format!("{}://{host}:15566", url.scheme()))
 }
 
-/// `Modpack.supportForgeGuard`.
+fn dm_jvm_arg(server_base: &str) -> Result<String> {
+    Ok(format!("-Drdi.dm.server={}", dm_master_base(server_base)?))
+}
+
 pub fn supports_forgeguard(pack_name: &str) -> bool {
     pack_name.ends_with("GTO")
 }
@@ -142,6 +145,7 @@ struct Prepared {
     pack: Brief,
     /// `None` for an RDI pack played alone (`rdiPackPlayArgs`): no room mods, no host id.
     room: Option<Detail>,
+    dm_host: Option<(uuid::Uuid, String)>,
     mc_version: &'static str,
     loader: &'static str,
     version_id: String,
@@ -237,6 +241,7 @@ pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Adm
     let prepared = Prepared {
         version_dir: pack.version_dir,
         pack: pack.detail.modpack.clone(),
+        dm_host: None,
         room: Some(pack.detail),
         mc_version: pack.mc_version,
         loader: pack.loader,
@@ -286,6 +291,7 @@ pub async fn start(deps: &RoomDeps, request: RoomStart) -> Result<RoomOutcome> {
     let prepared = Prepared {
         version_dir,
         pack: detail.modpack.clone(),
+        dm_host: None,
         room: Some(detail),
         mc_version,
         loader,
@@ -425,6 +431,53 @@ pub struct SoloStart {
 /// `rdiPackPlayArgs` + `startSession`: the room flow with the RDI core and the room connection, but
 /// no room mods, no room start and no host id. The room line of `-Drdi.play` is `test`, port 55555.
 pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted> {
+    prepare_solo(deps, request, None).await
+}
+
+pub async fn enter_dm(
+    api: &crate::api::Client,
+    tasks: &crate::tasks::Manager,
+    versions: &Path,
+    java: crate::java_runtime::State,
+    deps: impl FnOnce() -> RoomDeps + Send + 'static,
+    request: RoomStart,
+) -> Result<Entered> {
+    if java == crate::java_runtime::State::Missing {
+        return Ok(Entered::JavaMissing);
+    }
+    let id = uuid::Uuid::parse_str(&request.host_id)?;
+    let host = api.dm_host(id).await?;
+    let pack_id = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).context("房间整合包信息有误")?;
+    let version = host.pack_ver.clone();
+    crate::pack_install::check_ids(&pack_id, &version)?;
+    match crate::pack_install::state_in(tasks, versions, &pack_id, &version) {
+        crate::pack_install::State::Installed => {}
+        crate::pack_install::State::Installing(run) => return Ok(Entered::Installing(run)),
+        crate::pack_install::State::Missing => {
+            let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version));
+            let info: CheckVersion = api.get(&path).await?;
+            let briefs: Vec<Brief> = api.post("/modpack/infos", &serde_json::json!([pack_id])).await?;
+            let pack = briefs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(&pack_id)).context("房间整合包不存在")?;
+            ensure!(supported(&pack) == Some(("1.21.1", "neoforge")), "当前仅1.21.1 NeoForge整合包支持DM房间");
+            return Ok(Entered::NeedInstall(PackNeeded { modpack_id: pack_id, version, name: pack.name, size: info.total_size }));
+        }
+    }
+    let deps = tokio::task::spawn_blocking(deps).await.context("准备游玩失败")?;
+    Ok(match start_dm(&deps, host, request.window, request.allow_duplicate).await? {
+        Admitted::Duplicate => Entered::Duplicate,
+        Admitted::Started(id) => Entered::Started(id),
+    })
+}
+
+pub async fn start_dm(deps: &RoomDeps, host: crate::api::dm::Host, window: (u32, u32), allow_duplicate: bool) -> Result<Admitted> {
+    let pack_id = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).context("房间整合包信息有误")?;
+    crate::pack_install::check_ids(&pack_id, &host.pack_ver)?;
+    let version_id = crate::pack_install::version_id(&pack_id, &host.pack_ver);
+    ensure!(deps.install.versions.join(&version_id).is_dir(), "请先安装房间所需的整合包版本");
+    prepare_solo(deps, SoloStart { version_id, window, allow_duplicate }, Some((host.id, host.name))).await
+}
+
+async fn prepare_solo(deps: &RoomDeps, request: SoloStart, dm_host: Option<(uuid::Uuid, String)>) -> Result<Admitted> {
     let (pack_id, version_name) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
     let server = deps.install.server.clone();
     let briefs: Vec<Brief> = server.post("/modpack/infos", &serde_json::json!([pack_id])).await.context("获取整合包信息失败")?;
@@ -434,15 +487,21 @@ pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted>
     };
     let uuid = uuid_of(&deps.uid)?;
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
-    let title = format!("单机 - {}", pack.name);
+    ensure!(dm_host.is_none() || (mc_version, loader) == ("1.21.1", "neoforge"), "当前仅1.21.1 NeoForge整合包支持DM房间");
+    let title = dm_host.as_ref().map_or_else(|| format!("单机 - {}", pack.name), |(_, name)| format!("游玩 {name}.dm"));
     let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
     };
-    deps.play.sessions.set_relaunch(&session, super::Relaunch::Solo { version_id: request.version_id.clone() });
+    let relaunch = match dm_host.as_ref() {
+        Some((host_id, _)) => super::Relaunch::DmHost { host_id: *host_id },
+        None => super::Relaunch::Solo { version_id: request.version_id.clone() },
+    };
+    deps.play.sessions.set_relaunch(&session, relaunch);
     let prepared = Prepared {
         version_dir: deps.install.versions.join(&request.version_id),
         pack,
         room: None,
+        dm_host,
         mc_version,
         loader,
         version_id: request.version_id,
@@ -562,7 +621,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         tracing::warn!(error = %format!("{error:#}"), version = %p.version_id, "旧版加载界面清理失败");
         sessions.append(session, format!("[RDI] 旧版加载界面清理失败: {error}"));
     }
-    let mut window_args = vec![super::window::title_jvm_arg(&p.pack.name, p.room.as_ref().map(|r| r.name.as_str()), &p.version_name)];
+    let mut window_args = vec![super::window::title_jvm_arg(&p.pack.name, p.dm_host.as_ref().map(|(_, name)| name.as_str()).or_else(|| p.room.as_ref().map(|r| r.name.as_str())), &p.version_name)];
     let http = deps.play.install.downloader.http.clone();
     let icon = super::window::prepare_icon(&p.version_dir, &crate::paths::data_dir(), p.pack.icon.as_deref(), |url| async move {
         crate::images::download(&http, &url).await
@@ -602,6 +661,18 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
     jvm.push(dm_jvm_arg(&deps.install.server.base())?);
+    if p.room.is_none() && (p.mc_version, p.loader) == ("1.21.1", "neoforge") && p.overrides.account.is_none() {
+        let context = serde_json::json!({
+            "modpackId": uuid_of(&p.pack.id)?,
+            "modpackName": p.pack.name,
+            "packVer": p.version_name,
+        });
+        let context = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&context)?);
+        jvm.push(format!("-Drdi.dm.pack={context}"));
+    }
+    if let Some((host, _)) = &p.dm_host {
+        jvm.push(format!("-Drdi.dm.open={host}"));
+    }
     if stopped() {
         return Ok(());
     }

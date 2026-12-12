@@ -11,7 +11,7 @@ pub const DEFAULT_JDWP_PARAM: &str = "transport=dt_socket,server=y,suspend=y,add
 /// Kotlin `MinecraftInstallationDatabase.APPLICATION_ID` and `SCHEMA_VERSION`.
 const APPLICATION_ID: i64 = 0x524449;
 const SCHEMA_VERSION: i64 = 5;
-const RESERVED_JVM_ARGUMENTS: [&str; 4] = ["-Xmx", "-agentlib:jdwp", "-Drdi.play=", "-Drdi.dm.server="];
+const RESERVED_JVM_ARGUMENTS: [&str; 6] = ["-Xmx", "-agentlib:jdwp", "-Drdi.play=", "-Drdi.dm.server=", "-Drdi.dm.pack=", "-Drdi.dm.open="];
 
 /// Kotlin `ModpackOptionDraft`.
 #[derive(Clone, Debug, PartialEq)]
