@@ -3,9 +3,9 @@
 use crate::{
     anvil,
     config::WorldCheckpointLimits,
-    mods::{self, ModFingerprint},
+    mods::ModFingerprint,
     snapshot_io::{atomic_write, now_millis},
-    store::{HostStore, validate_entry_path},
+    store::{HostDiskStore, validate_entry_path},
 };
 use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
@@ -72,8 +72,7 @@ pub struct Metadata {
     /// The hosting player's mods; older clients leave the room's recorded fingerprint as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_fingerprint: Option<ModFingerprint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_player_id: Option<Uuid>,
+    pub host_player_id: Uuid,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -113,6 +112,12 @@ pub enum ErrorReason {
     NoCheckpoint,
 }
 
+pub struct CheckpointSummary {
+    pub metadata: Metadata,
+    pub baseline_complete: bool,
+    pub world_bytes: u64,
+}
+
 pub struct Download {
     pub sequence: i64,
     pub cycle_id: Option<Uuid>,
@@ -121,7 +126,7 @@ pub struct Download {
 
 #[derive(Clone)]
 pub struct WorldCheckpointStore {
-    store: HostStore,
+    store: HostDiskStore,
     limits: WorldCheckpointLimits,
     gate: Arc<std::sync::Mutex<()>>,
 }
@@ -136,7 +141,7 @@ pub struct Status {
 }
 
 impl WorldCheckpointStore {
-    pub fn new(store: HostStore, limits: WorldCheckpointLimits) -> Self {
+    pub fn new(store: HostDiskStore, limits: WorldCheckpointLimits) -> Self {
         Self {
             store,
             limits,
@@ -147,7 +152,7 @@ impl WorldCheckpointStore {
         self.limits
     }
     fn root(&self, host: Uuid) -> Result<PathBuf> {
-        if self.store.get(host)?.is_none() {
+        if !self.store.host_root(host).is_dir() {
             bail!("host not found")
         }
         Ok(self.store.host_root(host).join("world-checkpoint"))
@@ -160,7 +165,7 @@ impl WorldCheckpointStore {
     }
 
     pub fn recover(&self) -> Result<()> {
-        for entry in fs::read_dir(self.store.root().join("hosts"))? {
+        for entry in fs::read_dir(self.store.hosts_path())? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
@@ -178,7 +183,7 @@ impl WorldCheckpointStore {
     }
 
     fn recover_host(&self, host: Uuid) -> Result<()> {
-        if self.store.get(host)?.is_none() {
+        if !self.store.host_root(host).is_dir() {
             return Ok(());
         }
         let root = self.root(host)?;
@@ -334,7 +339,8 @@ impl WorldCheckpointStore {
         upload_sha1: &str,
         upload_bytes: u64,
     ) -> Result<UploadReceipt> {
-        let (session, sequence, cycle) = (metadata.session_id, metadata.sequence, metadata.cycle_id);
+        let (session, sequence, cycle) =
+            (metadata.session_id, metadata.sequence, metadata.cycle_id);
         let _guard = self.gate.lock().expect("checkpoint gate poisoned");
         let root = self.root(host)?;
         fs::create_dir_all(root.join("journal"))?;
@@ -365,18 +371,12 @@ impl WorldCheckpointStore {
         if state.applied_sequence < state.last_sequence {
             bail!("checkpoint journal is busy")
         }
-        if let Some(fingerprint) = &metadata.mod_fingerprint {
-            // The registered host is proven by its ticket; the upload's own field is only for sessions without one.
-            let updated_by = self
-                .store
-                .get(host)?
-                .and_then(|record| record.last_host_id)
-                .or(metadata.host_player_id);
-            mods::record(&self.store.host_root(host), fingerprint, updated_by)?;
-        }
         let journal = root.join("journal").join(format!("{sequence}.zip"));
-        fs::copy(staged, &journal)?;
-        sync_file(&journal)?;
+        let pending = root
+            .join("staging")
+            .join(format!("journal-{}.zip", Uuid::now_v7()));
+        fs::copy(staged, &pending)?;
+        crate::snapshot_io::publish_file(&pending, &journal)?;
         let receipt = UploadReceipt {
             api_version: API_VERSION,
             session_id: session,
@@ -498,12 +498,63 @@ impl WorldCheckpointStore {
         let state_path = root.join("state.json");
         let mut state = read_state(&state_path)?;
         state.applied_sequence = sequence;
-        if let Some(receipt) = state.last_receipt.as_mut().filter(|r| r.sequence == sequence) {
+        if let Some(receipt) = state
+            .last_receipt
+            .as_mut()
+            .filter(|r| r.sequence == sequence)
+        {
             receipt.applied_sequence = sequence;
         }
         atomic_write(&state_path, &serde_json::to_vec_pretty(&state)?)?;
-        let _ = fs::remove_file(journal);
         Ok(())
+    }
+
+    pub fn commit_summaries(&self, host: Uuid) -> Result<Vec<CheckpointSummary>> {
+        let _guard = self.gate.lock().expect("checkpoint gate poisoned");
+        let root = self.root(host)?;
+        if !root.join("journal").is_dir() {
+            return Ok(Vec::new());
+        }
+        self.recover_host(host)?;
+        let state = read_state(&root.join("state.json"))?;
+        let journals = unapplied_journals(&root, 0)?;
+        if journals.is_empty() {
+            return Ok(Vec::new());
+        }
+        if state.last_sequence != state.applied_sequence {
+            bail!("world checkpoint application is incomplete");
+        }
+        let world_bytes = walk_files(&root.join("world"))?
+            .into_iter()
+            .try_fold(0_u64, |total, path| {
+                Ok::<_, std::io::Error>(total.saturating_add(fs::metadata(path)?.len()))
+            })?;
+        journals
+            .into_iter()
+            .map(|(sequence, path)| {
+                let metadata = read_metadata(&path, &self.limits)?;
+                if metadata.host_id != host || metadata.sequence != sequence {
+                    bail!("checkpoint journal does not match its host or sequence");
+                }
+                Ok(CheckpointSummary {
+                    metadata,
+                    baseline_complete: state.baseline_complete,
+                    world_bytes,
+                })
+            })
+            .collect()
+    }
+
+    pub fn finish_summary(&self, host: Uuid, sequence: i64) -> Result<()> {
+        let path = self
+            .root(host)?
+            .join("journal")
+            .join(format!("{sequence}.zip"));
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Size of the playable world a downloader would receive, if a checkpoint is ready.
@@ -527,12 +578,15 @@ impl WorldCheckpointStore {
         let _guard = self.gate.lock().expect("checkpoint gate poisoned");
         self.apply_pending_locked(host)?;
         let state = read_state(&self.state_path(host)?)?;
-        if !state.baseline_complete {
+        if state.last_sequence == 0 {
             return Ok(None);
+        }
+        if !state.baseline_complete {
+            bail!("world checkpoint baseline is incomplete");
         }
         let world = self.world(host)?;
         if !world.is_dir() {
-            return Ok(None);
+            bail!("committed checkpoint world directory is missing");
         }
         let mut output = std::io::Cursor::new(Vec::new());
         let mut zip = ZipWriter::new(&mut output);
@@ -767,9 +821,6 @@ fn sha1_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 /// Windows only flushes through a handle opened for writing, so this reopens read-write.
-fn sync_file(path: &Path) -> Result<()> {
-    crate::snapshot_io::resync_file(path)
-}
 fn read_state(path: &Path) -> Result<State> {
     if !path.is_file() {
         return Ok(State::default());
@@ -809,7 +860,7 @@ mod tests {
     #[test]
     fn try_while_idle_refuses_instead_of_waiting_for_running_work() {
         let dir = tempdir().unwrap();
-        let store = HostStore::open(dir.path()).unwrap();
+        let store = HostDiskStore::open(dir.path()).unwrap();
         let checkpoints = WorldCheckpointStore::new(store, Default::default());
         assert_eq!(checkpoints.try_while_idle(|| 1), Some(1));
         let nested = checkpoints.try_while_idle(|| checkpoints.try_while_idle(|| 1));
@@ -819,7 +870,7 @@ mod tests {
     #[test]
     fn baseline_commit_is_playable_and_idempotent() {
         let dir = tempdir().unwrap();
-        let store = HostStore::open(dir.path()).unwrap();
+        let store = HostDiskStore::open(dir.path()).unwrap();
         let host = Uuid::now_v7();
         fs::create_dir(store.host_root(host)).unwrap();
         fs::write(
@@ -849,7 +900,7 @@ mod tests {
             chunks: vec![],
             clears: vec![],
             mod_fingerprint: Some(crate::mods::tests::fingerprint(&[("minecraft", "a")])),
-            host_player_id: Some(session),
+            host_player_id: session,
         };
         let archive_path = dir.path().join("checkpoint.zip");
         let mut output = File::create(&archive_path).unwrap();
@@ -878,9 +929,18 @@ mod tests {
             )
             .unwrap();
         assert!(receipt.baseline_complete);
-        let room = mods::read(&store.host_root(host)).unwrap().unwrap();
-        assert_eq!(room.fingerprint, metadata.mod_fingerprint.clone().unwrap());
-        assert_eq!(room.updated_by, Some(session));
+        assert_eq!(
+            checkpoints.commit_summaries(host).unwrap()[0]
+                .metadata
+                .mod_fingerprint,
+            metadata.mod_fingerprint
+        );
+        assert_eq!(
+            checkpoints.commit_summaries(host).unwrap()[0]
+                .metadata
+                .host_player_id,
+            session
+        );
         assert_eq!(
             fs::read(
                 store
@@ -914,7 +974,7 @@ mod tests {
     struct Room {
         _dir: tempfile::TempDir,
         dir: PathBuf,
-        store: HostStore,
+        store: HostDiskStore,
         host: Uuid,
         session: Uuid,
         cycle: Uuid,
@@ -924,7 +984,7 @@ mod tests {
     fn room() -> Room {
         let dir = tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let store = HostStore::open(&path).unwrap();
+        let store = HostDiskStore::open(&path).unwrap();
         let host = Uuid::now_v7();
         fs::create_dir(store.host_root(host)).unwrap();
         fs::write(
@@ -947,7 +1007,9 @@ mod tests {
 
     impl Room {
         fn world(&self) -> PathBuf {
-            self.store.host_root(self.host).join("world-checkpoint/world")
+            self.store
+                .host_root(self.host)
+                .join("world-checkpoint/world")
         }
 
         /// A checkpoint that writes `files` in order; returns the staged path, its SHA-1 and size.
@@ -974,7 +1036,7 @@ mod tests {
                 chunks: vec![],
                 clears: vec![],
                 mod_fingerprint: None,
-                host_player_id: None,
+                host_player_id: Uuid::nil(),
             };
             let path = self.dir.join(format!("upload-{sequence}.zip"));
             let mut output = File::create(&path).unwrap();
@@ -1026,8 +1088,11 @@ mod tests {
     /// Sequence 1 is applied; sequence 2 reaches `a.dat` and fails on the blocked `z.dat`.
     fn room_with_half_applied_checkpoint() -> (Room, (PathBuf, String, u64), PathBuf) {
         let room = room();
-        room.commit(1, &room.archive(1, &[("a.dat", "old-a"), ("z.dat", "old-z")]))
-            .unwrap();
+        room.commit(
+            1,
+            &room.archive(1, &[("a.dat", "old-a"), ("z.dat", "old-z")]),
+        )
+        .unwrap();
         fs::remove_file(room.world().join("z.dat")).unwrap();
         let blocker = room.block("z.dat");
         let upload = room.archive(2, &[("a.dat", "new-a"), ("z.dat", "new-z")]);
@@ -1042,7 +1107,10 @@ mod tests {
         assert_eq!(status.applied_sequence, 1);
         let last = status.last_upload.unwrap();
         assert_eq!(last.sequence, 2);
-        assert_eq!(last.applied_sequence, 1, "the stored receipt must not claim it was applied");
+        assert_eq!(
+            last.applied_sequence, 1,
+            "the stored receipt must not claim it was applied"
+        );
         assert_eq!(fs::read(room.world().join("a.dat")).unwrap(), b"new-a");
     }
 
@@ -1060,7 +1128,10 @@ mod tests {
     fn retrying_a_failed_checkpoint_fails_until_it_really_applies() {
         let (room, upload, blocker) = room_with_half_applied_checkpoint();
         assert!(room.commit(2, &upload).is_err());
-        assert_eq!(room.checkpoints.status(room.host).unwrap().applied_sequence, 1);
+        assert_eq!(
+            room.checkpoints.status(room.host).unwrap().applied_sequence,
+            1
+        );
         fs::remove_dir_all(blocker).unwrap();
         let receipt = room.commit(2, &upload).unwrap();
         assert_eq!(receipt.applied_sequence, 2);
@@ -1075,7 +1146,15 @@ mod tests {
         let (room, _, blocker) = room_with_half_applied_checkpoint();
         let third = room.archive(3, &[("c.dat", "c")]);
         assert!(room.commit(3, &third).is_err());
-        assert_eq!(room.checkpoints.status(room.host).unwrap().last_upload.unwrap().sequence, 2);
+        assert_eq!(
+            room.checkpoints
+                .status(room.host)
+                .unwrap()
+                .last_upload
+                .unwrap()
+                .sequence,
+            2
+        );
         assert!(!room.world().join("c.dat").exists());
         fs::remove_dir_all(blocker).unwrap();
         assert_eq!(room.commit(3, &third).unwrap().applied_sequence, 3);
@@ -1125,11 +1204,17 @@ mod tests {
         fs::write(broken_root.join("state.json"), b"not json").unwrap();
 
         assert!(room.checkpoints.recover().is_ok());
-        assert_eq!(room.checkpoints.status(room.host).unwrap().applied_sequence, 1);
+        assert_eq!(
+            room.checkpoints.status(room.host).unwrap().applied_sequence,
+            1
+        );
 
         fs::remove_dir_all(blocker).unwrap();
         room.checkpoints.recover().unwrap();
-        assert_eq!(room.checkpoints.status(room.host).unwrap().applied_sequence, 2);
+        assert_eq!(
+            room.checkpoints.status(room.host).unwrap().applied_sequence,
+            2
+        );
         assert_eq!(fs::read(room.world().join("z.dat")).unwrap(), b"new-z");
     }
 
@@ -1144,7 +1229,8 @@ mod tests {
     #[test]
     fn replaying_a_checkpoint_that_failed_during_its_chunks_gives_the_complete_world() {
         let room = room();
-        room.commit(1, &room.archive(1, &[("level.dat", "level")])).unwrap();
+        room.commit(1, &room.archive(1, &[("level.dat", "level")]))
+            .unwrap();
         let first = "region/r.0.0.mca";
         let second = "region/r.1.0.mca";
         let (first_raw, second_raw) = (chunk_entry(b"first"), chunk_entry(b"second"));
@@ -1170,25 +1256,35 @@ mod tests {
             chunks: vec![chunk(first, &first_raw), chunk(second, &second_raw)],
             clears: vec![],
             mod_fingerprint: None,
-            host_player_id: None,
+            host_player_id: Uuid::nil(),
         };
         let path = room.dir.join("chunks.zip");
         let mut output = File::create(&path).unwrap();
         let mut zip = ZipWriter::new(&mut output);
-        zip.start_file("metadata.json", SimpleFileOptions::default()).unwrap();
-        zip.write_all(&serde_json::to_vec(&metadata).unwrap()).unwrap();
+        zip.start_file("metadata.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&metadata).unwrap())
+            .unwrap();
         for (region, raw) in [(first, &first_raw), (second, &second_raw)] {
-            zip.start_file(format!("regions/{region}/0"), SimpleFileOptions::default()).unwrap();
+            zip.start_file(format!("regions/{region}/0"), SimpleFileOptions::default())
+                .unwrap();
             zip.write_all(raw).unwrap();
         }
         zip.finish().unwrap();
         drop(output);
-        let upload = (path.clone(), sha1_hex(&fs::read(&path).unwrap()), fs::metadata(&path).unwrap().len());
+        let upload = (
+            path.clone(),
+            sha1_hex(&fs::read(&path).unwrap()),
+            fs::metadata(&path).unwrap().len(),
+        );
 
         // The second region cannot be opened, so only the first chunk lands.
         let blocker = room.block(second);
         assert!(room.commit(2, &upload).is_err());
-        assert_eq!(room.checkpoints.status(room.host).unwrap().applied_sequence, 1);
+        assert_eq!(
+            room.checkpoints.status(room.host).unwrap().applied_sequence,
+            1
+        );
         assert!(room.checkpoints.download(room.host).is_err());
 
         fs::remove_dir_all(blocker).unwrap();
@@ -1196,7 +1292,10 @@ mod tests {
         for (region, raw) in [(first, &first_raw), (second, &second_raw)] {
             let file = room.world().join(region);
             let table = anvil::read_table(&file).unwrap();
-            assert_eq!(anvil::read_entry(&file, 0, &table).unwrap().as_ref(), Some(raw));
+            assert_eq!(
+                anvil::read_entry(&file, 0, &table).unwrap().as_ref(),
+                Some(raw)
+            );
         }
     }
 

@@ -5,7 +5,6 @@ import calebxzau.rdi.mc.zstdcodec.v21.ZstdStreamActivation21
 import calebxzhou.rdi.mc.server.network.RServerBatching
 import calebxzhou.rdi.mc.server.network.RServerPacketRefs
 import calebxzhou.rdi.mc.server.network.RServerZlibTail
-import com.mojang.brigadier.arguments.StringArgumentType
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
 import net.minecraft.client.Minecraft
@@ -18,7 +17,6 @@ import net.neoforged.bus.api.SubscribeEvent
 import net.neoforged.fml.common.EventBusSubscriber
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent
 import net.neoforged.neoforge.client.event.ClientTickEvent
-import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent
 import net.neoforged.neoforge.client.event.ScreenEvent
 import net.neoforged.neoforge.event.GameShuttingDownEvent
 import net.neoforged.neoforge.event.entity.player.PlayerEvent
@@ -32,44 +30,22 @@ class DmClientEvents {
     companion object {
         private val logger = LoggerFactory.getLogger(DmClientEvents::class.java)
 
-        @SubscribeEvent
-        @JvmStatic
-        fun registerCommands(event: RegisterClientCommandsEvent) {
-            if (SyncChunkIntegratedNeoForge.marking) return
-            val config = DmConfig.fromSystemProperty().getOrElse { error ->
+        fun hostCommandBranch(): com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack>? {
+            if (SyncChunkIntegratedNeoForge.marking) return null
+            DmConfig.fromSystemProperty().onFailure { error ->
                 logger.error("Invalid rdi.dm.server; DM commands disabled", error)
-                null
-            }
-            val command = Commands.literal("dm")
-            if (config != null) {
-                command
-                    .then(
-                        Commands.literal("create")
-                            .then(
-                                Commands.argument("name", StringArgumentType.greedyString())
-                                    .executes { context -> create(context.source, StringArgumentType.getString(context, "name")) }
-                            )
-                            .executes { context ->
-                                context.source.sendFailure(Component.literal("用法：/dm create <名称>"))
-                                0
-                            }
-                    )
-                    .then(
-                        Commands.literal("status").executes { context ->
-                            context.source.sendSuccess({ DmHostService.status() }, false)
-                            1
-                        }
-                    )
-            }
-            event.dispatcher.register(command)
-            if (config != null) logger.debug("DM commands enabled for {}", config.baseUri)
-        }
-
-        private fun create(source: CommandSourceStack, name: String): Int {
-            val result = runCatching { DmHostCreationService.create(name) }.getOrElse { Result.failure(it) }
-            result.onFailure { source.sendFailure(Component.literal(it.message ?: "无法创建DM房间")) }
-            result.onSuccess { source.sendSuccess({ Component.literal("DM房间创建中") }, false) }
-            return if (result.isSuccess) 1 else 0
+            }.getOrNull() ?: return null
+            return Commands.literal("host")
+                .then(Commands.literal("create").executes { context ->
+                    val result = DmHostCreationService.create()
+                    result.onFailure { context.source.sendFailure(Component.literal(it.message ?: "无法创建DM房间")) }
+                    result.onSuccess { context.source.sendSuccess({ Component.literal("DM房间创建中") }, false) }
+                    if (result.isSuccess) 1 else 0
+                })
+                .then(Commands.literal("status").executes { context ->
+                    context.source.sendSuccess({ DmHostService.status() }, false)
+                    1
+                })
         }
 
         @SubscribeEvent
@@ -134,6 +110,7 @@ class DmClientEvents {
             onClientThread {
                 DmHostCreationService.onTick()
                 DmHostService.onTick()
+                if (!SyncChunkIntegratedNeoForge.marking) DmAutoOpenService.startIfPending()
             }
         }
 

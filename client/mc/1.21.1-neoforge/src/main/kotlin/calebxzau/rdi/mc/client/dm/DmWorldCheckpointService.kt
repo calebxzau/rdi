@@ -36,7 +36,7 @@ object DmWorldCheckpointService {
         val sessionId: UUID,
         val config: DmConfig,
         val mods: DmModFingerprint?,
-        val playerId: UUID?,
+        val playerId: UUID,
     ) {
         val root: Path = owner.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize()
         var intervalNanos = config.worldSyncIntervalNanos
@@ -58,7 +58,7 @@ object DmWorldCheckpointService {
     private class Job(val binding: Binding, val saveTasks: CompletableFuture<Void>?, val keep: Set<SyncChunkKey>) { val cancelled = AtomicBoolean(false) }
 
     /** [mods] go into every checkpoint so the room keeps the fingerprint of whoever hosts it. */
-    fun begin(hostId: UUID, sessionId: UUID, owner: IntegratedServer, config: DmConfig? = null, mods: DmModFingerprint? = null, playerId: UUID? = null) {
+    fun begin(hostId: UUID, sessionId: UUID, owner: IntegratedServer, config: DmConfig? = null, mods: DmModFingerprint? = null, playerId: UUID = DmModFingerprints.playerId()) {
         synchronized(monitor) {
             binding?.let { retire(it); DmRegionChangeLog.discard() }
             val resolved = config ?: DmConfig.fromSystemProperty().getOrElse { error -> logger.error("世界checkpoint配置无效", error); return } ?: run { logger.warn("世界checkpoint未启动：DM服务器未配置"); return }

@@ -2,31 +2,6 @@ use crate::tickets::TicketKeys;
 use anyhow::{Context, Result, bail};
 use std::{env, net::SocketAddr, path::PathBuf};
 
-/// Hard limits applied to world-snapshot uploads and expanded directory snapshots.
-///
-/// Master enforces every value independently; the same numbers are published so that a
-/// client can fail fast before spending a cycle building an oversized candidate.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorldSnapshotLimits {
-    /// Maximum size of a single uploaded (incremental) ZIP.
-    pub max_upload_bytes: u64,
-    /// Maximum total payload bytes in an upload or a complete directory snapshot.
-    pub max_expanded_bytes: u64,
-    /// Maximum uncompressed size of one WorldData file.
-    pub max_file_bytes: u64,
-    /// Maximum uncompressed size of one chunk NBT member.
-    pub max_nbt_bytes: u64,
-    /// Maximum uncompressed size of `metadata.json`.
-    pub max_metadata_bytes: u64,
-    /// Maximum number of WorldData files plus directories declared in one snapshot.
-    pub max_world_entries: usize,
-    /// Maximum UTF-8 length of one project-relative path.
-    pub max_path_bytes: usize,
-    /// Maximum number of segments in one project-relative path.
-    pub max_path_depth: usize,
-}
-
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorldCheckpointLimits {
@@ -55,28 +30,13 @@ impl Default for WorldCheckpointLimits {
     }
 }
 
-impl Default for WorldSnapshotLimits {
-    fn default() -> Self {
-        Self {
-            max_upload_bytes: 256 * 1024 * 1024,
-            max_expanded_bytes: 1024 * 1024 * 1024,
-            max_file_bytes: 256 * 1024 * 1024,
-            max_nbt_bytes: 64 * 1024 * 1024,
-            max_metadata_bytes: 32 * 1024 * 1024,
-            max_world_entries: 100_000,
-            max_path_bytes: 1024,
-            max_path_depth: 64,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub http_listen: SocketAddr,
     pub data_dir: PathBuf,
     pub max_upload_bytes: u64,
     pub sync_chunk_max_total: usize,
-    pub world_snapshot: WorldSnapshotLimits,
+    pub database_url: String,
     pub world_checkpoint: WorldCheckpointLimits,
     pub public_host: Option<String>,
     pub tunnel_port: u16,
@@ -93,7 +53,7 @@ impl Default for Config {
             data_dir: PathBuf::from("./data"),
             max_upload_bytes: 256 * 1024 * 1024,
             sync_chunk_max_total: 256,
-            world_snapshot: WorldSnapshotLimits::default(),
+            database_url: String::new(),
             world_checkpoint: WorldCheckpointLimits::default(),
             public_host: None,
             tunnel_port: 25566,
@@ -107,10 +67,14 @@ impl Default for Config {
 impl Config {
     pub fn parse_args() -> Result<Option<Self>> {
         let mut config = Self::default();
+        config.database_url = env::var("DATABASE_URL").unwrap_or_default();
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(None),
+                "--database-url" => {
+                    config.database_url = args.next().context("--database-url requires a URL")?;
+                }
                 "--http-listen" => {
                     config.http_listen = args
                         .next()
@@ -201,11 +165,16 @@ impl Config {
         if config.gateway_token.is_none() {
             bail!("no gateway credential: set DM_GATEWAY_TOKEN");
         }
+        if config.database_url.trim().is_empty() {
+            bail!("no PostgreSQL URL: set DATABASE_URL or --database-url");
+        }
         Ok(Some(config))
     }
     pub fn usage() {
         println!(
-            "dm-master\n\nOptions:\n  --http-listen ADDR                HTTP listen address (default 0.0.0.0:15566)\n  --data-dir PATH                   persistent data directory (default ./data)\n  --max-upload-mib N                max world-init/checkpoint upload (default 256)\n  --sync-chunk-max-total N          max SyncChunk entries per host (default 256)\n  --max-world-mib N                 max playable checkpoint world (default 8192)\n  --max-journal-mib N               max unapplied checkpoint journal (default 1024)\n  --public-host HOST                public gateway host returned by /info\n  --tunnel-port PORT                gateway tunnel port (default 25566)\n  --ticket-public-key KEY           base64 Ed25519 key that verifies player tickets (repeatable; also DM_TICKET_PUBLIC_KEYS, comma separated)\n  --max-hosts-per-player N          rooms one player may create (default 5)\n\nRequired environment:\n  DM_GATEWAY_TOKEN                  shared secret dm-gateway presents on /gateway/*"
+            "dm-master\n\nOptions:\n  --database-url URL               PostgreSQL URL (also DATABASE_URL)\n  --http-listen ADDR                HTTP listen address (default 0.0.0.0:15566)\n  --data-dir PATH                   persistent data directory (default ./data)\n  --max-upload-mib N                max world-init/checkpoint upload (default 256)\n  --sync-chunk-max-total N          max SyncChunk entries per host (default 256)\n  --max-world-mib N                 max playable checkpoint world (default 8192)\n  --max-journal-mib N               max unapplied checkpoint journal (default 1024)\n  --public-host HOST                public gateway host returned by /info\n  --tunnel-port PORT                gateway tunnel port (default 25566)\n  --ticket-public-key KEY           base64 Ed25519 key that verifies player tickets (repeatable; also DM_TICKET_PUBLIC_KEYS, comma separated)\n  --max-hosts-per-player N          rooms one player may create (default 5)\n\nRequired environment:\n  DM_GATEWAY_TOKEN                  shared secret dm-gateway presents on /gateway/*"
         );
     }
 }
+
+pub const MAX_MEMBERS_PER_HOST: i64 = 20;

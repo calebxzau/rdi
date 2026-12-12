@@ -6,6 +6,8 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "ASkinManager",
+    "DmLoginServerAccessor",
+    "mHandshakeRoutePort",
     "mChat",
     "mChatTrustLevel",
     "mConfigurationFinished",
@@ -39,7 +41,6 @@
     "LootCodecAliasMixin",
     "mAllowChineseArgument",
     "mAllowChineseName",
-    "mClientIntentionPacket",
     "mFullBrightLightPacket",
     "mPlayerInfoUpdatePacket",
     "mServerboundHelloPacket",

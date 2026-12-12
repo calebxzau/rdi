@@ -100,16 +100,16 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun registerClientCommands(event: RegisterClientCommandsEvent) {
-            event.dispatcher.register(
-                Commands.literal("rdi")
-                    .then(Commands.literal("preview")
-                        .then(Commands.literal("export").executes { context ->
-                            ItemPreviewExporter.forceExport()
-                            context.source.sendSuccess({ Component.literal("预览图集导出已排队") }, false)
-                            1
-                        })
-                    )
-            )
+            val rdi = Commands.literal("rdi")
+                .then(Commands.literal("preview")
+                    .then(Commands.literal("export").executes { context ->
+                        ItemPreviewExporter.forceExport()
+                        context.source.sendSuccess({ Component.literal("预览图集导出已排队") }, false)
+                        1
+                    })
+                )
+            calebxzau.rdi.mc.client.dm.DmClientEvents.hostCommandBranch()?.let { rdi.then(it) }
+            event.dispatcher.register(rdi)
         }
 
         @SubscribeEvent @JvmStatic

@@ -12,15 +12,15 @@ import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.Connection;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.handshake.ClientIntent;
-import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
+import calebxzau.rdi.mc.client.dm.DmServerData;
+import net.minecraft.network.ClientboundPacketListener;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.*;
@@ -88,6 +88,11 @@ abstract class mServerLoginPacketListener {
     Connection connection;
     @Unique
     private GameProfile rdi$submittedProfile;
+    @Unique
+    private ServerboundHelloPacket rdi$pendingHello;
+    @Unique
+    private GameProfile rdi$verifiedMember;
+
 
     @Shadow
     public abstract void disconnect(Component reason);
@@ -97,16 +102,45 @@ abstract class mServerLoginPacketListener {
     @Inject(method = "handleHello", at = @At("HEAD"), cancellable = true)
     private void RDI$CaptureSubmittedId(ServerboundHelloPacket packet, CallbackInfo ci) {
         if (connection.isMemoryConnection()) return;
-        GameProfile submitted = new GameProfile(packet.profileId(), packet.name());
-        // In a DM room the signed ticket decides who this is, not what the guest says about itself.
-        DmJoinCheck check = DmJoinGate.check(server, ((DmHelloTicket) (Object) packet).rdi$joinTicket());
-        if (check instanceof DmJoinCheck.Refused refused) {
-            disconnect(Component.literal(refused.getReason()));
-            ci.cancel();
-            return;
-        }
-        if (check instanceof DmJoinCheck.Allowed allowed) {
-            submitted = new GameProfile(allowed.getPlayerId(), allowed.getPlayerName());
+        GameProfile submitted;
+        if (rdi$pendingHello == packet && rdi$verifiedMember != null) {
+            submitted = rdi$verifiedMember;
+            rdi$pendingHello = null;
+            rdi$verifiedMember = null;
+        } else {
+            if (rdi$pendingHello != null) {
+                ci.cancel();
+                disconnect(Component.literal("正在验证房间成员，请重新连接"));
+                return;
+            }
+            // In a DM host the signed ticket decides who the guest is.
+            DmJoinCheck check = DmJoinGate.check(server, ((DmHelloTicket) (Object) packet).rdi$joinTicket());
+            if (check instanceof DmJoinCheck.Refused refused) {
+                ci.cancel();
+                disconnect(Component.literal(refused.getReason()));
+                return;
+            }
+            if (check instanceof DmJoinCheck.Allowed allowed) {
+                ci.cancel();
+                rdi$pendingHello = packet;
+                var session = DmJoinGate.sessionId(server);
+                DmJoinGate.verifyMembership(server, allowed, result -> connection.channel().eventLoop().execute(() -> {
+                    var listener = (ServerLoginPacketListenerImpl) (Object) this;
+                    if (!connection.isConnected() || connection.getPacketListener() != listener || rdi$pendingHello != packet) {
+                        return;
+                    }
+                    if (result instanceof DmJoinCheck.Refused refused) {
+                        disconnect(Component.literal(refused.getReason()));
+                    } else if (session == null || !session.equals(DmJoinGate.sessionId(server))) {
+                        disconnect(Component.literal("房间托管连接已变化，请重新加入"));
+                    } else {
+                        rdi$verifiedMember = new GameProfile(allowed.getPlayerId(), allowed.getPlayerName());
+                        listener.handleHello(packet);
+                    }
+                }));
+                return;
+            }
+            submitted = new GameProfile(packet.profileId(), packet.name());
         }
         GameProfile host = server.getSingleplayerProfile();
         if (host != null && submitted.getId().equals(host.getId())) {
@@ -130,20 +164,14 @@ abstract class mServerLoginPacketListener {
         return 2400;
     }
 }
-@Mixin(ClientIntentionPacket.class)
-class mClientIntentionPacket {
-    @Shadow
-    @Final
-    @Mutable
-    private int port;
 
-    @Inject(method = "<init>(ILjava/lang/String;ILnet/minecraft/network/protocol/handshake/ClientIntent;)V",at=@At("TAIL"))
-    private void RDI$InjectHostPort(int protocolVersion, String hostName, int port, ClientIntent intention, CallbackInfo ci){
-        this.port = RDI.HOST_PORT;
-    }
-    @Redirect(method = "write",at= @At(value = "INVOKE", target = "Lnet/minecraft/network/FriendlyByteBuf;writeShort(I)Lnet/minecraft/network/FriendlyByteBuf;"))
-    private FriendlyByteBuf RDI$WriteCorrectPort(FriendlyByteBuf buf, int value){
-        buf.writeShort(RDI.HOST_PORT);
-        return buf;
+@Mixin(Connection.class)
+class mHandshakeRoutePort {
+    @ModifyVariable(method = "initiateServerboundConnection", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    private int rdi$routePort(int port, @Local(argsOnly = true) ClientboundPacketListener listener) {
+        if (listener instanceof DmLoginServerAccessor login && login.rdi$getServerData() instanceof DmServerData dm) {
+            return dm.getRoutePort();
+        }
+        return RDI.HOST_PORT;
     }
 }

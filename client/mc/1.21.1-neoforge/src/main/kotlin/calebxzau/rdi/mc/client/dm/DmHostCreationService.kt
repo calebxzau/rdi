@@ -25,6 +25,7 @@ object DmHostCreationService {
         val root: Path,
         val config: DmConfig,
         val name: String,
+        val pack: DmPackContext,
         val screen: DmHostCreationScreen,
         val mods: DmModFingerprint,
     ) {
@@ -35,7 +36,8 @@ object DmHostCreationService {
         @Volatile var createdHost: UUID? = null
     }
 
-    fun create(name: String): Result<Unit> {
+    fun create(): Result<Unit> {
+        val pack = DmPackContext.fromSystemProperty().getOrElse { return Result.failure(it) }
         if (job != null) return Result.failure(IllegalStateException("DM房间创建正在进行"))
         val minecraft = Minecraft.getInstance()
         if (!minecraft.hasSingleplayerServer() || minecraft.player == null) {
@@ -53,14 +55,13 @@ object DmHostCreationService {
             .getOrElse { return Result.failure(IllegalStateException("无法定位当前世界目录", it)) }
         val association = DmWorldAssociationStore.read(root).getOrElse { return Result.failure(it) }
         if (association != null) return Result.failure(IllegalStateException("此世界已经关联DM房间：${association.hostId}"))
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("房间名称不能为空"))
+        val name = DmPackContext.defaultHostName(minecraft.user.name, pack.modpackName)
         val mods = runCatching { DmModFingerprints.local(server) }
             .getOrElse { error ->
                 logger.error("Failed to read the mod fingerprint for a new DM host", error)
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
-        val next = Job(minecraft, server, root, config, trimmed, DmHostCreationScreen(), mods)
+        val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods)
         if (job != null) return Result.failure(IllegalStateException("DM房间创建正在进行"))
         job = next
         DmHostCreationScreen.update("正在准备", 0f, true, null)
@@ -139,7 +140,7 @@ object DmHostCreationService {
             current.uploadStarted = true
             showProgress("正在上传DM房间资料", 0f, true)
             var lastProgress = 0L
-            val host = DmHttpClient(current.config).createHost(current.name, archive, current.mods) { sent, total ->
+            val host = DmHttpClient(current.config).createHost(current.name, current.pack.modpackId, current.pack.packVer, archive, current.mods) { sent, total ->
                 if (current.cancelled.get()) throw CancellationException("已取消上传")
                 if (sent == total || sent - lastProgress >= 256 * 1024) {
                     lastProgress = sent

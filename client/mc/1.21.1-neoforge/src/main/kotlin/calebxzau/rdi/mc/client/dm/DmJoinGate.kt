@@ -135,6 +135,36 @@ object DmJoinGate {
         return verifier.check(ticket, room)
     }
 
+    @JvmStatic
+    fun verifyMembership(server: MinecraftServer, allowed: DmJoinCheck.Allowed, complete: java.util.function.Consumer<DmJoinCheck>) {
+        val integrated = server as? IntegratedServer
+        val session = integrated?.let(DmHostService::joinSession)
+        val unavailable = DmJoinCheck.Refused("暂时无法验证房间成员，请稍后重试")
+        if (integrated == null || session == null) {
+            complete.accept(unavailable)
+            return
+        }
+        Thread.startVirtualThread {
+            val result = DmHttpClient(session.config)
+                .isSessionMember(session.hostId, session.sessionId, allowed.playerId)
+                .fold(
+                    onSuccess = { member ->
+                        if (DmHostService.joinSession(integrated) != session) unavailable
+                        else if (member) allowed else DmJoinCheck.Refused("你不是该房间成员")
+                    },
+                    onFailure = { error ->
+                        logger.warn("DM membership check failed for host {}", session.hostId, error)
+                        unavailable
+                    },
+                )
+            complete.accept(result)
+        }
+    }
+
+    @JvmStatic
+    fun sessionId(server: MinecraftServer): UUID? =
+        (server as? IntegratedServer)?.let(DmHostService::joinSession)?.sessionId
+
     private fun loadKeys(): List<PublicKey> {
         val developmentKey = System.getProperty("rdi.dm.ticketPublicKey")?.takeIf { RDI.DEBUG }
         val keys = (BUILT_IN_KEYS + listOfNotNull(developmentKey)).mapNotNull { encoded ->

@@ -1,13 +1,11 @@
 use anyhow::{Context, Result, bail};
 use std::{
     env,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
 };
 
 pub struct ServeConfig {
     pub tunnel_listen: SocketAddr,
-    pub game_bind: IpAddr,
-    pub game_ports: (u16, u16),
     pub master_url: String,
     /// The shared secret presented to dm-master on `/gateway/*`.
     pub master_token: String,
@@ -35,8 +33,6 @@ pub fn parse_args() -> Result<Option<ServeConfig>> {
 
 fn parse_serve(args: &mut impl Iterator<Item = String>) -> Result<Option<ServeConfig>> {
     let mut tunnel_listen = "0.0.0.0:25566".parse().unwrap();
-    let mut game_bind = "0.0.0.0".parse().unwrap();
-    let mut game_ports = (26000, 26999);
     let mut master_url = "http://127.0.0.1:15566".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -47,17 +43,6 @@ fn parse_serve(args: &mut impl Iterator<Item = String>) -> Result<Option<ServeCo
                     .context("--tunnel-listen requires an address")?
                     .parse()
                     .context("invalid tunnel listen address")?
-            }
-            "--game-bind" => {
-                game_bind = args
-                    .next()
-                    .context("--game-bind requires an IP address")?
-                    .parse()
-                    .context("invalid game bind address")?
-            }
-            "--game-ports" => {
-                game_ports =
-                    parse_port_range(&args.next().context("--game-ports requires a range")?)?
             }
             "--master" => {
                 master_url = args.next().context("--master requires an HTTP URL")?;
@@ -81,27 +66,13 @@ fn parse_serve(args: &mut impl Iterator<Item = String>) -> Result<Option<ServeCo
         .context("no master credential: set DM_GATEWAY_TOKEN")?;
     Ok(Some(ServeConfig {
         tunnel_listen,
-        game_bind,
-        game_ports,
         master_url,
         master_token,
     }))
 }
 
-fn parse_port_range(value: &str) -> Result<(u16, u16)> {
-    let (first, last) = value
-        .split_once('-')
-        .context("game port range must be FIRST-LAST")?;
-    let first: u16 = first.parse().context("invalid first game port")?;
-    let last: u16 = last.parse().context("invalid last game port")?;
-    if first == 0 || last == 0 || first > last {
-        bail!("game port range must be nonzero and ascending");
-    }
-    Ok((first, last))
-}
-
 pub fn print_usage() {
     println!(
-        "dm-gateway\n\nUsage:\n  dm-gateway [--master URL] [--tunnel-listen ADDR] [--game-bind IP] [--game-ports FIRST-LAST]\n  dm-gateway serve [--master URL] [--tunnel-listen ADDR] [--game-bind IP] [--game-ports FIRST-LAST]\n\nDefaults: --master http://127.0.0.1:8080 --tunnel-listen 0.0.0.0:25566 --game-bind 0.0.0.0 --game-ports 26000-26999\n\nRequired environment:\n  DM_GATEWAY_TOKEN  shared secret presented to dm-master\n\nHost integration is provided by the Minecraft client."
+        "dm-gateway\n\nUsage:\n  dm-gateway [--master URL] [--tunnel-listen ADDR]\n  dm-gateway serve [--master URL] [--tunnel-listen ADDR]\n\nDefaults: --master http://127.0.0.1:15566 --tunnel-listen 0.0.0.0:25566\n\nRequired environment:\n  DM_GATEWAY_TOKEN  shared secret presented to dm-master\n\nHost integration is provided by the Minecraft client."
     );
 }

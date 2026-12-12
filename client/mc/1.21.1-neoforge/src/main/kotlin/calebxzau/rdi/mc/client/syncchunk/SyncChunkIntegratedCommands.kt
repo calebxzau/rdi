@@ -24,14 +24,14 @@ object SyncChunkIntegratedCommands {
     @JvmStatic
     fun register(event: RegisterCommandsEvent) {
         event.dispatcher.register(
-            Commands.literal("dm").then(
+            Commands.literal("rdi").then(Commands.literal("host").then(
                 Commands.literal("chunk")
                     .then(Commands.literal("add").executes { context -> mutate(context.source.playerOrException, add = true) })
                     .then(Commands.literal("del").executes { context -> mutate(context.source.playerOrException, add = false) })
                         .then(Commands.literal("list").executes { context -> list(context.source.playerOrException, 1) }
                         .then(Commands.argument("page", IntegerArgumentType.integer(1))
                             .executes { context -> list(context.source.playerOrException, IntegerArgumentType.getInteger(context, "page")) }))
-            )
+            ))
         )
     }
 

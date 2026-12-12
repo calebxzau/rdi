@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::split,
+    io::{split, AsyncReadExt},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
@@ -45,7 +45,8 @@ pub enum GatewayEvent {
         stream: TcpStream,
     },
     Guest {
-        host: Uuid,
+        port: u16,
+        handshake: Vec<u8>,
         stream: TcpStream,
     },
     SessionEnded {
@@ -55,8 +56,8 @@ pub enum GatewayEvent {
 }
 
 struct Room {
-    active_session: Option<Uuid>,
-    listener_abort: tokio::task::AbortHandle,
+    session: Uuid,
+    port: u16,
 }
 
 struct SessionHandle {
@@ -64,7 +65,7 @@ struct SessionHandle {
 }
 
 enum SessionCommand {
-    Guest(TcpStream),
+    Guest(TcpStream, Vec<u8>),
     Attach { connection: u64, stream: TcpStream },
     Control(HostMessage),
     IoClosed(String),
@@ -161,7 +162,8 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
     ));
     let mut rooms: HashMap<Uuid, Room> = HashMap::new();
     let mut sessions: HashMap<Uuid, SessionHandle> = HashMap::new();
-    let mut next_port = config.game_ports.0;
+    let mut routes = HashMap::new();
+    let mut next_port = 1;
 
     loop {
         let wake = tokio::select! {
@@ -204,6 +206,7 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                     &mut rooms,
                     &mut sessions,
                     &mut next_port,
+                    &mut routes,
                     &mut tasks,
                     &events.0,
                     &presence_tx,
@@ -238,38 +241,30 @@ async fn tunnel_handshake(
     tx: mpsc::Sender<GatewayEvent>,
     _permit: OwnedSemaphorePermit,
 ) {
-    let handshake = timeout(IO_TIMEOUT, protocol::read_tunnel_handshake(&mut stream)).await;
+    let handshake = timeout(IO_TIMEOUT, async {
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).await?;
+        let mut input = prefix.as_slice().chain(&mut stream);
+        let event = if &prefix == protocol::PREFACE {
+            match protocol::read_tunnel_handshake(&mut input).await? {
+                TunnelHandshake::Register { host, claim, ticket } => GatewayEvent::Register { host, claim, ticket, stream },
+                TunnelHandshake::Attach { session, connection } => GatewayEvent::Attach { session, connection, stream },
+            }
+        } else {
+            let raw = rdi_proxy_rs::read_frame(&mut input, 4096, IO_TIMEOUT).await?;
+            let packet = rdi_proxy_rs::parse_handshake(raw)?;
+            GatewayEvent::Guest { port: packet.port, handshake: packet.raw, stream }
+        };
+        Ok::<_, anyhow::Error>(event)
+    }).await;
     match handshake {
-        Ok(Ok(TunnelHandshake::Register { host, claim, ticket })) => {
-            if tx
-                .try_send(GatewayEvent::Register {
-                    host,
-                    claim,
-                    ticket,
-                    stream,
-                })
-                .is_err()
-            {
-                tracing::warn!(%peer, %host, "dropping registration because gateway queue is full");
+        Ok(Ok(event)) => {
+            if tx.try_send(event).is_err() {
+                tracing::warn!(%peer, "dropping handshake because gateway queue is full");
             }
         }
-        Ok(Ok(TunnelHandshake::Attach {
-            session,
-            connection,
-        })) => {
-            if tx
-                .try_send(GatewayEvent::Attach {
-                    session,
-                    connection,
-                    stream,
-                })
-                .is_err()
-            {
-                tracing::warn!(%peer, %session, connection, "dropping attach because gateway queue is full");
-            }
-        }
-        Ok(Err(error)) => tracing::warn!(%peer, %error, "invalid tunnel handshake"),
-        Err(_) => tracing::warn!(%peer, "tunnel handshake timed out"),
+        Ok(Err(error)) => tracing::debug!(%peer, %error, "invalid gateway handshake"),
+        Err(_) => tracing::debug!(%peer, "gateway handshake timed out"),
     }
 }
 
@@ -280,6 +275,7 @@ async fn handle_event(
     rooms: &mut HashMap<Uuid, Room>,
     sessions: &mut HashMap<Uuid, SessionHandle>,
     next_port: &mut u16,
+    routes: &mut HashMap<u16, Uuid>,
     tasks: &mut JoinSet<()>,
     gateway_tx: &mpsc::Sender<GatewayEvent>,
     presence_tx: &mpsc::Sender<PresenceCommand>,
@@ -292,7 +288,7 @@ async fn handle_event(
             ticket,
             stream,
         } => {
-            if rooms.get(&host).and_then(|r| r.active_session).is_some() {
+            if rooms.contains_key(&host) {
                 tracing::info!(%host, "rejected registration for an active room");
                 send_status(tasks, stream, protocol::BUSY);
                 return;
@@ -325,36 +321,15 @@ async fn handle_event(
                     return;
                 }
             }
-            let (port, listener) =
-                match bind_game_listener(config.game_bind, config.game_ports, next_port) {
-                    Ok(Some(value)) => value,
-                    Ok(None) => {
-                        tracing::error!(%host, "no game port available for host");
-                        send_status(tasks, stream, protocol::NO_PORT);
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::error!(%host, %error, "failed to allocate a game port");
-                        send_status(tasks, stream, protocol::NO_PORT);
-                        return;
-                    }
-                };
+            let Some(port) = allocate_port(routes, next_port) else {
+                send_status(tasks, stream, protocol::NO_PORT);
+                return;
+            };
             let session = Uuid::now_v7();
             let (tx, rx) = mpsc::channel(CONTROL_CAPACITY);
             let actor_tx = tx.clone();
-            let listener_task = tasks.spawn(game_listener(
-                host,
-                listener,
-                gateway_tx.clone(),
-                shutdown_rx.clone(),
-            ));
-            rooms.insert(
-                host,
-                Room {
-                    active_session: Some(session),
-                    listener_abort: listener_task,
-                },
-            );
+            rooms.insert(host, Room { session, port });
+            routes.insert(port, session);
             sessions.insert(session, SessionHandle { tx });
             tracing::info!(%host, %session, port, "host registered");
             tasks.spawn(session_actor(
@@ -379,16 +354,16 @@ async fn handle_event(
                 tracing::debug!(%host, %session, "presence reporter stopped");
             }
         }
-        GatewayEvent::Guest { host, stream } => {
-            let Some(session) = rooms.get(&host).and_then(|r| r.active_session) else {
-                tracing::debug!(%host, "closing guest for offline room");
+        GatewayEvent::Guest { port, handshake, stream } => {
+            let Some(&session) = routes.get(&port) else {
+                tracing::debug!(port, "closing guest for offline room");
                 return;
             };
             let Some(handle) = sessions.get(&session) else {
                 return;
             };
-            if handle.tx.try_send(SessionCommand::Guest(stream)).is_err() {
-                tracing::warn!(%host, %session, "dropping guest because host queue is full");
+            if handle.tx.try_send(SessionCommand::Guest(stream, handshake)).is_err() {
+                tracing::warn!(port, %session, "dropping guest because host queue is full");
             }
         }
         GatewayEvent::Attach {
@@ -410,11 +385,10 @@ async fn handle_event(
         }
         GatewayEvent::SessionEnded { host, session } => {
             sessions.remove(&session);
-            if rooms.get(&host).and_then(|r| r.active_session) == Some(session) {
+            if rooms.get(&host).map(|r| r.session) == Some(session) {
                 if let Some(room) = rooms.remove(&host) {
-                    room.listener_abort.abort();
+                    routes.remove(&room.port);
                 }
-                tokio::task::yield_now().await;
                 if presence_tx
                     .send(PresenceCommand::Offline { host, session })
                     .await
@@ -428,66 +402,15 @@ async fn handle_event(
     }
 }
 
-fn bind_game_listener(
-    bind: IpAddr,
-    range: (u16, u16),
-    next_port: &mut u16,
-) -> Result<Option<(u16, TcpListener)>> {
-    let (first, last) = range;
-    let start = (*next_port).clamp(first, last);
-    let width = u32::from(last) - u32::from(first) + 1;
-    for offset in 0..width {
-        let port =
-            (u32::from(first) + (u32::from(start) - u32::from(first) + offset) % width) as u16;
-        let address = SocketAddr::new(bind, port);
-        match std::net::TcpListener::bind(address) {
-            Ok(listener) => {
-                if let Err(error) = listener.set_nonblocking(true) {
-                    return Err(error)
-                        .with_context(|| format!("set game listener {address} nonblocking"));
-                }
-                let listener = TcpListener::from_std(listener)
-                    .with_context(|| format!("adopt game listener {address}"))?;
-                *next_port = if port == last { first } else { port + 1 };
-                return Ok(Some((port, listener)));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(error) => {
-                tracing::warn!(%address, %error, "game port bind failed");
-                continue;
-            }
+fn allocate_port(routes: &HashMap<u16, Uuid>, next: &mut u16) -> Option<u16> {
+    for _ in 0..u16::MAX {
+        let port = *next;
+        *next = port.checked_add(1).unwrap_or(1);
+        if !routes.contains_key(&port) {
+            return Some(port);
         }
     }
-    Ok(None)
-}
-
-async fn game_listener(
-    host: Uuid,
-    listener: TcpListener,
-    gateway_tx: mpsc::Sender<GatewayEvent>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    tracing::info!(%host, local_addr = ?listener.local_addr().ok(), "game listener started");
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) => {
-                    if let Err(error) = stream.set_nodelay(true) {
-                        tracing::warn!(%host, %peer, %error, "failed to enable TCP_NODELAY for guest");
-                        continue;
-                    }
-                    if gateway_tx.try_send(GatewayEvent::Guest { host, stream }).is_err() {
-                        tracing::warn!(%host, %peer, "dropping guest because gateway queue is full");
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(%host, %error, "accept game connection failed");
-                    tokio::select! { _ = time::sleep(Duration::from_secs(1)) => {}, _ = shutdown.changed() => break }
-                }
-            },
-            changed = shutdown.changed() => { if changed.is_ok() { break; } }
-        }
-    }
+    None
 }
 
 fn send_status(tasks: &mut JoinSet<()>, mut stream: TcpStream, status: u8) {
@@ -552,7 +475,7 @@ async fn session_actor(
         }
     });
     let _ = out_tx.try_send(OutboundControl::Ready { session, port });
-    let mut pending: HashMap<u64, (TcpStream, Instant)> = HashMap::new();
+    let mut pending: HashMap<u64, (TcpStream, Vec<u8>, Instant)> = HashMap::new();
     let mut relays: JoinSet<Result<(u64, u64)>> = JoinSet::new();
     let mut expiry = time::interval(Duration::from_secs(1));
     let mut ping = time::interval(PING_INTERVAL);
@@ -575,13 +498,13 @@ async fn session_actor(
         }
         tokio::select! {
             command = commands.recv() => match command {
-                Some(SessionCommand::Guest(guest)) => {
+                Some(SessionCommand::Guest(guest, handshake)) => {
                     if pending.len() + relays.len() >= MAX_CONNECTIONS {
                         tracing::warn!(%host, %session, "dropping guest because session capacity is full");
                     } else {
                         let connection = next_connection;
                         next_connection = next_connection.wrapping_add(1);
-                        pending.insert(connection, (guest, Instant::now() + PAIRING_TIMEOUT));
+                        pending.insert(connection, (guest, handshake, Instant::now() + PAIRING_TIMEOUT));
                         if out_tx.try_send(OutboundControl::Open(connection)).is_err() {
                             reason = "control queue saturated".to_string();
                             break 'actor;
@@ -589,7 +512,7 @@ async fn session_actor(
                     }
                 }
                 Some(SessionCommand::Attach { connection, stream }) => {
-                    let Some((guest, deadline)) = pending.remove(&connection) else {
+                    let Some((guest, handshake, deadline)) = pending.remove(&connection) else {
                         tracing::debug!(%host, %session, connection, "dropping unknown or late attach");
                         continue;
                     };
@@ -599,7 +522,7 @@ async fn session_actor(
                         tracing::warn!(%host, %session, connection, "dropping attach because relay capacity is full");
                     } else {
                         let label = relay::RelayLabel { host, session, connection };
-                        relays.spawn(async move { relay::relay(guest, stream, label).await });
+                        relays.spawn(async move { relay::relay(guest, stream, handshake, label).await });
                     }
                 }
                 Some(SessionCommand::Control(message)) => match message {
@@ -615,7 +538,7 @@ async fn session_actor(
                     reason = "host heartbeat timed out".to_string();
                     break 'actor;
                 }
-                pending.retain(|connection, (_, deadline)| {
+                pending.retain(|connection, (_, _, deadline)| {
                     if *deadline <= now { tracing::debug!(%host, %session, connection, "guest pairing timed out"); false } else { true }
                 });
             }

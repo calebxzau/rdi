@@ -33,6 +33,11 @@ data class DmHostInfo(
     val takeover: String? = null,
     /** Overall hash of the room's static registries; null until the room records its mods. */
     val modFingerprint: String? = null,
+    val creatorId: UUID? = null,
+    val lastHostId: UUID? = null,
+    val modpackId: UUID? = null,
+    val packVer: String? = null,
+    val checkpointSequence: Long = 0,
 )
 data class DmCheckpointDownload(val sequence: Long, val cycleId: UUID?)
 data class DmCandidateMetrics(
@@ -221,6 +226,8 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
 
     fun createHost(
         name: String,
+        modpackId: UUID,
+        packVer: String,
         archive: Path,
         fingerprint: DmModFingerprint? = null,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
@@ -233,6 +240,8 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         fun field(field: String, value: String) = "--$boundary\r\nContent-Disposition: form-data; name=\"${field}\"\r\n\r\n$value\r\n"
         val prefix = buildString {
             append(field("name", name))
+            append(field("modpackId", modpackId.toString()))
+            append(field("packVer", packVer))
             fingerprint?.let { append(field("modFingerprint", it.toJson().toString())) }
         }.toByteArray(Charsets.UTF_8)
         val filePrefix = "--$boundary\r\nContent-Disposition: form-data; name=\"worldInit\"; filename=\"world-init.zip\"\r\nContent-Type: application/zip\r\n\r\n".toByteArray(Charsets.UTF_8)
@@ -278,6 +287,21 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
                 }
             }
         }
+    }
+
+    fun isSessionMember(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
+        val query = request("hosts/$hostId/session/members/$playerId")
+            .timeout(Duration.ofSeconds(5))
+            .header("X-DM-Session", sessionId.toString()).GET().build()
+        val response = client.send(query, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        checkAuthenticated(response.statusCode())
+        val envelope = JsonParser.parseString(response.body()).asJsonObject
+        require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) {
+            envelope.stringOrNull("msg") ?: "房间成员核验失败"
+        }
+        val member = envelope.getAsJsonPrimitive("data")
+        require(member != null && member.isBoolean) { "房间成员核验响应无效" }
+        member.asBoolean
     }
 
     fun getWorldCheckpointStatus(hostId: UUID, sessionId: UUID): Result<DmWorldCheckpointStatus> = runCatching {
@@ -1122,6 +1146,11 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             json.stringOrNull("checkpointCycleId")?.let(UUID::fromString),
             json.stringOrNull("takeover"),
             json.stringOrNull("modFingerprint"),
+            json.stringOrNull("creatorId")?.let(UUID::fromString),
+            json.stringOrNull("lastHostId")?.let(UUID::fromString),
+            json.stringOrNull("modpackId")?.let(UUID::fromString),
+            json.stringOrNull("packVer"),
+            json.get("checkpointSequence")?.asLong ?: 0,
         )
     }
 

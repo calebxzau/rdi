@@ -1,0 +1,433 @@
+use crate::{
+    model::{HostMemberData, HostRecord, HostRole, SyncChunk, SyncChunkMutationRequest},
+    mods::{HostMods, ModFingerprint},
+    sync_chunks::{self, MembershipRevision, MutationError, MutationOutcome, SyncChunkSnapshot},
+};
+use anyhow::{Context, Result, bail};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions, types::Json};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct PgHostRepo(PgPool);
+
+#[derive(sqlx::FromRow)]
+struct ChunkRow {
+    dimension_id: String,
+    chunk_x: i32,
+    chunk_z: i32,
+    owner_id: Uuid,
+    added_revision: i64,
+}
+
+impl PgHostRepo {
+    pub async fn connect_and_migrate(url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(url)
+            .await
+            .context("connect DM PostgreSQL")?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("migrate DM database")?;
+        Ok(Self(pool))
+    }
+
+    pub async fn get(&self, id: Uuid) -> Result<Option<HostRecord>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM host WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+    }
+
+    pub async fn checkpoint_hosts(&self) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT id FROM host")
+            .fetch_all(&self.0)
+            .await
+    }
+
+    pub async fn role(&self, host: Uuid, account: Uuid) -> Result<Option<HostRole>, sqlx::Error> {
+        sqlx::query_scalar("SELECT role FROM host_member WHERE host_id = $1 AND account_id = $2")
+            .bind(host)
+            .bind(account)
+            .fetch_optional(&self.0)
+            .await
+    }
+
+    pub async fn list(
+        &self,
+        account: Uuid,
+    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
+        let rows = sqlx::query("SELECT h.*, m.role, (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
+             FROM host_member m JOIN host h ON h.id = m.host_id WHERE m.account_id = $1 ORDER BY h.id DESC")
+            .bind(account).fetch_all(&self.0).await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    sqlx::FromRow::from_row(row)?,
+                    row.try_get("role")?,
+                    row.try_get("member_count")?,
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn check_create(&self, creator: Uuid, pack: Uuid, limit: usize) -> Result<()> {
+        Self::check_create_on(&mut *self.0.acquire().await?, creator, pack, limit).await
+    }
+
+    async fn check_create_on(
+        conn: &mut PgConnection,
+        creator: Uuid,
+        pack: Uuid,
+        limit: usize,
+    ) -> Result<()> {
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM host WHERE creator_id = $1 AND modpack_id = $2")
+                .bind(creator)
+                .bind(pack)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(name) = name {
+            bail!("你已为该整合包创建过房间“{name}”，请先在启动器删除旧房间后再创建");
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM host WHERE creator_id = $1")
+            .bind(creator)
+            .fetch_one(conn)
+            .await?;
+        if count as usize >= limit {
+            bail!("你最多只能创建{limit}个房间");
+        }
+        Ok(())
+    }
+
+    async fn lock_creator(conn: &mut PgConnection, creator: Uuid) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(creator.to_string())
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create(
+        &self,
+        record: &HostRecord,
+        fingerprint: Option<&ModFingerprint>,
+        limit: usize,
+    ) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        Self::lock_creator(&mut tx, record.creator_id).await?;
+        Self::check_create_on(&mut tx, record.creator_id, record.modpack_id, limit).await?;
+        sqlx::query("INSERT INTO host (id,name,creator_id,last_host_id,modpack_id,pack_ver) VALUES ($1,$2,$3,$3,$4,$5)")
+            .bind(record.id).bind(&record.name).bind(record.creator_id).bind(record.modpack_id).bind(&record.pack_ver)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO host_member (host_id,account_id,role) VALUES ($1,$2,'OWNER')")
+            .bind(record.id)
+            .bind(record.creator_id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(fingerprint) = fingerprint {
+            Self::write_mods(&mut tx, record.id, fingerprint, record.creator_id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn creation_committed(&self, id: Uuid, creator: Uuid) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        Self::lock_creator(&mut tx, creator).await?;
+        let exists = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM host WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(exists)
+    }
+
+    pub async fn rename(&self, host: Uuid, name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE host SET name = $2 WHERE id = $1")
+            .bind(host)
+            .bind(name)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn members(&self, host: Uuid) -> Result<Vec<HostMemberData>, sqlx::Error> {
+        sqlx::query_as("SELECT a.id, a.name, a.skin, a.is_slim, m.role, (extract(epoch FROM m.joined_at) * 1000)::bigint AS joined_at
+             FROM host_member m JOIN account a ON a.id = m.account_id WHERE m.host_id = $1
+             ORDER BY (m.role = 'OWNER') DESC, m.joined_at, a.id")
+            .bind(host).fetch_all(&self.0).await
+    }
+
+    pub async fn add_member(&self, host: Uuid, qq: &str, limit: i64) -> Result<HostMemberData> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT id FROM host WHERE id = $1 FOR UPDATE")
+            .bind(host)
+            .fetch_one(&mut *tx)
+            .await?;
+        let account: Option<Uuid> = sqlx::query_scalar("SELECT id FROM account WHERE qq = $1")
+            .bind(qq)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let account = account.context("未找到该QQ对应的账号")?;
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM host_member WHERE host_id = $1 AND account_id = $2)",
+        )
+        .bind(host)
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present {
+            bail!("该玩家已经是房间成员");
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM host_member WHERE host_id = $1")
+            .bind(host)
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= limit {
+            bail!("房间成员已达上限（{limit}人）");
+        }
+        let member = sqlx::query_as("WITH inserted AS (
+                 INSERT INTO host_member (host_id,account_id,role) VALUES ($1,$2,'MEMBER') RETURNING *
+             ) SELECT a.id, a.name, a.skin, a.is_slim, m.role, (extract(epoch FROM m.joined_at) * 1000)::bigint AS joined_at
+               FROM inserted m JOIN account a ON a.id = m.account_id")
+            .bind(host).bind(account).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(member)
+    }
+
+    pub async fn remove_member(&self, host: Uuid, account: Uuid) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "DELETE FROM host_member WHERE host_id = $1 AND account_id = $2 AND role = 'MEMBER'",
+        )
+        .bind(host)
+        .bind(account)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub async fn set_last_host(&self, host: Uuid, player: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE host SET last_host_id = $2 WHERE id = $1")
+            .bind(host)
+            .bind(player)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, host: Uuid) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "WITH deleted AS (DELETE FROM host WHERE id = $1 RETURNING id)
+             INSERT INTO host_cleanup (host_id) SELECT id FROM deleted",
+        )
+        .bind(host)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub async fn cleanup_tasks(&self) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT host_id FROM host_cleanup ORDER BY host_id")
+            .fetch_all(&self.0)
+            .await
+    }
+
+    pub async fn finish_cleanup(&self, host: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM host_cleanup WHERE host_id = $1")
+            .bind(host)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mods(&self, host: Uuid) -> Result<Option<HostMods>, sqlx::Error> {
+        sqlx::query_as("SELECT fingerprint,updated_by,(extract(epoch FROM updated_at) * 1000)::bigint AS updated_at FROM host_mods WHERE host_id = $1")
+            .bind(host).fetch_optional(&self.0).await
+    }
+
+    async fn write_mods(
+        conn: &mut PgConnection,
+        host: Uuid,
+        fingerprint: &ModFingerprint,
+        player: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO host_mods (host_id,overall_hash,fingerprint,updated_by) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (host_id) DO UPDATE SET overall_hash = excluded.overall_hash, fingerprint = excluded.fingerprint,
+                 updated_by = excluded.updated_by, updated_at = now()")
+            .bind(host).bind(&fingerprint.registries.overall).bind(Json(fingerprint)).bind(player).execute(conn).await?;
+        Ok(())
+    }
+
+    pub async fn commit_checkpoint(
+        &self,
+        host: Uuid,
+        summary: &crate::world_checkpoints::CheckpointSummary,
+    ) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        let (sequence, cycle): (i64, Option<Uuid>) = sqlx::query_as(
+            "SELECT checkpoint_sequence, checkpoint_cycle_id FROM host WHERE id = $1 FOR UPDATE",
+        )
+        .bind(host)
+        .fetch_one(&mut *tx)
+        .await?;
+        if sequence < summary.metadata.sequence {
+            anyhow::ensure!(
+                sequence.checked_add(1) == Some(summary.metadata.sequence),
+                "checkpoint sequence gap"
+            );
+            sqlx::query(
+                "UPDATE host SET checkpoint_sequence = $2, checkpoint_cycle_id = $3,
+                 baseline_complete = $4, world_bytes = $5 WHERE id = $1",
+            )
+            .bind(host)
+            .bind(summary.metadata.sequence)
+            .bind(summary.metadata.cycle_id)
+            .bind(summary.baseline_complete)
+            .bind(i64::try_from(summary.world_bytes)?)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(fingerprint) = &summary.metadata.mod_fingerprint {
+                Self::write_mods(&mut tx, host, fingerprint, summary.metadata.host_player_id)
+                    .await?;
+            }
+        } else if sequence == summary.metadata.sequence {
+            anyhow::ensure!(
+                cycle == Some(summary.metadata.cycle_id),
+                "checkpoint cycle conflict"
+            );
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn read_sync_chunks(&self, host: Uuid) -> Result<SyncChunkSnapshot, sqlx::Error> {
+        let mut tx = self.0.begin().await?;
+        let revision =
+            sqlx::query_scalar("SELECT sync_chunk_revision FROM host WHERE id = $1 FOR SHARE")
+                .bind(host)
+                .fetch_one(&mut *tx)
+                .await?;
+        let snapshot = Self::read_chunks_on(&mut tx, host, revision).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
+    async fn read_chunks_on(
+        conn: &mut PgConnection,
+        host: Uuid,
+        revision: i64,
+    ) -> Result<SyncChunkSnapshot, sqlx::Error> {
+        let rows: Vec<ChunkRow> = sqlx::query_as("SELECT * FROM sync_chunk WHERE host_id = $1")
+            .bind(host)
+            .fetch_all(conn)
+            .await?;
+        let mut snapshot = SyncChunkSnapshot {
+            revision,
+            ..SyncChunkSnapshot::empty()
+        };
+        for row in rows {
+            snapshot.membership_revisions.push(MembershipRevision {
+                dimension_id: row.dimension_id.clone(),
+                chunk_x: row.chunk_x,
+                chunk_z: row.chunk_z,
+                revision: row.added_revision,
+            });
+            snapshot.chunks.push(SyncChunk {
+                dimension_id: row.dimension_id,
+                chunk_x: row.chunk_x,
+                chunk_z: row.chunk_z,
+                owner_id: row.owner_id,
+            });
+        }
+        Ok(snapshot.sorted())
+    }
+
+    pub async fn mutate_sync_chunk(
+        &self,
+        host: Uuid,
+        request: &SyncChunkMutationRequest,
+        delete: bool,
+        max_total: usize,
+    ) -> Result<(SyncChunkSnapshot, MutationOutcome), MutationError> {
+        fn storage(error: sqlx::Error) -> MutationError {
+            MutationError::Storage(error.into())
+        }
+        let mut tx = self.0.begin().await.map_err(storage)?;
+        let revision =
+            sqlx::query_scalar("SELECT sync_chunk_revision FROM host WHERE id = $1 FOR UPDATE")
+                .bind(host)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+        let current = Self::read_chunks_on(&mut tx, host, revision)
+            .await
+            .map_err(storage)?;
+        let (snapshot, outcome) = sync_chunks::mutate(current, request, delete, max_total)?;
+        let key = &request.chunk;
+        match outcome {
+            MutationOutcome::Added => {
+                sqlx::query("INSERT INTO sync_chunk (host_id,dimension_id,chunk_x,chunk_z,owner_id,added_revision) VALUES ($1,$2,$3,$4,$5,$6)")
+                    .bind(host).bind(&key.dimension_id).bind(key.chunk_x).bind(key.chunk_z)
+                    .bind(request.player_id).bind(snapshot.revision).execute(&mut *tx).await.map_err(storage)?;
+            }
+            MutationOutcome::Removed => {
+                sqlx::query("DELETE FROM sync_chunk WHERE host_id = $1 AND dimension_id = $2 AND chunk_x = $3 AND chunk_z = $4")
+                    .bind(host).bind(&key.dimension_id).bind(key.chunk_x).bind(key.chunk_z).execute(&mut *tx).await.map_err(storage)?;
+            }
+            _ => {}
+        }
+        if snapshot.revision != revision {
+            sqlx::query("UPDATE host SET sync_chunk_revision = $2 WHERE id = $1")
+                .bind(host)
+                .bind(snapshot.revision)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok((snapshot, outcome))
+    }
+}
+
+#[cfg(test)]
+impl PgHostRepo {
+    pub(crate) fn test_lazy() -> Self {
+        Self(
+            PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1/unused")
+                .unwrap(),
+        )
+    }
+
+    pub(crate) async fn test_pool(pool: PgPool) -> Self {
+        sqlx::raw_sql(include_str!(
+            "../../master/src/main/resources/db/migration/V1__create_account_schema.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        Self(pool)
+    }
+
+    pub(crate) async fn test_account(&self, id: Uuid) {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM account")
+            .fetch_one(&self.0)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account (id, name, qq, pwd) VALUES ($1,$2,$3,'testonly') ON CONFLICT (id) DO NOTHING")
+            .bind(id).bind(id.to_string()).bind((10000 + count).to_string()).execute(&self.0).await.unwrap();
+    }
+
+    pub(crate) async fn test_invite(&self, host: Uuid, account: Uuid) {
+        self.test_account(account).await;
+        sqlx::query("INSERT INTO host_member (host_id,account_id,role) VALUES ($1,$2,'MEMBER')")
+            .bind(host)
+            .bind(account)
+            .execute(&self.0)
+            .await
+            .unwrap();
+    }
+}

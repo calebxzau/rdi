@@ -41,16 +41,50 @@ impl<T> Response<T> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct HostRecord {
     pub id: Uuid,
     pub name: String,
-    /// The player who created the room; rooms created before this was recorded have none.
-    #[serde(rename = "creatorId", default, skip_serializing_if = "Option::is_none")]
-    pub creator_id: Option<Uuid>,
-    /// The player whose host session the gateway last registered.
-    #[serde(rename = "lastHostId", default, skip_serializing_if = "Option::is_none")]
-    pub last_host_id: Option<Uuid>,
+    pub creator_id: Uuid,
+    pub last_host_id: Uuid,
+    pub modpack_id: Uuid,
+    pub pack_ver: String,
+    pub checkpoint_sequence: i64,
+    pub checkpoint_cycle_id: Option<Uuid>,
+    pub world_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
+#[sqlx(type_name = "text")]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HostRole {
+    #[sqlx(rename = "OWNER")]
+    Owner,
+    #[sqlx(rename = "MEMBER")]
+    Member,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMemberData {
+    pub id: Uuid,
+    pub name: String,
+    pub role: HostRole,
+    pub skin: String,
+    pub is_slim: bool,
+    pub joined_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameHostRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddMemberRequest {
+    pub qq: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,16 +104,28 @@ pub struct InfoData {
 
 /// One row of the player's room list.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostBriefData {
     pub id: Uuid,
     pub name: String,
+    pub creator_id: Uuid,
+    pub role: HostRole,
+    pub modpack_id: Uuid,
+    pub pack_ver: String,
+    pub member_count: i64,
     pub state: PresenceState,
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostData {
     pub id: Uuid,
     pub name: String,
+    pub creator_id: Uuid,
+    pub last_host_id: Uuid,
+    pub role: HostRole,
+    pub modpack_id: Uuid,
+    pub pack_ver: String,
     pub state: PresenceState,
     #[serde(rename = "gamePort", skip_serializing_if = "Option::is_none")]
     pub game_port: Option<u16>,
@@ -208,9 +254,12 @@ pub struct HeartbeatData {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreatedHostData {
     pub id: Uuid,
     pub name: String,
+    pub modpack_id: Uuid,
+    pub pack_ver: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]

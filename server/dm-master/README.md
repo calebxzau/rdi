@@ -6,6 +6,12 @@ game reverse proxy.
 
 ## Run
 
+Use PostgreSQL 18 with the RDI master's Flyway account migration applied.
+Set `DATABASE_URL` to the same PostgreSQL database or pass `--database-url`.
+On startup, dm-master applies its own SQLx migrations. Hosts, members, Mod
+fingerprints and Sync Chunks are stored in PostgreSQL. World files stay under
+`--data-dir`.
+
 ```text
 cargo run -- --http-listen 0.0.0.0:15566 \
   --data-dir ./data \
@@ -22,21 +28,36 @@ directory: one file per UTC day, 14 kept. `DM_LOG_DIR` changes the directory and
 The default host limit is 256 unique chunks across all dimensions. There is no
 per-player limit. The limit must be greater than zero.
 
+## Tests
+
+Run `cargo test` for tests that do not need a database. To include PostgreSQL
+integration tests, set `DATABASE_URL` to an isolated local PostgreSQL 18 instance
+with a test role that can create databases, and run `cargo test -- --include-ignored`.
+The fixtures apply the RDI account migration and the DM migrations in each test database.
+
 ## HTTP contract
 
 Application responses use HTTP 200 with `{"code":0,"msg":"","data":{}}` on
 success and `{"code":-1,"msg":"...","data":{...}}` on failure. ZIP downloads
 are the successful binary exception and use `application/zip`.
 
-Public routes are `GET /info`, `POST /hosts`, `GET /hosts/{hostId}`, and
-`GET /hosts/{hostId}/world-init`. Host creation accepts multipart `name` and
-`worldInit`, validates the ZIP, and writes an empty `sync-chunks.json` roster.
+Only `GET /info` is public. Player routes use an API ticket. `GET /hosts`
+lists the player's own and invited hosts newest first. `POST /hosts` accepts
+multipart `name`, `modpackId`, `packVer` and optional `modFingerprint` before
+the `worldInit` ZIP. A player can create one host per modpack, within
+`--max-hosts-per-player` (default 5).
 
-`GET /hosts` lists the rooms the ticket's player created, newest first, as `id`,
-`name` and `state`. `DELETE /hosts/{hostId}` is creator-only and is refused while
-the room is online, leaving, in a takeover election, or of unknown state. A deleted
-room moves to `data/deleted-hosts/<hostId>`, stops counting toward the room limit,
-and is kept until someone removes it by hand.
+Members can read host details, the Mod fingerprint and the world, and take over
+an offline host. The owner can rename via `PATCH /hosts/{hostId}`, invite by QQ
+via `POST /hosts/{hostId}/members`, and remove members. A member can remove
+their own membership. A member currently hosting must save and exit first.
+The owner can delete an idle offline host. The deletion and a pending world
+cleanup task commit together. Disk cleanup runs in the background and retries
+after errors or restarts.
+
+Each guest login verifies membership through
+`GET /hosts/{hostId}/session/members/{accountId}` with the current
+`X-DM-Session`. The response contains a boolean.
 
 The active DM session uses `X-DM-Session: UUID` for roster and snapshot reads.
 `PUT` and `DELETE /hosts/{hostId}/sync-chunks` accept:
@@ -103,8 +124,7 @@ data/hosts/<hostId>/world-checkpoint/
 ```
 
 The former `world-snapshot` routes are retired and return the application
-unknown-route response. Existing v5 data is left untouched; the first checkpoint
-for an existing room performs a full baseline reconciliation.
+unknown-route response.
 
 Authentication: player routes need `Authorization: Bearer <api ticket>` from the
 RDI master's `POST /player/dm-ticket`. dm-master holds only the Ed25519 public key

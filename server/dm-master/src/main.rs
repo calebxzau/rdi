@@ -19,12 +19,42 @@ async fn main() -> Result<()> {
         return Ok(());
     };
     let listen = config.http_listen;
-    let state = AppState::new(config)?;
+    let cert = std::env::var_os("DM_TLS_CERT").filter(|p| !p.is_empty());
+    let key = std::env::var_os("DM_TLS_KEY").filter(|p| !p.is_empty());
+    let tls = match (cert, key) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => {
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .map_err(|_| anyhow::anyhow!("TLS provider already configured"))?;
+            Some(
+                axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                    .await
+                    .context("load DM_TLS_CERT and DM_TLS_KEY")?,
+            )
+        }
+        _ => anyhow::bail!("DM_TLS_CERT and DM_TLS_KEY must be configured together"),
+    };
+    let app = router(AppState::new(config).await?);
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(%listen, "dm-master listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    if let Some(tls) = tls {
+        let handle = axum_server::Handle::new();
+        let signal = handle.clone();
+        tokio::spawn(async move {
+            shutdown().await;
+            signal.graceful_shutdown(None);
+        });
+        tracing::info!(%listen, "dm-master listening on HTTPS");
+        axum_server::from_tcp_rustls(listener.into_std()?, tls)?
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        tracing::info!(%listen, "dm-master listening on HTTP");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown())
+            .await?;
+    }
     Ok(())
 }
 

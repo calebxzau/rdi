@@ -1,8 +1,4 @@
-//! Shared durable-publish helpers for generated snapshot data.
-//!
-//! These primitives were extracted from the retired v4 sync-chunk snapshot module so that
-//! `world_snapshots` owns the only production snapshot store while still using one
-//! cross-platform atomic-publish implementation.
+//! Durable file writing and publication for world checkpoint data.
 
 use anyhow::{Context, Result};
 use sha1::{Digest, Sha1};

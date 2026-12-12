@@ -32,7 +32,7 @@ data class DmCheckpointMetadata(
     val clears: List<DmCheckpointClear>,
     /** The hosting player's mods; dm-master records them as the room's. */
     val modFingerprint: JsonObject? = null,
-    val hostPlayerId: UUID? = null,
+    val hostPlayerId: UUID,
 )
 
 object DmWorldCheckpointArchive {
@@ -49,7 +49,7 @@ object DmWorldCheckpointArchive {
         val regionChanges: List<DmRegionChange>,
         val capturedAt: String = Instant.now().toString(),
         val modFingerprint: DmModFingerprint? = null,
-        val hostPlayerId: UUID? = null,
+        val hostPlayerId: UUID,
     )
 
     data class Output(val path: Path, val sha1: String, val bytes: Long, val metadata: DmCheckpointMetadata)

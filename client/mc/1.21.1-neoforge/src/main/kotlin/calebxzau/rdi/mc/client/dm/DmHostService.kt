@@ -31,12 +31,10 @@ object DmHostService {
         val config: DmConfig,
     ) {
         var state: State = State.Connecting
-        var endpoint: DmEndpoint? = null
-        var gamePort: Int? = null
         var tunnel: DmHostTunnel? = null
         var keepNoticeShown = false
         var mods: DmModFingerprint? = null
-        var sessionId: UUID? = null
+        @Volatile var sessionId: UUID? = null
         /** Set when the player saves and quits; the session stays up for the final checkpoint. */
         @Volatile var leaving = false
     }
@@ -72,7 +70,11 @@ object DmHostService {
         active = hosting
         executor.submit {
             val client = DmHttpClient(config)
-            val stale = client.getHost(hostId).map { host -> association?.isStaleAgainst(host.checkpointCycleId) == true }
+            val stale = client.getHost(hostId).mapCatching { host ->
+                check(host.state == "Offline") { "房间当前不可托管，请稍后重试" }
+                host.checkpointSequence > 0 && (association?.hostId != hostId ||
+                    !association.matchesLatest(host.checkpointSequence, host.checkpointCycleId))
+            }
             if (stale.getOrDefault(false) || stale.isFailure) {
                 stale.exceptionOrNull()?.let { error -> logger.error("Failed to check DM world freshness for {}", hostId, error) }
                 minecraft.execute {
@@ -151,6 +153,14 @@ object DmHostService {
     /** The room [server] is hosting, if any. Called from login threads. */
     fun hostedRoom(server: IntegratedServer): UUID? = active?.takeIf { it.owner === server }?.hostId
 
+    internal data class JoinSession(val hostId: UUID, val config: DmConfig, val sessionId: UUID)
+
+    internal fun joinSession(server: IntegratedServer): JoinSession? {
+        val hosting = active?.takeIf { it.owner === server && !it.leaving } ?: return null
+        val sessionId = hosting.sessionId ?: return null
+        return JoinSession(hosting.hostId, hosting.config, sessionId)
+    }
+
     fun autoStartIfAssociated() {
         val minecraft = Minecraft.getInstance()
         val server = minecraft.getSingleplayerServer() ?: return
@@ -169,7 +179,6 @@ object DmHostService {
     }
 
     private fun startTunnel(minecraft: Minecraft, hosting: Hosting, endpoint: DmEndpoint) {
-        hosting.endpoint = endpoint
         val targetPort = hosting.owner.port
         if (targetPort !in 1..65535) {
             active = null
@@ -188,12 +197,11 @@ object DmHostService {
                         return@execute
                     }
                     hosting.state = State.Connected
-                    hosting.gamePort = gamePort
                     hosting.sessionId = session
                     SyncChunkService.begin(hosting.hostId, session, hosting.owner)
                     DmWorldCheckpointService.begin(hosting.hostId, session, hosting.owner, hosting.config, hosting.mods, DmModFingerprints.playerId())
                     DmTakeoverService.onHostingReady(hosting.hostId)
-                    sendMessage(minecraft, clickableAddress(endpoint.gameAddress(gamePort)))
+                    sendMessage(minecraft, Component.literal("DM房间已上线：").append(copyableHostId(hosting.hostId)))
                     if (!hosting.keepNoticeShown) {
                         hosting.keepNoticeShown = true
                         sendMessage(minecraft, "房间只保存同步区块和玩家附近的区域，换房主后其他地方会重新生成")
@@ -205,8 +213,8 @@ object DmHostService {
                 minecraft.execute {
                     if (!isCurrent(hosting)) return@execute
                     if (hosting.state != State.Retrying) sendMessage(minecraft, "DM网关连接中断，正在重试")
+                    hosting.sessionId = null
                     hosting.state = State.Retrying
-                    hosting.gamePort = null
                     DmWorldCheckpointService.pause(hosting.owner, "DM网关连接中断，世界同步暂时不可用")
                     SyncChunkService.pause(hosting.owner, "DM网关连接中断，世界同步暂时不可用")
                 }
@@ -297,19 +305,15 @@ object DmHostService {
             State.Retrying -> "重试中"
             State.Connected -> "已连接"
         }
-        val join = current.endpoint?.let { endpoint -> current.gamePort?.let(endpoint::gameAddress) }?.let { "，加入地址：$it" } ?: ""
         return Component.literal("DM房主：${state}，房间：")
             .append(copyableHostId(current.hostId))
-            .append("${join}；${DmWorldCheckpointService.status()}")
+            .append("；${DmWorldCheckpointService.status()}")
     }
 
     private fun isCurrent(hosting: Hosting): Boolean = active === hosting &&
         hosting.generation == active?.generation &&
         Minecraft.getInstance().hasSingleplayerServer() &&
         Minecraft.getInstance().getSingleplayerServer() === hosting.owner
-
-    private fun clickableAddress(address: String): Component =
-        copyable("DM加入地址：${address}", address, "点此复制加入地址").withStyle(ChatFormatting.UNDERLINE)
 
     /**
      * The room ID underlined, then a green 「[点此复制]」; a click on either copies the ID that guests

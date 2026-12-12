@@ -1,5 +1,6 @@
 pub mod anvil;
 pub mod config;
+pub mod db;
 pub mod http;
 pub mod model;
 pub mod mods;
@@ -10,4 +11,3 @@ pub mod sync_chunks;
 pub mod takeover;
 pub mod tickets;
 pub mod world_checkpoints;
-pub mod world_snapshots;

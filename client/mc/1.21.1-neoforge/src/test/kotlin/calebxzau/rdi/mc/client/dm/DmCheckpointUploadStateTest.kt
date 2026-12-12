@@ -237,6 +237,7 @@ class DmCheckpointUploadStateTest {
         fun request(sequence: Long, world: Path, files: List<String>) = DmWorldCheckpointArchive.Request(
             hostId, sessionId, v7(), sequence, !remote.baselineComplete,
             world, files, emptyList(), emptyList(), emptyList(),
+            hostPlayerId = v7(),
         )
 
         fun prepare(contents: String = "world data"): DmCheckpointUploadState.Pending {

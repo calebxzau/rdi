@@ -18,11 +18,13 @@ class DmJoinScreen(
     private val parent: Screen,
     private val initialHostId: UUID? = null,
     private var autoJoin: Boolean = false,
+    initialMessage: String = "",
+    private val waiting: Boolean = false,
 ) : Screen(Component.literal("加入DM房间")) {
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
     private lateinit var hostIdBox: EditBox
-    private var message = Component.empty()
+    private var message = Component.literal(initialMessage)
     private var joinButton: Button? = null
     private var redownloadButton: Button? = null
     private var takeoverButton: Button? = null
@@ -38,9 +40,9 @@ class DmJoinScreen(
         hostIdBox.setResponder { forgetOfflineRoom() }
         addRenderableWidget(hostIdBox)
         joinButton = addRenderableWidget(Button.builder(Component.literal("加入/重连")) { join(false) }
-            .bounds(width / 2 - 120, height / 2 + 5, 115, 20).build())
+            .bounds(width / 2 - 120, height / 2 + 5, 115, 20).build()).also { it.active = !waiting }
         redownloadButton = addRenderableWidget(Button.builder(Component.literal("重新下载资料")) { join(true) }
-            .bounds(width / 2 + 5, height / 2 + 5, 115, 20).build())
+            .bounds(width / 2 + 5, height / 2 + 5, 115, 20).build()).also { it.active = !waiting }
         takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
             .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
             .also { it.visible = offlineRoom != null }
@@ -51,6 +53,8 @@ class DmJoinScreen(
             join(false)
         }
     }
+
+    internal fun showMessage(text: String) { message = Component.literal(text) }
 
     private fun join(forceDownload: Boolean) {
         val id = runCatching { UUID.fromString(hostIdBox.value.trim()) }.getOrElse {
@@ -104,8 +108,8 @@ class DmJoinScreen(
                 val joinTicket = DmTickets.joinTicket(id).getOrThrow()
                 val latestInfo = client.info().getOrThrow()
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
-                val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${host.gamePort}").getOrThrow()
-                JoinTarget(id, config, endpoint.host, host.gamePort, host.name, endpoint.gameAddress(host.gamePort), joinTicket)
+                val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
+                JoinTarget(id, config, endpoint.host, endpoint.port, host.gamePort, host.name, endpoint.gameAddress(host.gamePort), joinTicket)
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
                     if (generation.get() != token) return@execute
@@ -119,7 +123,7 @@ class DmJoinScreen(
                         parent,
                         Minecraft.getInstance(),
                         ServerAddress(target.host, target.port),
-                        ServerData(target.name, target.address, ServerData.Type.OTHER),
+                        DmServerData(target.name, target.address, target.routePort),
                         false,
                         null,
                     )
@@ -215,6 +219,7 @@ class DmJoinScreen(
         val config: DmConfig,
         val host: String,
         val port: Int,
+        val routePort: Int,
         val name: String,
         val address: String,
         val joinTicket: String,
@@ -228,3 +233,6 @@ class DmJoinScreen(
         }
     }
 }
+
+/** Carries the logical port through the login attempt, including asynchronous DNS and TCP setup. */
+class DmServerData(name: String, address: String, val routePort: Int) : ServerData(name, address, ServerData.Type.OTHER)

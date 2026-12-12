@@ -2,18 +2,16 @@
 //! Takeover candidates whose registries differ are turned away, so a host with missing mods never
 //! opens the world and uploads it with that content deleted.
 
-use crate::snapshot_io::{atomic_write, now_millis};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub const FINGERPRINT_VERSION: u32 = 1;
 const MAX_NAMESPACES: usize = 4096;
 const MAX_NAMESPACE_CHARS: usize = 128;
 const MAX_LABEL_CHARS: usize = 256;
-const FILE_NAME: &str = "mods.json";
 
 /// One group of registries: a SHA-1 per namespace and a SHA-1 over the sorted `namespace=hash` lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,42 +86,20 @@ impl ModFingerprint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct RoomMods {
+pub struct HostMods {
+    #[sqlx(json)]
     pub fingerprint: ModFingerprint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_by: Option<Uuid>,
-    pub updated_at: u64,
-}
-
-pub fn read(host_root: &Path) -> Result<Option<RoomMods>> {
-    match fs::read(host_root.join(FILE_NAME)) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Records `fingerprint` unless the room already holds the same contents; returns whether it wrote.
-pub fn record(host_root: &Path, fingerprint: &ModFingerprint, player: Option<Uuid>) -> Result<bool> {
-    let current = read(host_root)?;
-    if current.as_ref().is_some_and(|room| {
-        room.fingerprint.same_contents(fingerprint) && room.fingerprint.labels == fingerprint.labels
-    }) {
-        return Ok(false);
-    }
-    let room = RoomMods {
-        fingerprint: fingerprint.clone(),
-        updated_by: player,
-        updated_at: now_millis(),
-    };
-    atomic_write(&host_root.join(FILE_NAME), &serde_json::to_vec_pretty(&room)?)?;
-    Ok(true)
+    pub updated_by: Uuid,
+    pub updated_at: i64,
 }
 
 pub fn valid_sha1(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn valid_namespace(value: &str) -> bool {
@@ -137,7 +113,6 @@ fn valid_namespace(value: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     pub(crate) fn part(entries: &[(&str, &str)]) -> FingerprintPart {
         let namespaces: BTreeMap<String, String> = entries
@@ -186,23 +161,5 @@ pub(crate) mod tests {
         bad_namespace.registries.overall =
             FingerprintPart::overall_of(&bad_namespace.registries.namespaces);
         assert!(bad_namespace.validate().is_err());
-    }
-
-    #[test]
-    fn record_keeps_the_first_writer_until_contents_change() {
-        let dir = tempdir().unwrap();
-        assert_eq!(read(dir.path()).unwrap(), None);
-        let first = Uuid::now_v7();
-        let second = Uuid::now_v7();
-        let original = fingerprint(&[("minecraft", "a")]);
-        assert!(record(dir.path(), &original, Some(first)).unwrap());
-        assert!(!record(dir.path(), &original, Some(second)).unwrap());
-        assert_eq!(read(dir.path()).unwrap().unwrap().updated_by, Some(first));
-
-        let changed = fingerprint(&[("minecraft", "a"), ("create", "b")]);
-        assert!(record(dir.path(), &changed, Some(second)).unwrap());
-        let room = read(dir.path()).unwrap().unwrap();
-        assert_eq!(room.fingerprint, changed);
-        assert_eq!(room.updated_by, Some(second));
     }
 }

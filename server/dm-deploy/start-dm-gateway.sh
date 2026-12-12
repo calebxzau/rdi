@@ -9,7 +9,5 @@ set +a
 # The log pruning reads ./logs at start; without it the first start prints a harmless error.
 mkdir -p logs
 exec ./dm-gateway \
-  --master "http://127.0.0.1:${DM_MASTER_PORT}" \
-  --tunnel-listen "0.0.0.0:${DM_TUNNEL_PORT}" \
-  --game-bind 0.0.0.0 \
-  --game-ports "${DM_GAME_PORTS}"
+  --master "${DM_MASTER_URL:-http://127.0.0.1:${DM_MASTER_PORT}}" \
+  --tunnel-listen "0.0.0.0:${DM_TUNNEL_PORT}"

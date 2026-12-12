@@ -2,7 +2,7 @@
 
 DM是Distributed Multiplayer（分布式多人游戏）的缩写。这个独立Rust程序只运行网关服务，通过反向TCP隧道让玩家连接另一台电脑上的Minecraft集成服务器（IGS）。房主端由`client/mc/1.21.1-neoforge`中的Kotlin Mod实现。
 
-一个网关进程承载多个房间。所有房主共用隧道入口，每个房间拥有独立的游戏端口。每名访客使用独立的数据连接，Minecraft数据原样转发。
+一个网关进程承载多个房间。房主隧道和访客共用一个TCP入口，访客通过Minecraft握手的端口字段选择房间。每名访客使用独立的数据连接，Minecraft数据原样转发。
 
 ## 自行构建
 
@@ -21,16 +21,16 @@ cargo build --release
 服务器：
 
 ```sh
-DM_GATEWAY_TOKEN=<和dm-master相同的密钥> ./dm-gateway --master http://127.0.0.1:8080 --tunnel-listen 0.0.0.0:25566 --game-bind 0.0.0.0 --game-ports 26000-26999
+DM_GATEWAY_TOKEN=<和dm-master相同的密钥> ./dm-gateway --master http://127.0.0.1:15566 --tunnel-listen 0.0.0.0:25566
 ```
 
-这些参数均可省略，以上是默认值。无参数启动会使用默认配置，也保留`dm-gateway serve ...`写法。服务器网络需允许访问隧道端口和游戏端口范围。
+这些参数均可省略，以上是默认值。无参数启动会使用默认配置，也保留`dm-gateway serve ...`写法。服务器网络需允许访问网关TCP端口。
 
 房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`--master`确认房间存在和接管资格，访问`/gateway/*`时带上`DM_GATEWAY_TOKEN`。控制隧道注册时发送hostId的16字节UUID，接管房间时还会发送claimId，最后是2字节长度加玩家的`tunnel`票据。
 
-注册成功后，聊天栏显示可点击复制的游戏入口，例如`example.com:26000`。访客通过多人游戏界面的DM入口输入永久房间ID加入。房主继续在自己的世界里游玩，通过`/dm status`查看连接状态；退出世界会停止托管。
+注册成功后，聊天栏显示可点击复制的房间ID。访客通过多人游戏界面的DM入口输入永久房间ID加入。房主继续在自己的世界里游玩，通过`/dm status`查看连接状态；退出世界会停止托管。
 
-不同房间各自占用一个活动游戏端口。完整客户端说明见[DM_GATEWAY.md](../../client/mc/1.21.1-neoforge/DM_GATEWAY.md)。
+完整客户端说明见[DM_GATEWAY.md](../../client/mc/1.21.1-neoforge/DM_GATEWAY.md)。
 
 使用`--help`查看参数。日志默认等级为`info`，可以通过`RUST_LOG`调整：
 
@@ -42,11 +42,11 @@ $env:RUST_LOG = "debug"
 
 ## 房间和连接
 
-- 网关从配置的端口范围按顺序尝试实际绑定，成功后才登记活动host。
+- 网关为每个在线房间分配一个1–65535的逻辑端口，并向master上报为`gamePort`。访客连接`/info`返回的公网主机和`tunnelPort`，在Minecraft首包中填写`gamePort`。
 - 同一host已有活动房主时，新注册返回占用状态；未知host或master不可用时注册失败。
 - 注册前通过master的`POST /gateway/hosts/{id}/registration`确认接管资格：master已选出新房主时，只有带着匹配claimId的注册才能成功；资格失效或其他人注册时返回CLAIM_REFUSED。没有选出新房主且未带claimId的注册（例如房主重新打开世界）照常放行。
-- 房主离线后，网关关闭该host的游戏监听器、等待连接和转发任务，并释放游戏端口。
-- 房主重连时获得新的UUIDv7会话编号和可能不同的游戏端口。
+- 房主离线后，网关清理该房间的等待连接和转发任务，并释放逻辑端口。
+- 房主重连时获得新的UUIDv7会话编号和可能不同的逻辑端口。
 - 永久房间和初始化资料由dm-master保存，网关只保存内存中的活动会话。
 - 网关通过HTTP向master报告host上线、离线和每10秒心跳；master要求同步时发送当前活动会话完整列表。
 - 数据连接通过会话编号和会话内递增的连接编号配对。这些编号只用于路由，不是身份凭证。
@@ -77,7 +77,7 @@ TCP连接建立及初始隧道握手的超时为5秒，访客等待配对的超�
 
 | 操作码 | 消息 | 后续字段 |
 | --- | --- | --- |
-| `1` | READY | 会话UUID的16字节，游戏端口`u16` |
+| `1` | READY | 会话UUID的16字节，逻辑端口`u16` |
 | `2` | BUSY | 无 |
 | `3` | NO_PORT | 无 |
 | `8` | HOST_NOT_FOUND | 无 |

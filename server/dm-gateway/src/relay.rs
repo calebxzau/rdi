@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional},
     net::TcpStream,
 };
 use uuid::Uuid;
@@ -24,18 +24,21 @@ pub struct RelayLabel {
 }
 
 /// Relays a guest stream to the host data stream; returns (guest to host, host to guest) bytes.
-pub async fn relay(guest: TcpStream, host: TcpStream, label: RelayLabel) -> Result<(u64, u64)> {
+pub async fn relay(guest: TcpStream, mut host: TcpStream, handshake: Vec<u8>, label: RelayLabel) -> Result<(u64, u64)> {
     guest
         .set_nodelay(true)
         .context("enable TCP_NODELAY on guest stream")?;
     host.set_nodelay(true)
         .context("enable TCP_NODELAY on host stream")?;
     let traffic = TrafficLog::new(label);
+    host.write_all(&handshake).await.context("forward guest handshake")?;
+    traffic.to_host.fetch_add(handshake.len() as u64, Ordering::Relaxed);
     let mut guest = Counted::new(guest, traffic.to_host.clone());
     let mut host = Counted::new(host, traffic.to_guest.clone());
-    copy_bidirectional(&mut guest, &mut host)
+    let (to_host, to_guest) = copy_bidirectional(&mut guest, &mut host)
         .await
-        .context("relay TCP streams")
+        .context("relay TCP streams")?;
+    Ok((to_host + handshake.len() as u64, to_guest))
 }
 
 /// Logs the bytes relayed so far when the relay ends, including on error or cancellation.
@@ -154,12 +157,12 @@ mod tests {
             session: Uuid::now_v7(),
             connection: 1,
         };
-        let task = tokio::spawn(relay(guest, host, label));
+        let task = tokio::spawn(relay(guest, host, b"head".to_vec(), label));
 
         guest_end.write_all(b"hello").await.unwrap();
-        let mut received = [0u8; 5];
+        let mut received = [0u8; 9];
         host_end.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"hello");
+        assert_eq!(&received, b"headhello");
         host_end.write_all(b"world!!").await.unwrap();
         let mut reply = [0u8; 7];
         guest_end.read_exact(&mut reply).await.unwrap();
@@ -167,6 +170,6 @@ mod tests {
 
         guest_end.shutdown().await.unwrap();
         host_end.shutdown().await.unwrap();
-        assert_eq!(task.await.unwrap().unwrap(), (5, 7));
+        assert_eq!(task.await.unwrap().unwrap(), (9, 7));
     }
 }

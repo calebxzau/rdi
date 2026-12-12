@@ -18,6 +18,9 @@ data class DmCheckpointMark(val cycleId: UUID?, val pendingCycleId: UUID? = null
 
 /** [checkpoint] is null only for worlds associated before checkpoint marks existed. */
 data class DmWorldAssociation(val hostId: UUID, val checkpoint: DmCheckpointMark? = DmCheckpointMark(null)) {
+    fun matchesLatest(sequence: Long, cycleId: UUID?): Boolean =
+        if (sequence == 0L) cycleId == null else cycleId != null && checkpoint?.knows(cycleId) == true
+
     /** True when the master holds a checkpoint this world has never seen, so hosting it would roll the room back. */
     fun isStaleAgainst(masterCycleId: UUID?): Boolean {
         if (masterCycleId == null) return false

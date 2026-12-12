@@ -18,7 +18,7 @@ class DmWorldCheckpointArchiveTest {
         val output = root.resolve("checkpoint.zip")
         val change = DmRegionChange(DmRegionChunkKey("region/r.0.0.mca", 4), 12, byteArrayOf(0, 0, 0, 2, 3, 4), 1)
         DmWorldCheckpointArchive.write(
-            DmWorldCheckpointArchive.Request(v7(), v7(), v7(), 1, true, world, listOf("level.dat"), emptyList(), emptyList(), listOf(change)),
+            DmWorldCheckpointArchive.Request(v7(), v7(), v7(), 1, true, world, listOf("level.dat"), emptyList(), emptyList(), listOf(change), hostPlayerId = v7()),
             output,
         ).getOrThrow()
         ZipFile(output.toFile()).use { zip ->
