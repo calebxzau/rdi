@@ -7,9 +7,11 @@ game reverse proxy.
 ## Run
 
 Use PostgreSQL 18 with the RDI master's Flyway account migration applied.
-Follow the [deployment guide](../dm-deploy/README.md) to apply DM migrations with
-`dm-master migrate`, grant runtime access and prepare `config.toml`.
-Run `cargo run -- --config config.toml`. Startup verifies migration checksums.
+Follow the [deployment guide](../dm-deploy/README.md) to prepare `config.toml`.
+Run `cargo run -- --config config.toml`. Before listening, dm-master verifies
+migration checksums and applies pending SQLx migrations with the configured
+database account. Any migration error aborts startup. Add new numbered SQL
+files under `migrations/` and rebuild. Keep applied files unchanged.
 World files stay under `master.data_dir`.
 
 Logs go to the console and to `logs/dm-master.<date>.log` in the working

@@ -18,7 +18,7 @@ max_sync_chunks = 256
 [gateway]
 public_host = 'rdi6'
 port = 15567
-# Defaults to http://127.0.0.1:<master.port>. Set this for TLS.
+# Omit for a local gateway. With TLS it uses http://127.0.0.1:15568, otherwise master.port.
 # master_url = 'https://rdi.calebxzhou.cn:15566'
 
 [auth]

@@ -14,10 +14,7 @@ pub fn parse_args() -> Result<Option<ServeConfig>> {
         return Ok(None);
     };
     let settings = dm_config::Settings::load(&path)?;
-    let url = settings
-        .gateway
-        .master_url
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", settings.master.port));
+    let url = settings.master_url();
     let parsed = reqwest::Url::parse(&url)?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https")

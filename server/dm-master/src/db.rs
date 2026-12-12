@@ -26,29 +26,18 @@ impl PgHostRepo {
             .connect_with(options)
             .await
             .context("connect DM PostgreSQL")?;
-        // The runtime role has no DDL privileges. Require every embedded migration.
-        for migration in sqlx::migrate!("./migrations")
-            .iter()
-            .filter(|m| !m.migration_type.is_down_migration())
-        {
-            let checksum: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT checksum FROM _sqlx_migrations WHERE version=$1 AND success",
-            )
-            .bind(migration.version)
-            .fetch_optional(&pool)
-            .await
-            .context("check DM schema and runtime grants (run dm-master migrate first)")?;
-            if checksum.as_deref() != Some(migration.checksum.as_ref()) {
-                bail!("missing or changed DM migration {}", migration.version)
-            }
-        }
+        Self::apply_migrations(&pool).await?;
         Ok(Self(pool))
     }
 
     pub async fn migrate(url: &str) -> Result<()> {
         let pool = PgPoolOptions::new().max_connections(1).connect(url).await?;
+        Self::apply_migrations(&pool).await
+    }
+
+    async fn apply_migrations(pool: &PgPool) -> Result<()> {
         sqlx::migrate!("./migrations")
-            .run(&pool)
+            .run(pool)
             .await
             .context("migrate DM database")?;
         Ok(())
@@ -429,7 +418,7 @@ impl PgHostRepo {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        Self::apply_migrations(&pool).await.unwrap();
         Self(pool)
     }
 
@@ -451,4 +440,36 @@ impl PgHostRepo {
             .await
             .unwrap();
     }
+}
+
+#[cfg(test)]
+#[sqlx::test(migrations = false)]
+#[ignore = "requires an isolated local PostgreSQL test server"]
+async fn startup_migrates_once_and_rejects_changed_history(pool: PgPool) {
+    sqlx::raw_sql(include_str!(
+        "../../master/src/main/resources/db/migration/V1__create_account_schema.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = pool.connect_options();
+    for _ in 0..2 {
+        let repo = PgHostRepo::connect((*options).clone()).await.unwrap();
+        sqlx::query("SELECT id FROM host LIMIT 0")
+            .execute(&repo.0)
+            .await
+            .unwrap();
+        repo.0.close().await;
+    }
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = 'changed' WHERE version = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let Err(err) = PgHostRepo::connect((*options).clone()).await else {
+        panic!("startup accepted a changed migration");
+    };
+    assert!(matches!(
+        err.downcast_ref::<sqlx::migrate::MigrateError>(),
+        Some(sqlx::migrate::MigrateError::VersionMismatch(1))
+    ));
 }

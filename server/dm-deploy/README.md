@@ -26,27 +26,12 @@ sudo setfacl -m u:rdi-deploy:rwx /opt/rdi/dm
 两个服务默认读取工作目录的`config.toml`，也可传`--config PATH`。相对路径基于工作目录。新版不再读取`dm.env`、运行时`DATABASE_URL`和原来的服务参数。先准备配置和权限，再切换程序与启动脚本。发布脚本只发送两个程序和启动脚本，模板和SQL请从本仓库单独取用。
 
 1. 确认主站已在同一PostgreSQL 18库完成Flyway迁移并创建`account`表。老账号继续在MongoDB维护。
-2. 管理员在该库用psql执行以下命令，为DM创建独立的运行账号。已有同名角色时先核对权限。不要让运行账号拥有表或继承主站权限。
-
-```sql
-CREATE ROLE rdi_dm LOGIN;
-\password rdi_dm
-```
-
-3. 使用具有建表权限和`account(id)`引用权限的迁移账号。已有DM库使用原DM表所有者。只在迁移进程中传入连接URL，密码特殊字符需要百分号编码。执行成功后用管理员身份运行[授权脚本](grant-runtime.sql)。下面的命令在Bash中执行，`psql`连接参数应指向同一数据库。
-
-```bash
-read -rsp 'Migration URL> ' migration_url
-DM_MIGRATION_URL="$migration_url" ./dm-master migrate
-unset migration_url
-psql -v ON_ERROR_STOP=1 -f grant-runtime.sql
-```
-
-4. 从[配置模板](config.example.toml)创建`/opt/rdi/dm/config.toml`，设置文件权限600并确保服务账号可读。填入`database`里的主机、端口、库名、运行用户名和原始密码。不要把迁移凭据写入此文件。两个进程都能读到文件内的运行密码。
-5. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与主站`[dmTicket]`私钥及游戏客户端公钥匹配。
-6. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。默认15566用于HTTP，15567供房主和访客共用。原有存档要保持`master.data_dir`指向原目录。
-7. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径，同时把`gateway.master_url`设置为网关可访问且证书匹配的HTTPS地址。省略TLS段时默认使用HTTP。
-8. 在`/opt/rdi/dm`先启动`./start-dm-master.sh`，再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。启动时核对迁移版本及校验和，升级涉及数据库时先重复第3步。
+2. 选择能在public建表、引用`account(id)`并读取玩家资料的数据库账号。已有DM库使用DM表和`_sqlx_migrations`的所有者，以便后续修改表结构。旧版`grant-runtime.sql`只授予运行权限，单靠它无法完成自动迁移。
+3. 从[配置模板](config.example.toml)创建`/opt/rdi/dm/config.toml`，设置文件权限600并确保服务账号可读。在`database`中填写主机、端口、库名、上述账号和原始密码。两个进程都能读取此凭据，避免使用超级用户。
+4. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与主站`[dmTicket]`私钥及游戏客户端公钥匹配。
+5. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。默认15566用于HTTP，15567供房主和访客共用。原有存档要保持`master.data_dir`指向原目录。
+6. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径。同机部署省略`gateway.master_url`，启用TLS后网关默认连接`http://127.0.0.1:15568`。此端口固定绑定回环地址，只接受带令牌的网关接口，请保持端口空闲。异机部署可显式设置证书匹配的HTTPS地址。省略TLS段时仅监听原HTTP端口。
+7. 在`/opt/rdi/dm`先启动`./start-dm-master.sh`，再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。每次dm-master监听端口前都会校验历史并执行未应用的SQLx迁移。失败时停止启动，检查日志和数据库权限。需要提前迁移时仍可单独设置环境变量`DM_MIGRATION_URL`并运行`./dm-master migrate`。
 
 ## 检查
 

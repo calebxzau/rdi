@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use dm_master::{
     config::Config,
-    http::{AppState, router},
+    http::{AppState, gateway_router, router},
 };
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -42,23 +42,28 @@ async fn main() -> Result<()> {
             )
         }
     };
-    let app = router(AppState::new(config).await?);
+    let state = AppState::new(config).await?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     if let Some(tls) = tls {
+        let local = tokio::net::TcpListener::bind(dm_config::LOCAL_GATEWAY)
+            .await
+            .context("bind local gateway HTTP on 127.0.0.1:15568")?;
         let handle = axum_server::Handle::new();
         let signal = handle.clone();
         tokio::spawn(async move {
             shutdown().await;
             signal.graceful_shutdown(None);
         });
-        tracing::info!(%listen, "dm-master listening on HTTPS");
-        axum_server::from_tcp_rustls(listener.into_std()?, tls)?
+        let internal =
+            axum::serve(local, gateway_router(state.clone())).with_graceful_shutdown(shutdown());
+        tracing::info!(%listen, gateway_http = %dm_config::LOCAL_GATEWAY, "dm-master listening on HTTPS and local gateway HTTP");
+        let public = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
             .handle(handle)
-            .serve(app.into_make_service())
-            .await?;
+            .serve(router(state).into_make_service());
+        tokio::try_join!(public, async { internal.await })?;
     } else {
         tracing::info!(%listen, "dm-master listening on HTTP");
-        axum::serve(listener, app)
+        axum::serve(listener, router(state))
             .with_graceful_shutdown(shutdown())
             .await?;
     }

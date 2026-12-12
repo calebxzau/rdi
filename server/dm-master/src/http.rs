@@ -270,7 +270,26 @@ pub fn router(state: AppState) -> Router {
                 .put(add_sync_chunk)
                 .delete(remove_sync_chunk),
         );
-    let gateway_routes = Router::new()
+    Router::new()
+        .route("/info", get(info))
+        .merge(player_routes)
+        .merge(session_routes)
+        .merge(gateway_routes(&state))
+        .fallback(|| async { error("route not found") })
+        .method_not_allowed_fallback(|| async { error("method not allowed") })
+        .layer(DefaultBodyLimit::max(
+            usize::try_from(state.config.max_upload_bytes.saturating_add(1024 * 1024))
+                .unwrap_or(usize::MAX),
+        ))
+        .with_state(state)
+}
+
+pub fn gateway_router(state: AppState) -> Router {
+    gateway_routes(&state).with_state(state)
+}
+
+fn gateway_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
         .route("/gateway/heartbeat", post(gateway_heartbeat))
         .route(
             "/gateway/hosts/{host_id}",
@@ -284,19 +303,7 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_gateway,
-        ));
-    Router::new()
-        .route("/info", get(info))
-        .merge(player_routes)
-        .merge(session_routes)
-        .merge(gateway_routes)
-        .fallback(|| async { error("route not found") })
-        .method_not_allowed_fallback(|| async { error("method not allowed") })
-        .layer(DefaultBodyLimit::max(
-            usize::try_from(state.config.max_upload_bytes.saturating_add(1024 * 1024))
-                .unwrap_or(usize::MAX),
         ))
-        .with_state(state)
 }
 
 fn json<T: serde::Serialize>(value: Response<T>) -> HttpResponse {
@@ -2451,6 +2458,24 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            status_with(&app, "POST", "/gateway/heartbeat", Some(TEST_GATEWAY_TOKEN)).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn local_gateway_only_serves_authenticated_gateway_routes() {
+        let dir = tempdir().unwrap();
+        let app = gateway_router(with_auth_config(unit_state(test_config(dir.path()))));
+        assert_eq!(
+            status_with(&app, "GET", "/info", None).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_with(&app, "POST", "/gateway/heartbeat", None).await,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             status_with(&app, "POST", "/gateway/heartbeat", Some(TEST_GATEWAY_TOKEN)).await,
             StatusCode::OK
