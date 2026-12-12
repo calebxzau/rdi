@@ -52,7 +52,7 @@ class AccountMirrorServiceTest {
         coEvery {
             insertDatabase.transaction<InsertIfMissingResult>(any())
         } returns InsertIfMissingResult.INSERTED
-        val insertService = AccountMirrorService(insertDatabase, repository)
+        val insertService = AccountMirrorService(insertDatabase, repository) { error("unused queue") }
         assertEquals(
             InsertIfMissingResult.INSERTED,
             insertService.insertIfMissing(account).getOrThrow()
@@ -62,7 +62,7 @@ class AccountMirrorServiceTest {
         coEvery {
             failureDatabase.transaction<Unit>(any())
         } throws IllegalStateException("database unavailable")
-        val upsertResult = AccountMirrorService(failureDatabase, repository).upsert(account)
+        val upsertResult = AccountMirrorService(failureDatabase, repository) { error("unused queue") }.upsert(account)
         assertTrue(upsertResult.isFailure)
         assertFalse(upsertResult.isSuccess)
     }
@@ -71,7 +71,7 @@ class AccountMirrorServiceTest {
     fun `scan counts outcomes and continues after one row failure`() = runTest {
         val database = mockk<DatabaseProvider>()
         val repository = mockk<PgAccountRepo>()
-        val service = AccountMirrorService(database, repository)
+        val service = AccountMirrorService(database, repository) { error("unused queue") }
         coEvery {
             database.transaction<InsertIfMissingResult>(any())
         } returnsMany listOf(

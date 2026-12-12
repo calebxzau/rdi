@@ -273,17 +273,17 @@ tasks.register<Test>("mongoConfigTest") {
     include("**/calebxzau/rdi/server/infra/MongoClientConfigTest.class")
     useJUnitPlatform()
 }
-//
-//tasks.register<Test>("accountMirrorTest") {
-//    group = "verification"
-//    description = "Runs the focused PostgreSQL account mirror tests."
-//    dependsOn(tasks.named("testClasses"))
-//    testClassesDirs = sourceSets["test"].output.classesDirs
-//    classpath = sourceSets["test"].runtimeClasspath
-//    include("**/calebxzau/rdi/master/account/**/*Test.class")
-//    systemProperty("net.bytebuddy.experimental", "true")
-//    useJUnitPlatform()
-//}
+
+tasks.register<Test>("accountMirrorTest") {
+    group = "verification"
+    description = "Runs the focused PostgreSQL account mirror tests."
+    dependsOn(tasks.named("testClasses"))
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    include("**/calebxzau/rdi/master/account/**/*Test.class")
+    inputs.property("mirrorPort", providers.environmentVariable("RDI_MIRROR_TEST_PORT").orElse(""))
+    useJUnitPlatform()
+}
 //
 // tasks.register<Test>("modpack2RepositoryIntegrationTest") {
 //    group = "verification"

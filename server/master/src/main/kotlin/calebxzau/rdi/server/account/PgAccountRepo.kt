@@ -11,6 +11,7 @@ import java.util.UUID
 
 sealed interface InsertIfMissingResult {
     data object INSERTED : InsertIfMissingResult
+    data object UPDATED : InsertIfMissingResult
     data object EXISTING : InsertIfMissingResult
     data class CONFLICT(
         val field: String,
@@ -50,29 +51,40 @@ class PgAccountRepo {
         return if (findById(record.id) != null) {
             InsertIfMissingResult.EXISTING
         } else {
-            findConflict(record)
+            findConflict(record) ?: InsertIfMissingResult.CONFLICT("unknown", null)
         }
     }
 
-    private fun findConflict(record: AccountRecord): InsertIfMissingResult.CONFLICT {
+    fun reconcile(record: AccountRecord): InsertIfMissingResult {
+        val current = findByIdForUpdate(record.id) ?: return insertIfMissing(record)
+        if (current == record) return InsertIfMissingResult.EXISTING
+        findConflict(record)?.let { return it }
+        upsert(record)
+        return InsertIfMissingResult.UPDATED
+    }
+
+    private fun findConflict(record: AccountRecord): InsertIfMissingResult.CONFLICT? {
         AccountTable.selectAll()
             .where { AccountTable.name eq record.name }
             .singleOrNull()
+            ?.takeIf { it[AccountTable.id] != record.id }
             ?.let { return InsertIfMissingResult.CONFLICT("name", it[AccountTable.id]) }
 
         AccountTable.selectAll()
             .where { AccountTable.qq eq record.qq }
             .singleOrNull()
+            ?.takeIf { it[AccountTable.id] != record.id }
             ?.let { return InsertIfMissingResult.CONFLICT("qq", it[AccountTable.id]) }
 
         record.msid?.let { msidValue ->
             AccountTable.selectAll()
                 .where { AccountTable.msid eq msidValue }
                 .singleOrNull()
+                ?.takeIf { it[AccountTable.id] != record.id }
                 ?.let { return InsertIfMissingResult.CONFLICT("msid", it[AccountTable.id]) }
         }
 
-        return InsertIfMissingResult.CONFLICT("unknown", null)
+        return null
     }
 
     fun upsert(record: AccountRecord) {

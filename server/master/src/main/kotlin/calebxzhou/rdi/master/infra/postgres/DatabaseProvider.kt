@@ -12,42 +12,52 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction as exposedTransact
 import java.sql.Connection
 import java.util.concurrent.Executors
 
-class DatabaseProvider(config: PostgresConfig) : AutoCloseable {
-    private val dataSource = HikariDataSource(
-        HikariConfig().apply {
-            jdbcUrl = config.jdbcUrl
-            username = config.username
-            password = config.password
-            maximumPoolSize = config.maximumPoolSize
-            poolName = "rdi-master-postgres"
-            transactionIsolation = "TRANSACTION_READ_COMMITTED"
-            connectionInitSql = "SET TIME ZONE 'UTC'"
-        }
-    )
+class DatabaseProvider(private val config: PostgresConfig) : AutoCloseable {
     private val dispatcher = Executors
         .newFixedThreadPool(config.maximumPoolSize)
         .asCoroutineDispatcher()
-    private val database: Database
+    private var pool: HikariDataSource? = null
+    private var connected: Database? = null
+    private var closed = false
 
-    init {
+    // Never connect on the Ktor startup thread. Publish only a migrated database.
+    @Synchronized
+    private fun connect(): Database {
+        check(!closed)
+        connected?.let { return it }
+        val dataSource = HikariDataSource(
+            HikariConfig().apply {
+                jdbcUrl = config.jdbcUrl
+                username = config.username
+                password = config.password
+                maximumPoolSize = config.maximumPoolSize
+                connectionTimeout = 3000
+                poolName = "rdi-master-postgres"
+                transactionIsolation = "TRANSACTION_READ_COMMITTED"
+                connectionInitSql = "SET TIME ZONE 'UTC'"
+            }
+        )
         try {
-            val flyway = Flyway.configure()
+            Flyway.configure()
                 .dataSource(dataSource)
                 .locations("classpath:db/migration")
-                .load()
-            flyway.migrate()
-            database = Database.connect(dataSource)
+                .load().migrate()
+            return Database.connect(dataSource).also {
+                pool = dataSource
+                connected = it
+            }
         } catch (error: Throwable) {
-            dispatcher.close()
             dataSource.close()
             throw error
         }
     }
 
+    suspend fun checkReady() = transaction { exec("SELECT 1") { check(it.next()) } }
+
     suspend fun <T> transaction(block: JdbcTransaction.() -> T): T =
         withContext(dispatcher) {
             exposedTransaction(
-                db = database,
+                db = connect(),
                 transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
                 readOnly = false
             ) {
@@ -56,8 +66,10 @@ class DatabaseProvider(config: PostgresConfig) : AutoCloseable {
             }
     }
 
+    @Synchronized
     override fun close() {
+        closed = true
         dispatcher.close()
-        dataSource.close()
+        pool?.close()
     }
 }

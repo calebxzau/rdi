@@ -28,7 +28,6 @@ import calebxzhou.rdi.master.service.PlayerService.changeCloth
 import calebxzhou.rdi.master.service.PlayerService.changeProfile
 import calebxzhou.rdi.master.service.PlayerService.clearCloth
 import calebxzau.rdi.server.account.AccountMirrorService
-import calebxzau.rdi.server.account.InsertIfMissingResult
 import calebxzhou.rdi.common.util.toUUID
 import com.mongodb.client.model.Filters.eq
 import com.mongodb.client.model.Filters.`in`
@@ -216,36 +215,10 @@ object PlayerService {
     suspend fun getById(id: ObjectId): RAccount? = accountCol.find(equalById(id)).firstOrNull()
 
     private suspend fun mirrorAfterMongoWrite(source: String, accountId: ObjectId) {
-        val mirror = accountMirrorService
-        val account = getById(accountId)
-        if (account == null) {
-            lgr.warn { "account mirror source=$source missing-after-write objectId=$accountId uuid=${accountId.toUUID()}" }
-            return
+        accountMirrorService.enqueue(accountId).onFailure { error ->
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            lgr.error(error) { "Account mirror enqueue failed source=$source id=$accountId" }
         }
-        mirror.upsert(account).onFailure { error ->
-            lgr.error(error) {
-                "account mirror failed source=$source objectId=$accountId uuid=${accountId.toUUID()}"
-            }
-        }
-    }
-
-    private suspend fun mirrorAfterAuthentication(source: String, account: RAccount) {
-        val mirror = accountMirrorService
-        mirror.insertIfMissing(account).fold(
-            onSuccess = { outcome ->
-                if (outcome is InsertIfMissingResult.CONFLICT) {
-                    lgr.warn {
-                        "account mirror conflict source=$source objectId=${account._id} uuid=${account._id.toUUID()} " +
-                            "conflictField=${outcome.field} conflictingAccountId=${outcome.conflictingAccountId}"
-                    }
-                }
-            },
-            onFailure = { error ->
-                lgr.error(error) {
-                    "account mirror failed source=$source objectId=${account._id} uuid=${account._id.toUUID()}"
-                }
-            }
-        )
     }
 
     suspend fun uniqueSkinList(): List<String> = accountCol
@@ -270,7 +243,7 @@ object PlayerService {
     suspend fun validate(usr: String, pwd: String): RAccount? {
         val account = get(usr)
         if (account == null || account.pwd != pwd) return null
-        mirrorAfterAuthentication("validate", account)
+        mirrorAfterMongoWrite("validate", account._id)
         return account
     }
     suspend fun RAccount.clearCloth() {
