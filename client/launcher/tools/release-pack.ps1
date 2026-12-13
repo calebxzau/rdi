@@ -46,13 +46,13 @@ Push-Location $project
 try {
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
     Invoke-Step 'launcher' {
-        cargo build --release --locked --features release-layout --bin rdi-launcher --target $triple --target-dir $ship
+        cargo build --release --locked --features release-layout --bin start --target $triple --target-dir $ship
     }
 } finally {
     Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -ErrorAction SilentlyContinue
     Pop-Location
 }
-$launcher = Join-Path $ship "$triple\release\rdi-launcher.exe"
+$launcher = Join-Path $ship "$triple\release\start.exe"
 
 # 2. Export the game runtime jars with `:ui-service:gameRuntime`.
 $gameRuntime = Join-Path $client 'ui\ui-service\build\game-runtime'

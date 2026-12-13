@@ -1,7 +1,7 @@
 //! The install folder as the updater sees it: file paths, sha1s, `installed.json` and the
 //! staging folder.
 use anyhow::{Context, Result, ensure};
-use rdi_update_format::{HashingWriter, INSTALLED_PATH, Installed, is_allowed_path};
+use rdi_update_format::{HashingWriter, INSTALLED_PATH, Installed, Platform};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -11,16 +11,17 @@ pub const STAGING: &str = "runtime/.staging";
 #[derive(Clone, Debug)]
 pub struct Install {
     pub root: PathBuf,
+    pub platform: Platform,
 }
 
 impl Install {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(root: impl Into<PathBuf>, platform: Platform) -> Self {
+        Self { root: root.into(), platform }
     }
 
-    /// A release path (`start.exe`, `runtime/...`) inside the install folder.
+    /// A release path (`start.exe`/`start`, `runtime/...`) inside the install folder.
     pub fn path(&self, relative: &str) -> Result<PathBuf> {
-        ensure!(is_allowed_path(relative), "不允许的更新文件路径: {relative}");
+        ensure!(self.platform.is_allowed_path(relative), "不允许的更新文件路径: {relative}");
         Ok(self.root.join(relative))
     }
 
@@ -44,7 +45,10 @@ impl Install {
                 return None;
             }
         };
-        match serde_json::from_slice::<Installed>(&bytes).map_err(anyhow::Error::from).and_then(|i| i.validate().map(|()| i)) {
+        match serde_json::from_slice::<Installed>(&bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|i| i.validate_for(self.platform).map(|()| i))
+        {
             Ok(installed) => Some(installed),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "installed.json无效，按没有记录处理");
@@ -54,7 +58,7 @@ impl Install {
     }
 
     pub fn write_installed(&self, installed: &Installed) -> Result<()> {
-        installed.validate()?;
+        installed.validate_for(self.platform)?;
         write_atomic(&self.root.join(INSTALLED_PATH), &serde_json::to_vec_pretty(installed)?)
     }
 }

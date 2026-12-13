@@ -7,7 +7,7 @@ use super::plan::{self, Source};
 use super::stage::{self, Progress};
 use crate::test_dir::TestDir;
 use rdi_update_format::{
-    INSTALLED_PATH, Manifest, ManifestFile, PLATFORM_WINDOWS_X64, Patch, encode_blob, encode_patch, sha1_hex,
+    INSTALLED_PATH, Manifest, ManifestFile, PLATFORM_WINDOWS_X64, Patch, Platform, encode_blob, encode_patch, sha1_hex,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -164,7 +164,7 @@ fn assert_installed(install: &Install, manifest: &Manifest) {
 #[tokio::test]
 async fn empty_runtime_downloads_every_file() {
     let dir = TestDir::new("update-fresh");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     // A Compose install: data, but no runtime folder yet (decision D5).
     put(&install, "config.toml", b"x");
     assert_eq!(super::at_start(&install), None);
@@ -185,7 +185,7 @@ async fn empty_runtime_downloads_every_file() {
 #[tokio::test]
 async fn changed_files_come_as_patches_and_the_launcher_is_swapped() {
     let dir = TestDir::new("update-patch");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     let first = mock.publish("6.8.0", &release(1), &[]);
     update(&install, &mock.server(), first).await.unwrap();
@@ -214,7 +214,7 @@ async fn changed_files_come_as_patches_and_the_launcher_is_swapped() {
 #[tokio::test]
 async fn a_broken_patch_or_a_changed_base_falls_back_to_the_whole_file() {
     let dir = TestDir::new("update-fallback");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     let bases: Vec<(&str, Vec<u8>)> = release(1).iter().map(|(p, _, c)| (*p, c.clone())).collect();
@@ -239,7 +239,7 @@ async fn a_broken_patch_or_a_changed_base_falls_back_to_the_whole_file() {
 #[tokio::test]
 async fn a_cut_download_fails_and_the_next_check_finishes_it() {
     let dir = TestDir::new("update-cut");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     let manifest = mock.publish("6.8.0", &release(1), &[]);
     let catalog = manifest.files.iter().find(|f| f.path == "runtime/mod_catalog.db").unwrap().clone();
@@ -262,7 +262,7 @@ async fn a_cut_download_fails_and_the_next_check_finishes_it() {
 #[tokio::test]
 async fn a_moved_file_with_the_same_content_is_copied_not_downloaded() {
     let dir = TestDir::new("update-local");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     // 6.8.1 puts the unchanged jar under another path, as 6.8.0 did with the sha1 folders.
@@ -282,7 +282,7 @@ async fn a_moved_file_with_the_same_content_is_copied_not_downloaded() {
 #[tokio::test]
 async fn an_interrupted_apply_finishes_at_the_next_start_and_old_runtime_files_go() {
     let dir = TestDir::new("update-resume");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     let old_jar = install.root.join(release(1)[3].0);
@@ -328,7 +328,7 @@ async fn no_release_or_no_server_leaves_the_install_alone() {
 #[tokio::test]
 async fn only_files_read_at_start_ask_for_a_restart() {
     let dir = TestDir::new("update-restart");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     // 6.8.1 changes only the game runtime manifest.
@@ -341,7 +341,7 @@ async fn only_files_read_at_start_ask_for_a_restart() {
 #[test]
 fn three_failed_starts_restore_the_old_launcher_and_skip_its_release() {
     let dir = TestDir::new("update-rollback");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     put(&install, "start.exe", b"new");
     put(&install, "start.exe.old", b"old");
     put(&install, "dxcompiler.dll", b"new dll");
@@ -368,7 +368,7 @@ fn three_failed_starts_restore_the_old_launcher_and_skip_its_release() {
 #[test]
 fn a_new_launcher_that_shows_its_window_keeps_the_update() {
     let dir = TestDir::new("update-confirm");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     put(&install, "start.exe", b"new");
     put(&install, "start.exe.old", b"old");
     let swaps = vec![Swap { target: "start.exe".into(), backup: "start.exe.old".into() }];
@@ -383,7 +383,7 @@ fn a_new_launcher_that_shows_its_window_keeps_the_update() {
 #[tokio::test]
 async fn a_launcher_that_fails_its_self_check_is_kept_out_and_its_release_skipped() {
     let dir = TestDir::new("update-self-check");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     mock.publish("6.8.1", &release(2), &[]);
@@ -419,7 +419,7 @@ async fn a_launcher_that_fails_its_self_check_is_kept_out_and_its_release_skippe
 fn a_marker_held_for_a_moment_is_still_written() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = TestDir::new("update-held");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let marker = install.root.join(PENDING);
     put(&install, PENDING, b"old");
     // Read sharing only, as a scanner or a reader without delete sharing holds a file.
@@ -439,7 +439,7 @@ fn a_marker_held_for_a_moment_is_still_written() {
 #[tokio::test]
 async fn a_backup_that_cannot_be_removed_gets_a_unique_name() {
     let dir = TestDir::new("update-backup");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     // Stands in for a start.exe.old still held by a running process: it cannot be removed.
@@ -454,10 +454,55 @@ async fn a_backup_that_cannot_be_removed_gets_a_unique_name() {
 #[test]
 fn installed_json_and_paths_outside_the_rules_are_refused() {
     let dir = TestDir::new("update-paths");
-    let install = Install::new(dir.to_path_buf());
+    let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     assert!(install.path("../start.exe").is_err());
     assert!(install.path("config.toml").is_err());
+    assert!(install.path("start").is_err());
     assert!(install.path("runtime/installed.json").is_err());
+    assert!(install.path("runtime/update-switch.json").is_err());
+    assert!(install.path("runtime/mod_catalog.db.old").is_err());
     put(&install, INSTALLED_PATH, br#"{"schema":1,"version":"6.8.0","platform":"windows-x64","files":[{"path":"../evil","slot":"x","sha1":"aa","size":1}]}"#);
     assert!(install.read_installed().is_none());
+
+    // Wrong-platform installed.json is rejected on disk.
+    let sha = "a".repeat(40);
+    let linux_installed = format!(
+        r#"{{"schema":1,"version":"6.8.5","platform":"linux-x64","files":[{{"path":"start","slot":"launcher","sha1":"{sha}","size":1}}]}}"#
+    );
+    put(&install, INSTALLED_PATH, linux_installed.as_bytes());
+    assert!(install.read_installed().is_none());
+
+    // Wrong-platform ready.json is rejected and removed on disk.
+    let linux_ready = format!(
+        r#"{{"schema":1,"version":"6.8.5","platform":"linux-x64","files":[{{"path":"start","slot":"launcher","sha1":"{sha}","size":1,"zstSize":1,"patches":[]}}]}}"#
+    );
+    put(&install, READY, linux_ready.as_bytes());
+    assert!(apply::read_ready(&install).is_none());
+    assert!(!install.root.join(READY).exists());
+
+    // Cross-platform or traversal swaps in update-pending.json are ignored.
+    let bad_pending = Pending {
+        version: "6.8.5".into(),
+        starts: 1,
+        swaps: vec![Swap { target: "start".into(), backup: "start.old".into() }],
+        rolled_back: false,
+    };
+    pending::write(&install, &bad_pending).unwrap();
+    assert!(pending::read(&install).is_none());
+
+    let traversal_pending = Pending {
+        version: "6.8.5".into(),
+        starts: 1,
+        swaps: vec![Swap { target: "start.exe".into(), backup: "../start.exe.old".into() }],
+        rolled_back: false,
+    };
+    pending::write(&install, &traversal_pending).unwrap();
+    assert!(pending::read(&install).is_none());
+
+    let linux_install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    assert!(linux_install.path("start").is_ok());
+    assert!(linux_install.path("start.exe").is_err());
+    assert!(linux_install.path("dxcompiler.dll").is_err());
+    pending::write(&linux_install, &bad_pending).unwrap();
+    assert!(pending::read(&linux_install).is_some());
 }

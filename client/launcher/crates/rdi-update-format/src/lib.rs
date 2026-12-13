@@ -14,6 +14,9 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 pub const PLATFORM_WINDOWS_X64: &str = "windows-x64";
+pub const PLATFORM_LINUX_X64: &str = "linux-x64";
+pub const PLATFORM_MACOS_ARM64: &str = "macos-arm64";
+pub const LAUNCHER_SLOT: &str = "launcher";
 pub const INSTALLED_SCHEMA: u32 = 1;
 pub const INSTALLED_PATH: &str = "runtime/installed.json";
 pub const MANIFEST_SCHEMA: u32 = 1;
@@ -27,6 +30,133 @@ pub const PATCH_KEEP_RATIO: f64 = 0.8;
 pub const PATCH_BASES: usize = 3;
 /// Hex digits of a jar's sha1 that name its folder under `runtime/game-runtime/` (section 6).
 pub const JAR_DIR_HEX: usize = 10;
+
+/// Supported release platforms for the Slint launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Platform {
+    WindowsX64,
+    LinuxX64,
+    MacosArm64,
+}
+
+impl Platform {
+    pub const ALL: [Self; 3] = [Self::WindowsX64, Self::LinuxX64, Self::MacosArm64];
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            PLATFORM_WINDOWS_X64 => Some(Self::WindowsX64),
+            PLATFORM_LINUX_X64 => Some(Self::LinuxX64),
+            PLATFORM_MACOS_ARM64 => Some(Self::MacosArm64),
+            _ => None,
+        }
+    }
+
+    pub fn parse(id: &str) -> Result<Self> {
+        Self::from_id(id).with_context(|| format!("不支持的平台: {id}"))
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => PLATFORM_WINDOWS_X64,
+            Self::LinuxX64 => PLATFORM_LINUX_X64,
+            Self::MacosArm64 => PLATFORM_MACOS_ARM64,
+        }
+    }
+
+    /// Compile-time platform of the running binary, or `None` on unsupported targets.
+    pub const fn current() -> Option<Self> {
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Some(Self::WindowsX64)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::LinuxX64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::MacosArm64)
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_windows(self) -> bool {
+        matches!(self, Self::WindowsX64)
+    }
+
+    pub const fn is_unix(self) -> bool {
+        !self.is_windows()
+    }
+
+    pub const fn launcher_entry(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "start.exe",
+            Self::LinuxX64 | Self::MacosArm64 => "start",
+        }
+    }
+
+    /// Files outside `runtime/` that a release of this platform may write, next to the binary.
+    pub const fn install_folder_files(self) -> &'static [&'static str] {
+        match self {
+            Self::WindowsX64 => &WINDOWS_INSTALL_FOLDER_FILES,
+            Self::LinuxX64 | Self::MacosArm64 => &UNIX_INSTALL_FOLDER_FILES,
+        }
+    }
+
+    /// Files swapped in place with a backup and guarded by `update-pending.json`.
+    pub const fn swapped_files(self) -> &'static [&'static str] {
+        match self {
+            Self::WindowsX64 => &["start.exe", "dxcompiler.dll"],
+            Self::LinuxX64 | Self::MacosArm64 => &["start"],
+        }
+    }
+
+    /// Files read once at startup whose changes take effect from the next start.
+    pub const fn loaded_at_start_files(self) -> &'static [&'static str] {
+        match self {
+            Self::WindowsX64 => &["start.exe", "dxcompiler.dll", "runtime/mod_catalog.db"],
+            Self::LinuxX64 | Self::MacosArm64 => &["start", "runtime/mod_catalog.db"],
+        }
+    }
+
+    pub const fn media_platform(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "windows-x86_64-gpl",
+            Self::LinuxX64 => "linux-x86_64-gpl",
+            Self::MacosArm64 => "macosx-arm64-gpl",
+        }
+    }
+
+    pub const fn zstd_classifier(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "win_amd64",
+            Self::LinuxX64 => "linux_amd64",
+            Self::MacosArm64 => "darwin_aarch64",
+        }
+    }
+
+    pub fn is_allowed_path(self, path: &str) -> bool {
+        is_allowed_path_for(self, path)
+    }
+
+    /// Checks a backup path recorded on disk (`update-pending.json` / switch recovery) for `target`.
+    pub fn is_allowed_backup_path(self, target: &str, backup: &str) -> bool {
+        if !self.swapped_files().contains(&target) {
+            return false;
+        }
+        if !is_safe_segment(backup) {
+            return false;
+        }
+        let Some(rest) = backup.strip_prefix(target) else { return false };
+        if rest == ".old" {
+            return true;
+        }
+        let Some(suffix) = rest.strip_prefix(".old-") else { return false };
+        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
+}
 
 /// `runtime/installed.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,19 +206,30 @@ pub struct Patch {
 }
 
 impl Installed {
-    pub fn validate(&self) -> Result<()> {
+    /// Validates `installed.json` against its own declared platform and returns that platform.
+    pub fn validate(&self) -> Result<Platform> {
+        let platform = Platform::parse(&self.platform)?;
+        self.validate_for(platform)?;
+        Ok(platform)
+    }
+
+    /// Validates `installed.json` against an expected platform.
+    pub fn validate_for(&self, platform: Platform) -> Result<()> {
         ensure!(self.schema == INSTALLED_SCHEMA, "installed.json版本{}，只认{INSTALLED_SCHEMA}", self.schema);
-        validate_files(self.files.iter().map(|f| (f.path.as_str(), f.slot.as_str(), f.sha1.as_str())))
+        ensure!(self.platform == platform.id(), "installed.json的平台是{}，不是{}", self.platform, platform.id());
+        compare_versions(&self.version, &self.version)?;
+        validate_files(platform, self.files.iter().map(|f| (f.path.as_str(), f.slot.as_str(), f.sha1.as_str())))
     }
 }
 
 impl Manifest {
     /// The checks of `LauncherReleaseStore.validateManifest` on the master.
     pub fn validate(&self, platform: &str) -> Result<()> {
+        let expected = Platform::parse(platform)?;
         ensure!(self.schema == MANIFEST_SCHEMA, "版本清单格式{}，只认{MANIFEST_SCHEMA}", self.schema);
-        ensure!(self.platform == platform, "版本清单的平台是{}，不是{platform}", self.platform);
+        ensure!(self.platform == expected.id(), "版本清单的平台是{}，不是{}", self.platform, expected.id());
         compare_versions(&self.version, &self.version)?;
-        validate_files(self.files.iter().map(|f| (f.path.as_str(), f.slot.as_str(), f.sha1.as_str())))?;
+        validate_files(expected, self.files.iter().map(|f| (f.path.as_str(), f.slot.as_str(), f.sha1.as_str())))?;
         for file in &self.files {
             ensure!(file.zst_size > 0, "{}的压缩大小为0", file.path);
             let mut froms = HashSet::new();
@@ -105,19 +246,25 @@ impl Manifest {
     }
 }
 
-fn validate_files<'a>(files: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Result<()> {
+fn validate_files<'a>(platform: Platform, files: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Result<()> {
     let mut paths = HashSet::new();
     let mut slots = HashSet::new();
     let mut launcher = false;
+    let entry = platform.launcher_entry();
     for (path, slot, sha1) in files {
-        ensure!(is_allowed_path(path), "不允许的文件路径: {path}");
-        // Windows file names ignore case.
+        ensure!(platform.is_allowed_path(path), "不允许的文件路径: {path}");
+        // File names are compared case-insensitively so Windows/macOS never collide.
         ensure!(paths.insert(path.to_ascii_lowercase()), "文件路径重复: {path}");
         ensure!(is_slot(slot) && slots.insert(slot), "slot无效或重复: {slot}");
         ensure!(is_sha1(sha1), "{path}的sha1无效");
-        launcher |= path == "start.exe";
+        if path == entry {
+            ensure!(slot == LAUNCHER_SLOT, "启动入口{entry}必须使用{LAUNCHER_SLOT}槽位，实际是{slot}");
+            launcher = true;
+        } else {
+            ensure!(slot != LAUNCHER_SLOT, "{LAUNCHER_SLOT}槽位只能用于{entry}，不能用于{path}");
+        }
     }
-    ensure!(launcher, "缺少start.exe");
+    ensure!(launcher, "缺少{entry}");
     Ok(())
 }
 
@@ -134,23 +281,47 @@ fn is_slot(value: &str) -> bool {
         && value.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
-/// Files outside `runtime/` that a release may write, next to the exe.
-pub const INSTALL_FOLDER_FILES: [&str; 3] = ["start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt"];
+/// Files outside `runtime/` that a Windows release may write, next to the exe.
+pub const WINDOWS_INSTALL_FOLDER_FILES: [&str; 3] = ["start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt"];
+/// Files outside `runtime/` that a Unix release may write, next to the binary.
+pub const UNIX_INSTALL_FOLDER_FILES: [&str; 1] = ["start"];
+/// Kept for callers referencing the Windows install root set.
+pub const INSTALL_FOLDER_FILES: [&str; 3] = WINDOWS_INSTALL_FOLDER_FILES;
 /// Entries of `runtime/` that belong to the updater, never to a release.
 pub const UPDATER_OWNED: [&str; 4] = ["installed.json", "update-pending.json", "update-skip.json", ".staging"];
 
-/// `start.exe`, `dxcompiler.dll`, `LICENSE-LLVM.txt`, or a file under `runtime/` that is not the
-/// updater's own. No `..`, absolute paths, backslashes or names Windows cannot hold.
-pub fn is_allowed_path(path: &str) -> bool {
-    if INSTALL_FOLDER_FILES.contains(&path) {
+/// Allowed release paths for `platform`: the platform's install-root files, or a managed file
+/// under `runtime/` that is not updater internal state, hidden, or a backup/partial file.
+/// No `..`, absolute paths, backslashes or names Windows/Unix cannot safely hold.
+pub fn is_allowed_path_for(platform: Platform, path: &str) -> bool {
+    if platform.install_folder_files().contains(&path) {
         return true;
     }
     let Some(rest) = path.strip_prefix("runtime/") else { return false };
     let mut segments = rest.split('/').peekable();
-    if segments.peek().is_some_and(|first| UPDATER_OWNED.contains(first)) {
+    let Some(first) = segments.peek().copied() else { return false };
+    let first_lower = first.to_ascii_lowercase();
+    if UPDATER_OWNED.contains(&first_lower.as_str())
+        || first_lower.starts_with('.')
+        || first_lower.starts_with("update-")
+    {
         return false;
     }
-    segments.all(is_safe_segment)
+    segments.all(|segment| is_safe_segment(segment) && !is_internal_artifact_name(segment))
+}
+
+/// Windows-x64 allowed path check; prefer [`Platform::is_allowed_path`].
+pub fn is_allowed_path(path: &str) -> bool {
+    is_allowed_path_for(Platform::WindowsX64, path)
+}
+
+fn is_internal_artifact_name(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    lower.ends_with(".partial")
+        || lower.ends_with(".old")
+        || lower.ends_with(".bak")
+        || lower.contains(".old-")
+        || lower.contains(".failed-")
 }
 
 fn is_safe_segment(segment: &str) -> bool {
@@ -280,6 +451,10 @@ pub fn game_runtime_jar_path(sha1: &str, name: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn manifest_for(platform: Platform, files: Vec<ManifestFile>) -> Manifest {
+        Manifest { schema: 1, version: "6.8.5".into(), platform: platform.id().into(), files }
+    }
+
     fn manifest(files: Vec<ManifestFile>) -> Manifest {
         Manifest { schema: 1, version: "6.8.0".into(), platform: PLATFORM_WINDOWS_X64.into(), files }
     }
@@ -290,15 +465,93 @@ mod tests {
 
     #[test]
     fn paths_follow_the_master_rules() {
-        for ok in ["start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt", "runtime/mod_catalog.db", "runtime/game-runtime/0a1b2c3d4e/zstd-jni-1.5.7-23-win_amd64.jar"] {
-            assert!(is_allowed_path(ok), "{ok}");
-        }
-        for bad in [
-            "", "START.EXE", "config.toml", "lib/x.jar", "runtime", "runtime/", "runtime/../start.exe", "runtime/./x",
-            "runtime//x", "runtime\\x", "/runtime/x", "C:/runtime/x", "runtime/a:b", "runtime/x.", "runtime/ x",
-            "runtime/installed.json", "runtime/update-pending.json", "runtime/update-skip.json", "runtime/.staging/x",
+        for ok in [
+            "start.exe",
+            "dxcompiler.dll",
+            "LICENSE-LLVM.txt",
+            "runtime/LICENSE.txt",
+            "runtime/mod_catalog.db",
+            "runtime/game-runtime/manifest.json",
+            "runtime/game-runtime/0a1b2c3d4e/zstd-jni-1.5.7-23-win_amd64.jar",
         ] {
-            assert!(!is_allowed_path(bad), "{bad}");
+            assert!(Platform::WindowsX64.is_allowed_path(ok), "win ok: {ok}");
+        }
+        assert!(!Platform::WindowsX64.is_allowed_path("start"));
+
+        for unix in [Platform::LinuxX64, Platform::MacosArm64] {
+            for ok in [
+                "start",
+                "runtime/LICENSE.txt",
+                "runtime/mod_catalog.db",
+                "runtime/game-runtime/manifest.json",
+                "runtime/game-runtime/0a1b2c3d4e/kotlin-stdlib-2.4.21.jar",
+            ] {
+                assert!(unix.is_allowed_path(ok), "{unix} ok: {ok}");
+            }
+            for cross in ["start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt", "START", "rdi.sh", "RDI.command"] {
+                assert!(!unix.is_allowed_path(cross), "{unix} cross: {cross}");
+            }
+        }
+
+        let bad_all = [
+            "",
+            "START.EXE",
+            "START",
+            "start.old",
+            "start.exe.old",
+            "config.toml",
+            "data.db",
+            "lib/x.jar",
+            "runtime",
+            "runtime/",
+            "runtime/../start.exe",
+            "runtime/../start",
+            "runtime/./x",
+            "runtime//x",
+            "runtime\\x",
+            "/runtime/x",
+            "C:/runtime/x",
+            "runtime/a:b",
+            "runtime/x.",
+            "runtime/ x",
+            "runtime/installed.json",
+            "runtime/INSTALLED.JSON",
+            "runtime/update-pending.json",
+            "runtime/update-skip.json",
+            "runtime/update-switch.json",
+            "runtime/UPDATE-CUSTOM.json",
+            "runtime/.staging/x",
+            "runtime/.STAGING/x",
+            "runtime/.hidden",
+            "runtime/mod_catalog.db.partial",
+            "runtime/mod_catalog.db.old",
+            "runtime/mod_catalog.db.old-123",
+            "runtime/mod_catalog.db.failed-123",
+            "runtime/mod_catalog.db.bak",
+        ];
+        for platform in Platform::ALL {
+            for bad in bad_all {
+                assert!(!platform.is_allowed_path(bad), "{platform} bad: {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn backup_path_validation() {
+        assert!(Platform::WindowsX64.is_allowed_backup_path("start.exe", "start.exe.old"));
+        assert!(Platform::WindowsX64.is_allowed_backup_path("start.exe", "start.exe.old-1700000000"));
+        assert!(Platform::WindowsX64.is_allowed_backup_path("dxcompiler.dll", "dxcompiler.dll.old"));
+        assert!(!Platform::WindowsX64.is_allowed_backup_path("start", "start.old"));
+        assert!(!Platform::WindowsX64.is_allowed_backup_path("start.exe", "../start.exe.old"));
+        assert!(!Platform::WindowsX64.is_allowed_backup_path("start.exe", "runtime/start.exe.old"));
+        assert!(!Platform::WindowsX64.is_allowed_backup_path("start.exe", "start.exe.old-"));
+        for unix in [Platform::LinuxX64, Platform::MacosArm64] {
+            assert!(unix.is_allowed_backup_path("start", "start.old"));
+            assert!(unix.is_allowed_backup_path("start", "start.old-1700000000"));
+            assert!(!unix.is_allowed_backup_path("start.exe", "start.exe.old"));
+            assert!(!unix.is_allowed_backup_path("dxcompiler.dll", "dxcompiler.dll.old"));
+            assert!(!unix.is_allowed_backup_path("start", "../start.old"));
+            assert!(!unix.is_allowed_backup_path("start", "start.old/nested"));
         }
     }
 
@@ -306,9 +559,38 @@ mod tests {
     fn manifest_validation() {
         let a = "a".repeat(40);
         let b = "b".repeat(40);
-        let ok = manifest(vec![file("start.exe", "launcher", &a), file("runtime/x.jar", "x", &b)]);
+        let c = "c".repeat(40);
+        let ok = manifest(vec![
+            file("start.exe", "launcher", &a),
+            file("dxcompiler.dll", "dxcompiler", &b),
+            file("runtime/x.jar", "x", &c),
+        ]);
         ok.validate(PLATFORM_WINDOWS_X64).unwrap();
-        assert!(ok.validate("linux-x64").is_err());
+        assert!(ok.validate(PLATFORM_LINUX_X64).is_err());
+        assert!(ok.validate("freebsd-x64").is_err());
+
+        for unix in [Platform::LinuxX64, Platform::MacosArm64] {
+            let unix_ok = manifest_for(unix, vec![
+                file("start", "launcher", &a),
+                file("runtime/mod_catalog.db", "mod-catalog", &b),
+            ]);
+            unix_ok.validate(unix.id()).unwrap();
+            let other = if unix == Platform::LinuxX64 { Platform::MacosArm64 } else { Platform::LinuxX64 };
+            assert!(unix_ok.validate(other.id()).is_err());
+            // Cross-platform files rejected on Unix.
+            assert!(manifest_for(unix, vec![file("start.exe", "launcher", &a)]).validate(unix.id()).is_err());
+            assert!(manifest_for(unix, vec![file("start", "launcher", &a), file("dxcompiler.dll", "dxcompiler", &b)]).validate(unix.id()).is_err());
+            assert!(manifest_for(unix, vec![file("start", "launcher", &a), file("LICENSE-LLVM.txt", "dxcompiler-license", &b)]).validate(unix.id()).is_err());
+            // Launcher slot/entry binding.
+            assert!(manifest_for(unix, vec![file("start", "not-launcher", &a)]).validate(unix.id()).is_err());
+            assert!(manifest_for(unix, vec![file("runtime/mod_catalog.db", "launcher", &b)]).validate(unix.id()).is_err());
+        }
+
+        // Cross-platform entry rejected on Windows.
+        assert!(manifest(vec![file("start", "launcher", &a)]).validate(PLATFORM_WINDOWS_X64).is_err());
+        assert!(manifest(vec![file("start.exe", "launcher", &a), file("start", "other", &b)]).validate(PLATFORM_WINDOWS_X64).is_err());
+        assert!(manifest(vec![file("start.exe", "wrong-slot", &a)]).validate(PLATFORM_WINDOWS_X64).is_err());
+
         assert!(manifest(vec![file("runtime/x.jar", "x", &b)]).validate(PLATFORM_WINDOWS_X64).is_err());
         assert!(manifest(vec![file("start.exe", "launcher", &a), file("runtime/x.jar", "launcher", &b)]).validate(PLATFORM_WINDOWS_X64).is_err());
         assert!(manifest(vec![file("start.exe", "launcher", &a.to_uppercase())]).validate(PLATFORM_WINDOWS_X64).is_err());
@@ -320,6 +602,18 @@ mod tests {
         let mut bad_version = ok.clone();
         bad_version.version = "6.8.0-beta".into();
         assert!(bad_version.validate(PLATFORM_WINDOWS_X64).is_err());
+
+        // Installed validation checks platform match and entry rules too.
+        let installed_linux = Installed {
+            schema: INSTALLED_SCHEMA,
+            version: "6.8.5".into(),
+            platform: PLATFORM_LINUX_X64.into(),
+            files: vec![InstalledFile { path: "start".into(), slot: "launcher".into(), sha1: a.clone(), size: 3 }],
+        };
+        assert_eq!(installed_linux.validate().unwrap(), Platform::LinuxX64);
+        assert!(installed_linux.validate_for(Platform::LinuxX64).is_ok());
+        assert!(installed_linux.validate_for(Platform::MacosArm64).is_err());
+        assert!(installed_linux.validate_for(Platform::WindowsX64).is_err());
     }
 
     #[test]

@@ -43,6 +43,21 @@ class LauncherReleaseStore(private val rootDir: File) {
     @Serializable
     data class Patch(val from: String, val size: Long)
 
+    enum class Platform(
+        val id: String,
+        val launcherEntry: String,
+        val installFolderFiles: Set<String>,
+    ) {
+        WindowsX64("windows-x64", "start.exe", setOf("start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt")),
+        LinuxX64("linux-x64", "start", setOf("start")),
+        MacosArm64("macos-arm64", "start", setOf("start")),
+        ;
+
+        companion object {
+            fun fromId(id: String): Platform? = entries.firstOrNull { it.id == id }
+        }
+    }
+
     /**
      * The manifest `latest.txt` names. A release whose blobs are not all on disk is refused, so a
      * half-finished upload is never offered; a missing patch is only left out, because the
@@ -50,7 +65,7 @@ class LauncherReleaseStore(private val rootDir: File) {
      */
     fun latest(rawPlatform: String): Manifest {
         val platform = validatePlatform(rawPlatform)
-        val platformDir = rootDir.resolve(platform)
+        val platformDir = rootDir.resolve(platform.id)
         val latestFile = platformDir.resolve(LATEST_FILE_NAME)
         if (!latestFile.isFile) throw RequestError("该平台暂无启动器版本")
         val version = validateVersion(latestFile.readText().trim())
@@ -95,18 +110,15 @@ class LauncherReleaseStore(private val rootDir: File) {
         private val logger = KotlinLogging.logger {}
 
         const val SCHEMA = 1
+        const val LAUNCHER_SLOT = "launcher"
         const val LATEST_FILE_NAME = "latest.txt"
         const val BLOBS_DIR = "blobs"
         const val PATCHES_DIR = "patches"
 
-        /** Files outside `runtime/` that a release may write, next to the exe. */
-        private val installFolderFiles = setOf("start.exe", "dxcompiler.dll", "LICENSE-LLVM.txt")
-
         /** Files and folders under `runtime/` that belong to the launcher's updater, not to a release. */
         private val updaterOwned = setOf("installed.json", "update-pending.json", "update-skip.json", ".staging")
 
-        private val versionPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._-]*$")
-        private val platformPattern = Regex("^[a-z0-9]+(-[a-z0-9]+)*$")
+        private val versionPattern = Regex("^[0-9]+(\\.[0-9]+)*$")
         private val sha1Pattern = Regex("^[0-9a-f]{40}$")
         private val slotPattern = Regex("^[a-z0-9]+(-[a-z0-9]+)*$")
 
@@ -114,16 +126,36 @@ class LauncherReleaseStore(private val rootDir: File) {
         fun isSha1(value: String): Boolean = sha1Pattern.matches(value)
 
         /**
-         * `start.exe`, `dxcompiler.dll`, `LICENSE-LLVM.txt`, or a file under `runtime/` that is not
-         * the updater's own. No `..`, absolute paths, backslashes or names Windows cannot hold.
+         * Allowed release paths for [platform]: the platform's install-root files, or a managed
+         * file under `runtime/` that is not updater internal state, hidden, or a backup/partial file.
          */
-        fun isAllowedPath(path: String): Boolean {
-            if (path in installFolderFiles) return true
+        fun isAllowedPath(platform: Platform, path: String): Boolean {
+            if (path in platform.installFolderFiles) return true
             val rest = path.removePrefix("runtime/")
             if (rest == path) return false
             val segments = rest.split('/')
-            if (segments.first() in updaterOwned) return false
-            return segments.all(::isSafeSegment)
+            val firstLower = segments.first().lowercase()
+            if (firstLower in updaterOwned || firstLower.startsWith('.') || firstLower.startsWith("update-")) {
+                return false
+            }
+            return segments.all { isSafeSegment(it) && !isInternalArtifactName(it) }
+        }
+
+        fun isAllowedPath(platformId: String, path: String): Boolean {
+            val platform = Platform.fromId(platformId) ?: return false
+            return isAllowedPath(platform, path)
+        }
+
+        /** Windows-x64 allowed path check; kept for existing callers. */
+        fun isAllowedPath(path: String): Boolean = isAllowedPath(Platform.WindowsX64, path)
+
+        private fun isInternalArtifactName(segment: String): Boolean {
+            val lower = segment.lowercase()
+            return lower.endsWith(".partial") ||
+                lower.endsWith(".old") ||
+                lower.endsWith(".bak") ||
+                lower.contains(".old-") ||
+                lower.contains(".failed-")
         }
 
         private fun isSafeSegment(segment: String): Boolean =
@@ -131,34 +163,39 @@ class LauncherReleaseStore(private val rootDir: File) {
                 segment.trim() == segment && !segment.endsWith('.') &&
                 segment.none { it.isISOControl() || it in "\\/:*?\"<>|" }
 
-        private fun validatePlatform(platform: String): String {
-            if (!platformPattern.matches(platform)) throw RequestError("不支持的平台")
-            return platform
-        }
+        private fun validatePlatform(platform: String): Platform =
+            Platform.fromId(platform) ?: throw RequestError("不支持的平台")
 
         private fun validateVersion(version: String): String {
             if (!versionPattern.matches(version)) throw RequestError("非法启动器版本")
             return version
         }
 
-        private fun validateManifest(manifest: Manifest, platform: String, version: String) {
+        private fun validateManifest(manifest: Manifest, platform: Platform, version: String) {
             fun invalid(reason: String): Nothing {
-                logger.error { "启动器版本清单$platform/$version 无效: $reason" }
+                logger.error { "启动器版本清单${platform.id}/$version 无效: $reason" }
                 throw RequestError("启动器版本清单无效: $version")
             }
             if (manifest.schema != SCHEMA) invalid("schema ${manifest.schema}")
             if (manifest.version != version) invalid("version ${manifest.version}")
-            if (manifest.platform != platform) invalid("platform ${manifest.platform}")
-            if (manifest.files.none { it.path == "start.exe" }) invalid("没有start.exe")
+            if (manifest.platform != platform.id) invalid("platform ${manifest.platform}")
+            val entry = platform.launcherEntry
+            var hasLauncher = false
             val paths = HashSet<String>()
             val slots = HashSet<String>()
             for (file in manifest.files) {
-                if (!isAllowedPath(file.path)) invalid("path ${file.path}")
-                // Windows file names ignore case.
+                if (!isAllowedPath(platform, file.path)) invalid("path ${file.path}")
+                // File names are compared case-insensitively so Windows/macOS never collide.
                 if (!paths.add(file.path.lowercase())) invalid("重复的path ${file.path}")
                 if (!slotPattern.matches(file.slot) || !slots.add(file.slot)) invalid("slot ${file.slot}")
                 if (!isSha1(file.sha1)) invalid("sha1 ${file.path}")
                 if (file.size < 0 || file.zstSize <= 0) invalid("size ${file.path}")
+                if (file.path == entry) {
+                    if (file.slot != LAUNCHER_SLOT) invalid("launcher slot ${file.slot}")
+                    hasLauncher = true
+                } else if (file.slot == LAUNCHER_SLOT) {
+                    invalid("unexpected launcher slot on ${file.path}")
+                }
                 val froms = HashSet<String>()
                 for (patch in file.patches) {
                     if (!isSha1(patch.from) || patch.from == file.sha1 || !froms.add(patch.from)) {
@@ -167,6 +204,7 @@ class LauncherReleaseStore(private val rootDir: File) {
                     if (patch.size <= 0) invalid("patch size ${file.path}")
                 }
             }
+            if (!hasLauncher) invalid("没有$entry")
         }
     }
 }

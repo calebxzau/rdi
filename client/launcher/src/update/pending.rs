@@ -43,8 +43,15 @@ pub struct Swap {
 pub fn read(install: &Install) -> Option<Pending> {
     let path = install.root.join(PENDING);
     match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(pending) => Some(pending),
+        Ok(bytes) => match serde_json::from_slice::<Pending>(&bytes) {
+            Ok(pending) => {
+                if validate_pending(install, &pending) {
+                    Some(pending)
+                } else {
+                    tracing::warn!("update-pending.json包含非法平台或路径，已忽略");
+                    None
+                }
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "update-pending.json无效，已忽略");
                 None
@@ -56,6 +63,13 @@ pub fn read(install: &Install) -> Option<Pending> {
             None
         }
     }
+}
+
+fn validate_pending(install: &Install, pending: &Pending) -> bool {
+    if rdi_update_format::compare_versions(&pending.version, &pending.version).is_err() {
+        return false;
+    }
+    pending.swaps.iter().all(|swap| install.platform.is_allowed_backup_path(&swap.target, &swap.backup))
 }
 
 pub fn write(install: &Install, pending: &Pending) -> Result<()> {

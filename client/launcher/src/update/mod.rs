@@ -22,9 +22,9 @@ use anyhow::{Context, Result, ensure};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The platform this build asks the master for; other builds do not update yet (J6 scope).
-pub const PLATFORM: Option<&str> =
-    if cfg!(all(windows, target_arch = "x86_64")) { Some(rdi_update_format::PLATFORM_WINDOWS_X64) } else { None };
+/// The platform this build asks the master for; Unix self-update turns on in N3c.
+pub const PLATFORM: Option<rdi_update_format::Platform> =
+    if cfg!(all(windows, target_arch = "x86_64")) { Some(rdi_update_format::Platform::WindowsX64) } else { None };
 /// The argument a staged launcher is started with before it replaces the running one.
 pub const SELF_CHECK_ARG: &str = "--self-check";
 /// After [`SELF_CHECK_ARG`]: the running launcher is in 兼容模式显示, so the check creates no GPU device.
@@ -118,7 +118,7 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
             }
         };
         let started = std::time::Instant::now();
-        if let Err(error) = runtime.block_on(check(&install, platform, &endpoint, http, &shared, software)) {
+        if let Err(error) = runtime.block_on(check(&install, platform.id(), &endpoint, http, &shared, software)) {
             tracing::error!(error = %format!("{error:#}"), "启动器更新失败");
             shared.set(State::Failed(format!("{error:#}")));
         }

@@ -41,11 +41,11 @@ jobs:
             build-essential pkg-config binutils libfontconfig1-dev libxkbcommon-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev
       - name: Build native launcher
-        run: cargo build --locked --release --features release-layout --bin rdi-launcher
+        run: cargo build --locked --release --features release-layout --bin start
       - name: Check Linux glibc requirement
         if: runner.os == 'Linux'
         run: |
-          newest=$(objdump -T target/release/rdi-launcher | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          newest=$(objdump -T target/release/start | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
           echo "Newest glibc symbol $newest"
           test -n "$newest"
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
@@ -60,11 +60,7 @@ jobs:
           shasum -a 256 -c ./*.sha256
           tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/rdi"
-          if [[ "$PLATFORM" == macos-arm64 ]]; then
-            ./RDI.command --self-check
-          else
-            ./rdi.sh --self-check
-          fi
+          ./start --self-check
       - uses: actions/upload-artifact@v4
         with:
           name: rdi-${{ matrix.platform }}-${{ github.sha }}

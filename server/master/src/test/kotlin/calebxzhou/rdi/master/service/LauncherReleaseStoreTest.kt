@@ -100,12 +100,79 @@ class LauncherReleaseStoreTest {
     fun `latest refuses unknown platforms and missing files`() {
         assertFailsWith<RequestError> { store.latest("../windows-x64") }
         assertFailsWith<RequestError> { store.latest("Windows") }
+        assertFailsWith<RequestError> { store.latest("freebsd-x64") }
         assertFailsWith<RequestError> { store.latest("windows-x64") }
+        assertFailsWith<RequestError> { store.latest("linux-x64") }
+        assertFailsWith<RequestError> { store.latest("macos-arm64") }
         rootDir.resolve("windows-x64").mkdirs()
         rootDir.resolve("windows-x64/latest.txt").writeText("6.8.0")
         assertFailsWith<RequestError> { store.latest("windows-x64") }
         rootDir.resolve("windows-x64/latest.txt").writeText("../6.8.0")
         assertFailsWith<RequestError> { store.latest("windows-x64") }
+        rootDir.resolve("windows-x64/latest.txt").writeText("6.8.0-beta")
+        assertFailsWith<RequestError> { store.latest("windows-x64") }
+    }
+
+    @Test
+    fun `latest supports unix platforms and rejects cross-platform manifests`() {
+        val unixFiles = listOf(
+            file("start", "launcher", exe),
+            file("runtime/mod_catalog.db", "mod-catalog", catalog),
+        )
+        for (platform in listOf("linux-x64", "macos-arm64")) {
+            writeRelease(version = "6.8.5", platform = platform, files = unixFiles)
+            val manifest = store.latest(platform)
+            assertEquals("6.8.5", manifest.version)
+            assertEquals(platform, manifest.platform)
+            assertEquals("start", manifest.files.single { it.slot == "launcher" }.path)
+
+            // Reject Windows entry or DXC files inside a Unix manifest.
+            writeRelease(version = "6.8.5", platform = platform, files = defaultFiles())
+            assertFailsWith<RequestError>("$platform with start.exe") { store.latest(platform) }
+
+            writeRelease(
+                version = "6.8.5",
+                platform = platform,
+                files = unixFiles + file("dxcompiler.dll", "dxcompiler", oldExe),
+            )
+            assertFailsWith<RequestError>("$platform with dxcompiler.dll") { store.latest(platform) }
+
+            writeRelease(
+                version = "6.8.5",
+                platform = platform,
+                files = unixFiles + file("LICENSE-LLVM.txt", "dxcompiler-license", oldExe),
+            )
+            assertFailsWith<RequestError>("$platform with LICENSE-LLVM.txt") { store.latest(platform) }
+
+            // Reject launcher entry with wrong slot or launcher slot on non-entry file.
+            writeRelease(version = "6.8.5", platform = platform, files = listOf(file("start", "other", exe)))
+            assertFailsWith<RequestError>("$platform wrong slot") { store.latest(platform) }
+
+            writeRelease(version = "6.8.5", platform = platform, files = listOf(file("runtime/mod_catalog.db", "launcher", catalog)))
+            assertFailsWith<RequestError>("$platform launcher slot on runtime") { store.latest(platform) }
+        }
+
+        // Reject Unix entry inside a Windows manifest.
+        writeRelease(version = "6.8.5", platform = "windows-x64", files = unixFiles)
+        assertFailsWith<RequestError>("windows with start") { store.latest("windows-x64") }
+
+        writeRelease(
+            version = "6.8.5",
+            platform = "windows-x64",
+            files = defaultFiles() + file("start", "unix-entry", oldExe),
+        )
+        assertFailsWith<RequestError>("windows with extra start") { store.latest("windows-x64") }
+
+        // Keep reading existing Windows manifests with DXC and license.
+        writeRelease(
+            version = "6.8.4",
+            platform = "windows-x64",
+            files = defaultFiles() + listOf(
+                file("dxcompiler.dll", "dxcompiler", oldExe),
+                file("LICENSE-LLVM.txt", "dxcompiler-license", olderExe),
+            ),
+        )
+        assertEquals(4, store.latest("windows-x64").files.size)
     }
 
     @Test
@@ -115,6 +182,7 @@ class LauncherReleaseStoreTest {
             LauncherReleaseStore.Manifest(1, "6.8.1", "windows-x64", defaultFiles()),
             LauncherReleaseStore.Manifest(1, "6.8.0", "linux-x64", defaultFiles()),
             LauncherReleaseStore.Manifest(1, "6.8.0", "windows-x64", defaultFiles().drop(1)),
+            LauncherReleaseStore.Manifest(1, "6.8.0", "windows-x64", listOf(file("start.exe", "other", exe))),
         )
         for (manifest in cases) {
             writeRelease(manifest = manifest)
@@ -129,6 +197,7 @@ class LauncherReleaseStoreTest {
         val exeFile = defaultFiles().first()
         val bad = listOf(
             file("runtime/../start.exe", "a", catalog),
+            file("runtime/../start", "a", catalog),
             file("runtime/./x.jar", "a", catalog),
             file("runtime//x.jar", "a", catalog),
             file("runtime\\x.jar", "a", catalog),
@@ -139,9 +208,20 @@ class LauncherReleaseStoreTest {
             file("runtime/", "a", catalog),
             file("runtime/x.jar.", "a", catalog),
             file("runtime/installed.json", "a", catalog),
+            file("runtime/INSTALLED.JSON", "a", catalog),
             file("runtime/update-pending.json", "a", catalog),
             file("runtime/update-skip.json", "a", catalog),
+            file("runtime/update-switch.json", "a", catalog),
+            file("runtime/UPDATE-CUSTOM.json", "a", catalog),
             file("runtime/.staging/x.jar", "a", catalog),
+            file("runtime/.STAGING/x.jar", "a", catalog),
+            file("runtime/.hidden", "a", catalog),
+            file("runtime/mod_catalog.db.partial", "a", catalog),
+            file("runtime/mod_catalog.db.old", "a", catalog),
+            file("runtime/mod_catalog.db.old-123", "a", catalog),
+            file("runtime/mod_catalog.db.failed-123", "a", catalog),
+            file("runtime/mod_catalog.db.bak", "a", catalog),
+            file("start.exe.old", "a", catalog),
             file("START.EXE", "a", catalog),
             file("runtime/x.jar", "launcher", catalog),
             file("runtime/x.jar", "Bad Slot", catalog),
@@ -166,10 +246,21 @@ class LauncherReleaseStoreTest {
         assertTrue(LauncherReleaseStore.isAllowedPath("dxcompiler.dll"))
         assertTrue(LauncherReleaseStore.isAllowedPath("LICENSE-LLVM.txt"))
         assertTrue(LauncherReleaseStore.isAllowedPath("runtime/game-runtime/manifest.json"))
+        assertFalse(LauncherReleaseStore.isAllowedPath("windows-x64", "start"))
         assertFalse(LauncherReleaseStore.isAllowedPath("config.toml"))
         assertFalse(LauncherReleaseStore.isAllowedPath("data.db"))
         assertFalse(LauncherReleaseStore.isAllowedPath("runtime"))
         assertFalse(LauncherReleaseStore.isAllowedPath("runtime/a:b"))
+        for (platform in listOf("linux-x64", "macos-arm64")) {
+            assertTrue(LauncherReleaseStore.isAllowedPath(platform, "start"))
+            assertTrue(LauncherReleaseStore.isAllowedPath(platform, "runtime/mod_catalog.db"))
+            assertFalse(LauncherReleaseStore.isAllowedPath(platform, "start.exe"))
+            assertFalse(LauncherReleaseStore.isAllowedPath(platform, "dxcompiler.dll"))
+            assertFalse(LauncherReleaseStore.isAllowedPath(platform, "LICENSE-LLVM.txt"))
+            assertFalse(LauncherReleaseStore.isAllowedPath(platform, "rdi.sh"))
+            assertFalse(LauncherReleaseStore.isAllowedPath(platform, "RDI.command"))
+        }
+        assertFalse(LauncherReleaseStore.isAllowedPath("freebsd-x64", "start"))
     }
 
     @Test

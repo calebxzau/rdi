@@ -42,10 +42,13 @@ pub fn mark_ready(install: &Install, manifest: &Manifest) -> Result<()> {
 pub fn read_ready(install: &Install) -> Option<Manifest> {
     let path = install.root.join(READY);
     let bytes = std::fs::read(&path).ok()?;
-    match serde_json::from_slice::<Manifest>(&bytes) {
+    match serde_json::from_slice::<Manifest>(&bytes)
+        .map_err(anyhow::Error::from)
+        .and_then(|manifest| manifest.validate(install.platform.id()).map(|()| manifest))
+    {
         Ok(manifest) => Some(manifest),
         Err(error) => {
-            tracing::warn!(error = %error, "ready.json无效，已忽略");
+            tracing::warn!(error = %format!("{error:#}"), "ready.json无效，已忽略");
             remove_own(&path);
             None
         }

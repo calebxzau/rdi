@@ -147,7 +147,9 @@ fn run() -> anyhow::Result<()> {
         tracing::info!(arguments = ?config.ignored, "Ignoring arguments of the old start.exe");
     }
     // J6c: the release layout updates itself; before the GPU, so a broken UI can be replaced.
-    let install = paths::install_dir().filter(|_| update::PLATFORM.is_some()).map(update::Install::new);
+    let install = paths::install_dir()
+        .zip(update::PLATFORM)
+        .map(|(dir, platform)| update::Install::new(dir, platform));
     if let Some(launcher) = install.as_ref().and_then(update::at_start) {
         tracing::warn!("Restored the previous launcher; starting it");
         drop(instance);

@@ -8,6 +8,10 @@ name = "rdi-launcher"
 version = "6.8.4"
 edition = "2024"
 
+[[bin]]
+name = "start"
+path = "src/main.rs"
+
 [features]
 allocation-probe = ["rdi-renderer/allocation-probe"]
 # J6a: the shipped layout. Data and runtime files sit next to the exe, the Windows build has no

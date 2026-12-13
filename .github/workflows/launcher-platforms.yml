@@ -92,20 +92,20 @@ jobs:
           mkdir -p target/ci-out
           cargo test --workspace > target/ci-out/tests.log 2>&1
       - name: Launcher with Slint MCP
-        run: cargo build --profile preview -p rdi-launcher --features slint/mcp > target/ci-out/build.log 2>&1
+        run: cargo build --profile preview -p rdi-launcher --bin start --features slint/mcp > target/ci-out/build.log 2>&1
       - name: Join test binary
         run: |
-          cargo test --bin rdi-launcher --no-run --message-format=json 2>/dev/null \
-            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "rdi-launcher" and m["profile"]["test"]]' \
+          cargo test --bin start --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "start" and m["profile"]["test"]]' \
             | head -1 | xargs -I{} cp {} target/ci-out/join-test
       - name: glibc floor 2.35
         run: |
-          newest=$(objdump -T target/preview/rdi-launcher target/ci-out/join-test | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          newest=$(objdump -T target/preview/start target/ci-out/join-test | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
           echo "newest glibc symbol: $newest" | tee target/ci-out/glibc.txt
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
       - name: Collect
         if: always()
-        run: cp target/preview/rdi-launcher target/ci-out/ 2>/dev/null || true
+        run: cp target/preview/start target/ci-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -128,15 +128,15 @@ jobs:
           mkdir -p target/ci-out
           cargo test --workspace > target/ci-out/tests.log 2>&1
       - name: Launcher with Slint MCP
-        run: cargo build --profile preview -p rdi-launcher --features slint/mcp > target/ci-out/build.log 2>&1
+        run: cargo build --profile preview -p rdi-launcher --bin start --features slint/mcp > target/ci-out/build.log 2>&1
       - name: Join test binary
         run: |
-          cargo test --bin rdi-launcher --no-run --message-format=json 2>/dev/null \
-            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "rdi-launcher" and m["profile"]["test"]]' \
+          cargo test --bin start --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "start" and m["profile"]["test"]]' \
             | head -1 | xargs -I{} cp {} target/ci-out/join-test
       - name: Collect
         if: always()
-        run: cp target/preview/rdi-launcher target/ci-out/ 2>/dev/null || true
+        run: cp target/preview/start target/ci-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -180,16 +180,16 @@ jobs:
           SLINT_WGPU_CPU: ${{ runner.os == 'Linux' && '1' || '' }}
           RDI_CI_NO_MINIMIZE_STATE: ${{ matrix.display == 'wayland' && '1' || '' }}
         run: |
-          chmod +x target/ci-bin/rdi-launcher
+          chmod +x target/ci-bin/start
           out=target/ci-out/window-${{ matrix.name }}
           case "${{ matrix.display }}" in
-            native) python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher "$out" ;;
-            x11) xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher $out" ;;
+            native) python3 tools/ci/ui_smoke.py target/ci-bin/start "$out" ;;
+            x11) xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & python3 tools/ci/ui_smoke.py target/ci-bin/start $out" ;;
             wayland)
               export XDG_RUNTIME_DIR=$(mktemp -d) && chmod 700 "$XDG_RUNTIME_DIR"
               weston --backend=headless --width=1920 --height=1080 --socket=wayland-ci >/tmp/weston.log 2>&1 &
               sleep 3
-              env -u DISPLAY WAYLAND_DISPLAY=wayland-ci python3 tools/ci/ui_smoke.py target/ci-bin/rdi-launcher "$out" ;;
+              env -u DISPLAY WAYLAND_DISPLAY=wayland-ci python3 tools/ci/ui_smoke.py target/ci-bin/start "$out" ;;
           esac
       - uses: actions/upload-artifact@v4
         if: always()

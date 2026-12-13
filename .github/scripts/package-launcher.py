@@ -6,7 +6,6 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 
 CLASSIFIERS = {
@@ -38,31 +37,21 @@ def package(platform, version):
     output = Path("target/portable")
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"rdi-{version}-{platform}.tar.gz"
-    with TemporaryDirectory() as work:
-        # The Compose rdi.sh updates lib/ and launches Java. Slint runs directly.
-        script = Path(work) / "rdi.sh"
-        script.write_text(
-            '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec ./rdi-launcher "$@"\n',
-            encoding="utf-8",
-        )
-        files = {
-            "rdi.sh": script,
-            "rdi-launcher": Path("target/release/rdi-launcher"),
-            "runtime/LICENSE.txt": Path("../../LICENSE"),
-            "runtime/mod_catalog.db": UI / "mod-catalog/src/main/resources/mod_catalog.db",
-        }
-        if platform == "macos-arm64":
-            files["RDI.command"] = UI / "nix/RDI.command"
-        for path in runtime_files(platform):
-            files[f"runtime/game-runtime/{path.name}"] = path
-        with tarfile.open(archive, "w:gz") as tar:
-            for name, path in files.items():
-                info = tar.gettarinfo(str(path), arcname=f"rdi/{name}")
-                if not info.isfile() or not info.size:
-                    raise ValueError(f"Missing or empty file {path}")
-                info.mode = 0o644 if name.startswith("runtime/") else 0o755
-                with path.open("rb") as source:
-                    tar.addfile(info, source)
+    files = {
+        "start": Path("target/release/start"),
+        "runtime/LICENSE.txt": Path("../../LICENSE"),
+        "runtime/mod_catalog.db": UI / "mod-catalog/src/main/resources/mod_catalog.db",
+    }
+    for path in runtime_files(platform):
+        files[f"runtime/game-runtime/{path.name}"] = path
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, path in files.items():
+            info = tar.gettarinfo(str(path), arcname=f"rdi/{name}")
+            if not info.isfile() or not info.size:
+                raise ValueError(f"Missing or empty file {path}")
+            info.mode = 0o644 if name.startswith("runtime/") else 0o755
+            with path.open("rb") as source:
+                tar.addfile(info, source)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
 
