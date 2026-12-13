@@ -6,9 +6,7 @@ use anyhow::{Result, ensure};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use server::{ServerApi, Session};
-// Keep the updater source unchanged; its modulo spelling is outside this port.
 #[allow(clippy::manual_is_multiple_of)]
-#[path = "../../../updater/src/java_discovery.rs"]
 pub(crate) mod java_discovery;
 
 #[derive(Clone)]

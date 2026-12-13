@@ -1,8 +1,5 @@
-//! J5 decision D5: the Java 25 that starts the game. At launcher start a background search uses
-//! the updater's rules (`client/updater/src/java_discovery.rs` for candidates; `main.rs`
-//! `find_best_jdk25`, `test_java_candidate`, `path_score` for validation and order, ported here
-//! because they are private to the updater binary). Without a usable JDK 25 the player is told,
-//! and on Windows offered the updater's automatic download (`JDK25_DOWNLOAD_URL`, MSI, elevated).
+//! At startup, the launcher probes JDK 25 candidates from `api::java_discovery` in the
+//! background. Windows players without a usable JDK can download and install the MSI.
 //! The per-pack Java setting still overrides the result.
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashSet};
@@ -13,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::java_discovery;
 
-/// The updater's download address (`client/updater/src/main.rs`).
+/// Windows installer for the game's JDK.
 pub const JDK25_DOWNLOAD_URL: &str = "https://mirrors.huaweicloud.com/eclipse/temurin-compliance/temurin/25/jdk-25.0.3%2B9/OpenJDK25U-jdk_x64_windows_hotspot_25.0.3_9.msi";
 pub const MISSING_MESSAGE: &str = "没找到可用的完整版64位JDK25";
 
