@@ -194,12 +194,22 @@ def read_log(install: Path) -> str:
     return log.read_text(encoding="utf-8", errors="replace")
 
 
-def spawn_launcher(install: Path, platform: str, server_url: str, cwd: Path, extra_args: list[str] | None = None) -> subprocess.Popen:
+def spawn_launcher(
+    install: Path,
+    platform: str,
+    server_url: str,
+    cwd: Path,
+    extra_args: list[str] | None = None,
+    data_dir: Path | None = None,
+) -> subprocess.Popen:
     env = dict(os.environ)
     for secret in ("RDI_PROTO_USR", "RDI_PROTO_PWD"):
         env.pop(secret, None)
     env["RDI_PROTO_SERVER"] = server_url
-    env.pop("RDI_DATA_DIR", None)  # Release-layout uses the install folder next to `start`.
+    if data_dir is not None:
+        env["RDI_DATA_DIR"] = str(data_dir)
+    else:
+        env.pop("RDI_DATA_DIR", None)  # Release-layout uses the install folder next to `start`.
     exe = install / entry_name(platform)
     cmd = [str(exe), "--log", "debug", *(extra_args or [])]
     kwargs = {"start_new_session": True} if os.name != "nt" else {}
@@ -415,12 +425,15 @@ def main() -> int:
                     extract_pkg(args.rdi_release, platform, args.pkg_b, install_unicode)
                 server.clear_overrides()
                 server.take_requests()
+                (install_unicode / "logs/launcher.log").unlink(missing_ok=True)
                 proc = spawn_launcher(install_unicode, platform, server.base_url, unrelated_cwd)
                 try:
                     wait_for(lambda: "启动器更新检查结束" in read_log(install_unicode), timeout=90, label="repeat check settled")
                 finally:
                     stop_proc(proc)
                 reqs = server.take_requests()
+                if not any(r["path"] == f"/update2/{platform}/latest" for r in reqs):
+                    raise RuntimeError(f"Expected repeat check to query /update2/{platform}/latest, got: {reqs}")
                 dl = [r for r in reqs if r["path"].startswith(("/update2/blob/", "/update2/patch/"))]
                 if dl:
                     raise RuntimeError(f"Repeat check on B downloaded unexpectedly: {dl}")
@@ -570,25 +583,28 @@ def main() -> int:
             if platform != "windows-x64":
                 def scenario_readonly_root():
                     inst = work / "case-readonly"
+                    ro_data = work / "case-readonly-data"
+                    ro_data.mkdir(parents=True, exist_ok=True)
                     extract_pkg(args.rdi_release, platform, args.pkg_a, inst)
                     cfg, db = write_player_sentinels(inst)
-                    (inst / "logs").mkdir(parents=True, exist_ok=True)
                     (inst / "runtime/.staging").mkdir(parents=True, exist_ok=True)
                     server.clear_overrides()
                     os.chmod(inst, 0o555)
                     try:
-                        proc = spawn_launcher(inst, platform, server.base_url, unrelated_cwd)
+                        # Separate writable RDI_DATA_DIR (like /opt/rdi install with user data dir)
+                        # so startup lock & logs succeed while atomic swap in `inst` hits EACCES.
+                        proc = spawn_launcher(inst, platform, server.base_url, unrelated_cwd, data_dir=ro_data)
                         try:
-                            wait_for(lambda: "启动器更新检查结束" in read_log(inst), timeout=120, label="readonly update settled")
+                            wait_for(lambda: "启动器更新检查结束" in read_log(ro_data), timeout=120, label="readonly update settled")
                         finally:
                             stop_proc(proc)
                     finally:
                         os.chmod(inst, 0o755)
-                    log_text = read_log(inst)
+                    log_text = read_log(ro_data)
                     if sha1_file(inst / entry) != sha_a:
                         raise RuntimeError("Read-only root unexpectedly modified start")
                     if "权限不足" not in log_text and "Permission denied" not in log_text:
-                        raise RuntimeError("Expected explicit permission error in launcher.log")
+                        raise RuntimeError(f"Expected explicit permission error in launcher.log, got:\n{log_text[-1500:]}")
                     assert_player_sentinels(inst, cfg, db)
                     return "permission error reported cleanly, A and player data intact"
 

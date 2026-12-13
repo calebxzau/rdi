@@ -68,6 +68,49 @@ function Invoke-RdiRelease([string[]]$ReleaseArgs) {
     }
 }
 
+function Resolve-GhTool() {
+    $native = Get-Command gh -ErrorAction SilentlyContinue
+    if ($native) { return @{ Mode = 'native'; Path = $native.Source } }
+    $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if ($wsl) {
+        $null = & wsl.exe -- command -v gh 2>$null
+        if ($LASTEXITCODE -eq 0) { return @{ Mode = 'wsl'; Path = $wsl.Source } }
+    }
+    throw 'GitHub CLI (gh) not found on Windows PATH or in WSL. Install gh or run `gh auth login`.'
+}
+
+function ConvertTo-WslPath([string]$WinPath) {
+    $full = [System.IO.Path]::GetFullPath($WinPath)
+    if ($full -match '^([A-Za-z]):\\(.*)$') {
+        $drive = $Matches[1].ToLower()
+        $rest = $Matches[2].Replace('\', '/')
+        return "/mnt/$drive/$rest"
+    }
+    throw "Cannot convert path to WSL path: $WinPath"
+}
+
+function Invoke-Gh([hashtable]$GhTool, [string[]]$GhArgs) {
+    if ($GhTool.Mode -eq 'native') {
+        & $GhTool.Path @GhArgs
+    } else {
+        & $GhTool.Path -- gh @GhArgs
+    }
+    if ($LASTEXITCODE -ne 0) { throw "gh $($GhArgs -join ' ') failed with exit code $LASTEXITCODE" }
+}
+
+function Get-GitHubRepoSlug([string]$RepoDir) {
+    Push-Location $RepoDir
+    try {
+        $url = (& git remote get-url origin).Trim()
+        if ($url -match 'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$') {
+            return $Matches[1]
+        }
+        return ''
+    } finally {
+        Pop-Location
+    }
+}
+
 $Platforms = @($Platforms | Select-Object -Unique)
 if ($UpdaterServer -and ('windows-x64' -notin $Platforms)) {
     throw '-UpdaterServer is only allowed when windows-x64 is included in -Platforms'
@@ -127,9 +170,13 @@ $failures = [ordered]@{}
 
 $unixNeeded = @($Platforms | Where-Object { $_ -ne 'windows-x64' -and -not $LocalPackages.ContainsKey($_) })
 $resolvedRunId = $RunId
+$ghTool = $null
+$repoSlug = Get-GitHubRepoSlug $repo
+$repoArgs = if ($repoSlug) { @('-R', $repoSlug) } else { @() }
 
 if ($unixNeeded.Count -gt 0) {
     try {
+        $ghTool = Resolve-GhTool
         Push-Location $repo
         try {
             $remoteLine = (& git ls-remote origin "refs/heads/$Branch").Trim()
@@ -146,15 +193,15 @@ if ($unixNeeded.Count -gt 0) {
             $pick = if ($unixNeeded.Count -eq 1) { $unixNeeded[0] } else { 'all' }
             $dispatchTime = (Get-Date).ToUniversalTime().AddSeconds(-5)
             Write-Host "== Dispatching launcher-release.yml (branch=$Branch, platforms=$pick, sha=$ExpectedSha)"
-            & gh workflow run launcher-release.yml --ref $Branch -f "platforms=$pick"
-            if ($LASTEXITCODE -ne 0) { throw "gh workflow run failed with exit code $LASTEXITCODE" }
+            Invoke-Gh $ghTool (@('workflow', 'run', 'launcher-release.yml', '--ref', $Branch, '-f', "platforms=$pick") + $repoArgs)
 
             $deadline = (Get-Date).AddMinutes(3)
             while ((Get-Date) -lt $deadline) {
                 Start-Sleep -Seconds 5
-                $runsJson = & gh run list --workflow launcher-release.yml --branch $Branch --event workflow_dispatch --limit 10 --json databaseId,headSha,createdAt,status
-                if ($LASTEXITCODE -ne 0) { continue }
-                $runs = $runsJson | ConvertFrom-Json
+                try {
+                    $runsJson = Invoke-Gh $ghTool (@('run', 'list', '--workflow', 'launcher-release.yml', '--branch', $Branch, '--event', 'workflow_dispatch', '--limit', '10', '--json', 'databaseId,headSha,createdAt,status') + $repoArgs)
+                } catch { continue }
+                $runs = ($runsJson -join "`n") | ConvertFrom-Json
                 $match = $runs | Where-Object {
                     $_.headSha -eq $ExpectedSha -and ([DateTime]::Parse($_.createdAt).ToUniversalTime() -ge $dispatchTime)
                 } | Select-Object -First 1
@@ -170,13 +217,21 @@ if ($unixNeeded.Count -gt 0) {
         }
 
         # Confirm the run's headSha matches ExpectedSha before waiting/downloading.
-        $runMeta = (& gh run view $resolvedRunId --json databaseId,headSha,status,conclusion,url) | ConvertFrom-Json
+        $runMetaRaw = Invoke-Gh $ghTool (@('run', 'view', "$resolvedRunId", '--json', 'databaseId,headSha,status,conclusion,url') + $repoArgs)
+        $runMeta = ($runMetaRaw -join "`n") | ConvertFrom-Json
         if ($runMeta.headSha -ne $ExpectedSha) {
             throw "Workflow run $resolvedRunId headSha ($($runMeta.headSha)) does not match expected commit $ExpectedSha"
         }
-        Write-Host "== Waiting for workflow run $resolvedRunId ($($runMeta.url))"
-        & gh run watch $resolvedRunId --exit-status
-        # Do not abort immediately if one matrix leg failed; inspect each platform artifact independently.
+        if ($runMeta.status -ne 'completed') {
+            Write-Host "== Waiting for workflow run $resolvedRunId ($($runMeta.url))"
+            try {
+                Invoke-Gh $ghTool (@('run', 'watch', "$resolvedRunId", '--exit-status') + $repoArgs)
+            } catch {
+                Write-Warning "Workflow run $resolvedRunId had failing jobs; inspecting per-platform artifacts independently."
+            }
+        } else {
+            Write-Host "== Reusing completed workflow run $resolvedRunId ($($runMeta.url), conclusion=$($runMeta.conclusion))"
+        }
     } catch {
         foreach ($p in $unixNeeded) {
             $failures[$p] = "GitHub workflow failed: $($_.Exception.Message)"
@@ -214,8 +269,8 @@ foreach ($platform in $Platforms) {
         New-Item -ItemType Directory -Force -Path $artDir | Out-Null
         $artName = "rdi-$platform-$ExpectedSha"
         Write-Host "== Downloading artifact $artName from run $resolvedRunId"
-        & gh run download $resolvedRunId --name $artName --dir $artDir
-        if ($LASTEXITCODE -ne 0) { throw "Failed to download artifact $artName from run $resolvedRunId" }
+        $dlDir = if ($ghTool.Mode -eq 'wsl') { ConvertTo-WslPath $artDir } else { $artDir }
+        Invoke-Gh $ghTool (@('run', 'download', "$resolvedRunId", '--name', $artName, '--dir', $dlDir) + $repoArgs)
 
         $metaPath = Join-Path $artDir 'package-meta.json'
         if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) { throw "Artifact $artName missing package-meta.json" }
