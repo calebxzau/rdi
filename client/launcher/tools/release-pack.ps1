@@ -54,7 +54,7 @@ try {
 }
 $launcher = Join-Path $ship "$triple\release\rdi-launcher.exe"
 
-# 2. Game runtime jars (`:ui-service:gameRuntime` until J6 removes the service).
+# 2. Export the game runtime jars with `:ui-service:gameRuntime`.
 $gameRuntime = Join-Path $client 'ui\ui-service\build\game-runtime'
 if (-not $SkipGameRuntime) {
     Push-Location (Join-Path $client 'ui')

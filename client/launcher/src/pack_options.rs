@@ -104,7 +104,7 @@ fn open(db: &Path) -> Result<Connection> {
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    // Slint, ui-service and Compose may hold the file at the same time.
+    // Slint and Compose may hold the file at the same time.
     connection.busy_timeout(Duration::from_secs(5))?;
     let application_id: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
     ensure!(application_id == APPLICATION_ID, "启动器数据文件不属于RDI");
