@@ -36,11 +36,12 @@ env:
   SLINT_EMIT_DEBUG_INFO: '1'
 jobs:
   plan:
-    # The window and game matrices: every platform on push and schedule, a dispatch may pick one.
+    # The window, update-e2e and game matrices: every platform on push and schedule, a dispatch may pick one.
     # A job-level `if` cannot read `matrix`, and an excluded entry comes back through `include`.
     runs-on: ubuntu-24.04
     outputs:
       window: ${{ steps.pick.outputs.window }}
+      update_e2e: ${{ steps.pick.outputs.update_e2e }}
       game: ${{ steps.pick.outputs.game }}
     steps:
       - id: pick
@@ -55,14 +56,23 @@ jobs:
               {"name": "ubuntu-24.04-x11", "os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "display": "x11"},
               {"name": "ubuntu-24.04-wayland", "os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "display": "wayland"},
           ]
+          update_e2e = [
+              {"os": "macos-15", "platform": "macos-arm64", "display": "native"},
+              {"os": "ubuntu-22.04", "platform": "linux-x64", "display": "x11"},
+          ]
           game = [
               {"os": "macos-15", "artifact": "launcher-macos-arm64", "platform": "macos-arm64"},
               {"os": "ubuntu-24.04", "artifact": "launcher-linux-x64", "platform": "linux-x64"},
           ]
           pick = os.environ["PICK"]
           def keep(entry):
-              return pick == "all" or entry["artifact"].startswith(f"launcher-{pick}-")
+              if pick == "all":
+                  return True
+              if "artifact" in entry:
+                  return entry["artifact"].startswith(f"launcher-{pick}-")
+              return entry["platform"].startswith(f"{pick}-")
           print("window=" + json.dumps([e for e in window if keep(e)]))
+          print("update_e2e=" + json.dumps([e for e in update_e2e if keep(e)]))
           print("game=" + json.dumps([e for e in game if keep(e)]))
           EOF
 
@@ -195,6 +205,105 @@ jobs:
         if: always()
         with:
           name: window-${{ matrix.name }}
+          path: client/launcher/target/ci-out/
+
+  update-e2e:
+    # Extracted Release A -> B self-update, first-frame confirmation, rollback and fault recovery
+    # (distinct from the preview Slint MCP window smoke test above).
+    needs: [plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.update_e2e) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: client/launcher
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils libfontconfig1-dev libxkbcommon-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev \
+            mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libfontconfig1 xvfb openbox
+      - name: Export game runtime for this runner
+        working-directory: client/ui
+        run: >-
+          bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
+          -x :local-proxy-natives:buildLocalProxy
+      - name: Build two real Release packages (A and B)
+        run: |
+          cargo build --locked --release -p rdi-release
+          cargo build --locked --release --features release-layout --bin start
+          mkdir -p target/e2e-pkgs
+          target/release/rdi-release pack \
+            --platform "$PLATFORM" \
+            --cargo-toml Cargo.toml \
+            --launcher target/release/start \
+            --license ../../LICENSE \
+            --game-runtime ../ui/ui-service/build/game-runtime \
+            --mod-catalog ../ui/mod-catalog/src/main/resources/mod_catalog.db \
+            --out target/e2e-pkgs/client-a.tar.zst
+
+          # Build observable version B (bump patch version temporarily in Cargo.toml & Cargo.lock).
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+          toml_path = Path("Cargo.toml")
+          toml_text = toml_path.read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', toml_text, re.M)
+          assert m, "version not found"
+          old_v = m.group(0)
+          ver_a = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+          ver_b = f"{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+          toml_path.write_text(toml_text.replace(old_v, f'version = "{ver_b}"', 1), encoding="utf-8")
+          lock_path = Path("Cargo.lock")
+          lock_text = lock_path.read_text(encoding="utf-8")
+          lock_text = lock_text.replace(f'name = "rdi-launcher"\nversion = "{ver_a}"', f'name = "rdi-launcher"\nversion = "{ver_b}"', 1)
+          lock_path.write_text(lock_text, encoding="utf-8")
+          print(f"Prepared release B version: {ver_a} -> {ver_b}")
+          EOF
+          cargo build --locked --release --features release-layout --bin start
+          target/release/rdi-release pack \
+            --platform "$PLATFORM" \
+            --cargo-toml Cargo.toml \
+            --launcher target/release/start \
+            --license ../../LICENSE \
+            --game-runtime ../ui/ui-service/build/game-runtime \
+            --mod-catalog ../ui/mod-catalog/src/main/resources/mod_catalog.db \
+            --out target/e2e-pkgs/client-b.tar.zst
+          git checkout -- Cargo.toml Cargo.lock
+      - name: Run Release update and fault-recovery E2E
+        env:
+          SLINT_WGPU_CPU: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          out="$PWD/target/ci-out/update-e2e-$PLATFORM"
+          mkdir -p "$out"
+          cmd=(python3 tools/ci/update_e2e.py --platform "$PLATFORM" --pkg-a target/e2e-pkgs/client-a.tar.zst --pkg-b target/e2e-pkgs/client-b.tar.zst --rdi-release target/release/rdi-release --out "$out")
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & ${cmd[*]}"
+          else
+            "${cmd[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update-e2e-${{ matrix.platform }}
           path: client/launcher/target/ci-out/
 
   game:
