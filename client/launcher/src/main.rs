@@ -95,11 +95,12 @@ fn main() -> std::process::ExitCode {
     if std::env::args().nth(1).as_deref() == Some(crash_watch::WATCH_ARG) {
         return crash_watch::watch(&std::env::args().skip(2).collect::<Vec<_>>());
     }
-    // J6c: a staged launcher proves it can create its GPU device before it replaces this one.
-    // Nothing else runs: no data folder, lock or log, since it starts from the staging folder.
+    // J6c/N3c: a staged launcher proves it can run, passes GPU setup (Windows) and validates the
+    // combined runtime view before it replaces this one. Nothing else runs: no data folder, lock
+    // or log, since it starts from the staging folder.
     if std::env::args().nth(1).as_deref() == Some(update::SELF_CHECK_ARG) {
-        let software = std::env::args().nth(2).as_deref() == Some(update::SELF_CHECK_SOFTWARE);
-        return match gpu_setup::self_check(software) {
+        let extra: Vec<String> = std::env::args().skip(2).collect();
+        return match update::run_self_check(&extra) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error:#}");
@@ -146,7 +147,7 @@ fn run() -> anyhow::Result<()> {
     if !config.ignored.is_empty() {
         tracing::info!(arguments = ?config.ignored, "Ignoring arguments of the old start.exe");
     }
-    // J6c: the release layout updates itself; before the GPU, so a broken UI can be replaced.
+    // J6c/N3c: the release layout updates itself; before the GPU, so a broken UI can be replaced.
     let install = paths::install_dir()
         .zip(update::PLATFORM)
         .map(|(dir, platform)| update::Install::new(dir, platform));
@@ -156,6 +157,11 @@ fn run() -> anyhow::Result<()> {
         update::relaunch(&launcher);
         return Ok(());
     }
+    // Captured once at start before any background update can swap the binary on disk, so
+    // `pending::confirm` can prove this running process really is the pending new launcher.
+    let running_exe_sha1 = install
+        .as_ref()
+        .and_then(|install| update::local::sha1_file(&install.launcher_path()).ok().flatten());
     // 兼容模式显示: decided before the update starts, as its self-check follows it.
     let render = render_mode::start(
         &data,
@@ -211,12 +217,12 @@ fn run() -> anyhow::Result<()> {
     }
     selector = selector.renderer_name(config.renderer.clone());
     if let Err(error) = selector.select() {
-        return early_failure(guarded, &data, instance, error.into());
+        return early_failure(guarded, &data, install.as_ref(), instance, error.into());
     }
     log_stage("backend-selected");
     let ui = match AppWindow::new() {
         Ok(ui) => ui,
-        Err(error) => return early_failure(guarded, &data, instance, error.into()),
+        Err(error) => return early_failure(guarded, &data, install.as_ref(), instance, error.into()),
     };
     // 「RDI 6.8.0」 in every build (owner, 2026-11-28), as the task manager shows it.
     ui.set_window_title(concat!("RDI ", env!("RDI_APP_VERSION")).into());
@@ -290,6 +296,7 @@ fn run() -> anyhow::Result<()> {
     }
     log_stage("app-created");
     let confirm_install = install.clone();
+    let confirm_exe_sha1 = running_exe_sha1.clone();
     // Set at the first frame; a guarded start that fails before it falls back.
     let drawn = Rc::new(std::cell::Cell::new(false));
     let render_drawn = drawn.clone();
@@ -528,9 +535,9 @@ fn run() -> anyhow::Result<()> {
                         "First frame"
                     );
                     first = false;
-                    // J6c: this launcher opened its window, so the update that brought it stays.
+                    // J6c/N3c: this launcher opened its window, so the update that brought it stays.
                     if let Some(install) = &confirm_install {
-                        update::pending::confirm(install);
+                        update::pending::confirm(install, confirm_exe_sha1.as_deref());
                     }
                     render_drawn.set(true);
                     if render_guarded {
@@ -558,10 +565,11 @@ fn run() -> anyhow::Result<()> {
                 // Nothing reports its first frame, so its window counts as open once the event
                 // loop runs; otherwise every update would roll back after three starts.
                 let install = install.clone();
+                let running_exe_sha1 = running_exe_sha1.clone();
                 slint::Timer::single_shot(Duration::from_secs(1), move || {
                     tracing::info!(elapsed_ms = started.elapsed().as_millis(), "First frame (software renderer, assumed)");
                     if let Some(install) = &install {
-                        update::pending::confirm(install);
+                        update::pending::confirm(install, running_exe_sha1.as_deref());
                     }
                 });
                 Ok(())
@@ -684,12 +692,13 @@ fn run() -> anyhow::Result<()> {
         tracing::warn!(?error, "Hiding the closed window failed");
     }
     if software_relaunch {
-        update::relaunch(&std::env::current_exe()?);
+        let target = install.as_ref().map(update::Install::launcher_path).unwrap_or(std::env::current_exe()?);
+        update::relaunch(&target);
     } else if restart.get()
         && let Some(install) = &install
     {
         tracing::info!("Restarting the updated launcher");
-        update::relaunch(&install.root.join("start.exe"));
+        update::relaunch(&install.launcher_path());
     }
     Ok(())
 }
@@ -703,12 +712,19 @@ fn parade_unseen(ui: &AppWindow, frozen: bool) -> bool {
 
 /// 兼容模式显示: a guarded GPU start whose window failed before its first frame records the
 /// fallback and starts the launcher again, which then uses the software renderer.
-fn early_failure(guarded: bool, data: &std::path::Path, instance: startup::InstanceLock, error: anyhow::Error) -> anyhow::Result<()> {
+fn early_failure(
+    guarded: bool,
+    data: &std::path::Path,
+    install: Option<&update::Install>,
+    instance: startup::InstanceLock,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
     if !guarded || !record_fallback(data, &error) {
         return Err(error);
     }
     drop(instance);
-    update::relaunch(&std::env::current_exe()?);
+    let target = install.map(update::Install::launcher_path).unwrap_or(std::env::current_exe()?);
+    update::relaunch(&target);
     Ok(())
 }
 

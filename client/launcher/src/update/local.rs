@@ -25,6 +25,10 @@ impl Install {
         Ok(self.root.join(relative))
     }
 
+    pub fn launcher_path(&self) -> PathBuf {
+        self.root.join(self.platform.launcher_entry())
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.root.join(crate::paths::RUNTIME_DIR)
     }
@@ -90,13 +94,35 @@ pub fn sha1_file(path: &Path) -> Result<Option<String>> {
     Ok(Some(writer.finish().1))
 }
 
-/// Writes through `<name>.partial` beside the target and a rename.
+/// Writes through `<name>.partial` beside the target, fsyncs file and parent directory, then renames.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     let dir = path.parent().context("没有上级目录")?;
     std::fs::create_dir_all(dir)?;
     let temp = partial(path);
-    std::fs::write(&temp, bytes).with_context(|| format!("写入{}失败", temp.display()))?;
-    rename_held(&temp, path).with_context(|| format!("写入{}失败", path.display()))
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        remove_own(&temp);
+        return Err(error).with_context(|| format!("写入{}失败", temp.display()));
+    }
+    rename_held(&temp, path).with_context(|| format!("写入{}失败", path.display()))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// Best-effort fsync of a directory entry table on Unix so renames survive power loss.
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(file) = std::fs::File::open(dir) {
+        let _ = file.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// How long [`rename_held`] keeps trying.

@@ -74,8 +74,8 @@ impl Mock {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 
-    /// Serves a release; `bases` are older contents per path to make patches from.
-    fn publish(&self, version: &str, files: &[(&str, &str, Vec<u8>)], bases: &[(&str, Vec<u8>)]) -> Manifest {
+    /// Serves a release for `platform`; `bases` are older contents per path to make patches from.
+    fn publish_for(&self, platform: Platform, version: &str, files: &[(&str, &str, Vec<u8>)], bases: &[(&str, Vec<u8>)]) -> Manifest {
         let mut entries = vec![];
         for (path, slot, content) in files {
             let sha1 = sha1_hex(content);
@@ -83,6 +83,9 @@ impl Mock {
             let mut patches = vec![];
             for (_, old) in bases.iter().filter(|(p, _)| p == path) {
                 let from = sha1_hex(old);
+                if from == sha1 {
+                    continue;
+                }
                 let patch = encode_patch(old, content, Vec::new()).unwrap();
                 patches.push(Patch { from: from.clone(), size: patch.len() as u64 });
                 self.reply(&format!("/update2/patch/{from}-{sha1}"), Reply::Body(patch));
@@ -97,10 +100,15 @@ impl Mock {
             });
             self.reply(&format!("/update2/blob/{sha1}"), Reply::Body(blob));
         }
-        let manifest = Manifest { schema: 1, version: version.into(), platform: PLATFORM_WINDOWS_X64.into(), files: entries };
+        let manifest = Manifest { schema: 1, version: version.into(), platform: platform.id().into(), files: entries };
         let envelope = serde_json::json!({"code": 0, "msg": "", "data": manifest});
-        self.reply("/update2/windows-x64/latest", Reply::Body(envelope.to_string().into_bytes()));
+        self.reply(&format!("/update2/{}/latest", platform.id()), Reply::Body(envelope.to_string().into_bytes()));
         manifest
+    }
+
+    /// Serves a Windows release; `bases` are older contents per path to make patches from.
+    fn publish(&self, version: &str, files: &[(&str, &str, Vec<u8>)], bases: &[(&str, Vec<u8>)]) -> Manifest {
+        self.publish_for(Platform::WindowsX64, version, files, bases)
     }
 }
 
@@ -208,7 +216,12 @@ async fn changed_files_come_as_patches_and_the_launcher_is_swapped() {
     assert_eq!(read(&install, "start.exe.old"), build(1, 1));
     let marker = pending::read(&install).unwrap();
     assert_eq!(marker.version, "6.8.1");
-    assert_eq!(marker.swaps, [Swap { target: "start.exe".into(), backup: "start.exe.old".into() }]);
+    assert_eq!(marker.swaps, [Swap {
+        target: "start.exe".into(),
+        backup: "start.exe.old".into(),
+        old_sha1: sha1_hex(&build(1, 1)),
+        new_sha1: sha1_hex(&build(1, 2)),
+    }]);
 }
 
 #[tokio::test]
@@ -347,10 +360,10 @@ fn three_failed_starts_restore_the_old_launcher_and_skip_its_release() {
     put(&install, "dxcompiler.dll", b"new dll");
     put(&install, "dxcompiler.dll.old", b"old dll");
     let swaps = vec![
-        Swap { target: "start.exe".into(), backup: "start.exe.old".into() },
-        Swap { target: "dxcompiler.dll".into(), backup: "dxcompiler.dll.old".into() },
+        Swap { target: "start.exe".into(), backup: "start.exe.old".into(), old_sha1: sha1_hex(b"old"), new_sha1: sha1_hex(b"new") },
+        Swap { target: "dxcompiler.dll".into(), backup: "dxcompiler.dll.old".into(), old_sha1: sha1_hex(b"old dll"), new_sha1: sha1_hex(b"new dll") },
     ];
-    pending::write(&install, &Pending { version: "6.8.1".into(), starts: 0, swaps, rolled_back: false }).unwrap();
+    pending::write(&install, &Pending { version: "6.8.1".into(), starts: 0, swaps, rolled_back: false, previous_installed: None }).unwrap();
     assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
     assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
     assert_eq!(pending::on_start(&install).unwrap(), OnStart::RolledBack { launcher: install.root.join("start.exe") });
@@ -359,7 +372,7 @@ fn three_failed_starts_restore_the_old_launcher_and_skip_its_release() {
     assert_eq!(pending::skipped_version(&install).as_deref(), Some("6.8.1"));
     // The restored launcher starts: no counting, and the failed files go once it shows.
     assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
-    pending::confirm(&install);
+    pending::confirm(&install, Some(&sha1_hex(b"old")));
     let names: Vec<String> = std::fs::read_dir(&install.root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert!(!names.iter().any(|n| n.contains(".failed-")), "{names:?}");
     assert!(install.root.join(PENDING).exists(), "the marker stays so 6.8.1 is skipped");
@@ -371,10 +384,22 @@ fn a_new_launcher_that_shows_its_window_keeps_the_update() {
     let install = Install::new(dir.to_path_buf(), Platform::WindowsX64);
     put(&install, "start.exe", b"new");
     put(&install, "start.exe.old", b"old");
-    let swaps = vec![Swap { target: "start.exe".into(), backup: "start.exe.old".into() }];
-    pending::write(&install, &Pending { version: "6.8.1".into(), starts: 0, swaps, rolled_back: false }).unwrap();
+    let swaps = vec![Swap {
+        target: "start.exe".into(),
+        backup: "start.exe.old".into(),
+        old_sha1: sha1_hex(b"old"),
+        new_sha1: sha1_hex(b"new"),
+    }];
+    pending::write(&install, &Pending { version: "6.8.1".into(), starts: 0, swaps, rolled_back: false, previous_installed: None }).unwrap();
+    // Old process before restart (starts == 0) must not confirm or delete backup.
+    pending::confirm(&install, Some(&sha1_hex(b"old")));
+    assert!(install.root.join("start.exe.old").exists() && install.root.join(PENDING).exists());
+    // New process starts once, then wrong binary sha1 still cannot confirm.
     assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
-    pending::confirm(&install);
+    pending::confirm(&install, Some(&sha1_hex(b"old")));
+    assert!(install.root.join("start.exe.old").exists() && install.root.join(PENDING).exists());
+    // Actual running new binary confirms and removes backup + marker.
+    pending::confirm(&install, Some(&sha1_hex(b"new")));
     assert!(!install.root.join("start.exe.old").exists() && !install.root.join(PENDING).exists());
     assert_eq!(read(&install, "start.exe"), b"new");
     assert_eq!(pending::skipped_version(&install), None);
@@ -387,7 +412,7 @@ async fn a_launcher_that_fails_its_self_check_is_kept_out_and_its_release_skippe
     let mock = Mock::start().await;
     update(&install, &mock.server(), mock.publish("6.8.0", &release(1), &[])).await.unwrap();
     mock.publish("6.8.1", &release(2), &[]);
-    let failing = |_: &std::path::Path| -> anyhow::Result<()> { anyhow::bail!("自检退出码exit code: 2") };
+    let failing = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { anyhow::bail!("自检退出码exit code: 2") };
     let error = super::install_latest(&install, PLATFORM_WINDOWS_X64, &mock.server(), &super::Status::default(), &failing)
         .await
         .unwrap_err();
@@ -399,14 +424,14 @@ async fn a_launcher_that_fails_its_self_check_is_kept_out_and_its_release_skippe
     assert_eq!(super::at_start(&install), None);
     assert_eq!(std::fs::read_dir(install.staging()).map_or(0, |d| d.count()), 0);
     mock.requests();
-    let never = |_: &std::path::Path| -> anyhow::Result<()> { panic!("6.8.1 is skipped") };
+    let never = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { panic!("6.8.1 is skipped") };
     let status = super::Status::default();
     super::install_latest(&install, PLATFORM_WINDOWS_X64, &mock.server(), &status, &never).await.unwrap();
     assert_eq!(status.get(), super::State::UpToDate);
     assert_eq!(mock.requests(), ["/update2/windows-x64/latest"]);
     // A fixed release has a new version and installs.
     mock.publish("6.8.2", &release(3), &[]);
-    let passing = |_: &std::path::Path| -> anyhow::Result<()> { Ok(()) };
+    let passing = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { Ok(()) };
     super::install_latest(&install, PLATFORM_WINDOWS_X64, &mock.server(), &status, &passing).await.unwrap();
     assert_eq!(read(&install, "start.exe"), build(1, 3));
     assert!(matches!(status.get(), super::State::Updated { version, restart: true } if version == "6.8.2"));
@@ -484,8 +509,9 @@ fn installed_json_and_paths_outside_the_rules_are_refused() {
     let bad_pending = Pending {
         version: "6.8.5".into(),
         starts: 1,
-        swaps: vec![Swap { target: "start".into(), backup: "start.old".into() }],
+        swaps: vec![Swap { target: "start".into(), backup: "start.old".into(), old_sha1: String::new(), new_sha1: String::new() }],
         rolled_back: false,
+        previous_installed: None,
     };
     pending::write(&install, &bad_pending).unwrap();
     assert!(pending::read(&install).is_none());
@@ -493,8 +519,9 @@ fn installed_json_and_paths_outside_the_rules_are_refused() {
     let traversal_pending = Pending {
         version: "6.8.5".into(),
         starts: 1,
-        swaps: vec![Swap { target: "start.exe".into(), backup: "../start.exe.old".into() }],
+        swaps: vec![Swap { target: "start.exe".into(), backup: "../start.exe.old".into(), old_sha1: String::new(), new_sha1: String::new() }],
         rolled_back: false,
+        previous_installed: None,
     };
     pending::write(&install, &traversal_pending).unwrap();
     assert!(pending::read(&install).is_none());
@@ -505,4 +532,324 @@ fn installed_json_and_paths_outside_the_rules_are_refused() {
     assert!(linux_install.path("dxcompiler.dll").is_err());
     pending::write(&linux_install, &bad_pending).unwrap();
     assert!(pending::read(&linux_install).is_some());
+}
+
+fn unix_release(platform: Platform, n: u8) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let media = platform.media_platform();
+    let zstd = platform.zstd_classifier();
+    let manifest = format!(
+        r#"{{"schema":1,"kotlin":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"media":["0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar","rev":{n}}}"#
+    );
+    vec![
+        ("start", "launcher", build(11, n)),
+        ("runtime/LICENSE.txt", "license", b"GPLv3".to_vec()),
+        ("runtime/mod_catalog.db", "mod-catalog", build(12, n)),
+        ("runtime/game-runtime/manifest.json", "game-runtime-manifest", manifest.into_bytes()),
+        ("runtime/game-runtime/0000000001/k1.jar", "k1", build(13, 1)),
+        ("runtime/game-runtime/0000000002/k2.jar", "k2", b"k2".to_vec()),
+        ("runtime/game-runtime/0000000003/k3.jar", "k3", b"k3".to_vec()),
+        ("runtime/game-runtime/0000000004/k4.jar", "k4", b"k4".to_vec()),
+        ("runtime/game-runtime/0000000005/k5.jar", "k5", b"k5".to_vec()),
+        ("runtime/game-runtime/0000000006/zstd-lib.jar", "zstd", b"zstd".to_vec()),
+        ("runtime/game-runtime/0000000007/m.jar", "media", b"m".to_vec()),
+        ("runtime/game-runtime/0000000008/ffmpeg.jar", "ffmpeg-natives", b"ff".to_vec()),
+        ("runtime/game-runtime/0000000009/fg.jar", "forgeguard", b"fg".to_vec()),
+    ]
+}
+
+#[tokio::test]
+async fn unix_delta_update_atomic_swap_confirm_and_damage_repair() {
+    for platform in [Platform::LinuxX64, Platform::MacosArm64] {
+        let base_dir = TestDir::new(&format!("unix-{platform}"));
+        // Includes space and Chinese characters to verify path handling.
+        let install_root = base_dir.to_path_buf().join("RDI 启动器 test");
+        std::fs::create_dir_all(&install_root).unwrap();
+        let install = Install::new(install_root, platform);
+        put(&install, "config.toml", b"player=keep");
+        let mock = Mock::start().await;
+
+        let first = mock.publish_for(platform, "6.8.5", &unix_release(platform, 1), &[]);
+        update(&install, &mock.server(), first.clone()).await.unwrap();
+        assert_installed(&install, &first);
+        assert_eq!(read(&install, "config.toml"), b"player=keep");
+
+        // Second check on same version: zero downloads.
+        let same_plan = plan::plan(&install, first.clone(), &mut Hashes::default()).unwrap();
+        assert!(same_plan.up_to_date());
+        assert_eq!(same_plan.download_bytes(), 0);
+
+        // Damaged file on same version is repaired cleanly.
+        put(&install, "runtime/mod_catalog.db", b"corrupted");
+        let repair_plan = plan::plan(&install, first.clone(), &mut Hashes::default()).unwrap();
+        assert!(!repair_plan.up_to_date());
+        update(&install, &mock.server(), first.clone()).await.unwrap();
+        assert_installed(&install, &first);
+
+        // Delta update A -> B: uses patches, swaps `start`, writes pending with old/new sha1.
+        let old = unix_release(platform, 1);
+        let bases: Vec<(&str, Vec<u8>)> = old.iter().map(|(p, _, c)| (*p, c.clone())).collect();
+        let second = mock.publish_for(platform, "6.8.6", &unix_release(platform, 2), &bases);
+        mock.requests();
+        let applied = update(&install, &mock.server(), second.clone()).await.unwrap();
+        assert!(applied.complete && applied.restart_needed);
+        assert!(mock.requests().iter().all(|r| !r.starts_with("/update2/blob/")), "all changed files patched");
+        assert_installed(&install, &second);
+        assert_eq!(read(&install, "start"), build(11, 2));
+        assert_eq!(read(&install, "start.old"), build(11, 1));
+        assert!(install.root.join(apply::PREV_RUNTIME_MANIFEST).is_file());
+        assert_eq!(read(&install, "config.toml"), b"player=keep");
+
+        // Old process cannot confirm before new process starts.
+        pending::confirm(&install, Some(&sha1_hex(&build(11, 1))));
+        assert!(install.root.join("start.old").is_file());
+        assert!(install.root.join(PENDING).is_file());
+
+        // New process starts and confirms.
+        assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+        pending::confirm(&install, Some(&sha1_hex(&build(11, 2))));
+        assert!(!install.root.join("start.old").exists());
+        assert!(!install.root.join(apply::PREV_RUNTIME_MANIFEST).exists());
+        assert!(!install.root.join(PENDING).exists());
+        assert_eq!(read(&install, "start"), build(11, 2));
+    }
+}
+
+#[tokio::test]
+async fn unix_crash_recovery_at_every_swap_stage_is_idempotent() {
+    let dir = TestDir::new("unix-crash-recovery");
+    let install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    let mock = Mock::start().await;
+    let first = mock.publish_for(Platform::LinuxX64, "6.8.5", &unix_release(Platform::LinuxX64, 1), &[]);
+    update(&install, &mock.server(), first.clone()).await.unwrap();
+
+    let second = mock.publish_for(Platform::LinuxX64, "6.8.6", &unix_release(Platform::LinuxX64, 2), &[]);
+    let plan = plan::plan(&install, second.clone(), &mut Hashes::default()).unwrap();
+    stage::stage(&install, &mock.server(), &plan, &mut |_| {}).await.unwrap();
+    apply::mark_ready(&install, &second).unwrap();
+
+    // Case A: crash AFTER backup + pending persisted, BEFORE atomic rename of `start`.
+    put(&install, "start.old", &build(11, 1));
+    put(&install, ".start.new-999", &build(11, 2));
+    pending::write(
+        &install,
+        &Pending {
+            version: "6.8.6".into(),
+            starts: 0,
+            swaps: vec![Swap {
+                target: "start".into(),
+                backup: "start.old".into(),
+                old_sha1: sha1_hex(&build(11, 1)),
+                new_sha1: sha1_hex(&build(11, 2)),
+            }],
+            rolled_back: false,
+            previous_installed: install.read_installed(),
+        },
+    )
+    .unwrap();
+    // `start` on disk still has old_sha1 -> on_start recognizes switch never completed,
+    // removes stale pending & temp prepared file, then finish_at_start completes the update.
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+    assert!(!install.root.join(".start.new-999").exists());
+    assert!(!install.root.join(PENDING).exists());
+    assert!(apply::finish_at_start(&install).unwrap().is_some());
+    assert_installed(&install, &second);
+    assert_eq!(read(&install, "start"), build(11, 2));
+
+    // Case B: crash AFTER atomic rename, BEFORE installed.json & removing ready.json.
+    apply::mark_ready(&install, &second).unwrap();
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+    assert_eq!(pending::read(&install).unwrap().starts, 1);
+    let resumed = apply::finish_at_start(&install).unwrap().unwrap();
+    assert!(resumed.complete);
+    assert!(!install.root.join(READY).exists());
+    // Pending backup and start count remain intact for confirmation.
+    assert_eq!(pending::read(&install).unwrap().starts, 1);
+    assert_eq!(read(&install, "start.old"), build(11, 1));
+}
+
+#[tokio::test]
+async fn rollback_restores_previous_runtime_manifest_and_reconciles_installed_json() {
+    let dir = TestDir::new("unix-rollback-runtime");
+    let install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    let mock = Mock::start().await;
+    let first = mock.publish_for(Platform::LinuxX64, "6.8.5", &unix_release(Platform::LinuxX64, 1), &[]);
+    update(&install, &mock.server(), first.clone()).await.unwrap();
+    let old_manifest = read(&install, apply::GAME_RUNTIME_MANIFEST);
+
+    let second = mock.publish_for(Platform::LinuxX64, "6.8.6", &unix_release(Platform::LinuxX64, 2), &[]);
+    update(&install, &mock.server(), second.clone()).await.unwrap();
+    assert_ne!(read(&install, apply::GAME_RUNTIME_MANIFEST), old_manifest);
+    // Simulate a leftover ready.json too: rollback MUST clear it so finish_at_start never re-applies 6.8.6.
+    apply::mark_ready(&install, &second).unwrap();
+
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::RolledBack { launcher: install.root.join("start") });
+    assert_eq!(read(&install, "start"), build(11, 1));
+    assert_eq!(read(&install, apply::GAME_RUNTIME_MANIFEST), old_manifest);
+    assert!(!install.root.join(READY).exists());
+    assert_eq!(install.read_installed().unwrap().version, "6.8.5");
+    assert!(pending::is_skipped(&install, "6.8.6"));
+
+    // Repeated at_start after rollback is idempotent and does not re-apply 6.8.6.
+    assert_eq!(super::at_start(&install), None);
+    assert_eq!(read(&install, "start"), build(11, 1));
+    assert_eq!(install.read_installed().unwrap().version, "6.8.5");
+
+    // Fixed version 6.8.7 can still upgrade cleanly.
+    let third = mock.publish_for(Platform::LinuxX64, "6.8.7", &unix_release(Platform::LinuxX64, 3), &[]);
+    let status = super::Status::default();
+    let passing = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { Ok(()) };
+    super::install_latest(&install, "linux-x64", &mock.server(), &status, &passing).await.unwrap();
+    assert_eq!(read(&install, "start"), build(11, 3));
+    assert_installed(&install, &third);
+}
+
+#[tokio::test]
+async fn remove_orphans_respects_pending_and_running_game_state() {
+    let dir = TestDir::new("orphan-safety");
+    let install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    let mock = Mock::start().await;
+    let first = mock.publish_for(Platform::LinuxX64, "6.8.5", &unix_release(Platform::LinuxX64, 1), &[]);
+    update(&install, &mock.server(), first).await.unwrap();
+
+    // Update to 6.8.6 with a new k1 jar path AND matching manifest.json so the old k1 jar becomes unreferenced once confirmed.
+    let mut second_files = unix_release(Platform::LinuxX64, 2);
+    let updated_manifest = String::from_utf8(second_files[3].2.clone())
+        .unwrap()
+        .replace("0000000001/k1.jar", "aaaaaaaaaa/k1.jar");
+    second_files[3].2 = updated_manifest.into_bytes();
+    second_files[4] = ("runtime/game-runtime/aaaaaaaaaa/k1.jar", "k1", build(13, 2));
+    let second = mock.publish_for(Platform::LinuxX64, "6.8.6", &second_files, &[]);
+    update(&install, &mock.server(), second).await.unwrap();
+
+    let old_jar = install.root.join("runtime/game-runtime/0000000001/k1.jar");
+    let no_games = dir.to_path_buf().join("running_games.json");
+    assert!(old_jar.is_file());
+
+    // 1. Unconfirmed pending update -> defer cleanup completely.
+    assert_eq!(apply::remove_orphans_with_games(&install, &no_games).unwrap(), 0);
+    assert!(old_jar.is_file());
+
+    // Confirm the update.
+    assert_eq!(pending::on_start(&install).unwrap(), OnStart::Continue);
+    pending::confirm(&install, Some(&sha1_hex(&build(11, 2))));
+
+    // 2. Unreadable running_games.json (unknown game state) -> defer game-runtime cleanup.
+    std::fs::write(&no_games, "{invalid json").unwrap();
+    assert_eq!(apply::remove_orphans_with_games(&install, &no_games).unwrap(), 0);
+    assert!(old_jar.is_file());
+
+    // 3. Clean running_games.json (no running games) -> old unreferenced jar is removed.
+    std::fs::remove_file(&no_games).unwrap();
+    assert!(apply::remove_orphans_with_games(&install, &no_games).unwrap() >= 1);
+    assert!(!old_jar.exists());
+    assert!(install.root.join("runtime/game-runtime/aaaaaaaaaa/k1.jar").is_file());
+}
+
+#[test]
+fn self_check_plan_validates_combined_staged_and_installed_view() {
+    let dir = TestDir::new("self-check-plan");
+    let install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    let media = Platform::LinuxX64.media_platform();
+    let zstd = Platform::LinuxX64.zstd_classifier();
+
+    // Unchanged jars live in install root; new manifest & mod_catalog live in staging.
+    put(&install, "runtime/LICENSE.txt", b"GPLv3");
+    put(&install, "runtime/game-runtime/0000000001/k1.jar", b"k1");
+    put(&install, "runtime/game-runtime/0000000002/k2.jar", b"k2");
+    put(&install, "runtime/game-runtime/0000000003/k3.jar", b"k3");
+    put(&install, "runtime/game-runtime/0000000004/k4.jar", b"k4");
+    put(&install, "runtime/game-runtime/0000000005/k5.jar", b"k5");
+    put(&install, &format!("runtime/game-runtime/0000000006/zstd-{zstd}.jar"), b"zstd");
+    put(&install, "runtime/game-runtime/0000000007/m.jar", b"m");
+    put(&install, &format!("runtime/game-runtime/0000000008/ffmpeg-{media}.jar"), b"ff");
+    put(&install, "runtime/game-runtime/0000000009/fg.jar", b"fg");
+
+    let staged_catalog = install.staging().join("staged-mod_catalog.db");
+    let staged_manifest = install.staging().join("staged-manifest.json");
+    std::fs::create_dir_all(install.staging()).unwrap();
+    std::fs::write(&staged_catalog, b"db").unwrap();
+    let manifest_json = format!(
+        r#"{{"schema":1,"kotlin":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"media":["0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
+    );
+    std::fs::write(&staged_manifest, &manifest_json).unwrap();
+
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("runtime/LICENSE.txt".into(), install.root.join("runtime/LICENSE.txt"));
+    files.insert("runtime/mod_catalog.db".into(), staged_catalog);
+    files.insert(apply::GAME_RUNTIME_MANIFEST.into(), staged_manifest.clone());
+    for rel in [
+        "0000000001/k1.jar",
+        "0000000002/k2.jar",
+        "0000000003/k3.jar",
+        "0000000004/k4.jar",
+        "0000000005/k5.jar",
+        &format!("0000000006/zstd-{zstd}.jar"),
+        "0000000007/m.jar",
+        &format!("0000000008/ffmpeg-{media}.jar"),
+        "0000000009/fg.jar",
+    ] {
+        let key = format!("runtime/game-runtime/{rel}");
+        files.insert(key.clone(), install.root.join(&key));
+    }
+
+    let check_plan = super::SelfCheckPlan { platform: "linux-x64".into(), files };
+    super::verify_self_check_plan(Platform::LinuxX64, &check_plan).unwrap();
+    // Wrong platform rejected.
+    assert!(super::verify_self_check_plan(Platform::MacosArm64, &check_plan).is_err());
+    // Missing jar rejected.
+    let mut missing = check_plan.clone();
+    missing.files.remove("runtime/game-runtime/0000000003/k3.jar");
+    assert!(super::verify_self_check_plan(Platform::LinuxX64, &missing).is_err());
+}
+
+#[tokio::test]
+async fn loopback_server_never_uses_backup_node() {
+    let endpoint = crate::route::Endpoint { primary: "http://127.0.0.1:18080".into(), debug: false };
+    let server = Server::discover(reqwest::Client::new(), &endpoint).await;
+    assert_eq!(server.bases, ["http://127.0.0.1:18080"]);
+}
+
+#[tokio::test]
+async fn corrupt_blob_wrong_platform_and_offline_keep_original_install_intact() {
+    let dir = TestDir::new("fault-injection");
+    let install = Install::new(dir.to_path_buf(), Platform::LinuxX64);
+    put(&install, "config.toml", b"player=safe");
+    let mock = Mock::start().await;
+    let first = mock.publish_for(Platform::LinuxX64, "6.8.5", &unix_release(Platform::LinuxX64, 1), &[]);
+    update(&install, &mock.server(), first.clone()).await.unwrap();
+
+    // 1. Corrupt full blob: fails verification and never touches `start` or `config.toml`.
+    let second = mock.publish_for(Platform::LinuxX64, "6.8.6", &unix_release(Platform::LinuxX64, 2), &[]);
+    let start_file = second.files.iter().find(|f| f.path == "start").unwrap();
+    let bad_blob = encode_blob(b"tampered bytes".as_slice(), Vec::new()).unwrap();
+    // Keep same manifest zst_size check consistent by tampering manifest or serving wrong decompressed bytes
+    // with matching compressed length via a same-size corrupted zstd payload:
+    let mut manifest_bad = second.clone();
+    manifest_bad.files.iter_mut().find(|f| f.path == "start").unwrap().zst_size = bad_blob.len() as u64;
+    mock.reply(&format!("/update2/blob/{}", start_file.sha1), Reply::Body(bad_blob));
+    let envelope = serde_json::json!({"code": 0, "msg": "", "data": manifest_bad});
+    mock.reply("/update2/linux-x64/latest", Reply::Body(envelope.to_string().into_bytes()));
+    let passing = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { Ok(()) };
+    assert!(super::install_latest(&install, "linux-x64", &mock.server(), &super::Status::default(), &passing).await.is_err());
+    assert_eq!(read(&install, "start"), build(11, 1));
+    assert_eq!(read(&install, "config.toml"), b"player=safe");
+
+    // 2. Wrong platform manifest served on linux-x64 route is rejected before staging.
+    let win_manifest = mock.publish_for(Platform::WindowsX64, "6.8.7", &release(2), &[]);
+    let wrong_env = serde_json::json!({"code": 0, "msg": "", "data": win_manifest});
+    mock.reply("/update2/linux-x64/latest", Reply::Body(wrong_env.to_string().into_bytes()));
+    assert!(super::install_latest(&install, "linux-x64", &mock.server(), &super::Status::default(), &passing).await.is_err());
+    assert_eq!(read(&install, "start"), build(11, 1));
+    assert_eq!(read(&install, "config.toml"), b"player=safe");
+
+    // 3. Offline server returns error and leaves local install intact.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let offline = Server { http: reqwest::Client::new(), bases: vec![dead] };
+    assert!(super::install_latest(&install, "linux-x64", &offline, &super::Status::default(), &passing).await.is_err());
+    assert_eq!(read(&install, "start"), build(11, 1));
+    assert_eq!(read(&install, "config.toml"), b"player=safe");
 }

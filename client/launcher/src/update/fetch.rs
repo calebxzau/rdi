@@ -26,11 +26,12 @@ pub enum Latest {
 
 impl Server {
     /// The faster entry from `server-entry` (best effort), then the primary address. A local test
-    /// master (`RDI_PROTO_SERVER`) is the only address, as for other requests.
+    /// master (`RDI_PROTO_SERVER` or any loopback address) is the only address, so tests never
+    /// query external services or fall back to production.
     pub async fn discover(http: reqwest::Client, endpoint: &crate::route::Endpoint) -> Self {
         let primary = endpoint.primary.trim_end_matches('/').to_owned();
         let mut bases = vec![];
-        if !endpoint.debug {
+        if !endpoint.debug && !is_loopback_url(&primary) {
             match backup_base(&http, &primary).await {
                 Ok(Some(backup)) if backup != primary => bases.push(backup),
                 Ok(_) => {}
@@ -140,4 +141,14 @@ async fn backup_base(http: &reqwest::Client, primary: &str) -> Result<Option<Str
     let mut state = crate::route::RouteState::default();
     state.apply(&entry);
     Ok(state.use_backup_node.then(|| state.server_base(primary)))
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return false };
+    let Some(host) = parsed.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }

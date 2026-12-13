@@ -1,10 +1,10 @@
 //! Downloads and decodes every file of a plan into the staging folder. Nothing in the install
 //! folder changes here. A patch that fails in any way falls back to the whole file.
 use super::fetch::Server;
-use super::local::{Install, partial, remove_own, sha1_file};
+use super::local::{Install, partial, remove_own, sha1_file, sync_dir};
 use super::plan::{Plan, Source, Step, staged_path};
 use anyhow::{Context, Result, ensure};
-use rdi_update_format::{HashingWriter, decode_blob, decode_patch};
+use rdi_update_format::{HashingWriter, ManifestFile, decode_blob, decode_patch};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,10 @@ pub async fn stage(install: &Install, server: &Server, plan: &Plan, report: &mut
     report(progress);
     for step in &plan.steps {
         match &step.source {
-            Source::Keep | Source::Staged => {}
+            Source::Keep => {}
+            Source::Staged => {
+                ensure_launcher_executable(install, &step.file)?;
+            }
             Source::Local { path } => {
                 let copied = std::fs::File::open(path)
                     .map_err(anyhow::Error::from)
@@ -32,6 +35,7 @@ pub async fn stage(install: &Install, server: &Server, plan: &Plan, report: &mut
                     progress.total += step.file.zst_size;
                     stage_blob(install, server, step, &mut progress, report).await?;
                 }
+                ensure_launcher_executable(install, &step.file)?;
             }
             Source::Patch { base, from, size } => {
                 match stage_patch(install, server, step, base, from, *size, &mut progress, report).await {
@@ -42,8 +46,12 @@ pub async fn stage(install: &Install, server: &Server, plan: &Plan, report: &mut
                         stage_blob(install, server, step, &mut progress, report).await?;
                     }
                 }
+                ensure_launcher_executable(install, &step.file)?;
             }
-            Source::Blob { .. } => stage_blob(install, server, step, &mut progress, report).await?,
+            Source::Blob { .. } => {
+                stage_blob(install, server, step, &mut progress, report).await?;
+                ensure_launcher_executable(install, &step.file)?;
+            }
         }
     }
     Ok(())
@@ -106,6 +114,9 @@ fn decode_into(install: &Install, step: &Step, decode: impl FnOnce(&mut HashingW
         writer.into_inner().map_err(|error| error.into_error())?.sync_all()?;
         ensure!(written == step.file.size && sha1 == step.file.sha1, "解出的文件与版本清单不符");
         std::fs::rename(&temp, &staged)?;
+        if let Some(dir) = staged.parent() {
+            sync_dir(dir);
+        }
         Ok(staged.clone())
     })();
     if result.is_err() {
@@ -114,9 +125,29 @@ fn decode_into(install: &Install, step: &Step, decode: impl FnOnce(&mut HashingW
     result.map(drop)
 }
 
+/// Explicitly sets 0755 on Unix for a staged launcher entry (and 0644 on non-entry files),
+/// regardless of whether the staged file came from blob, patch, local copy or a reused staging file.
+pub fn ensure_launcher_executable(install: &Install, file: &ManifestFile) -> Result<()> {
+    let staged = staged_path(install, file);
+    if !staged.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if file.path == install.platform.launcher_entry() { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("设置{}权限为{:04o}失败", staged.display(), mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (install, file, staged);
+    Ok(())
+}
+
 /// The staged file of `step`, checked again before it is moved into place.
 pub fn verified_staged(install: &Install, step: &Step) -> Result<PathBuf> {
     let staged = staged_path(install, &step.file);
     ensure!(sha1_file(&staged)?.as_deref() == Some(step.file.sha1.as_str()), "{}的更新文件缺失或损坏", step.file.path);
+    ensure_launcher_executable(install, &step.file)?;
     Ok(staged)
 }

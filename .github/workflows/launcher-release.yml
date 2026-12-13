@@ -90,7 +90,7 @@ jobs:
           test -f "$extract_dir/rdi/runtime/game-runtime/manifest.json"
           # Run from an unrelated working directory so the launcher proves CWD-independent runtime discovery.
           cd "$RUNNER_TEMP"
-          "$extract_dir/rdi/start" --self-check
+          "$extract_dir/rdi/start" --self-check --require-runtime
       - uses: actions/upload-artifact@v4
         with:
           name: rdi-${{ matrix.platform }}-${{ github.sha }}
