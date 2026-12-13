@@ -1,62 +1,135 @@
-"""Build a portable Slint archive from client/launcher and the native gameRuntime export."""
+"""Build and verify Unix Slint packages from client/launcher using rdi-release.
+
+Rust (`rdi-release pack` and `rdi-release extract`) is the single source of truth for file
+selection, binary architecture validation, platform game-runtime verification, sha1 jar folders,
+and `runtime/installed.json`. This script wraps the verified files into the outer portable
+`rdi-<version>-<platform>.tar.gz`, keeps the standard `client.tar.zst`, writes SHA-256 files for
+both, and records `package-meta.json` for release orchestration.
+"""
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
-CLASSIFIERS = {
-    "linux-x64": ("linux-x86_64-gpl", "linux_amd64"),
-    "macos-arm64": ("macosx-arm64-gpl", "darwin_aarch64"),
-}
-UI = Path("../ui")
-RUNTIME = UI / "ui-service/build/game-runtime"
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def runtime_files(platform):
-    media, zstd = CLASSIFIERS[platform]
-    manifest = RUNTIME / "manifest.json"
-    data = json.loads(manifest.read_text(encoding="utf-8"))
-    if data["schema"] != 1 or len(data["kotlin"]) != 5:
-        raise ValueError("Unsupported game runtime manifest")
-    if data["mediaPlatform"] != media or data["mediaNative"] not in data["media"]:
-        raise ValueError(f"Missing FFmpeg runtime for {media}")
-    if not data["zstd"] or not all(name.endswith(f"-{zstd}.jar") for name in data["zstd"]):
-        raise ValueError(f"Expected zstd-jni for {zstd}")
-    yield manifest
-    for name in data["kotlin"] + data["media"] + data["zstd"] + [data["forgeguard"]]:
-        if Path(name).name != name or not name.endswith(".jar"):
-            raise ValueError(f"Invalid runtime jar name {name!r}")
-        yield RUNTIME / name
+def write_sha256(path: Path) -> str:
+    digest = sha256_file(path)
+    path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="ascii")
+    return digest
 
 
-def package(platform, version):
+def package(platform: str) -> None:
+    if platform not in ("linux-x64", "macos-arm64"):
+        raise ValueError(f"Unsupported Unix platform {platform!r}")
+
     output = Path("target/portable")
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f"rdi-{version}-{platform}.tar.gz"
-    files = {
-        "start": Path("target/release/start"),
-        "runtime/LICENSE.txt": Path("../../LICENSE"),
-        "runtime/mod_catalog.db": UI / "mod-catalog/src/main/resources/mod_catalog.db",
-    }
-    for path in runtime_files(platform):
-        files[f"runtime/game-runtime/{path.name}"] = path
-    with tarfile.open(archive, "w:gz") as tar:
-        for name, path in files.items():
-            info = tar.gettarinfo(str(path), arcname=f"rdi/{name}")
-            if not info.isfile() or not info.size:
-                raise ValueError(f"Missing or empty file {path}")
-            info.mode = 0o644 if name.startswith("runtime/") else 0o755
-            with path.open("rb") as source:
-                tar.addfile(info, source)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix(".gz.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    standard = output / "client.tar.zst"
+
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--release",
+            "--locked",
+            "-p",
+            "rdi-release",
+            "--",
+            "pack",
+            "--platform",
+            platform,
+            "--cargo-toml",
+            "Cargo.toml",
+            "--launcher",
+            "target/release/start",
+            "--license",
+            "../../LICENSE",
+            "--game-runtime",
+            "../ui/ui-service/build/game-runtime",
+            "--mod-catalog",
+            "../ui/mod-catalog/src/main/resources/mod_catalog.db",
+            "--out",
+            str(standard),
+        ],
+        check=True,
+    )
+
+    with TemporaryDirectory(prefix=f"rdi-portable-{platform}-") as work:
+        root = Path(work) / "rdi"
+        subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--release",
+                "--locked",
+                "-p",
+                "rdi-release",
+                "--",
+                "extract",
+                "--platform",
+                platform,
+                "--package",
+                str(standard),
+                "--out",
+                str(root),
+            ],
+            check=True,
+        )
+
+        installed_path = root / "runtime/installed.json"
+        installed = json.loads(installed_path.read_text(encoding="utf-8"))
+        if installed["platform"] != platform:
+            raise ValueError(f"installed.json platform mismatch: {installed['platform']!r} != {platform!r}")
+        version = installed["version"]
+
+        expected_rel = sorted([entry["path"] for entry in installed["files"]] + ["runtime/installed.json"])
+        actual_rel = sorted(
+            p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()
+        )
+        if actual_rel != expected_rel:
+            raise ValueError(f"Extracted files mismatch: actual={actual_rel} expected={expected_rel}")
+
+        archive = output / f"rdi-{version}-{platform}.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for rel in expected_rel:
+                path = root / rel
+                info = tar.gettarinfo(str(path), arcname=f"rdi/{rel}")
+                if not info.isfile() or not info.size:
+                    raise ValueError(f"Missing or empty file {path}")
+                info.mode = 0o755 if rel == "start" else 0o644
+                with path.open("rb") as source:
+                    tar.addfile(info, source)
+
+        standard_sha256 = write_sha256(standard)
+        portable_sha256 = write_sha256(archive)
+        meta = {
+            "platform": platform,
+            "version": version,
+            "gitSha": os.environ.get("GITHUB_SHA", ""),
+            "standardPackage": standard.name,
+            "standardSha256": standard_sha256,
+            "portableArchive": archive.name,
+            "portableSha256": portable_sha256,
+            "files": len(installed["files"]),
+        }
+        (output / "package-meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":
-    metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"])
-    launcher = next(p for p in json.loads(metadata)["packages"] if p["name"] == "rdi-launcher")
-    package(sys.argv[1], launcher["version"])
+    package(sys.argv[1])

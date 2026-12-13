@@ -15,7 +15,7 @@ use crate::pack;
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::{
     HashingWriter, INSTALLED_PATH, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
-    PATCH_KEEP_RATIO, Patch, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, is_sha1,
+    PATCH_KEEP_RATIO, Patch, Platform, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, is_sha1,
     sha1_hex,
 };
 use std::cmp::Ordering;
@@ -130,6 +130,8 @@ pub struct UpdaterReport {
 /// The `.zst` is written first and the sha1 last: a Compose launcher that read the old sha1 and
 /// then gets the new file fails its check and tries again at its next start.
 pub fn write_updater(mirror: &Path, manifest: &Manifest, dir: &Path) -> Result<UpdaterReport> {
+    let platform = Platform::parse(&manifest.platform)?;
+    ensure!(platform.is_windows(), "--updater只支持Windows平台，不能用于{platform}");
     let launcher = manifest.files.iter().find(|f| f.path == "start.exe").context("版本清单里没有start.exe")?;
     let blob = std::path::absolute(mirror)?.join(BLOBS_DIR).join(format!("{}.zst", launcher.sha1));
     // Compose unpacks with zstd-jni's default window limit (2^27), which is this decoder's default too.

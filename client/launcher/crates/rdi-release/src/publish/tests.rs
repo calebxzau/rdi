@@ -41,18 +41,26 @@ fn launcher(n: u8) -> Vec<u8> {
     bytes
 }
 
-fn package(dir: &Path, version: &str, exe: Vec<u8>, catalog: &[u8]) -> PathBuf {
+fn package_for(dir: &Path, platform: Platform, version: &str, exe: Vec<u8>, catalog: &[u8]) -> PathBuf {
     let items = vec![
         Item { path: "runtime/mod_catalog.db".into(), slot: "mod-catalog".into(), source: Source::Bytes(catalog.to_vec()) },
-        Item { path: "start.exe".into(), slot: "launcher".into(), source: Source::Bytes(exe) },
+        Item { path: platform.launcher_entry().into(), slot: "launcher".into(), source: Source::Bytes(exe) },
     ];
-    let out = dir.join(format!("pkg/{version}/client.tar.zst"));
-    write_package(&items, version, &out).unwrap();
+    let out = dir.join(format!("pkg/{platform}/{version}/client.tar.zst"));
+    write_package(&items, platform, version, &out).unwrap();
     out
 }
 
+fn package(dir: &Path, version: &str, exe: Vec<u8>, catalog: &[u8]) -> PathBuf {
+    package_for(dir, Platform::WindowsX64, version, exe, catalog)
+}
+
+fn read_manifest_for(mirror: &Path, platform: Platform, version: &str) -> Manifest {
+    serde_json::from_slice(&std::fs::read(mirror.join(format!("{platform}/{version}.json"))).unwrap()).unwrap()
+}
+
 fn read_manifest(mirror: &Path, version: &str) -> Manifest {
-    serde_json::from_slice(&std::fs::read(mirror.join(format!("windows-x64/{version}.json"))).unwrap()).unwrap()
+    read_manifest_for(mirror, Platform::WindowsX64, version)
 }
 
 fn file<'a>(manifest: &'a Manifest, path: &str) -> &'a ManifestFile {
@@ -270,6 +278,80 @@ fn the_updater_pair_it_replaces_is_kept() {
     let mut expected = vec![sha1_hex(&compose), sha1_hex(&launcher(1))];
     expected.sort();
     assert_eq!(archived, expected);
+}
+
+#[test]
+fn three_platforms_publish_independently_share_blobs_and_restore_patches() {
+    let dir = TempDir::new("multi-platform");
+    let mirror = dir.0.join("launcher");
+    let updaters = dir.0.join("updaters");
+    let shared_catalog = b"shared-mod-catalog-v1";
+    let updated_catalog = b"shared-mod-catalog-v2";
+
+    let bin = |seed: u32, rev: u8| -> Vec<u8> {
+        let mut bytes = noise(seed, 160_000);
+        bytes[4096..4112].fill(rev);
+        bytes
+    };
+
+    // Publish version A (6.8.5) for all 3 platforms: same version across platforms is allowed.
+    let win_a = publish(&package_for(&dir.0, Platform::WindowsX64, "6.8.5", bin(11, 1), shared_catalog), &mirror, KEEP_VERSIONS).unwrap();
+    write_updater(&mirror, &win_a.manifest, &updaters).unwrap();
+    let lin_a = publish(&package_for(&dir.0, Platform::LinuxX64, "6.8.5", bin(22, 1), shared_catalog), &mirror, KEEP_VERSIONS).unwrap();
+    let mac_a = publish(&package_for(&dir.0, Platform::MacosArm64, "6.8.5", bin(33, 1), shared_catalog), &mirror, KEEP_VERSIONS).unwrap();
+
+    // Shared catalog blob is written once by Windows, then reused by Linux and macOS.
+    assert!(win_a.new_blobs.contains(&"runtime/mod_catalog.db".to_owned()));
+    assert_eq!(lin_a.new_blobs, ["start"]);
+    assert_eq!(mac_a.new_blobs, ["start"]);
+
+    // Unix packages explicitly reject --updater.
+    assert!(write_updater(&mirror, &lin_a.manifest, &updaters).is_err());
+    assert!(write_updater(&mirror, &mac_a.manifest, &updaters).is_err());
+
+    // Strict growth within a platform.
+    assert!(publish(&package_for(&dir.0, Platform::LinuxX64, "6.8.5", bin(22, 2), shared_catalog), &mirror, KEEP_VERSIONS).is_err());
+
+    // Publish version B (6.8.6) for Linux only: Windows and macOS pointers & Windows updater stay intact.
+    let lin_b = publish(&package_for(&dir.0, Platform::LinuxX64, "6.8.6", bin(22, 2), updated_catalog), &mirror, KEEP_VERSIONS).unwrap();
+    assert_eq!(std::fs::read_to_string(mirror.join("windows-x64/latest.txt")).unwrap(), "6.8.5\n");
+    assert_eq!(std::fs::read_to_string(mirror.join("linux-x64/latest.txt")).unwrap(), "6.8.6\n");
+    assert_eq!(std::fs::read_to_string(mirror.join("macos-arm64/latest.txt")).unwrap(), "6.8.5\n");
+    assert_eq!(served_updater(&updaters).1, sha1_hex(&bin(11, 1)));
+
+    // Verify Linux patch decodes cleanly from A to B.
+    let lin_entry = file(&lin_b.manifest, "start");
+    assert_eq!(lin_entry.patches.len(), 1);
+    let patch_path = mirror.join(format!("patches/{}-{}.zst", lin_entry.patches[0].from, lin_entry.sha1));
+    let mut restored = Vec::new();
+    decode_patch(&bin(22, 1), File::open(&patch_path).unwrap(), &mut restored).unwrap();
+    assert_eq!(restored, bin(22, 2));
+
+    // Publish version B (6.8.6) for Windows and macOS too and verify patches decode cleanly.
+    let win_b = publish(&package_for(&dir.0, Platform::WindowsX64, "6.8.6", bin(11, 2), updated_catalog), &mirror, KEEP_VERSIONS).unwrap();
+    let mac_b = publish(&package_for(&dir.0, Platform::MacosArm64, "6.8.6", bin(33, 2), updated_catalog), &mirror, KEEP_VERSIONS).unwrap();
+    for (manifest, base, target) in [
+        (&win_b.manifest, bin(11, 1), bin(11, 2)),
+        (&mac_b.manifest, bin(33, 1), bin(33, 2)),
+    ] {
+        let entry_name = Platform::parse(&manifest.platform).unwrap().launcher_entry();
+        let entry = file(manifest, entry_name);
+        assert_eq!(entry.patches.len(), 1);
+        let p = mirror.join(format!("patches/{}-{}.zst", entry.patches[0].from, entry.sha1));
+        let mut out = Vec::new();
+        decode_patch(&base, File::open(&p).unwrap(), &mut out).unwrap();
+        assert_eq!(out, target);
+    }
+
+    // Cross-platform retention keeps shared blobs still referenced by another platform.
+    publish(&package_for(&dir.0, Platform::LinuxX64, "6.8.7", bin(22, 3), updated_catalog), &mirror, 1).unwrap();
+    // macOS still keeps 6.8.6 (with updated_catalog); Windows 6.8.5 was archived when keep=1,
+    // wait: keep=1 applies per platform, so Linux keeps 6.8.7, Windows keeps 6.8.6, macOS keeps 6.8.6.
+    // The shared updated_catalog blob must stay in blobs/ because all 3 platforms still reference it.
+    assert!(mirror.join(format!("blobs/{}.zst", sha1_hex(updated_catalog))).is_file());
+    assert!(read_manifest_for(&mirror, Platform::LinuxX64, "6.8.7").validate("linux-x64").is_ok());
+    assert!(read_manifest_for(&mirror, Platform::MacosArm64, "6.8.6").validate("macos-arm64").is_ok());
+    assert!(read_manifest_for(&mirror, Platform::WindowsX64, "6.8.6").validate("windows-x64").is_ok());
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {

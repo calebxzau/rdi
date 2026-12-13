@@ -59,7 +59,7 @@ $gameRuntime = Join-Path $client 'ui\ui-service\build\game-runtime'
 if (-not $SkipGameRuntime) {
     Push-Location (Join-Path $client 'ui')
     try {
-        Invoke-Step 'game runtime' { .\gradlew.bat :ui-service:gameRuntime --no-daemon }
+        Invoke-Step 'game runtime' { .\gradlew.bat :ui-service:gameRuntime --no-daemon -Prdi.targetPlatform=windows-x64 }
     } finally {
         Pop-Location
     }
@@ -70,6 +70,7 @@ Push-Location $project
 try {
     Invoke-Step 'package' {
         cargo run --release --locked -p rdi-release --target-dir $ship -- pack `
+            --platform windows-x64 `
             --cargo-toml (Join-Path $project 'Cargo.toml') `
             --launcher $launcher `
             --dxcompiler (Join-Path $project 'third_party\dxc\x64\dxcompiler.dll') `

@@ -1,37 +1,47 @@
-//! `rdi-release pack ...`: builds `client.tar.zst` for `client/installer` (J6a).
+//! `rdi-release pack ...`: builds `client.tar.zst` for Windows, Linux or macOS (J6a/N3b).
 //! `rdi-release publish ...`: turns that package into update files in a local mirror of the
-//! master's `client-libs/launcher/` (J6b); with `--updater`, also the master's
-//! `client-libs/updaters/` files that move Compose players to this launcher (J6d).
-//! `tools/release-pack.ps1` builds the inputs and calls both; see `J6-PLAN.md`.
+//! master's `client-libs/launcher/` (J6b/N3b); with `--updater` (Windows only), also updates
+//! `client-libs/updaters/` for Compose migration.
+//! `rdi-release verify ...` / `extract ...`: verifies and unpacks a standard `client.tar.zst`.
 mod pack;
 mod publish;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use rdi_update_format::Platform;
 use std::path::PathBuf;
 
-const USAGE: &str = "rdi-release pack --cargo-toml <launcher Cargo.toml> --launcher <exe> \
---dxcompiler <dll> --dxc-license <txt> --license <txt> --game-runtime <dir> --mod-catalog <db> \
+const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-arm64>] --cargo-toml <launcher Cargo.toml> --launcher <bin> \
+[--dxcompiler <dll> --dxc-license <txt>] --license <txt> --game-runtime <dir> --mod-catalog <db> \
 --out <client.tar.zst>
        rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher> \
-[--updater <client-libs/updaters>]";
+[--updater <client-libs/updaters>]
+       rdi-release verify --package <client.tar.zst> [--platform <id>]
+       rdi-release extract --package <client.tar.zst> --out <dir> [--platform <id>]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("pack") => run_pack(args),
         Some("publish") => run_publish(args),
+        Some("verify") => run_verify(args),
+        Some("extract") => run_extract(args),
         _ => bail!("用法: {USAGE}"),
     }
 }
 
 fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
     let mut options = Options::parse(args)?;
+    let platform = match options.take_optional_str("--platform") {
+        Some(raw) => Platform::parse(&raw)?,
+        None => Platform::WindowsX64,
+    };
     let version = pack::launcher_version(&options.take("--cargo-toml")?)?;
     let inputs = pack::Inputs {
+        platform,
         version,
         launcher: options.take("--launcher")?,
-        dxcompiler: options.take("--dxcompiler")?,
-        dxc_license: options.take("--dxc-license")?,
+        dxcompiler: options.take_optional("--dxcompiler"),
+        dxc_license: options.take_optional("--dxc-license"),
         license: options.take("--license")?,
         game_runtime: options.take("--game-runtime")?,
         mod_catalog: options.take("--mod-catalog")?,
@@ -40,8 +50,8 @@ fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
     options.finish()?;
     let items = pack::plan(&inputs)?;
     let started = std::time::Instant::now();
-    pack::write_package(&items, &inputs.version, &out)?;
-    let installed = pack::verify(&out).context("安装包校验失败")?;
+    pack::write_package(&items, platform, &inputs.version, &out)?;
+    let installed = pack::verify_complete(&out).context("安装包校验失败")?;
     let mut total = 0;
     for file in &installed.files {
         total += file.size;
@@ -49,7 +59,8 @@ fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let packed = std::fs::metadata(&out)?.len();
     println!(
-        "version {}: {} files, {} bytes -> {} bytes ({:.1}s) {}",
+        "{} version {}: {} files, {} bytes -> {} bytes ({:.1}s) {}",
+        installed.platform,
         installed.version,
         installed.files.len(),
         total,
@@ -66,6 +77,11 @@ fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
     let mirror = options.take("--mirror")?;
     let updater = options.take_optional("--updater");
     options.finish()?;
+    let preview = pack::verify(&package).context("安装包校验失败")?;
+    let platform = Platform::parse(&preview.platform)?;
+    if updater.is_some() {
+        ensure!(platform.is_windows(), "--updater只支持Windows平台，不能用于{platform}");
+    }
     let started = std::time::Instant::now();
     let report = publish::publish(&package, &mirror, publish::KEEP_VERSIONS)?;
     let manifest = &report.manifest;
@@ -115,6 +131,46 @@ fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+fn run_verify(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut options = Options::parse(args)?;
+    let package = options.take("--package")?;
+    let expected = options.take_optional_str("--platform").map(|raw| Platform::parse(&raw)).transpose()?;
+    options.finish()?;
+    let installed = pack::verify_complete(&package).context("安装包校验失败")?;
+    if let Some(expected) = expected {
+        ensure!(installed.platform == expected.id(), "安装包平台是{}，不是{}", installed.platform, expected.id());
+    }
+    println!(
+        "{} version {} ok: {} files ({})",
+        installed.platform,
+        installed.version,
+        installed.files.len(),
+        package.display()
+    );
+    Ok(())
+}
+
+fn run_extract(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut options = Options::parse(args)?;
+    let package = options.take("--package")?;
+    let out = options.take("--out")?;
+    let expected = options.take_optional_str("--platform").map(|raw| Platform::parse(&raw)).transpose()?;
+    options.finish()?;
+    let installed = pack::verify_complete(&package).context("安装包校验失败")?;
+    if let Some(expected) = expected {
+        ensure!(installed.platform == expected.id(), "安装包平台是{}，不是{}", installed.platform, expected.id());
+    }
+    pack::extract(&package, &out)?;
+    println!(
+        "{} version {} extracted: {} files -> {}",
+        installed.platform,
+        installed.version,
+        installed.files.len(),
+        out.display()
+    );
+    Ok(())
+}
+
 /// `--name value` pairs, each given once.
 struct Options(Vec<(String, String)>);
 
@@ -141,8 +197,12 @@ impl Options {
     }
 
     fn take_optional(&mut self, name: &str) -> Option<PathBuf> {
+        self.take_optional_str(name).map(PathBuf::from)
+    }
+
+    fn take_optional_str(&mut self, name: &str) -> Option<String> {
         let index = self.0.iter().position(|(n, _)| n == name)?;
-        Some(PathBuf::from(self.0.remove(index).1))
+        Some(self.0.remove(index).1)
     }
 
     fn finish(self) -> Result<()> {

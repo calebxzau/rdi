@@ -1,16 +1,15 @@
-//! J6a: the install package `client.tar.zst` that `client/installer` embeds.
+//! J6a/N3b: the standard install package `client.tar.zst` for Windows, Linux and macOS.
 //!
-//! Layout (`J6-PLAN.md` section 3): `start.exe`, `dxcompiler.dll` and `LICENSE-LLVM.txt` in the
-//! install folder; the game runtime jars, `mod_catalog.db`, the project licence and
-//! `installed.json` under `runtime/`. `installed.json` records each file's slot and sha1, so the
-//! J6c updater knows which local file is the base for a patch.
-//!
-//! Game runtime jars sit in a folder named by their sha1 (`J6-PLAN.md` section 6), and the
-//! package's `game-runtime/manifest.json` is the Gradle one with those paths.
+//! Layout (`plans/launcher-n3-cross-platform-update.md` section 3):
+//! - Windows x64: `start.exe`, `dxcompiler.dll`, `LICENSE-LLVM.txt` in the install folder;
+//! - Linux x64 / macOS ARM64: `start` in the install folder;
+//! - All platforms: game runtime jars (in `<sha1前10位>/<jar>` folders), rewritten
+//!   `game-runtime/manifest.json`, `mod_catalog.db`, project `LICENSE.txt`, and `installed.json`
+//!   under `runtime/`.
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::{
-    INSTALLED_PATH, INSTALLED_SCHEMA, Installed, InstalledFile, PLATFORM_WINDOWS_X64 as PLATFORM, ZSTD_LEVEL,
-    ZSTD_WINDOW_LOG, game_runtime_jar_path, hex,
+    INSTALLED_PATH, INSTALLED_SCHEMA, Installed, InstalledFile, LAUNCHER_SLOT, Platform, ZSTD_LEVEL, ZSTD_WINDOW_LOG,
+    game_runtime_jar_path, hex,
 };
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -21,12 +20,16 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const GAME_RUNTIME_DIR: &str = "runtime/game-runtime";
+const GAME_RUNTIME_MANIFEST_PATH: &str = "runtime/game-runtime/manifest.json";
+const LICENSE_PATH: &str = "runtime/LICENSE.txt";
+const MOD_CATALOG_PATH: &str = "runtime/mod_catalog.db";
 
 pub struct Inputs {
+    pub platform: Platform,
     pub version: String,
     pub launcher: PathBuf,
-    pub dxcompiler: PathBuf,
-    pub dxc_license: PathBuf,
+    pub dxcompiler: Option<PathBuf>,
+    pub dxc_license: Option<PathBuf>,
     pub license: PathBuf,
     pub game_runtime: PathBuf,
     pub mod_catalog: PathBuf,
@@ -66,6 +69,7 @@ struct RuntimeManifest {
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
+    media_platform: String,
     forgeguard: Option<String>,
 }
 
@@ -75,22 +79,33 @@ const RUNTIME_SCHEMA: u32 = 1;
 /// Every file of the package with its slot, sorted by path. Only jars the runtime manifest names
 /// are taken, so stale jars in the Gradle output stay out.
 pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
+    let platform = inputs.platform;
     let mut items = vec![
-        item("start.exe", "launcher", &inputs.launcher),
-        item("dxcompiler.dll", "dxcompiler", &inputs.dxcompiler),
-        item("LICENSE-LLVM.txt", "dxcompiler-license", &inputs.dxc_license),
-        item("runtime/LICENSE.txt", "license", &inputs.license),
-        item("runtime/mod_catalog.db", "mod-catalog", &inputs.mod_catalog),
+        item(platform.launcher_entry(), LAUNCHER_SLOT, &inputs.launcher),
+        item(LICENSE_PATH, "license", &inputs.license),
+        item(MOD_CATALOG_PATH, "mod-catalog", &inputs.mod_catalog),
     ];
+    if platform.is_windows() {
+        let dxcompiler = inputs.dxcompiler.as_deref().context("Windows安装包缺少--dxcompiler")?;
+        let dxc_license = inputs.dxc_license.as_deref().context("Windows安装包缺少--dxc-license")?;
+        items.push(item("dxcompiler.dll", "dxcompiler", dxcompiler));
+        items.push(item("LICENSE-LLVM.txt", "dxcompiler-license", dxc_license));
+    } else {
+        ensure!(
+            inputs.dxcompiler.is_none() && inputs.dxc_license.is_none(),
+            "{platform}平台不能包含DXC文件"
+        );
+    }
+
     let manifest_path = inputs.game_runtime.join("manifest.json");
     let manifest_text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("读取游戏运行库清单失败: {}", manifest_path.display()))?;
     let manifest: RuntimeManifest = serde_json::from_str(&manifest_text)
         .with_context(|| format!("游戏运行库清单格式无效: {}", manifest_path.display()))?;
-    ensure!(manifest.schema == RUNTIME_SCHEMA, "游戏运行库清单版本{}，启动器只认{RUNTIME_SCHEMA}", manifest.schema);
+    validate_runtime_manifest(platform, &manifest, false)?;
+
     let mut jars: Vec<&String> = manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).collect();
     jars.extend(manifest.forgeguard.as_ref());
-    ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单的mediaNative不在media里");
     jars.sort();
     jars.dedup();
     let mut renamed = BTreeMap::new();
@@ -113,16 +128,21 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         renamed.insert(name.clone(), relative);
     }
     items.push(Item {
-        path: format!("{GAME_RUNTIME_DIR}/manifest.json"),
+        path: GAME_RUNTIME_MANIFEST_PATH.to_owned(),
         slot: "game-runtime-manifest".to_owned(),
         source: Source::Bytes(rename_runtime_jars(&manifest_text, &renamed)?),
     });
     for item in &items {
-        if let Source::File(path) = &item.source {
-            ensure!(path.is_file(), "缺少文件{}: {}", item.path, path.display());
+        ensure!(platform.is_allowed_path(&item.path), "{platform}不允许的路径: {}", item.path);
+        match &item.source {
+            Source::File(path) => {
+                let meta = std::fs::metadata(path).with_context(|| format!("缺少文件{}: {}", item.path, path.display()))?;
+                ensure!(meta.is_file() && meta.len() > 0, "文件缺失或为空{}: {}", item.path, path.display());
+            }
+            Source::Bytes(bytes) => ensure!(!bytes.is_empty(), "生成文件为空: {}", item.path),
         }
     }
-    ensure_static_crt(&inputs.launcher)?;
+    ensure_launcher_binary(platform, &inputs.launcher)?;
     let mut slots = BTreeMap::new();
     for item in &items {
         if let Some(other) = slots.insert(item.slot.as_str(), item.path.as_str()) {
@@ -133,14 +153,118 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
     Ok(items)
 }
 
+fn validate_runtime_manifest(platform: Platform, manifest: &RuntimeManifest, rewritten: bool) -> Result<()> {
+    ensure!(manifest.schema == RUNTIME_SCHEMA, "游戏运行库清单版本{}，启动器只认{RUNTIME_SCHEMA}", manifest.schema);
+    ensure!(!manifest.kotlin.is_empty(), "游戏运行库清单缺少kotlin运行库");
+    ensure!(
+        manifest.media_platform == platform.media_platform(),
+        "游戏运行库mediaPlatform是{}，不是{platform}要求的{}",
+        manifest.media_platform,
+        platform.media_platform()
+    );
+    ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单的mediaNative不在media里");
+    ensure!(
+        manifest.media_native.contains(platform.media_platform()),
+        "游戏运行库mediaNative({})不匹配{platform}({})",
+        manifest.media_native,
+        platform.media_platform()
+    );
+    let zstd_suffix = format!("-{}.jar", platform.zstd_classifier());
+    ensure!(!manifest.zstd.is_empty(), "游戏运行库清单缺少zstd运行库");
+    for jar in &manifest.zstd {
+        ensure!(jar.ends_with(&zstd_suffix), "zstd运行库({jar})不匹配{platform}({zstd_suffix})");
+    }
+    let forgeguard = manifest.forgeguard.as_deref().context("游戏运行库清单缺少forgeguard")?;
+    ensure!(!forgeguard.is_empty(), "游戏运行库清单forgeguard为空");
+    if rewritten {
+        for jar in manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).chain(std::iter::once(&manifest.media_native)).chain(manifest.forgeguard.iter()) {
+            let mut parts = jar.split('/');
+            let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+                bail!("改写后的运行库清单路径格式错误: {jar}");
+            };
+            ensure!(
+                dir.len() == rdi_update_format::JAR_DIR_HEX && dir.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && file.ends_with(".jar"),
+                "改写后的运行库清单路径无效: {jar}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the launcher binary matches the target platform architecture (and static CRT on Windows).
+pub fn ensure_launcher_binary(platform: Platform, launcher: &Path) -> Result<()> {
+    let bytes = std::fs::read(launcher).with_context(|| format!("读取{}失败", launcher.display()))?;
+    ensure_launcher_bytes(platform, &bytes).with_context(|| format!("校验启动器可执行文件失败: {}", launcher.display()))
+}
+
+pub fn ensure_launcher_bytes(platform: Platform, bytes: &[u8]) -> Result<()> {
+    match platform {
+        Platform::WindowsX64 => {
+            ensure!(is_pe_x86_64(bytes), "不是有效的Windows x64 PE可执行文件");
+            ensure_static_crt_bytes(bytes)?;
+        }
+        Platform::LinuxX64 => {
+            ensure!(is_elf_x86_64(bytes), "不是有效的Linux x64 ELF可执行文件");
+        }
+        Platform::MacosArm64 => {
+            ensure!(is_macho_arm64(bytes), "不是有效的macOS ARM64 Mach-O可执行文件");
+        }
+    }
+    Ok(())
+}
+
+fn is_pe_x86_64(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    if bytes.len() < pe_offset.saturating_add(6) || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([bytes[pe_offset + 4], bytes[pe_offset + 5]]);
+    machine == 0x8664
+}
+
+fn is_elf_x86_64(bytes: &[u8]) -> bool {
+    bytes.len() >= 20
+        && &bytes[0..4] == b"\x7fELF"
+        && bytes[4] == 2 // ELFCLASS64
+        && bytes[5] == 1 // ELFDATA2LSB
+        && u16::from_le_bytes([bytes[18], bytes[19]]) == 62 // EM_X86_64
+}
+
+fn is_macho_arm64(bytes: &[u8]) -> bool {
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+    if bytes.len() < 8 {
+        return false;
+    }
+    // Thin 64-bit little-endian Mach-O (MH_MAGIC_64 = 0xfeedfacf -> LE bytes cf fa ed fe).
+    if bytes[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+        let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        return cputype == CPU_TYPE_ARM64;
+    }
+    // Universal/Fat Mach-O (FAT_MAGIC = 0xcafebabe BE).
+    if bytes[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let Some(end) = 8usize.checked_add(count.saturating_mul(20)) else { return false };
+        if count == 0 || bytes.len() < end {
+            return false;
+        }
+        return (0..count).any(|i| {
+            let off = 8 + i * 20;
+            u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) == CPU_TYPE_ARM64
+        });
+    }
+    false
+}
+
 /// A launcher linked against `VCRUNTIME140.dll` does not start on a machine without the VC++
 /// runtime; `tools/release-pack.ps1` builds it with `+crt-static`. Import names are plain ASCII
 /// in the exe, so a byte search finds them.
-fn ensure_static_crt(launcher: &Path) -> Result<()> {
-    let bytes = std::fs::read(launcher).with_context(|| format!("读取{}失败", launcher.display()))?;
+fn ensure_static_crt_bytes(bytes: &[u8]) -> Result<()> {
     let needle = b"vcruntime140";
     let found = bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
-    ensure!(!found, "启动器依赖VCRUNTIME140.dll，请用+crt-static构建: {}", launcher.display());
+    ensure!(!found, "启动器依赖VCRUNTIME140.dll，请用+crt-static构建");
     Ok(())
 }
 
@@ -188,9 +312,9 @@ pub fn jar_slot(name: &str) -> String {
 }
 
 /// Writes `out` (through a temporary file next to it) and returns the `installed.json` it holds.
-pub fn write_package(items: &[Item], version: &str, out: &Path) -> Result<Installed> {
+pub fn write_package(items: &[Item], platform: Platform, version: &str, out: &Path) -> Result<Installed> {
     let temp = out.with_extension("zst.partial");
-    let result = write_package_to(items, version, &temp);
+    let result = write_package_to(items, platform, version, &temp);
     match result {
         Ok(installed) => {
             std::fs::rename(&temp, out).with_context(|| format!("写入安装包失败: {}", out.display()))?;
@@ -207,7 +331,7 @@ pub fn write_package(items: &[Item], version: &str, out: &Path) -> Result<Instal
     }
 }
 
-fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Installed> {
+fn write_package_to(items: &[Item], platform: Platform, version: &str, path: &Path) -> Result<Installed> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -219,6 +343,7 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
     let mut tar = tar::Builder::new(encoder);
     let mut files = Vec::with_capacity(items.len());
     let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let launcher_entry = platform.launcher_entry();
     for item in items {
         let (source, len, mtime): (Box<dyn Read>, u64, u64) = match &item.source {
             Source::File(path) => {
@@ -232,7 +357,7 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
         header.set_size(len);
-        header.set_mode(if item.path.ends_with(".exe") { 0o755 } else { 0o644 });
+        header.set_mode(if item.path == launcher_entry { 0o755 } else { 0o644 });
         header.set_mtime(mtime);
         let mut hashing = Hashing { inner: source, hasher: Sha1::new(), read: 0 };
         tar.append_data(&mut header, &item.path, &mut hashing)
@@ -248,9 +373,10 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
     let installed = Installed {
         schema: INSTALLED_SCHEMA,
         version: version.to_owned(),
-        platform: PLATFORM.to_owned(),
+        platform: platform.id().to_owned(),
         files,
     };
+    installed.validate_for(platform)?;
     let json = serde_json::to_vec_pretty(&installed)?;
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
@@ -265,42 +391,184 @@ fn write_package_to(items: &[Item], version: &str, path: &Path) -> Result<Instal
     Ok(installed)
 }
 
-/// Package entry path → (sha1, size).
-pub type Entries = BTreeMap<String, (String, u64)>;
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryInfo {
+    pub sha1: String,
+    pub size: u64,
+    pub mode: u32,
+}
 
-/// Reads a package back: its `installed.json` and the sha1 and size of every other entry.
+/// Package entry path → sha1, size and mode.
+pub type Entries = BTreeMap<String, EntryInfo>;
+
+struct PackageRead {
+    installed: Installed,
+    installed_mode: u32,
+    entries: Entries,
+    runtime_manifest: Option<Vec<u8>>,
+    launcher_bytes: Option<Vec<u8>>,
+}
+
+/// Reads a package back: its `installed.json` and the sha1, size and mode of every other entry.
+#[cfg(test)]
 pub fn read_package(path: &Path) -> Result<(Installed, Entries)> {
+    let read = read_package_full(path)?;
+    Ok((read.installed, read.entries))
+}
+
+fn read_package_full(path: &Path) -> Result<PackageRead> {
     let file = File::open(path).with_context(|| format!("打开安装包失败: {}", path.display()))?;
     let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(file)?);
     let mut installed = None;
+    let mut installed_mode = 0;
     let mut entries = BTreeMap::new();
+    let mut runtime_manifest = None;
+    let mut launcher_bytes = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        ensure!(entry.header().entry_type().is_file(), "安装包含非文件条目");
+        let mode = entry.header().mode()? & 0o777;
+        let name = entry.path()?.to_string_lossy().replace('\\', "/");
+        if name == INSTALLED_PATH {
+            ensure!(installed.is_none(), "安装包包含重复的installed.json");
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            installed = Some(serde_json::from_str::<Installed>(&text)?);
+            installed_mode = mode;
+            continue;
+        }
+        let capture_manifest = name == GAME_RUNTIME_MANIFEST_PATH;
+        let capture_launcher = name == "start" || name == "start.exe";
+        let (sha1, size) = if capture_manifest || capture_launcher {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            let sha1 = rdi_update_format::sha1_hex(&bytes);
+            let size = bytes.len() as u64;
+            if capture_manifest {
+                runtime_manifest = Some(bytes);
+            } else {
+                launcher_bytes = Some(bytes);
+            }
+            (sha1, size)
+        } else {
+            let mut hasher = Sha1::new();
+            let size = std::io::copy(&mut entry, &mut HashWriter(&mut hasher))?;
+            (hex(&hasher.finalize()), size)
+        };
+        ensure!(
+            entries.insert(name.clone(), EntryInfo { sha1, size, mode }).is_none(),
+            "安装包条目重复: {name}"
+        );
+    }
+    Ok(PackageRead {
+        installed: installed.context("安装包缺少installed.json")?,
+        installed_mode,
+        entries,
+        runtime_manifest,
+        launcher_bytes,
+    })
+}
+
+/// Every entry matches `installed.json`, permissions are 0755/0644, and `installed.json` passes
+/// platform rules. If `game-runtime/manifest.json` is present, its platform natives and jar paths
+/// are verified as well.
+pub fn verify(path: &Path) -> Result<Installed> {
+    verify_inner(path, false)
+}
+
+/// Full release package verification: everything in [`verify`], plus launcher binary architecture
+/// check and presence of `runtime/LICENSE.txt`, `runtime/mod_catalog.db` and `game-runtime/manifest.json`.
+pub fn verify_complete(path: &Path) -> Result<Installed> {
+    verify_inner(path, true)
+}
+
+fn verify_inner(path: &Path, complete: bool) -> Result<Installed> {
+    let read = read_package_full(path)?;
+    let platform = read.installed.validate().context("installed.json无效")?;
+    ensure!(read.installed_mode == 0o644, "{INSTALLED_PATH}权限应为0644，实际是{:04o}", read.installed_mode);
+    ensure!(
+        read.installed.files.len() == read.entries.len(),
+        "installed.json有{}个文件，安装包有{}个",
+        read.installed.files.len(),
+        read.entries.len()
+    );
+    let launcher_entry = platform.launcher_entry();
+    for file in &read.installed.files {
+        let info = read.entries.get(&file.path).with_context(|| format!("安装包缺少{}", file.path))?;
+        ensure!(info.sha1 == file.sha1 && info.size == file.size, "{}与installed.json不符", file.path);
+        ensure!(info.size > 0, "{}为空文件", file.path);
+        let expected_mode = if file.path == launcher_entry { 0o755 } else { 0o644 };
+        ensure!(
+            info.mode == expected_mode,
+            "{}权限应为{:04o}，实际是{:04o}",
+            file.path,
+            expected_mode,
+            info.mode
+        );
+    }
+    ensure!(read.entries.contains_key(launcher_entry), "安装包缺少{launcher_entry}");
+    if let Some(manifest_bytes) = &read.runtime_manifest {
+        let manifest: RuntimeManifest = serde_json::from_slice(manifest_bytes).context("包内游戏运行库清单格式无效")?;
+        validate_runtime_manifest(platform, &manifest, true)?;
+        for jar in manifest
+            .kotlin
+            .iter()
+            .chain(&manifest.zstd)
+            .chain(&manifest.media)
+            .chain(std::iter::once(&manifest.media_native))
+            .chain(manifest.forgeguard.iter())
+        {
+            let full = format!("{GAME_RUNTIME_DIR}/{jar}");
+            ensure!(read.entries.contains_key(&full), "安装包缺少运行库清单引用的jar: {full}");
+        }
+    } else if complete {
+        bail!("安装包缺少{GAME_RUNTIME_MANIFEST_PATH}");
+    }
+    if complete {
+        ensure!(read.entries.contains_key(LICENSE_PATH), "安装包缺少{LICENSE_PATH}");
+        ensure!(read.entries.contains_key(MOD_CATALOG_PATH), "安装包缺少{MOD_CATALOG_PATH}");
+        if platform.is_windows() {
+            ensure!(read.entries.contains_key("dxcompiler.dll"), "Windows安装包缺少dxcompiler.dll");
+            ensure!(read.entries.contains_key("LICENSE-LLVM.txt"), "Windows安装包缺少LICENSE-LLVM.txt");
+        }
+        let launcher_bytes = read.launcher_bytes.as_deref().context("缺少启动器二进制内容")?;
+        ensure_launcher_bytes(platform, launcher_bytes)?;
+    }
+    Ok(read.installed)
+}
+
+/// Verifies `package` completely and extracts every file into `out_dir` with 0755/0644 modes.
+pub fn extract(package: &Path, out_dir: &Path) -> Result<Installed> {
+    let installed = verify_complete(package)?;
+    let platform = Platform::parse(&installed.platform)?;
+    let launcher_entry = platform.launcher_entry();
+    std::fs::create_dir_all(out_dir).with_context(|| format!("创建解包目录失败: {}", out_dir.display()))?;
+    let file = File::open(package).with_context(|| format!("打开安装包失败: {}", package.display()))?;
+    let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(file)?);
     for entry in archive.entries()? {
         let mut entry = entry?;
         ensure!(entry.header().entry_type().is_file(), "安装包含非文件条目");
         let name = entry.path()?.to_string_lossy().replace('\\', "/");
-        if name == INSTALLED_PATH {
-            let mut text = String::new();
-            entry.read_to_string(&mut text)?;
-            installed = Some(serde_json::from_str::<Installed>(&text)?);
-            continue;
+        ensure!(
+            name == INSTALLED_PATH || platform.is_allowed_path(&name),
+            "解包拒绝不允许的路径: {name}"
+        );
+        let dest = out_dir.join(&name);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        let mut hasher = Sha1::new();
-        let size = std::io::copy(&mut entry, &mut HashWriter(&mut hasher))?;
-        ensure!(entries.insert(name.clone(), (hex(&hasher.finalize()), size)).is_none(), "安装包条目重复: {name}");
+        let mut out = File::create(&dest).with_context(|| format!("写入{}失败", dest.display()))?;
+        std::io::copy(&mut entry, &mut out)?;
+        out.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if name == launcher_entry { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = launcher_entry;
     }
-    Ok((installed.context("安装包缺少installed.json")?, entries))
-}
-
-/// Every entry matches `installed.json`, and `installed.json` lists every entry.
-pub fn verify(path: &Path) -> Result<Installed> {
-    let (installed, entries) = read_package(path)?;
-    ensure!(installed.files.len() == entries.len(), "installed.json有{}个文件，安装包有{}个", installed.files.len(), entries.len());
-    for file in &installed.files {
-        let (sha1, size) = entries.get(&file.path).with_context(|| format!("安装包缺少{}", file.path))?;
-        ensure!(*sha1 == file.sha1 && *size == file.size, "{}与installed.json不符", file.path);
-    }
-    ensure!(entries.contains_key("start.exe"), "安装包缺少start.exe");
-    installed.validate().context("installed.json无效")?;
     Ok(installed)
 }
 
@@ -368,30 +636,69 @@ mod tests {
         }
     }
 
-    const RUNTIME_MANIFEST: &str = r#"{"schema":1,"kotlin":["kotlin-stdlib-2.4.21.jar","kotlin-reflect-1.8.10.jar"],"zstd":["zstd-jni-1.5.7-23-win_amd64.jar"],"media":["rdi-mediaproc.jar","ffmpeg-8.0.1-1.5.13.jar","ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"],"mediaNative":"ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar","mediaPlatform":"windows-x86_64-gpl","forgeguard":"forgeguard.jar"}"#;
+    fn runtime_manifest(platform: Platform) -> String {
+        let media = platform.media_platform();
+        let zstd = platform.zstd_classifier();
+        format!(
+            r#"{{"schema":1,"kotlin":["kotlin-stdlib-2.4.21.jar","kotlin-reflect-1.8.10.jar"],"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["rdi-mediaproc.jar","ffmpeg-8.0.1-1.5.13.jar","ffmpeg-8.0.1-rdi2-{media}.jar"],"mediaNative":"ffmpeg-8.0.1-rdi2-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
+        )
+    }
 
-    fn fixture(dir: &Path) -> Inputs {
-        let write = |name: &str, body: &str| {
+    fn fake_binary(platform: Platform) -> Vec<u8> {
+        match platform {
+            Platform::WindowsX64 => {
+                let mut buf = vec![0u8; 80];
+                buf[0..2].copy_from_slice(b"MZ");
+                buf[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+                buf[64..68].copy_from_slice(b"PE\0\0");
+                buf[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+                buf
+            }
+            Platform::LinuxX64 => {
+                let mut buf = vec![0u8; 32];
+                buf[0..4].copy_from_slice(b"\x7fELF");
+                buf[4] = 2; // 64-bit
+                buf[5] = 1; // little-endian
+                buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+                buf
+            }
+            Platform::MacosArm64 => {
+                let mut buf = vec![0u8; 32];
+                buf[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]); // MH_MAGIC_64
+                buf[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+                buf
+            }
+        }
+    }
+
+    fn fixture_for(dir: &Path, platform: Platform) -> Inputs {
+        let write = |name: &str, body: &[u8]| {
             let path = dir.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();
             path
         };
-        write("game-runtime/manifest.json", RUNTIME_MANIFEST);
-        let manifest: RuntimeManifest = serde_json::from_str(RUNTIME_MANIFEST).unwrap();
+        let manifest_json = runtime_manifest(platform);
+        write("game-runtime/manifest.json", manifest_json.as_bytes());
+        let manifest: RuntimeManifest = serde_json::from_str(&manifest_json).unwrap();
         for jar in manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).chain(manifest.forgeguard.as_ref()) {
-            write(&format!("game-runtime/{jar}"), jar);
+            write(&format!("game-runtime/{jar}"), jar.as_bytes());
         }
-        write("game-runtime/stale-0.1.jar", "not in the manifest");
+        write("game-runtime/stale-0.1.jar", b"not in the manifest");
         Inputs {
-            version: "6.8.0".into(),
-            launcher: write("rdi-launcher.exe", "exe"),
-            dxcompiler: write("dxcompiler.dll", "dll"),
-            dxc_license: write("LICENSE-LLVM.txt", "llvm"),
-            license: write("LICENSE", "gpl"),
+            platform,
+            version: "6.8.5".into(),
+            launcher: write(platform.launcher_entry(), &fake_binary(platform)),
+            dxcompiler: platform.is_windows().then(|| write("dxcompiler.dll", b"dll")),
+            dxc_license: platform.is_windows().then(|| write("LICENSE-LLVM.txt", b"llvm")),
+            license: write("LICENSE", b"gpl"),
             game_runtime: dir.join("game-runtime"),
-            mod_catalog: write("mod_catalog.db", "db"),
+            mod_catalog: write("mod_catalog.db", b"db"),
         }
+    }
+
+    fn fixture(dir: &Path) -> Inputs {
+        fixture_for(dir, Platform::WindowsX64)
     }
 
     #[test]
@@ -455,7 +762,8 @@ mod tests {
     fn plan_refuses_two_files_in_one_slot() {
         let dir = TempDir::new("slots");
         let inputs = fixture(&dir.0);
-        let manifest = RUNTIME_MANIFEST.replace(r#""rdi-mediaproc.jar","#, r#""rdi-mediaproc.jar","javacpp-1.5.13.jar","javacpp-1.5.12.jar","#);
+        let manifest = runtime_manifest(Platform::WindowsX64)
+            .replace(r#""rdi-mediaproc.jar","#, r#""rdi-mediaproc.jar","javacpp-1.5.13.jar","javacpp-1.5.12.jar","#);
         std::fs::write(inputs.game_runtime.join("manifest.json"), manifest).unwrap();
         std::fs::write(inputs.game_runtime.join("javacpp-1.5.13.jar"), "a").unwrap();
         std::fs::write(inputs.game_runtime.join("javacpp-1.5.12.jar"), "b").unwrap();
@@ -467,26 +775,89 @@ mod tests {
     fn plan_refuses_a_launcher_needing_the_vc_runtime() {
         let dir = TempDir::new("crt");
         let inputs = fixture(&dir.0);
-        std::fs::write(&inputs.launcher, b"MZ...KERNEL32.dll\0VCRUNTIME140.dll\0").unwrap();
+        let mut pe = fake_binary(Platform::WindowsX64);
+        pe.extend_from_slice(b"KERNEL32.dll\0VCRUNTIME140.dll\0");
+        std::fs::write(&inputs.launcher, pe).unwrap();
         let error = plan(&inputs).unwrap_err();
         assert!(format!("{error:#}").contains("VCRUNTIME140"), "{error:#}");
     }
 
     #[test]
-    fn package_round_trip_matches_installed_json() {
-        let dir = TempDir::new("package");
-        let inputs = fixture(&dir.0);
-        let items = plan(&inputs).unwrap();
-        let out = dir.0.join("out/client.tar.zst");
-        let written = write_package(&items, &inputs.version, &out).unwrap();
-        assert!(!out.with_extension("zst.partial").exists());
-        let read = verify(&out).unwrap();
-        assert_eq!(read, written);
-        assert_eq!(read.version, "6.8.0");
-        let launcher = read.files.iter().find(|f| f.path == "start.exe").unwrap();
-        assert_eq!(launcher.sha1, "d659d96d15c7a1206f44eb36ed72495563140859"); // sha1("exe")
-        assert_eq!(launcher.size, 3);
-        assert_eq!(launcher.slot, "launcher");
+    fn plan_validates_binary_architecture_dxc_and_platform_natives() {
+        for platform in Platform::ALL {
+            let dir = TempDir::new(&format!("arch-{platform}"));
+            let inputs = fixture_for(&dir.0, platform);
+            // Wrong binary architecture is rejected.
+            let other = match platform {
+                Platform::WindowsX64 => Platform::LinuxX64,
+                Platform::LinuxX64 => Platform::MacosArm64,
+                Platform::MacosArm64 => Platform::WindowsX64,
+            };
+            std::fs::write(&inputs.launcher, fake_binary(other)).unwrap();
+            assert!(plan(&inputs).is_err(), "{platform} should reject {other} binary");
+
+            // Restore binary, verify mismatched runtime manifest is rejected.
+            std::fs::write(&inputs.launcher, fake_binary(platform)).unwrap();
+            let wrong_dir = TempDir::new(&format!("wrong-rt-{platform}"));
+            let wrong_rt = fixture_for(&wrong_dir.0, other);
+            let mut bad_rt = fixture_for(&dir.0, platform);
+            bad_rt.game_runtime = wrong_rt.game_runtime;
+            assert!(plan(&bad_rt).is_err(), "{platform} should reject {other} game runtime");
+        }
+
+        // Unix refuses DXC arguments; Windows requires them.
+        let dir = TempDir::new("unix-dxc");
+        let mut linux = fixture_for(&dir.0, Platform::LinuxX64);
+        let dll = dir.0.join("dxcompiler.dll");
+        std::fs::write(&dll, b"dll").unwrap();
+        linux.dxcompiler = Some(dll);
+        assert!(plan(&linux).is_err());
+
+        let dir_w = TempDir::new("win-no-dxc");
+        let mut win = fixture(&dir_w.0);
+        win.dxcompiler = None;
+        assert!(plan(&win).is_err());
+    }
+
+    #[test]
+    fn package_round_trip_and_extract_for_all_platforms() {
+        for platform in Platform::ALL {
+            let dir = TempDir::new(&format!("package-{platform}"));
+            let inputs = fixture_for(&dir.0, platform);
+            let items = plan(&inputs).unwrap();
+            let out = dir.0.join("out/client.tar.zst");
+            let written = write_package(&items, platform, &inputs.version, &out).unwrap();
+            assert!(!out.with_extension("zst.partial").exists());
+            let read = verify_complete(&out).unwrap();
+            assert_eq!(read, written);
+            assert_eq!(read.version, "6.8.5");
+            assert_eq!(read.platform, platform.id());
+            let entry_name = platform.launcher_entry();
+            let launcher = read.files.iter().find(|f| f.path == entry_name).unwrap();
+            let expected_bin = fake_binary(platform);
+            assert_eq!(launcher.sha1, rdi_update_format::sha1_hex(&expected_bin));
+            assert_eq!(launcher.size, expected_bin.len() as u64);
+            assert_eq!(launcher.slot, LAUNCHER_SLOT);
+            let (_, entries) = read_package(&out).unwrap();
+            assert_eq!(entries[entry_name].mode, 0o755);
+            for (path, info) in &entries {
+                if path != entry_name {
+                    assert_eq!(info.mode, 0o644, "{platform} {path}");
+                }
+            }
+            if platform.is_unix() {
+                assert!(!entries.contains_key("dxcompiler.dll"));
+                assert!(!entries.contains_key("LICENSE-LLVM.txt"));
+                assert!(!entries.contains_key("start.exe"));
+            }
+
+            let extracted_dir = dir.0.join("extracted");
+            let extracted = extract(&out, &extracted_dir).unwrap();
+            assert_eq!(extracted, written);
+            assert!(extracted_dir.join(entry_name).is_file());
+            assert!(extracted_dir.join(INSTALLED_PATH).is_file());
+            assert!(extracted_dir.join(GAME_RUNTIME_MANIFEST_PATH).is_file());
+        }
     }
 
     #[test]

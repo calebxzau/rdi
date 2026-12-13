@@ -1,20 +1,43 @@
 name: Launcher portable packages
 on:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to package
+        type: choice
+        options: [all, linux-x64, macos-arm64]
+        default: all
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          PICK: ${{ inputs.platforms || 'all' }}
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os
+          targets = [
+              {"platform": "linux-x64", "runner": "ubuntu-22.04"},
+              {"platform": "macos-arm64", "runner": "macos-15"},
+          ]
+          pick = os.environ["PICK"]
+          selected = [t for t in targets if pick == "all" or t["platform"] == pick]
+          print("matrix=" + json.dumps(selected))
+          EOF
+
   package:
+    needs: [plan]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x64
-            runner: ubuntu-22.04
-          - platform: macos-arm64
-            runner: macos-15
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     defaults:
@@ -58,9 +81,16 @@ jobs:
           python3 ../../.github/scripts/package-launcher.py "$PLATFORM"
           cd target/portable
           shasum -a 256 -c ./*.sha256
-          tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/rdi"
-          ./start --self-check
+          extract_dir="$RUNNER_TEMP/extracted-$PLATFORM"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf ./rdi-*.tar.gz -C "$extract_dir"
+          test -x "$extract_dir/rdi/start"
+          test -f "$extract_dir/rdi/runtime/installed.json"
+          test -f "$extract_dir/rdi/runtime/game-runtime/manifest.json"
+          # Run from an unrelated working directory so the launcher proves CWD-independent runtime discovery.
+          cd "$RUNNER_TEMP"
+          "$extract_dir/rdi/start" --self-check
       - uses: actions/upload-artifact@v4
         with:
           name: rdi-${{ matrix.platform }}-${{ github.sha }}
