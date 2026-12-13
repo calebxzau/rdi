@@ -1,0 +1,73 @@
+name: Launcher portable packages
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+          - platform: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: client/launcher
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils libfontconfig1-dev libxkbcommon-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev
+      - name: Build native launcher
+        run: cargo build --locked --release --features release-layout --bin rdi-launcher
+      - name: Check Linux glibc requirement
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T target/release/rdi-launcher | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          echo "Newest glibc symbol $newest"
+          test -n "$newest"
+          test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
+      - name: Export game libraries for this runner
+        working-directory: client/ui
+        # As in launcher-platforms.yml, the Compose proxy is absent from the game classpath.
+        run: bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=$PLATFORM" -x :local-proxy-natives:buildLocalProxy
+      - name: Package and check the extracted launcher
+        run: |
+          python3 ../../.github/scripts/package-launcher.py "$PLATFORM"
+          cd target/portable
+          shasum -a 256 -c ./*.sha256
+          tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/rdi"
+          if [[ "$PLATFORM" == macos-arm64 ]]; then
+            ./RDI.command --self-check
+          else
+            ./rdi.sh --self-check
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdi-${{ matrix.platform }}-${{ github.sha }}
+          path: client/launcher/target/portable/
+          if-no-files-found: error
+          compression-level: 0
