@@ -1,7 +1,7 @@
 package calebxzhou.rdi.mc.client.mixin;
 
 import calebxzau.mc.common2021.RdiWindow;
-import calebxzau.rdi.mediaproc.FfmpegPcmDecoder;
+import calebxzau.rdi.media.MediaLibrary;
 import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
@@ -29,10 +29,10 @@ public class mGame {
     @Inject(method = "onGameLoadFinished", at = @At("TAIL"))
     private void RDI$playStartupSound(CallbackInfo ci) {
         Minecraft minecraft = (Minecraft) (Object) this;
-        CompletableFuture.runAsync(FfmpegPcmDecoder::requireOpusReady, Util.backgroundExecutor())
+        CompletableFuture.runAsync(MediaLibrary::load, Util.backgroundExecutor())
                 .whenComplete((ignored, error) -> minecraft.execute(() -> {
                     if (error != null) {
-                        RDI$LOGGER.error("启动音效FFmpeg warm-up失败", error);
+                        RDI$LOGGER.error("启动音效Opus warm-up失败", error);
                         return;
                     }
                     SoundEvent sound = SoundEvent.createVariableRangeEvent(

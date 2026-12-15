@@ -538,7 +538,7 @@ fn unix_release(platform: Platform, n: u8) -> Vec<(&'static str, &'static str, V
     let media = platform.media_platform();
     let zstd = platform.zstd_classifier();
     let manifest = format!(
-        r#"{{"schema":2,"media":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar","0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar","rev":{n}}}"#
+        r#"{{"schema":3,"mediaAbi":2,"media":["0000000008/rdi-media-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/rdi-media-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar","rev":{n}}}"#
     );
     vec![
         ("start", "launcher", build(11, n)),
@@ -552,7 +552,7 @@ fn unix_release(platform: Platform, n: u8) -> Vec<(&'static str, &'static str, V
         ("runtime/game-runtime/0000000005/k5.jar", "k5", b"k5".to_vec()),
         ("runtime/game-runtime/0000000006/zstd-lib.jar", "zstd", b"zstd".to_vec()),
         ("runtime/game-runtime/0000000007/m.jar", "media", b"m".to_vec()),
-        ("runtime/game-runtime/0000000008/ffmpeg.jar", "ffmpeg-natives", b"ff".to_vec()),
+        ("runtime/game-runtime/0000000008/rdi-media.jar", "rdi-media", b"ff".to_vec()),
         ("runtime/game-runtime/0000000009/fg.jar", "forgeguard", b"fg".to_vec()),
     ]
 }
@@ -756,14 +756,8 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
 
     // Unchanged jars live in install root; new manifest & mod_catalog live in staging.
     put(&install, "runtime/LICENSE.txt", b"GPLv3");
-    put(&install, "runtime/game-runtime/0000000001/k1.jar", b"k1");
-    put(&install, "runtime/game-runtime/0000000002/k2.jar", b"k2");
-    put(&install, "runtime/game-runtime/0000000003/k3.jar", b"k3");
-    put(&install, "runtime/game-runtime/0000000004/k4.jar", b"k4");
-    put(&install, "runtime/game-runtime/0000000005/k5.jar", b"k5");
     put(&install, &format!("runtime/game-runtime/0000000006/zstd-{zstd}.jar"), b"zstd");
-    put(&install, "runtime/game-runtime/0000000007/m.jar", b"m");
-    put(&install, &format!("runtime/game-runtime/0000000008/ffmpeg-{media}.jar"), b"ff");
+    put(&install, &format!("runtime/game-runtime/0000000008/rdi-media-{media}.jar"), b"ff");
     put(&install, "runtime/game-runtime/0000000009/fg.jar", b"fg");
 
     let staged_catalog = install.staging().join("staged-mod_catalog.db");
@@ -771,7 +765,7 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     std::fs::create_dir_all(install.staging()).unwrap();
     std::fs::write(&staged_catalog, b"db").unwrap();
     let manifest_json = format!(
-        r#"{{"schema":2,"media":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar","0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
+        r#"{{"schema":3,"mediaAbi":2,"media":["0000000008/rdi-media-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/rdi-media-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
     );
     std::fs::write(&staged_manifest, &manifest_json).unwrap();
 
@@ -780,14 +774,8 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     files.insert("runtime/mod_catalog.db".into(), staged_catalog);
     files.insert(apply::GAME_RUNTIME_MANIFEST.into(), staged_manifest.clone());
     for rel in [
-        "0000000001/k1.jar",
-        "0000000002/k2.jar",
-        "0000000003/k3.jar",
-        "0000000004/k4.jar",
-        "0000000005/k5.jar",
         &format!("0000000006/zstd-{zstd}.jar"),
-        "0000000007/m.jar",
-        &format!("0000000008/ffmpeg-{media}.jar"),
+        &format!("0000000008/rdi-media-{media}.jar"),
         "0000000009/fg.jar",
     ] {
         let key = format!("runtime/game-runtime/{rel}");
@@ -800,7 +788,7 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     assert!(super::verify_self_check_plan(Platform::MacosArm64, &check_plan).is_err());
     // Missing jar rejected.
     let mut missing = check_plan.clone();
-    missing.files.remove("runtime/game-runtime/0000000003/k3.jar");
+    missing.files.remove(&format!("runtime/game-runtime/0000000008/rdi-media-{media}.jar"));
     assert!(super::verify_self_check_plan(Platform::LinuxX64, &missing).is_err());
 }
 

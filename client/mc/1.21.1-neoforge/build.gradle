@@ -119,6 +119,12 @@ jar {
     }
 }
 
+def mediaLibrary = file(providers.gradleProperty('rdi.media.path')
+        .getOrElse('../../../common/media-rs/target/release/' + System.mapLibraryName('rdi_media')))
+tasks.withType(Test).configureEach {
+    systemProperty 'rdi.media.path', mediaLibrary.absolutePath
+}
+
 neoForge {
     version = neo_version
 
@@ -147,11 +153,7 @@ neoForge {
             systemProperty("rdi.host.id", "6970b4b685846053425d0529")
             systemProperty 'rdi.dm.server', 'http://127.0.0.1:15566'
             systemProperty 'rdi.play', Base64.encoder.encodeToString(playArg.getBytes(Charset.forName("UTF-8")))
-            // This directory holds every FFmpeg DLL, including the JavaCPP JNI libraries.
-            systemProperty 'org.bytedeco.javacpp.pathsFirst', 'true'
-            systemProperty 'org.bytedeco.javacpp.findLibraries', 'false'
-            systemProperty 'org.bytedeco.javacpp.maxPhysicalBytes', '0'
-            systemProperty 'org.bytedeco.javacpp.platform.preloadpath', layout.buildDirectory.dir('mediaproc-natives/ffmpeg').get().asFile.absolutePath
+            systemProperty 'rdi.media.path', mediaLibrary.absolutePath
 
         }
         client2 {
@@ -166,11 +168,7 @@ neoForge {
             systemProperty 'rdi.debug', 'true'
             systemProperty 'rdi.dm.server', 'http://127.0.0.1:15566'
             systemProperty 'rdi.play', Base64.encoder.encodeToString(playArg2.getBytes(Charset.forName("UTF-8")))
-            // This directory holds every FFmpeg DLL, including the JavaCPP JNI libraries.
-            systemProperty 'org.bytedeco.javacpp.pathsFirst', 'true'
-            systemProperty 'org.bytedeco.javacpp.findLibraries', 'false'
-            systemProperty 'org.bytedeco.javacpp.maxPhysicalBytes', '0'
-            systemProperty 'org.bytedeco.javacpp.platform.preloadpath', layout.buildDirectory.dir('mediaproc-natives/ffmpeg').get().asFile.absolutePath
+            systemProperty 'rdi.media.path', mediaLibrary.absolutePath
         }
         client3 {
             client()
@@ -184,11 +182,7 @@ neoForge {
             systemProperty 'rdi.debug', 'true'
             systemProperty 'rdi.dm.server', 'http://127.0.0.1:15566'
             systemProperty 'rdi.play', Base64.encoder.encodeToString(playArg3.getBytes(Charset.forName("UTF-8")))
-            // This directory holds every FFmpeg DLL, including the JavaCPP JNI libraries.
-            systemProperty 'org.bytedeco.javacpp.pathsFirst', 'true'
-            systemProperty 'org.bytedeco.javacpp.findLibraries', 'false'
-            systemProperty 'org.bytedeco.javacpp.maxPhysicalBytes', '0'
-            systemProperty 'org.bytedeco.javacpp.platform.preloadpath', layout.buildDirectory.dir('mediaproc-natives/ffmpeg').get().asFile.absolutePath
+            systemProperty 'rdi.media.path', mediaLibrary.absolutePath
         }
         configureEach {
             systemProperty 'forge.logging.markers', 'REGISTRIES'
@@ -207,9 +201,7 @@ neoForge {
 def localRuntimeConfiguration = configurations.maybeCreate('localRuntime')
 def librariesConfiguration = configurations.maybeCreate('libraries')
 def shadedConfiguration = configurations.maybeCreate('shaded')
-def mediaProcNativeConfiguration = configurations.maybeCreate('mediaProcNative')
 apply from: '../../gradle/target-platform.gradle.kts'
-apply from: '../../gradle/ffmpeg-natives.gradle.kts'
 
 configurations.named('runtimeClasspath') {
     extendsFrom localRuntimeConfiguration
@@ -242,8 +234,8 @@ tasks.register('generateModMetadata', ProcessResources) {
 }
 
 sourceSets.named('main') {
-    kotlin.srcDir '../../mediaproc/src/main/kotlin'
-    kotlin.exclude 'calebxzau/rdi/mediaproc/MediaProcRuntimeClasspath.kt'
+    java.srcDir '../../../common/media-rs/java'
+    kotlin.srcDir '../../../common/media-rs/kotlin'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
@@ -307,7 +299,6 @@ extraJavaModuleInfo {
     activate(configurations.client3LegacyClasspath)
 }
 dependencies {
-    mediaProcNative(files(ffmpegNativesJar))
     implementation project(':c-mc-common')
     additionalRuntimeClasspath project(':c-mc-common')
     //RMCP runtime dependencies
@@ -335,12 +326,7 @@ dependencies {
     shaded('io.fusionauth:java-http:1.4.0') {
         transitive = false
     }
-    implementation("org.bytedeco:javacpp:1.5.13")
-    implementation("org.bytedeco:ffmpeg:8.0.1-1.5.13")
 
-    additionalRuntimeClasspath("org.bytedeco:javacpp:1.5.13")
-    additionalRuntimeClasspath("org.bytedeco:ffmpeg:8.0.1-1.5.13")
-    additionalRuntimeClasspath(files(ffmpegNativesJar))
     additionalRuntimeClasspath("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 
 
@@ -402,16 +388,6 @@ tasks.withType(Test).configureEach {
     useJUnitPlatform()
 }
 
-def mediaProcNativeJarFile = mediaProcNativeConfiguration.singleFile
-def extractMediaProcNatives = tasks.register('extractMediaProcNatives', Sync) {
-    from(zipTree(mediaProcNativeJarFile)) {
-        include 'org/bytedeco/ffmpeg/windows-x86_64-gpl/*.dll'
-        eachFile { details -> details.path = details.name }
-        includeEmptyDirs = false
-    }
-    into layout.buildDirectory.dir('mediaproc-natives/ffmpeg')
-}
-
 // An early loading window opens before mixins can run, so a background dev client starts without one.
 def configureDevEarlyWindow = { File runDir ->
     def configFile = new File(runDir, 'config/fml.toml')
@@ -426,7 +402,6 @@ def configureDevEarlyWindow = { File runDir ->
 [runClient: 'run', runClient2: 'run2', runClient3: 'run3'].each { taskName, runDirName ->
     def runDir = file(runDirName)
     tasks.matching { it.name == taskName }.configureEach {
-        dependsOn extractMediaProcNatives
         doFirst { configureDevEarlyWindow(runDir) }
     }
 }

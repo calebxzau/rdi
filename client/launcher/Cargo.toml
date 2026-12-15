@@ -32,10 +32,6 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 # J4c: client pack archives are tar.zst; the zstd C library builds through zigbuild.
 tar = { version = "=0.4.46", default-features = false }
 zstd = { version = "=0.13.3", default-features = false }
-# J5 spike: AVIF pack icons in pure Rust, no `asm` features, so no NASM or C compiler.
-# AGPL-3.0 (GPLv3 §13 allows combining); plain rav1d 1.1.0 aborts on corrupt data.
-rav1d-safe = { version = "=0.6.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
-avif-parse = "=2.1.0"
 
 rdi-renderer = { path = "crates/rdi-renderer" }
 # J6c: installed.json, update manifests, blobs and patches, shared with rdi-release.
@@ -70,8 +66,7 @@ http-body-util = "=0.1.5"
 # Launcher MCP token: 32 bytes from the OS random source; already in the lock file.
 getrandom = "=0.3.4"
 
-# M4 A4: the upload's encoders are C functions in the FFmpeg natives (rdimedia); already in the
-# lock file.
+# Shared rdi_media C ABI.
 libloading = "=0.8.9"
 
 # U4b1: QQ mail operation codes, the same AES-256-GCM as Kotlin CryptoManager.

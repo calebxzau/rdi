@@ -1,0 +1,39 @@
+[ogg]
+url = "https://downloads.xiph.org/releases/ogg/libogg-1.3.5.tar.gz"
+sha256 = "0eb4b4b9420a0f51db142ba3f9c64b333f826532dc0f48c6410ae51f4799b664"
+
+[opus]
+url = "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz"
+sha256 = "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
+
+[opusfile]
+url = "https://downloads.xiph.org/releases/opus/opusfile-0.12.tar.gz"
+sha256 = "118d8601c12dd6a44f52423e68ca9083cc9f2bfe72da7a8c1acb22a80ae3550b"
+
+[dav1d]
+url = "https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/dav1d-1.5.1.tar.xz"
+sha256 = "401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21"
+
+[avif]
+url = "https://codeload.github.com/AOMediaCodec/libavif/tar.gz/refs/tags/v1.3.0"
+archive_name = "libavif-1.3.0.tar.gz"
+license_file = "LICENSE"
+sha256 = "0a545e953cc049bf5bcf4ee467306a2f113a75110edf59e61248873101cd26c1"
+
+[aom]
+url = "https://storage.googleapis.com/aom-releases/libaom-3.12.1.tar.gz"
+sha256 = "9e9775180dec7dfd61a79e00bda3809d43891aee6b2e331ff7f26986207ea22e"
+license_file = "LICENSE"
+
+[opusenc]
+url = "https://downloads.xiph.org/releases/opus/libopusenc-0.3.tar.gz"
+sha256 = "f616d3aff9b2034547894ccb8ab56c36cf1a4acb0d922c5d7119f97bbe58642c"
+
+[vorbis]
+url = "https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz"
+sha256 = "0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab"
+
+[flac]
+url = "https://downloads.xiph.org/releases/flac/flac-1.5.0.tar.xz"
+sha256 = "f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920"
+license_file = "COPYING.Xiph"

@@ -1,6 +1,6 @@
 package calebxzhou.rdi.mc.client.texture
 
-import calebxzau.rdi.mediaproc.AvifCodec
+import calebxzau.rdi.media.AvifCodec
 import com.mojang.blaze3d.platform.NativeImage
 import java.io.IOException
 import java.nio.ByteBuffer

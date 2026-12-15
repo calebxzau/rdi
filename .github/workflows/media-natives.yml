@@ -1,0 +1,82 @@
+name: media-natives
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - common/media-rs/**
+      - client/mediaproc/src/test/resources/legacy/**
+      - client/mediaproc/src/test/resources/audio/**
+      - client/launcher/assets/sponsor.avif
+      - client/launcher/protocol/fixtures/avif/**
+      - .github/workflows/media-natives.yml
+  pull_request:
+    paths:
+      - common/media-rs/**
+      - client/mediaproc/src/test/resources/legacy/**
+      - client/mediaproc/src/test/resources/audio/**
+      - client/launcher/assets/sponsor.avif
+      - client/launcher/protocol/fixtures/avif/**
+      - .github/workflows/media-natives.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            library: rdi_media.dll
+          - os: ubuntu-22.04
+            library: librdi_media.so
+          - os: macos-15
+            library: librdi_media.dylib
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: common/media-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup default stable
+      - run: python -m pip install meson==1.7.2 ninja==1.11.1.4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            "C:\Program Files\NASM" | Out-File -Append $env:GITHUB_PATH
+          }
+      - run: python native/build.py
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - run: cargo test --locked --release
+      - run: python native/package.py
+      - run: javac --release 17 -d build/classes java/calebxzau/rdi/media/MediaLibrary.java java/calebxzau/rdi/media/OpusStream.java java/calebxzau/rdi/media/Avif.java tests/OpusStreamTest.java tests/AvifTest.java
+      - run: java --enable-native-access=ALL-UNNAMED -Xcheck:jni -cp build/classes OpusStreamTest target/release/${{ matrix.library }}
+      - run: java --enable-native-access=ALL-UNNAMED -Xcheck:jni -cp build/classes AvifTest target/release/${{ matrix.library }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdi-media-${{ matrix.os }}
+          path: |
+            common/media-rs/target/release/${{ matrix.library }}
+            common/media-rs/build/*/licenses/*.txt
+            common/media-rs/native/dependencies.toml
+            common/media-rs/build/rdi-media-*.jar
+          if-no-files-found: error
+          retention-days: 14

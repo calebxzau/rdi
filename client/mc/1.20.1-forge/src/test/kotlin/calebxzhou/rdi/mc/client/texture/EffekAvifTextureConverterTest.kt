@@ -1,6 +1,6 @@
 package calebxzhou.rdi.mc.client.texture
 
-import calebxzau.rdi.mediaproc.AvifCodec
+import calebxzau.rdi.media.AvifCodec
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
@@ -47,12 +47,12 @@ class EffekAvifTextureConverterTest {
 
     @Test
     fun convertsAvifToPngPreservingDecodedRgba() {
-        val avif = AvifCodec.encodePng(samplePng()).getOrThrow()
+        val avif = checkNotNull(javaClass.getResourceAsStream("/legacy/alpha-gradient-high.avif")).use { it.readBytes() }
         val png = assertConversion(avif)
         val image = ImageIO.read(ByteArrayInputStream(png))
         try {
-            assertEquals(listOf(0, 64, 192, 255), (0 until 4).map { pixel ->
-                image.getRGB(pixel % 2, pixel / 2) ushr 24
+            assertEquals(listOf(0, 64, 190, 255), listOf(0, 16, 47, 63).map { pixel ->
+                image.getRGB(pixel, 0) ushr 24
             })
         } finally {
             image.flush()
@@ -61,7 +61,7 @@ class EffekAvifTextureConverterTest {
 
     @Test
     fun convertsOnlyTheEffectiveAvifBytesAndPreservesTheInput() {
-        val avif = AvifCodec.encodePng(samplePng()).getOrThrow()
+        val avif = checkNotNull(javaClass.getResourceAsStream("/legacy/alpha-gradient-high.avif")).use { it.readBytes() }
         val padded = avif + ByteArray(64) { 0x7F }
         val before = padded.copyOf()
         val png = EffekAvifTextureConverter.toPngIfAvif(padded, avif.size)

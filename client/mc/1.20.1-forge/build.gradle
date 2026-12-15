@@ -78,11 +78,6 @@ def playArg = [
         selectedPlayerName
 ].join("\n")
 apply from: '../../gradle/target-platform.gradle.kts'
-apply from: '../../gradle/ffmpeg-natives.gradle.kts'
-def mediaProcNativeRootDir = layout.buildDirectory.dir("mediaproc-natives/ffmpeg-windows-x86_64-gpl")
-def mediaProcNativeLibraryDir = mediaProcNativeRootDir.map {
-    it.dir("org/bytedeco/ffmpeg/windows-x86_64-gpl")
-}
 
 java {
     toolchain {
@@ -93,7 +88,14 @@ java {
 kotlin {
     jvmToolchain(21)
 }
+def mediaLibrary = file(providers.gradleProperty('rdi.media.path')
+        .getOrElse('../../../common/media-rs/target/release/' + System.mapLibraryName('rdi_media')))
+tasks.withType(Test).configureEach {
+    systemProperty 'rdi.media.path', mediaLibrary.absolutePath
+}
+
 sourceSets.test {
+    resources.srcDir '../../mediaproc/src/test/resources'
     kotlin.srcDir '../../../mc/20/src/test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/clientTest/kotlin'
@@ -110,8 +112,8 @@ tasks.named('test', Test).configure {
 }
 
 sourceSets.main {
-    kotlin.srcDir '../../mediaproc/src/main/kotlin'
-    kotlin.exclude 'calebxzau/rdi/mediaproc/MediaProcRuntimeClasspath.kt'
+    java.srcDir '../../../common/media-rs/java'
+    kotlin.srcDir '../../../common/media-rs/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/20/kotlin'
@@ -276,10 +278,7 @@ legacyForge {
         client {
             client()
             systemProperty("rdi.play", Base64.encoder.encodeToString(playArg.getBytes(StandardCharsets.UTF_8)))
-            systemProperty("org.bytedeco.javacpp.pathsFirst", "true")
-            systemProperty("org.bytedeco.javacpp.findLibraries", "false")
-            systemProperty("org.bytedeco.javacpp.maxPhysicalBytes", "0")
-            systemProperty("org.bytedeco.javacpp.platform.preloadpath", mediaProcNativeLibraryDir.get().asFile.absolutePath)
+            systemProperty 'rdi.media.path', mediaLibrary.absolutePath
             //systemProperty("mixin.hotSwap", "true")
             programArguments = [
                     "--enable-native-access=ALL",
@@ -349,11 +348,6 @@ dependencies {
     additionalRuntimeClasspath "io.fusionauth:java-http:1.4.0"
 */
 
-    implementation("org.bytedeco:javacpp:1.5.13")
-    implementation("org.bytedeco:ffmpeg:8.0.1-1.5.13")
-    additionalRuntimeClasspath("org.bytedeco:javacpp:1.5.13")
-    additionalRuntimeClasspath("org.bytedeco:ffmpeg:8.0.1-1.5.13")
-    additionalRuntimeClasspath(files(ffmpegNativesJar))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     additionalRuntimeClasspath("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
@@ -399,7 +393,6 @@ dependencies {
     }
     compileOnly "dev.ftb.mods:ftb-chunks-forge:2001.3.8"
     testImplementation 'org.jetbrains.kotlin:kotlin-test-junit5:2.4.21'
-    testRuntimeOnly files(ffmpegNativesJar)
     testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:6.1.1'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:6.1.1'
     // Match Minecraft's logging API instead of the older shared-library test dependency.
@@ -422,16 +415,6 @@ tasks.register('zstdTest', Test) {
     useJUnitPlatform()
 }
 
-tasks.register('extractMediaProcNatives', Sync) {
-    from({
-        configurations.clientLegacyClasspath.files
-                .findAll { it.name.endsWith('-windows-x86_64-gpl.jar') }
-                .collect { zipTree(it) }
-    })
-    include 'org/bytedeco/ffmpeg/windows-x86_64-gpl/**'
-    into mediaProcNativeRootDir
-}
-
 def devRunDir = file('run')
 // An early loading window opens before mixins can run, so a background dev client starts without one.
 def configureDevEarlyWindow = { File runDir ->
@@ -446,7 +429,6 @@ def configureDevEarlyWindow = { File runDir ->
 
 tasks.matching { it.name == 'runClient' || it.name == 'runClientAnother' }.configureEach {
     dependsOn tasks.named('patchArchitecturyMixin')
-    dependsOn tasks.named('extractMediaProcNatives')
     doFirst { configureDevEarlyWindow(devRunDir) }
 }
 

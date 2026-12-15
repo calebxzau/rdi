@@ -36,12 +36,12 @@ public final class OggAudioStreamBridge {
     }
 
     /**
-     * Reads the FFmpeg delegate with its existing bounded PCM readAll implementation.
+     * Reads the Opus delegate with its existing bounded PCM readAll implementation.
      */
     public static ByteBuffer readAll(AudioStream stream) throws IOException {
-        if (!(stream instanceof FfmpegAudioStream)) {
+        if (!(stream instanceof OpusAudioStream)) {
             throw new IOException("Unexpected OGG delegate: " + stream.getClass().getName());
         }
-        return ((FfmpegAudioStream) stream).readAll();
+        return ((OpusAudioStream) stream).readAll();
     }
 }

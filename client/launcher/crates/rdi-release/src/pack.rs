@@ -68,12 +68,13 @@ struct RuntimeManifest {
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
+    media_abi: u32,
     media_platform: String,
     forgeguard: Option<String>,
 }
 
 /// The schema `play/runtime.rs` accepts.
-const RUNTIME_SCHEMA: u32 = 2;
+const RUNTIME_SCHEMA: u32 = 3;
 
 /// Every file of the package with its slot, sorted by path. Only jars the runtime manifest names
 /// are taken, so stale jars in the Gradle output stay out.
@@ -117,7 +118,7 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         ensure!(source.is_file(), "缺少文件{GAME_RUNTIME_DIR}/{name}: {}", source.display());
         let relative = game_runtime_jar_path(&sha1_file(&source)?, name)?;
         let slot = if *name == manifest.media_native {
-            "ffmpeg-natives".to_owned()
+            "rdi-media".to_owned()
         } else if Some(name) == manifest.forgeguard.as_ref() {
             "forgeguard".to_owned()
         } else {
@@ -160,7 +161,7 @@ fn validate_runtime_manifest(platform: Platform, manifest: &RuntimeManifest, rew
         manifest.media_platform,
         platform.media_platform()
     );
-    ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单的mediaNative不在media里");
+    ensure!(manifest.media.len() == 1 && manifest.media[0] == manifest.media_native && manifest.media_abi == 2, "游戏运行库媒体文件或版本不匹配");
     ensure!(
         manifest.media_native.contains(platform.media_platform()),
         "游戏运行库mediaNative({})不匹配{platform}({})",
@@ -636,7 +637,7 @@ mod tests {
         let media = platform.media_platform();
         let zstd = platform.zstd_classifier();
         format!(
-            r#"{{"schema":2,"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["javacpp-1.5.13.jar","ffmpeg-8.0.1-1.5.13.jar","ffmpeg-8.0.1-rdi2-{media}.jar"],"mediaNative":"ffmpeg-8.0.1-rdi2-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
+            r#"{{"schema":3,"mediaAbi":2,"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["rdi-media-{media}.jar"],"mediaNative":"rdi-media-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
         )
     }
 
@@ -702,8 +703,6 @@ mod tests {
         assert_eq!(jar_slot("kotlin-stdlib-2.4.21.jar"), "kotlin-stdlib");
         assert_eq!(jar_slot("kotlinx-coroutines-core-jvm-1.11.0.jar"), "kotlinx-coroutines-core-jvm");
         assert_eq!(jar_slot("zstd-jni-1.5.7-23-win_amd64.jar"), "zstd-jni");
-        assert_eq!(jar_slot("ffmpeg-8.0.1-1.5.13.jar"), "ffmpeg");
-        assert_eq!(jar_slot("javacpp-1.5.13.jar"), "javacpp");
         assert_eq!(jar_slot("forgeguard.jar"), "forgeguard");
     }
 
@@ -714,11 +713,10 @@ mod tests {
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("stale")));
-        assert_eq!(items.len(), 6 + 5);
+        assert_eq!(items.len(), 6 + 3);
         let slot = |path: &str| items.iter().find(|i| i.path.ends_with(path)).unwrap().slot.as_str();
         assert_eq!(slot("start.exe"), "launcher");
-        assert_eq!(slot("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "ffmpeg-natives");
-        assert_eq!(slot("/ffmpeg-8.0.1-1.5.13.jar"), "ffmpeg");
+        assert_eq!(slot("/rdi-media-windows-x64.jar"), "rdi-media");
         assert_eq!(slot("/forgeguard.jar"), "forgeguard");
     }
 
@@ -727,15 +725,15 @@ mod tests {
         let dir = TempDir::new("jar-folders");
         let items = plan(&fixture(&dir.0)).unwrap();
         // The fixture jar's content is its own name.
-        let binding = items.iter().find(|i| i.path.ends_with("/javacpp-1.5.13.jar")).unwrap();
-        let folder = &rdi_update_format::sha1_hex(b"javacpp-1.5.13.jar")[..10];
-        assert_eq!(binding.path, format!("runtime/game-runtime/{folder}/javacpp-1.5.13.jar"));
+        let binding = items.iter().find(|i| i.path.ends_with("/rdi-media-windows-x64.jar")).unwrap();
+        let folder = &rdi_update_format::sha1_hex(b"rdi-media-windows-x64.jar")[..10];
+        assert_eq!(binding.path, format!("runtime/game-runtime/{folder}/rdi-media-windows-x64.jar"));
         let manifest = items.iter().find(|i| i.path == "runtime/game-runtime/manifest.json").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&manifest.source.read().unwrap()).unwrap();
-        assert_eq!(value["media"][0], format!("{folder}/javacpp-1.5.13.jar"));
-        assert_eq!(value["mediaPlatform"], "windows-x86_64-gpl");
+        assert_eq!(value["media"][0], format!("{folder}/rdi-media-windows-x64.jar"));
+        assert_eq!(value["mediaPlatform"], "windows-x64");
         let native = value["mediaNative"].as_str().unwrap();
-        assert!(native.ends_with("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "{native}");
+        assert!(native.ends_with("/rdi-media-windows-x64.jar"), "{native}");
         assert!(value["media"].as_array().unwrap().iter().any(|m| m == native));
         for list in ["zstd", "media"] {
             for name in value[list].as_array().unwrap() {
@@ -759,12 +757,11 @@ mod tests {
         let dir = TempDir::new("slots");
         let inputs = fixture(&dir.0);
         let manifest = runtime_manifest(Platform::WindowsX64)
-            .replace(r#""javacpp-1.5.13.jar","#, r#""javacpp-1.5.13.jar","javacpp-1.5.12.jar","#);
+            .replace(r#""zstd":["#, r#""zstd":["zstd-jni-1.5.6-win_amd64.jar","#);
         std::fs::write(inputs.game_runtime.join("manifest.json"), manifest).unwrap();
-        std::fs::write(inputs.game_runtime.join("javacpp-1.5.13.jar"), "a").unwrap();
-        std::fs::write(inputs.game_runtime.join("javacpp-1.5.12.jar"), "b").unwrap();
+        std::fs::write(inputs.game_runtime.join("zstd-jni-1.5.6-win_amd64.jar"), "a").unwrap();
         let error = plan(&inputs).unwrap_err();
-        assert!(format!("{error:#}").contains("javacpp"), "{error:#}");
+        assert!(format!("{error:#}").contains("zstd-jni"), "{error:#}");
     }
 
     #[test]
