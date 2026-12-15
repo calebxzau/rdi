@@ -75,18 +75,18 @@ class ModpackArchiveReaderTest {
     }
 
     @Test
-    fun `full archive inspection rejects recognized Fabric before catalog resolution`() = runBlocking {
+    fun `full archive inspection rejects unsupported Fabric 1_21_1 before catalog resolution`() = runBlocking {
         val archive = zip(
             "modrinth.index.json" to
                 """
-                {"formatVersion":1,"game":"minecraft","name":"Fabric包","dependencies":{"minecraft":"1.20.1","fabric-loader":"0.16.10"},"files":[{"path":"mods/example.jar","hashes":{"sha1":"1111111111111111111111111111111111111111"},"downloads":["https://cdn.modrinth.com/data/a/versions/b/example.jar"],"fileSize":10}]}
+                {"formatVersion":1,"game":"minecraft","name":"Fabric包","dependencies":{"minecraft":"1.21.1","fabric-loader":"0.16.10"},"files":[{"path":"mods/example.jar","hashes":{"sha1":"1111111111111111111111111111111111111111"},"downloads":["https://cdn.modrinth.com/data/a/versions/b/example.jar"],"fileSize":10}]}
                 """.trimIndent(),
         )
 
         val result = ModpackArchiveReader(EmptyArchiveCatalog).inspect(archive)
 
         assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Minecraft1.20.1／Fabric"))
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Minecraft1.21.1／Fabric"))
     }
 
     @Test

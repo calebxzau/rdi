@@ -64,7 +64,7 @@ class LocalModpackScannerTest {
     }
 
     @Test
-    fun `scans renamed installations by manifest and ignores Fabric until runtime support exists`() = runBlocking {
+    fun `scans renamed Forge and Fabric installations by manifest`() = runBlocking {
         val root = Files.createTempDirectory("rdi-local-fabric-scan")
         try {
             val installation = root.resolve("instance")
@@ -88,8 +88,11 @@ class LocalModpackScannerTest {
                 managedMinecraftDirectory = root.resolve("managed"),
             ).scan().getOrThrow()
 
-            assertEquals(listOf("renamed-forge"), candidates.map(LocalModpackCandidate::name))
-            assertEquals(ModLoader.forge, candidates.single().modLoader)
+            assertEquals(2, candidates.size)
+            assertEquals(
+                mapOf("renamed-forge" to ModLoader.forge, "renamed-fabric" to ModLoader.Fabric),
+                candidates.associate { it.name to it.modLoader },
+            )
         } finally {
             root.toFile().deleteRecursively()
         }
