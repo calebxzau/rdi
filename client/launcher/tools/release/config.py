@@ -22,7 +22,7 @@ client/launcher/Cargo.toml client/launcher/Cargo.lock client/launcher/.cargo
 client/launcher/build.rs client/launcher/src client/launcher/ui client/launcher/assets
 client/launcher/crates client/launcher/third_party client/launcher/tools/release
 client/launcher/release.py client/launcher/release.sh client/installer client/local-proxy-rs
-common/session-resume-rs common/anvilrw-rs common/misc common/model common/net common/archive
+common/media-rs .github/actions/build-media common/session-resume-rs common/anvilrw-rs common/misc common/model common/net common/archive
 mc/forgeguard client/mediaproc client/ui/assets client/ui/ui-service client/ui/client-core
 client/ui/mod-catalog client/ui/build.gradle.kts client/ui/settings.gradle.kts
 client/ui/gradle.properties client/ui/gradle client/ui/gradlew client/ui/gradlew.bat

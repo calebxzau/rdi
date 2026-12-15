@@ -30,16 +30,21 @@ val forgeguardAgent = configurations.create("forgeguardAgent") {
 }
 dependencies { forgeguardAgent(project(":forgeguard")) }
 tasks.register<JavaExec>("gameRuntime") {
+    val mediaPlatform = providers.gradleProperty("rdi.targetPlatform").getOrElse("windows-x64")
+    val mediaJar = file(providers.gradleProperty("rdi.media.jar")
+        .getOrElse("../../../common/media-rs/build/rdi-media-$mediaPlatform.jar"))
     group = "rdi"
-    description = "Writes build/game-runtime: zstd-jni, JavaCPP, FFmpeg and Forgeguard jars plus manifest.json."
+    description = "Writes build/game-runtime: zstd-jni, rdi_media and Forgeguard jars plus manifest.json."
     val output = layout.buildDirectory.dir("game-runtime")
     // A plain file collection, because the configuration cache cannot store a Configuration.
     val agent = files(forgeguardAgent)
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("calebxzau.rdi.service.GameRuntimeExportKt")
     inputs.files(agent)
+    inputs.file(mediaJar)
+    inputs.property("mediaPlatform", mediaPlatform)
     outputs.dir(output)
     argumentProviders.add(CommandLineArgumentProvider {
-        listOf(output.get().asFile.absolutePath, agent.singleFile.absolutePath)
+        listOf(output.get().asFile.absolutePath, agent.singleFile.absolutePath, mediaJar.absolutePath, mediaPlatform)
     })
 }

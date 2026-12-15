@@ -79,6 +79,7 @@ jobs:
           echo "Newest glibc symbol $newest"
           test -n "$newest"
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
+      - uses: ./.github/actions/build-media
       - name: Export game libraries for this runner
         working-directory: client/ui
         # As in launcher-platforms.yml, the Compose proxy is absent from the game classpath.

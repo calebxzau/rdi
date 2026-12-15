@@ -23,6 +23,8 @@ def windows(out):
     ui = APP.parent / "ui"
     powershell(APP, "$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'; "
                f"cargo build --release --locked --features release-layout --bin start --target {triple} --target-dir target/ship")
+    powershell(REPO / "common/media-rs",
+               "python native/build.py && cargo build --locked --release && python native/package.py")
     powershell(ui, r".\gradlew.bat :ui-service:gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'")
     run(TOOL, "pack", "--platform", WIN, "--cargo-toml", win(APP / "Cargo.toml"),
         "--launcher", win(SHIP / triple / "release/start.exe"),
