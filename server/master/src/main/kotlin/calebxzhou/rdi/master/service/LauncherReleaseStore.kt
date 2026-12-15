@@ -63,6 +63,13 @@ class LauncherReleaseStore(private val rootDir: File) {
      * half-finished upload is never offered; a missing patch is only left out, because the
      * launcher then downloads the whole file.
      */
+    // N4 uses the original portable archive. Keep it outside the managed blob/patch sets.
+    fun bootstrap(platform: String, digest: String): File? {
+        if (platform != Platform.LinuxX64.id && platform != Platform.MacosArm64.id) return null
+        if (!Regex("[0-9a-f]{64}").matches(digest)) return null
+        return rootDir.resolve("bootstrap/$platform/${digest}.tar.gz").takeIf { it.isFile }
+    }
+
     fun latest(rawPlatform: String): Manifest {
         val platform = validatePlatform(rawPlatform)
         val platformDir = rootDir.resolve(platform.id)

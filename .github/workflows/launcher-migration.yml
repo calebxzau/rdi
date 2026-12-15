@@ -1,0 +1,97 @@
+name: Unix launcher migration
+on:
+  push:
+    branches: [test/n4-migration]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: migration-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  migrate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, platform: macos-arm64}
+          - {os: ubuntu-24.04, platform: linux-x64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: client/launcher
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BASE: 4a7ac00b10f3bf8bf885d270b3e11f7ce0b308a0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Fetch pinned release and matching native join test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 49457691890 -n "rdi-$PLATFORM-$BASE" -D "$RUNNER_TEMP/pkg"
+          gh run download 49457686605 -n "launcher-$PLATFORM" -D target/ci-bin
+          sha=$(shasum -a 256 "$RUNNER_TEMP/pkg/rdi-6.8.5-$PLATFORM.tar.gz" | cut -d' ' -f1)
+          grep -F "$PLATFORM) BOOTSTRAP_SHA=$sha " ../ui/nix/rdi.sh
+          mkdir -p "$RUNNER_TEMP/bootstrap/launcher/bootstrap/$PLATFORM" "$RUNNER_TEMP/bootstrap/scripts"
+          cp ../ui/nix/rdi.sh "$RUNNER_TEMP/bootstrap/scripts/"
+          cp "$RUNNER_TEMP/pkg/rdi-6.8.5-$PLATFORM.tar.gz" "$RUNNER_TEMP/bootstrap/launcher/bootstrap/$PLATFORM/$sha.tar.gz"
+          # The old launcher must never start on success. A sentinel detects accidental changes.
+          mkdir -p "$RUNNER_TEMP/rdi/lib"
+          gh api "repos/$GITHUB_REPOSITORY/contents/client/ui/nix/rdi.sh?ref=$BASE" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/rdi/rdi.sh"
+          cp ../ui/nix/RDI.command "$RUNNER_TEMP/rdi/"
+          echo legacy > "$RUNNER_TEMP/rdi/lib/rdi-ui.jar"
+          tar czf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP" rdi
+      - name: Linux display
+        if: runner.os == 'Linux'
+        run: |
+          sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
+          sudo apt-get update
+          sudo apt-get install -y xvfb openbox mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libfontconfig1 libgl1-mesa-dri libglx-mesa0
+      - name: Faults, first frame and second launch
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_migration.py -v
+          command=(python3 tools/ci/migrate_e2e.py "$RUNNER_TEMP/old.tar.gz" "$RUNNER_TEMP/bootstrap" --keep "$RUNNER_TEMP/migrated")
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s '-screen 0 1920x1080x24' bash -c 'openbox >/tmp/openbox.log 2>&1 & exec "$@"' -- "${command[@]}"
+          else
+            "${command[@]}"
+          fi
+      - name: Software OpenGL shim
+        # The macOS runner has no GPU, only the Apple Software Renderer, and GLFW insists on an
+        # accelerated pixel format (tools/ci/macos-swgl/swgl.c). The game client loads this agent.
+        if: runner.os == 'macOS'
+        run: |
+          clang -dynamiclib -O2 -Wall -Werror -o "$RUNNER_TEMP/swgl.dylib" tools/ci/macos-swgl/swgl.c -lobjc
+          echo "JDK_JAVA_OPTIONS=-agentpath:$RUNNER_TEMP/swgl.dylib" >> "$GITHUB_ENV"
+      - name: Join tests
+        env:
+          RDI_GAME_RUNTIME_DIR: ${{ runner.temp }}/migrated/rdi/runtime/game-runtime
+          RDI_PREFER_MIRROR: '0'
+        run: |
+          chmod +x target/ci-bin/join-test
+          status=0
+          for pack in forge-1.20.1 neoforge-1.21.1; do
+            out="$PWD/target/ci-out/game-$pack"
+            mkdir -p "$out"
+            python3 tools/ci/sample_pack.py "tools/ci/packs/$pack" "$RUNNER_TEMP/packs/$pack.zip"
+            export RDI_DATA_DIR="$RUNNER_TEMP/migrated/rdi" RDI_UPLOAD_SAMPLE="$RUNNER_TEMP/packs/$pack.zip" RDI_JOIN_KEEP="$out/keep"
+            command=(target/ci-bin/join-test --ignored --exact upload::tester_tests::real_join_test --nocapture)
+            if [ "$RUNNER_OS" = Linux ]; then
+              xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & ${command[*]}" > "$out/join.log" 2>&1 || status=1
+            else
+              "${command[@]}" > "$out/join.log" 2>&1 || status=1
+            fi
+            tail -5 "$out/join.log"
+          done
+          exit $status

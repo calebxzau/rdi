@@ -1,6 +1,6 @@
 #!/bin/sh
-# RDI启动程序（Linux/macOS）：更新UI库，然后用JDK25启动RDI。
-# 用法：sh rdi.sh [--no-update] [--debug] [--app-logs] [--select-java] [--solid-window] [--jvmArg=<参数>]...
+# RDI启动程序（Linux/macOS）：首次升级到新版，保留旧版以便恢复。
+# 用法：sh rdi.sh [--legacy|--retry-migration] [--no-update] [--debug] [--app-logs] [--select-java] [--solid-window] [--jvmArg=<参数>]...
 set -eu
 
 OFFICIAL_URL="https://rdi.calebxzhou.cn:65331"
@@ -27,6 +27,8 @@ for argument in "$@"; do
     ORIGINAL_ARGS="${ORIGINAL_ARGS}$(quote "$argument")"
 done
 
+LEGACY=false
+RETRY=false
 NO_UPDATE=false
 DEBUG=false
 APP_LOGS=false
@@ -35,12 +37,14 @@ SOLID_WINDOW=false
 USER_JVM_ARGS=""
 for argument in "$@"; do
     case "$argument" in
+        --legacy) LEGACY=true; NO_UPDATE=true ;;
+        --retry-migration) RETRY=true ;;
         --no-update) NO_UPDATE=true ;;
         --debug) DEBUG=true ;;
         --app-logs) APP_LOGS=true ;;
-        --select-java) SELECT_JAVA=true ;;
+        --select-java) SELECT_JAVA=true; LEGACY=true ;;
         --solid-window) SOLID_WINDOW=true ;;
-        --jvmArg=*) USER_JVM_ARGS="${USER_JVM_ARGS}$(quote "${argument#--jvmArg=}")" ;;
+        --jvmArg=*) LEGACY=true; USER_JVM_ARGS="${USER_JVM_ARGS}$(quote "${argument#--jvmArg=}")" ;;
         -h | --help)
             sed -n '2,3p' "$0"
             exit 0
@@ -366,11 +370,118 @@ update_libraries() {
     info "UI库更新完成"
 }
 
+# The first install uses a pinned portable archive. Later updates belong to start.
+case "$PLATFORM" in
+    linux-x64) BOOTSTRAP_SHA=842c2a5d8934fd46fe9e865a45c38ef63b8a2632e99e455d98b3ca9eacdf1102 ;;
+    macos-arm64) BOOTSTRAP_SHA=50f44c118bf0b27308ae2c165e123b24e208339bee8e78ac6bd43e31f6edce17 ;;
+esac
+
+install_launcher() {
+    # Never replace an unrelated file, even a dangling link.
+    for entry in start runtime; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            warn "已有$entry，保留原文件"
+            return 1
+        fi
+    done
+    archive="$LOCK_DIR/portable.tar.gz"
+    stage="$LOCK_DIR/rdi"
+    info "正在下载新版RDI启动器"
+    http_download "$SERVER_URL/update2/$PLATFORM/bootstrap/$BOOTSTRAP_SHA" "$archive" || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum=$(sha256sum "$archive") || return 1
+    else
+        checksum=$(shasum -a 256 "$archive") || return 1
+    fi
+    if [ "${checksum%% *}" != "$BOOTSTRAP_SHA" ]; then
+        warn "新版启动器下载校验失败"
+        return 1
+    fi
+    info "正在检查新版启动器"
+    tar -xzf "$archive" -C "$LOCK_DIR" || return 1
+    "$stage/start" --self-check --require-runtime || return 1
+    # Commit the whole tree first. A power loss between renames leaves a resumable install.
+    mv "$stage/start" "$stage/runtime/.n4-start" || return 1
+    printf "%s\n" "$BOOTSTRAP_SHA" >"$stage/runtime/.n4-pending" || return 1
+    cp "$stage/runtime/.n4-pending" "$stage/runtime/.n4-installed" || return 1
+    mv "$stage/runtime" runtime || return 1
+}
+
+launch_new() {
+    if [ ! -f runtime/.n4-pending ]; then
+        release_lock
+        if [ "$APP_LOGS" = true ]; then exec ./start "$@"; fi
+        nohup ./start "$@" </dev/null >/dev/null 2>&1 &
+        exit 0
+    fi
+    if [ -f runtime/.n4-start ]; then
+        [ ! -e start ] && [ ! -L start ] || return 1
+        mv runtime/.n4-start start || return 1
+    fi
+    [ -x start ] || return 1
+    # Mark before launch so an interrupted first run cannot cause a crash loop.
+    [ ! -e runtime/.n4-attempted ] || return 1
+    touch runtime/.n4-attempted || return 1
+    info "正在首次启动新版RDI"
+    nohup ./start "$@" </dev/null >/dev/null 2>&1 &
+    pid=$!
+    elapsed=0
+    # The GPU process can exit successfully and hand off to a software renderer.
+    # Check the new log, not just the first PID. Never start Compose on a live timeout.
+    while [ "$elapsed" -lt 60 ]; do
+        sleep 1
+        elapsed=$((elapsed + 1))
+        if [ -n "$(find logs/launcher.log -newer runtime/.n4-attempted -print 2>/dev/null)" ] &&
+            grep -q ' INFO First frame' logs/launcher.log 2>/dev/null; then
+            rm -f runtime/.n4-attempted runtime/.n4-pending || die "无法记录升级结果"
+            info "升级完成"
+            exit 0
+        fi
+        if [ "$elapsed" -ge 5 ] && ! kill -0 "$pid" 2>/dev/null; then
+            if ! grep -q 'starting again in' logs/launcher.log logs/launcher.1.log 2>/dev/null; then
+                wait "$pid" || true
+                return 1
+            fi
+        fi
+    done
+    die "启动超时，请查看logs/launcher.log，退出后可用--retry-migration重试"
+}
+
 acquire_lock
 recover_libraries
+SERVER_URL="$OFFICIAL_URL"
+if [ "$DEBUG" = true ]; then SERVER_URL="$DEBUG_URL"; fi
+
+if [ "$LEGACY" = false ] && [ "$NO_UPDATE" = false ]; then
+    if [ ! -f runtime/.n4-pending ] && [ ! -f runtime/installed.json ]; then
+        # The previous script already checked for a new script before handing off.
+        APIS="$SERVER_URL"
+        update_script
+        install_launcher || warn "升级未完成，下次启动时重试"
+    fi
+    if [ ! -L runtime ] && [ ! -L start ] && [ -f runtime/installed.json ] && [ -f runtime/.n4-installed ]; then
+        if [ "$RETRY" = true ] && [ -f runtime/.n4-attempted ]; then
+            rm -f runtime/.n4-attempted || die "无法重试升级"
+        fi
+        # Keep Compose's explicit Java choice available to Slint's JDK discovery.
+        saved_java=${RDI_JAVA_HOME:-}
+        if [ -z "$saved_java" ] && [ -f "$JAVA_HOME_FILE" ]; then
+            saved_java=$(head -n 1 "$JAVA_HOME_FILE")
+        fi
+        if [ -n "$saved_java" ] && [ -x "$saved_java/bin/java" ]; then
+            export JAVA_HOME="$saved_java"
+        fi
+        if [ "$DEBUG" = true ]; then export RDI_PROTO_SERVER="$DEBUG_URL"; fi
+        set --
+        if [ "$SOLID_WINDOW" = true ]; then set -- --solid-window; fi
+        if [ -x start ] || [ -f runtime/.n4-start ]; then
+            launch_new "$@" || warn "新版启动失败，使用旧版。可用--retry-migration重试"
+        fi
+    fi
+    NO_UPDATE=true
+fi
 if [ "$NO_UPDATE" = false ]; then
     select_apis
-    update_script
     update_libraries
 fi
 release_lock

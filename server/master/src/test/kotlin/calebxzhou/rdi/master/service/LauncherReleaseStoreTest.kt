@@ -276,6 +276,22 @@ class LauncherReleaseStoreTest {
     }
 
     @Test
+    fun `only serve existing portable archives for their own platform and digest`() = testApplication {
+        val digest = "ae".repeat(32)
+        val file = rootDir.resolve("bootstrap/linux-x64/${digest}.tar.gz")
+        file.parentFile.mkdirs()
+        file.writeText("portable")
+        application { routing { launcherUpdateRoutes(store) } }
+        val url = "/update2/linux-x64/bootstrap"
+        assertEquals("portable", client.get("$url/$digest").bodyAsText())
+        assertEquals(HttpStatusCode.NotFound, client.get("/update2/macos-arm64/bootstrap/$digest").status)
+        assertEquals(HttpStatusCode.NotFound, client.get("$url/${digest}.tar.gz").status)
+        assertNull(store.bootstrap("../linux-x64", digest))
+        assertNull(store.bootstrap("linux-x64", "../$digest"))
+        assertNull(store.bootstrap("windows-x64", digest))
+    }
+
+    @Test
     fun `update2 routes`() = testApplication {
         writeRelease()
         writeBlob(exe, "exe bytes")

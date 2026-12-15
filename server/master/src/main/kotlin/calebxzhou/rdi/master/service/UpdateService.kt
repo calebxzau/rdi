@@ -139,6 +139,9 @@ object UpdateService {
 private val launcherReleaseStore = LauncherReleaseStore(CLIENT_LIBS_DIR.resolve("launcher"))
 
 fun Route.launcherUpdateRoutes(store: LauncherReleaseStore = launcherReleaseStore) = route("/update2") {
+    get("/{platform}/bootstrap/{digest}") {
+        respondImmutable(store.bootstrap(call.parameters["platform"].orEmpty(), call.parameters["digest"].orEmpty()))
+    }
     get("/{platform}/latest") {
         call.response.header(HttpHeaders.CacheControl, "no-cache")
         response(data = store.latest(param("platform")))
