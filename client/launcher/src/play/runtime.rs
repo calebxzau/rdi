@@ -1,18 +1,13 @@
-//! J5b: the jars a room game gets on its class path (J5 decision D4). The Gradle task
-//! `:ui-service:gameRuntime` writes them with `manifest.json` into a `game-runtime` folder;
-//! Kotlin's `GameRuntimeExportTest` checks the manifest against the service's own resolvers.
-//! The FFmpeg natives are unpacked like `MediaProcNativeRuntime.prepare`, into the same cache
-//! folder and under the same lock file, so Compose and Rust share one extraction.
+//! Game class path and the shared media library distributed by :ui-service:gameRuntime.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 /// J6c: the launcher downloads missing runtime files itself (a player who came from the Compose
 /// launcher starts with none), so the player waits instead of reinstalling.
 const MISSING: &str = "缺少游戏运行库，启动器正在联网下载，请稍后再试";
-const READY_MARKER: &str = ".complete";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +16,7 @@ struct Manifest {
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
+    media_abi: u32,
     media_platform: String,
     forgeguard: Option<String>,
 }
@@ -28,9 +24,7 @@ struct Manifest {
 #[derive(Clone, Debug)]
 pub struct GameRuntime {
     pub zstd: Vec<PathBuf>,
-    pub media: Vec<PathBuf>,
     pub media_native: PathBuf,
-    /// The JavaCPP classifier, such as `windows-x86_64-gpl`.
     pub media_platform: String,
     pub forgeguard: Option<PathBuf>,
 }
@@ -72,7 +66,7 @@ impl GameRuntime {
         };
         let manifest: Manifest = serde_json::from_str(&text).context("游戏运行库清单格式无效")?;
         ensure!(manifest.schema == SCHEMA, "游戏运行库版本不匹配，启动器会自动更新，请稍后再试");
-        ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单无效: 缺少FFmpeg原生库");
+        ensure!(manifest.media.len() == 1 && manifest.media[0] == manifest.media_native && manifest.media_abi == 2, "游戏运行库媒体文件或版本不匹配");
         let file = |name: &String| -> Result<PathBuf> {
             ensure!(is_jar_name(name), "游戏运行库清单无效: {name}");
             let path = dir.join(name);
@@ -82,7 +76,6 @@ impl GameRuntime {
         let all = |names: &[String]| names.iter().map(file).collect::<Result<Vec<_>>>();
         Ok(Self {
             zstd: all(&manifest.zstd)?,
-            media: all(&manifest.media)?,
             media_native: file(&manifest.media_native)?,
             media_platform: manifest.media_platform,
             forgeguard: manifest.forgeguard.as_ref().map(file).transpose()?,
@@ -91,13 +84,13 @@ impl GameRuntime {
 
     /// The selected runtimes in `buildLaunchClasspath` order.
     pub fn classpath_for(&self, selection: Selection) -> Vec<PathBuf> {
-        let pick = |on: bool, jars: &[PathBuf]| if on { jars.to_vec() } else { vec![] };
-        [pick(selection.zstd, &self.zstd), pick(selection.media, &self.media)].concat()
+        if selection.zstd { self.zstd.clone() } else { Vec::new() }
     }
 
-    /// `MediaProcNativeRuntime.prepare` into `<tools>/mediaproc-natives/<sha256 of the native jar>`.
+    /// The DLL is loaded by absolute path in both processes, never on the class path.
     pub fn prepare_media_natives(&self, tools: &Path) -> Result<PathBuf> {
-        prepare_natives(&self.media_native, &tools.join("mediaproc-natives"), &self.media_platform)
+        ensure!(rdi_update_format::Platform::current().is_some_and(|p| p.id() == self.media_platform), "媒体库平台不匹配");
+        prepare_natives(&self.media_native, &tools.join("rdi-media"), &self.media_platform)
     }
 }
 
@@ -112,16 +105,6 @@ fn is_jar_name(name: &str) -> bool {
         folder.len() == rdi_update_format::JAR_DIR_HEX && folder.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
     folder.is_none_or(hex_folder) && !file.contains(['/', '\\']) && file.len() > ".jar".len() && file.ends_with(".jar")
-}
-
-fn avutil_library(platform: &str) -> &'static str {
-    if platform.starts_with("windows-") {
-        "jniavutil.dll"
-    } else if platform.starts_with("macosx-") {
-        "libjniavutil.dylib"
-    } else {
-        "libjniavutil.so"
-    }
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -139,54 +122,31 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn prepare_natives(native_jar: &Path, root: &Path, platform: &str) -> Result<PathBuf> {
-    ensure!(native_jar.is_file(), "FFmpeg原生库不存在: {}", native_jar.display());
-    std::fs::create_dir_all(root)?;
+fn prepare_natives(native_jar: &Path, root: &Path, platform: &str) -> Result<PathBuf> {
+    use sha2::Digest as _;
+    let name = rdi_update_format::Platform::parse(platform)?.media_library();
     let sha = sha256_file(native_jar)?;
-    let bundle = root.join(&sha);
-    // Same lock file as Kotlin's FileChannel lock, so a Compose launcher never sees half a folder.
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(format!("{sha}.lock")))?;
-    lock.lock().context("锁定FFmpeg原生库目录失败")?;
-    let result = (|| -> Result<()> {
-        if !bundle.join(READY_MARKER).is_file() {
-            extract(native_jar, &bundle, platform)?;
-            let name = native_jar.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            std::fs::write(bundle.join(READY_MARKER), name)?;
-        }
-        Ok(())
-    })();
-    let _ = lock.unlock();
-    result?;
-    ensure!(bundle.join(avutil_library(platform)).is_file(), "FFmpeg原生库不完整");
-    Ok(bundle)
-}
-
-fn extract(native_jar: &Path, bundle: &Path, platform: &str) -> Result<()> {
-    let prefix = format!("org/bytedeco/ffmpeg/{platform}/");
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(native_jar)?).context("无法打开FFmpeg原生库")?;
-    std::fs::create_dir_all(bundle)?;
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index)?;
-        if entry.is_dir() {
-            continue;
-        }
-        let Some(relative) = entry.name().strip_prefix(&prefix).map(str::to_owned) else {
-            continue;
-        };
-        let relative = crate::content_store::relative(&relative).with_context(|| format!("FFmpeg原生库条目无效: {}", entry.name()))?;
-        let target = bundle.join(&relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out = std::fs::File::create(&target)?;
-        std::io::copy(&mut entry, &mut out)?;
-        #[cfg(unix)]
-        if !platform.starts_with("windows-") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
-        }
+    let bundle = std::path::absolute(root)?.join(&sha);
+    std::fs::create_dir_all(&bundle)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(bundle.join(".lock"))?;
+    lock.lock().context("锁定媒体库目录失败")?;
+    let path = bundle.join(name);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(native_jar)?)?;
+    let mut entry = zip.by_name(&format!("media/{platform}/{name}")).context("媒体库缺失或平台错误")?;
+    const MAX: u64 = 64 * 1024 * 1024;
+    ensure!((1..=MAX).contains(&entry.size()), "媒体库大小无效");
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.by_ref().take(MAX + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == entry.size(), "媒体库不完整");
+    let expected = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if !path.is_file() || sha256_file(&path)? != expected {
+        let temp = bundle.join(format!(".{}.tmp", uuid::Uuid::now_v7()));
+        let mut file = std::fs::File::create_new(&temp)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        drop(file);
+        std::fs::rename(temp, &path)?;
     }
-    Ok(())
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -227,22 +187,22 @@ mod tests {
             std::fs::write(dir.path().join("forgeguard.jar"), b"agent").unwrap();
         }
         let manifest = serde_json::json!({
-            "schema": 2, "zstd": &names[0..1], "media": &names[1..3],
-            "mediaNative": names[2], "mediaPlatform": "windows-x86_64-gpl",
+            "schema": 3, "mediaAbi": 2, "zstd": &names[0..1], "media": &names[1..2],
+            "mediaNative": names[1], "mediaPlatform": "windows-x64",
             "forgeguard": if forgeguard { serde_json::json!("forgeguard.jar") } else { serde_json::Value::Null },
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         dir
     }
 
-    const NAMES: [&str; 3] = ["zstd.jar", "media.jar", "ffmpeg-windows-x86_64-gpl.jar"];
+    const NAMES: [&str; 2] = ["zstd.jar", "rdi-media-windows-x64.jar"];
 
     #[test]
     fn manifest_gives_the_class_path_in_order() {
         let dir = folder(&NAMES, true);
         let runtime = GameRuntime::load(dir.path()).unwrap();
         let names: Vec<String> = runtime.classpath_for(Selection { zstd: true, media: true }).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, NAMES);
+        assert_eq!(names, NAMES[..1]);
         assert_eq!(runtime.forgeguard.unwrap(), dir.path().join("forgeguard.jar"));
     }
 
@@ -256,13 +216,13 @@ mod tests {
             std::fs::write(path, b"jar").unwrap();
         }
         let manifest = serde_json::json!({
-            "schema": 2, "zstd": &names[0..1], "media": &names[1..3],
-            "mediaNative": names[2], "mediaPlatform": "windows-x86_64-gpl", "forgeguard": null,
+            "schema": 3, "mediaAbi": 2, "zstd": &names[0..1], "media": &names[1..2],
+            "mediaNative": names[1], "mediaPlatform": "windows-x64", "forgeguard": null,
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         let runtime = GameRuntime::load(dir.path()).unwrap();
         assert_eq!(runtime.zstd[0], dir.path().join("0000000000/zstd.jar"));
-        assert_eq!(runtime.media_native, dir.path().join("0000000002/ffmpeg-windows-x86_64-gpl.jar"));
+        assert_eq!(runtime.media_native, dir.path().join("0000000001/rdi-media-windows-x64.jar"));
     }
 
     #[test]
@@ -280,38 +240,43 @@ mod tests {
         let empty = tempfile_dir::Dir::new();
         assert_eq!(GameRuntime::load(empty.path()).unwrap_err().to_string(), MISSING);
         let dir = folder(&NAMES, false);
-        std::fs::remove_file(dir.path().join("media.jar")).unwrap();
-        assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: media.jar");
+        std::fs::remove_file(dir.path().join(NAMES[1])).unwrap();
+        assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: rdi-media-windows-x64.jar");
         let dir = folder(&NAMES, false);
-        let text = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap().replace("\"schema\":2", "\"schema\":1");
+        let text = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap().replace("\"schema\":3", "\"schema\":1");
         std::fs::write(dir.path().join("manifest.json"), text).unwrap();
         assert!(GameRuntime::load(dir.path()).unwrap_err().to_string().contains("版本不匹配"));
         assert!(GameRuntime::load(folder(&NAMES, false).path()).unwrap().forgeguard.is_none());
     }
 
     #[test]
+    fn rejects_incompatible_abi() {
+        let dir = folder(&NAMES, false);
+        let path = dir.path().join("manifest.json");
+        let text = std::fs::read_to_string(&path).unwrap().replace(r#""mediaAbi":2"#, r#""mediaAbi":1"#);
+        std::fs::write(path, text).unwrap();
+        assert!(GameRuntime::load(dir.path()).is_err());
+    }
+
+    #[test]
     fn natives_are_unpacked_once_under_the_jar_hash() {
         let dir = tempfile_dir::Dir::new();
-        let native = dir.path().join("ffmpeg-8-windows-x86_64-gpl.jar");
-        jar(&native, &[
-            ("META-INF/MANIFEST.MF", b"m"),
-            ("org/bytedeco/ffmpeg/windows-x86_64-gpl/jniavutil.dll", b"dll"),
-            ("org/bytedeco/ffmpeg/windows-x86_64-gpl/sub/avcodec-61.dll", b"codec"),
-            ("org/bytedeco/ffmpeg/linux-x86_64-gpl/libjniavutil.so", b"other platform"),
-        ]);
-        let root = dir.path().join("tools/mediaproc-natives");
-        let bundle = prepare_natives(&native, &root, "windows-x86_64-gpl").unwrap();
-        assert_eq!(bundle, root.join(sha256_file(&native).unwrap()));
-        assert_eq!(std::fs::read(bundle.join("sub/avcodec-61.dll")).unwrap(), b"codec");
-        assert!(!bundle.join("libjniavutil.so").exists());
-        assert_eq!(std::fs::read_to_string(bundle.join(READY_MARKER)).unwrap(), "ffmpeg-8-windows-x86_64-gpl.jar");
-        // A finished folder is reused as it is.
-        std::fs::write(bundle.join("sub/avcodec-61.dll"), b"kept").unwrap();
-        prepare_natives(&native, &root, "windows-x86_64-gpl").unwrap();
-        assert_eq!(std::fs::read(bundle.join("sub/avcodec-61.dll")).unwrap(), b"kept");
-        // Wrong platform: the marker check fails.
-        let other = dir.path().join("other-root");
-        assert_eq!(prepare_natives(&native, &other, "macosx-arm64-gpl").unwrap_err().to_string(), "FFmpeg原生库不完整");
+        let native = dir.path().join(NAMES[1]);
+        let root = dir.path().join("tools/rdi-media");
+        let entry = "media/windows-x64/rdi_media.dll";
+        jar(&native, &[(entry, b"dll"), ("../other.dll", b"ignore")]);
+        let prepare = || prepare_natives(&native, &root, "windows-x64").unwrap();
+        let path = prepare();
+        assert_eq!(path, root.join(sha256_file(&native).unwrap()).join("rdi_media.dll"));
+        assert!(!root.join("other.dll").exists());
+        std::fs::write(&path, b"bad").unwrap();
+        assert_eq!(std::fs::read(prepare()).unwrap(), b"dll");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read(prepare()).unwrap(), b"dll");
+        assert!(prepare_natives(&native, &root, "macos-arm64").is_err());
+        jar(&native, &[(entry, b"new")]);
+        assert_ne!(prepare(), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"dll");
     }
 
     /// A temporary folder removed on drop; the crate has no tempfile dependency.

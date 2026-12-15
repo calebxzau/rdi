@@ -20,20 +20,26 @@ class GameRuntimeExportTest {
             val output = root.resolve("out")
             output.mkdirs()
             output.resolve("stale.jar").writeText("old")
-            exportGameRuntime(output, agent).getOrThrow()
-            val expected = resolveGameRuntimeFiles(root.resolve("scratch")).getOrThrow()
+            val media = root.resolve("rdi-media-windows-x64.jar")
+            java.util.zip.ZipOutputStream(media.outputStream()).use {
+                it.putNextEntry(java.util.zip.ZipEntry("media/windows-x64/rdi_media.dll"))
+                it.write(1)
+            }
+            assertTrue(exportGameRuntime(output, agent, media, "linux-x64").isFailure)
+            exportGameRuntime(output, agent, media, "windows-x64").getOrThrow()
+            val expected = calebxzau.rdi.mclaunch.RdiZstdRuntime.resolve().getOrThrow()
             val manifest = serdesJson.parseToJsonElement(output.resolve("manifest.json").readText()).jsonObject
             fun names(key: String) = manifest.getValue(key).jsonArray.map { it.jsonPrimitive.content }
             assertEquals(GAME_RUNTIME_SCHEMA, manifest.getValue("schema").jsonPrimitive.int)
-            assertTrue("kotlin" !in manifest)
+            assertEquals(2, manifest.getValue("mediaAbi").jsonPrimitive.int)
             assertTrue(names("media").none { "mediaproc" in it })
-            assertEquals(expected.zstd.map { it.name }, names("zstd"))
-            assertEquals(expected.media.map { it.name }, names("media"))
-            assertEquals(expected.mediaNative.name, manifest.getValue("mediaNative").jsonPrimitive.content)
-            assertTrue(expected.mediaNative.name in names("media"))
-            assertEquals(expected.mediaPlatform, manifest.getValue("mediaPlatform").jsonPrimitive.content)
+            assertEquals(expected.map { it.name }, names("zstd"))
+            assertEquals(listOf(media.name), names("media"))
+            assertEquals(media.name, manifest.getValue("mediaNative").jsonPrimitive.content)
+            assertTrue(media.name in names("media"))
+            assertEquals("windows-x64", manifest.getValue("mediaPlatform").jsonPrimitive.content)
             assertEquals("forgeguard.jar", manifest.getValue("forgeguard").jsonPrimitive.content)
-            (expected.zstd + expected.media).forEach { file ->
+            (expected + media).forEach { file ->
                 assertTrue(output.resolve(file.name).readBytes().contentEquals(file.readBytes()), file.name)
             }
             assertTrue(!output.resolve("stale.jar").exists(), "旧文件应被移除")

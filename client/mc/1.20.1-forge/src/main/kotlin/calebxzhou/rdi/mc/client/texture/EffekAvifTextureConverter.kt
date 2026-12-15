@@ -1,6 +1,6 @@
 package calebxzhou.rdi.mc.client.texture
 
-import calebxzau.rdi.mediaproc.AvifCodec
+import calebxzau.rdi.media.AvifCodec
 import java.awt.image.BufferedImage
 import java.awt.image.DataBufferInt
 import java.io.ByteArrayOutputStream

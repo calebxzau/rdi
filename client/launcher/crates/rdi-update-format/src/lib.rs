@@ -116,10 +116,14 @@ impl Platform {
     }
 
     pub const fn media_platform(self) -> &'static str {
+        self.id()
+    }
+
+    pub const fn media_library(self) -> &'static str {
         match self {
-            Self::WindowsX64 => "windows-x86_64-gpl",
-            Self::LinuxX64 => "linux-x86_64-gpl",
-            Self::MacosArm64 => "macosx-arm64-gpl",
+            Self::WindowsX64 => "rdi_media.dll",
+            Self::LinuxX64 => "librdi_media.so",
+            Self::MacosArm64 => "librdi_media.dylib",
         }
     }
 

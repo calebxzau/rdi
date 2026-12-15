@@ -60,11 +60,9 @@ pub struct Request<'a> {
 pub struct RdiRuntime<'a> {
     /// `forge`, `neoforge` or `Fabric`, as `ModLoader.name`.
     pub loader: &'a str,
-    /// Kotlin, zstd-jni and mediaproc jars, as `play::runtime::Selection` picks them; they go
-    /// first on the class path.
+    /// Extra JVM libraries such as zstd-jni.
     pub classpath: &'a [PathBuf],
-    /// The unpacked FFmpeg natives (`MediaProcGameRuntime.nativeLibraryDir`); `None` where Kotlin
-    /// has no media runtime (GTNH).
+    /// Absolute path of the shared native library, absent for GTNH.
     pub media_natives: Option<&'a Path>,
 }
 
@@ -275,12 +273,7 @@ pub fn command(request: &Request, env: &Environment) -> Result<Vec<String>> {
     if let Some(rdi) = &request.rdi {
         jvm.extend(neoforge_logging_jvm_args(request.mc_version, rdi.loader, request.extra_jvm_args));
         if let Some(media_natives) = rdi.media_natives {
-            jvm.extend([
-                "-Dorg.bytedeco.javacpp.pathsFirst=true".into(),
-                "-Dorg.bytedeco.javacpp.findLibraries=false".into(),
-                "-Dorg.bytedeco.javacpp.maxPhysicalBytes=0".into(),
-                format!("-Dorg.bytedeco.javacpp.platform.preloadpath={}", text(media_natives)),
-            ]);
+            jvm.push(format!("-Drdi.media.path={}", text(media_natives)));
         }
     }
     if let Some(root) = request.gtnh_root {

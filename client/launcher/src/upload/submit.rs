@@ -75,8 +75,8 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     }
     check_runtime(&summary.mc_version, &summary.loader)?;
     // `ensureAudioReady` of the page: the encoders must work before anything is sent.
-    let (runtime_dir, tools, work) = (needs.runtime_dir.clone(), needs.tools.clone(), drafts.with(id, |d| Ok(d.work_dir.clone()))?);
-    let encoders = tokio::task::spawn_blocking(move || load_encoders(&runtime_dir, &tools, &work.join("media"))).await.context("准备音频处理模块失败")??;
+    let (runtime_dir, tools) = (needs.runtime_dir.clone(), needs.tools.clone());
+    let encoders = tokio::task::spawn_blocking(move || load_encoders(&runtime_dir, &tools)).await.context("准备音频处理模块失败")??;
     let (problems, preflight) = super::validate(&needs.api, &form, &summary, update.as_ref()).await;
     if let Some(first) = problems.first() {
         bail!("{first}");
@@ -88,13 +88,13 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     Ok(Started::Task(queue(draft, needs, encoders, key)))
 }
 
-fn load_encoders(runtime_dir: &Path, tools: &Path, work: &Path) -> Result<media::Encoders> {
+fn load_encoders(runtime_dir: &Path, tools: &Path) -> Result<media::Encoders> {
     let broken = |error: anyhow::Error| {
         tracing::error!(error = %format!("{error:#}"), "音频处理模块不可用");
         anyhow::anyhow!(media::BROKEN)
     };
     let natives = crate::play::runtime::GameRuntime::load(runtime_dir).and_then(|rt| rt.prepare_media_natives(tools)).map_err(broken)?;
-    let encoders = media::Encoders::load(&natives, work).map_err(broken)?;
+    let encoders = media::Encoders::load(&natives).map_err(broken)?;
     encoders.ready()?;
     Ok(encoders)
 }

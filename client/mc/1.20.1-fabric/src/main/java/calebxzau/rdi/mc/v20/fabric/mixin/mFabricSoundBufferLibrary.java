@@ -1,6 +1,6 @@
 package calebxzau.rdi.mc.v20.fabric.mixin;
 
-import calebxzhou.rdi.mc.client.sound.FfmpegAudioStream;
+import calebxzhou.rdi.mc.client.sound.OpusAudioStream;
 import calebxzhou.rdi.mc.client.sound.RSoundStreamFactory;
 import com.mojang.blaze3d.audio.OggAudioStream;
 import com.mojang.blaze3d.audio.SoundBuffer;
@@ -41,8 +41,8 @@ public abstract class mFabricSoundBufferLibrary {
         cir.setReturnValue(this.cache.computeIfAbsent(soundId, id -> CompletableFuture.supplyAsync(() -> {
             try (AudioStream stream = RSoundStreamFactory.open(this.resourceManager.open(id))) {
                 ByteBuffer bytes;
-                if (stream instanceof FfmpegAudioStream ffmpegStream) {
-                    bytes = ffmpegStream.readAll();
+                if (stream instanceof OpusAudioStream opusStream) {
+                    bytes = opusStream.readAll();
                 } else if (stream instanceof OggAudioStream oggStream) {
                     bytes = oggStream.readAll();
                 } else {
