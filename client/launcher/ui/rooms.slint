@@ -488,13 +488,12 @@ export component RoomDialogs inherits Rectangle {
         TouchArea { clicked => { Rooms.guide = false; } }
         DialogCard { width: min(420px, root.width - 48px); height: guide-body.preferred-height; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             guide-body := VerticalLayout { padding: 24px; spacing: 12px;
-                DialogTitle { text: "创建DM房间"; }
-                Text { text: "1.在「整合包」启动对应整合包的单机模式"; color: Theme.ink; wrap: word-wrap; }
-                Text { text: "2.创建或进入想要联机的单人存档"; color: Theme.ink; wrap: word-wrap; }
-                Text { text: "3.在世界内输入 /rdi host create"; color: Theme.ink; wrap: word-wrap; }
-                Text { text: "建好后回到启动器管理房间、邀请好友"; color: Theme.ink; wrap: word-wrap; }
+                DialogTitle { text: "创建多人房间"; }
+                Text { text: "1.前往整合广场"; color: Theme.ink; }
+                Text { text: "2.选择喜欢玩的包"; color: Theme.ink; }
+                Text { text: "3.在最新版本上点创建房间"; color: Theme.ink; }
                 HorizontalLayout { alignment: end; padding-top: 4px;
-                    GlassButton { label: "前往整合包"; filled: true; clicked => { Rooms.action("guide-go", ""); } }
+                    GlassButton { label: "立刻前往"; filled: true; clicked => { Rooms.action("guide-go", ""); } }
                 }
             }
         }

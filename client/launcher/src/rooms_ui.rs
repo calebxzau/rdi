@@ -357,12 +357,7 @@ impl RoomsUi {
             "guide" => g.set_guide(true),
             "guide-go" => {
                 g.set_guide(false);
-                let weak = ui.as_weak();
-                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.invoke_navigate("packs".into());
-                    }
-                });
+                self.navigate("plaza");
             }
             "play" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() && !g.get_entering() => self.play = Some(value.into()),
             "open" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() => {
