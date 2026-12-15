@@ -380,7 +380,7 @@ install_launcher() {
     # Never replace an unrelated file, even a dangling link.
     for entry in start runtime; do
         if [ -e "$entry" ] || [ -L "$entry" ]; then
-            warn "已有$entry，保留原文件"
+            warn "已有${entry}，保留原文件"
             return 1
         fi
     done

@@ -71,7 +71,7 @@ echo ' INFO First frame' >logs/launcher.log
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertFalse((self.root / ".rdi-update.lock").exists())
         self.assertEqual((self.root / "lib/rdi-ui.jar").read_text(), "legacy")
-        self.assertTrue((self.root / "calls").exists(), (p.stdout.decode(), p.stderr.decode()))
+        self.assertTrue((self.root / "calls").exists(), (p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")))
         return (self.root / "calls").read_text().splitlines()
 
     def test_bad_download(self):

@@ -58,9 +58,12 @@ jobs:
           sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
           sudo apt-get update
           sudo apt-get install -y xvfb openbox mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libfontconfig1 libgl1-mesa-dri libglx-mesa0
-      - name: Faults, first frame and second launch
+      - name: Migration fault tests
+        continue-on-error: true
+        id: faults
+        run: python3 -m unittest discover -s tools/tests -p test_migration.py -v
+      - name: First frame and second launch
         run: |
-          python3 -m unittest discover -s tools/tests -p test_migration.py -v
           command=(python3 tools/ci/migrate_e2e.py "$RUNNER_TEMP/old.tar.gz" "$RUNNER_TEMP/bootstrap" --keep "$RUNNER_TEMP/migrated")
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a -s '-screen 0 1920x1080x24' bash -c 'openbox >/tmp/openbox.log 2>&1 & exec "$@"' -- "${command[@]}"
@@ -95,3 +98,6 @@ jobs:
             tail -5 "$out/join.log"
           done
           exit $status
+      - name: Require migration fault tests
+        if: always() && steps.faults.outcome != 'success'
+        run: exit 1

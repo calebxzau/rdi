@@ -35,3 +35,9 @@ java25装在其他位置时：
 
 【卸载】
 删除整个目录即可
+
+【从旧版升级】
+关闭旧启动器和游戏后，照常运行rdi.sh或RDI.command。首次启动会下载新版，
+在原目录安装start和runtime，保留原来的lib、整合包和存档。以后也可直接运行./start。
+下载失败时先用旧版，下次联网启动会重试。新版首次打开失败时请先关闭启动器，
+再用sh rdi.sh --retry-migration重试。用sh rdi.sh --legacy可临时启动旧版。
