@@ -66,8 +66,10 @@ fn legacy_pcm_matches() {
         assert_eq!(pcm.len(), reference.len());
         let signed = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f64;
         let squares: f64 = pcm
-            .chunks_exact(2)
-            .zip(reference.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(reference.as_chunks::<2>().0)
             .map(|(a, b)| (signed(a) - signed(b)).powi(2))
             .sum();
         let rms = (squares / (pcm.len() / 2) as f64).sqrt() / 32768.;
@@ -185,7 +187,9 @@ fn transcode_matches_legacy_sound() {
         assert!(pcm.len().abs_diff(reference.len()) <= 960 * 4);
         for ch in [0, 2] {
             let read = |data: &[u8]| {
-                data.chunks_exact(4)
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| i16::from_le_bytes([p[ch], p[ch + 1]]) as f64)
                     .collect::<Vec<_>>()
             };

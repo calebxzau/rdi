@@ -84,8 +84,7 @@ jobs:
   build-linux:
     if: inputs.os != 'macos'
     # Built on Ubuntu 22.04 so the binary needs at most glibc 2.35, the supported glibc floor.
-    runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     defaults:
       run:
@@ -95,8 +94,8 @@ jobs:
       - name: Build tools
         working-directory: /
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config binutils python3 cmake nasm perl \
             libfontconfig1-dev libxkbcommon-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
             libxinerama-dev libwayland-dev libvulkan-dev
@@ -192,11 +191,6 @@ jobs:
         run: |
           mkdir -p ../../common/media-rs/target/release
           cp target/ci-bin/librdi_media.* ../../common/media-rs/target/release/
-      - name: Build-time paths
-        # The Linux binary was built in a container, where the workspace is under /__w; dev builds
-        # read a few repository files (mod catalog, fixtures) by that path.
-        if: runner.os == 'Linux'
-        run: sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
       - name: Linux display packages
         if: runner.os == 'Linux'
         run: |
@@ -360,11 +354,6 @@ jobs:
         run: |
           mkdir -p ../../common/media-rs/target/release
           cp target/ci-bin/librdi_media.* ../../common/media-rs/target/release/
-      - name: Build-time paths
-        # The Linux binary was built in a container, where the workspace is under /__w; dev builds
-        # read a few repository files (mod catalog, fixtures) by that path.
-        if: runner.os == 'Linux'
-        run: sudo ln -sfn "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" /__w
       - name: Linux display packages
         if: runner.os == 'Linux'
         run: |
