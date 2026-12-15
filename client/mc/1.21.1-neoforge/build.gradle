@@ -61,10 +61,7 @@ base {
     archivesName = mod_id
 }
 
-def sharedBuildProjects = [':c-mc-common', ':rmcp-common', ':rmcp-client', ':mediaproc']
-project(':mediaproc').tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
-    enabled = false
-}
+def sharedBuildProjects = [':c-mc-common', ':rmcp-common', ':rmcp-client']
 sharedBuildProjects.each { projectPath ->
     project(projectPath).layout.buildDirectory.set(
             rootProject.layout.buildDirectory.dir("shared/${projectPath.substring(1)}")
@@ -93,7 +90,6 @@ jar {
     evaluationDependsOn(':c-mc-common')
     evaluationDependsOn(':rmcp-common')
     evaluationDependsOn(':rmcp-client')
-    evaluationDependsOn(':mediaproc')
     // Bundle compiled classes from :c-mc-common into this jar.
     // Common resources are already added via sourceSets.main.resources above.
     dependsOn project(":c-mc-common").tasks.named("classes")
@@ -246,6 +242,8 @@ tasks.register('generateModMetadata', ProcessResources) {
 }
 
 sourceSets.named('main') {
+    kotlin.srcDir '../../mediaproc/src/main/kotlin'
+    kotlin.exclude 'calebxzau/rdi/mediaproc/MediaProcRuntimeClasspath.kt'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
@@ -335,12 +333,6 @@ dependencies {
     jarJar("it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1")
     jarJar("net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0")
     shaded('io.fusionauth:java-http:1.4.0') {
-        transitive = false
-    }
-    implementation(project(':mediaproc')) {
-        transitive = false
-    }
-    additionalRuntimeClasspath(project(':mediaproc')) {
         transitive = false
     }
     implementation("org.bytedeco:javacpp:1.5.13")

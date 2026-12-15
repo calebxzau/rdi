@@ -14,7 +14,7 @@ base {
 group = 'calebxzhou.rdi'
 version = mod_version
 
-def sharedBuildProjects = [':c-mc-common', ':mediaproc', ':rmcp-common', ':rmcp-client']
+def sharedBuildProjects = [':c-mc-common', ':rmcp-common', ':rmcp-client']
 sharedBuildProjects.each { projectPath ->
     evaluationDependsOn(projectPath)
 }
@@ -79,6 +79,8 @@ tasks.named('test', Test).configure {
 }
 
 sourceSets.main {
+    kotlin.srcDir '../../mediaproc/src/main/kotlin'
+    kotlin.exclude 'calebxzau/rdi/mediaproc/MediaProcRuntimeClasspath.kt'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'
     java.srcDir '../../../mc/20/src/client/java'
     kotlin.srcDir '../../../mc/20/src/client/kotlin'
@@ -127,7 +129,6 @@ dependencies {
     modImplementation('net.fabricmc:fabric-language-kotlin:1.14.2+kotlin.2.4.21')
 
     implementation project(':c-mc-common')
-    implementation project(':mediaproc')
     implementation project(':rmcp-client')
     include(implementation('io.fusionauth:java-http:1.4.0'))
     include(implementation('io.heapy.kotaml:kotaml-jvm:0.108.0'))
@@ -156,9 +157,7 @@ tasks.withType(JavaCompile).configureEach {
 tasks.named('jar', Jar).configure {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     dependsOn project(':c-mc-common').tasks.named('classes')
-    dependsOn project(':mediaproc').tasks.named('classes')
     from(project(':c-mc-common').sourceSets.main.output.classesDirs)
-    from(project(':mediaproc').sourceSets.main.output.classesDirs)
     [':rmcp-common', ':rmcp-client'].each { projectPath ->
         def rmcpProject = project(projectPath)
         dependsOn rmcpProject.tasks.named('classes')

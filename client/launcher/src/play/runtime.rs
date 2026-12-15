@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 /// J6c: the launcher downloads missing runtime files itself (a player who came from the Compose
 /// launcher starts with none), so the player waits instead of reinstalling.
 const MISSING: &str = "缺少游戏运行库，启动器正在联网下载，请稍后再试";
@@ -18,7 +18,6 @@ const READY_MARKER: &str = ".complete";
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema: u32,
-    kotlin: Vec<String>,
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
@@ -28,7 +27,6 @@ struct Manifest {
 
 #[derive(Clone, Debug)]
 pub struct GameRuntime {
-    pub kotlin: Vec<PathBuf>,
     pub zstd: Vec<PathBuf>,
     pub media: Vec<PathBuf>,
     pub media_native: PathBuf,
@@ -41,15 +39,14 @@ pub struct GameRuntime {
 /// `needsForgeRuntime` (no Kotlin for Fabric) and `resolveMediaRuntime` (1.20.1 and 1.21.1 only).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Selection {
-    pub kotlin: bool,
     pub zstd: bool,
     pub media: bool,
 }
 
 impl Selection {
-    pub fn for_room(mc_version: &str, loader: &str) -> Self {
+    pub fn for_room(mc_version: &str, _loader: &str) -> Self {
         let modern = mc_version == "1.20.1" || mc_version == "1.21.1";
-        Self { kotlin: modern && !loader.eq_ignore_ascii_case("fabric"), zstd: modern || mc_version == "1.7.10", media: modern }
+        Self { zstd: modern || mc_version == "1.7.10", media: modern }
     }
 }
 
@@ -75,7 +72,6 @@ impl GameRuntime {
         };
         let manifest: Manifest = serde_json::from_str(&text).context("游戏运行库清单格式无效")?;
         ensure!(manifest.schema == SCHEMA, "游戏运行库版本不匹配，启动器会自动更新，请稍后再试");
-        ensure!(manifest.kotlin.len() == 5, "游戏运行库清单无效: Kotlin运行库应有5个");
         ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单无效: 缺少FFmpeg原生库");
         let file = |name: &String| -> Result<PathBuf> {
             ensure!(is_jar_name(name), "游戏运行库清单无效: {name}");
@@ -85,7 +81,6 @@ impl GameRuntime {
         };
         let all = |names: &[String]| names.iter().map(file).collect::<Result<Vec<_>>>();
         Ok(Self {
-            kotlin: all(&manifest.kotlin)?,
             zstd: all(&manifest.zstd)?,
             media: all(&manifest.media)?,
             media_native: file(&manifest.media_native)?,
@@ -97,7 +92,7 @@ impl GameRuntime {
     /// The selected runtimes in `buildLaunchClasspath` order.
     pub fn classpath_for(&self, selection: Selection) -> Vec<PathBuf> {
         let pick = |on: bool, jars: &[PathBuf]| if on { jars.to_vec() } else { vec![] };
-        [pick(selection.kotlin, &self.kotlin), pick(selection.zstd, &self.zstd), pick(selection.media, &self.media)].concat()
+        [pick(selection.zstd, &self.zstd), pick(selection.media, &self.media)].concat()
     }
 
     /// `MediaProcNativeRuntime.prepare` into `<tools>/mediaproc-natives/<sha256 of the native jar>`.
@@ -199,12 +194,12 @@ mod selection_tests {
     use super::Selection;
 
     #[test]
-    fn runtimes_follow_kotlin_per_version_and_loader() {
-        let all = Selection { kotlin: true, zstd: true, media: true };
+    fn runtimes_follow_mc_version() {
+        let all = Selection { zstd: true, media: true };
         assert_eq!(Selection::for_room("1.20.1", "forge"), all);
         assert_eq!(Selection::for_room("1.21.1", "neoforge"), all);
-        assert_eq!(Selection::for_room("1.20.1", "Fabric"), Selection { kotlin: false, ..all });
-        assert_eq!(Selection::for_room("1.7.10", "forge"), Selection { kotlin: false, zstd: true, media: false });
+        assert_eq!(Selection::for_room("1.20.1", "Fabric"), all);
+        assert_eq!(Selection::for_room("1.7.10", "forge"), Selection { zstd: true, media: false });
     }
 }
 
@@ -232,21 +227,21 @@ mod tests {
             std::fs::write(dir.path().join("forgeguard.jar"), b"agent").unwrap();
         }
         let manifest = serde_json::json!({
-            "schema": 1, "kotlin": &names[0..5], "zstd": &names[5..6], "media": &names[6..8],
-            "mediaNative": names[7], "mediaPlatform": "windows-x86_64-gpl",
+            "schema": 2, "zstd": &names[0..1], "media": &names[1..3],
+            "mediaNative": names[2], "mediaPlatform": "windows-x86_64-gpl",
             "forgeguard": if forgeguard { serde_json::json!("forgeguard.jar") } else { serde_json::Value::Null },
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         dir
     }
 
-    const NAMES: [&str; 8] = ["k1.jar", "k2.jar", "k3.jar", "k4.jar", "k5.jar", "zstd.jar", "media.jar", "ffmpeg-windows-x86_64-gpl.jar"];
+    const NAMES: [&str; 3] = ["zstd.jar", "media.jar", "ffmpeg-windows-x86_64-gpl.jar"];
 
     #[test]
     fn manifest_gives_the_class_path_in_order() {
         let dir = folder(&NAMES, true);
         let runtime = GameRuntime::load(dir.path()).unwrap();
-        let names: Vec<String> = runtime.classpath_for(Selection { kotlin: true, zstd: true, media: true }).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = runtime.classpath_for(Selection { zstd: true, media: true }).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, NAMES);
         assert_eq!(runtime.forgeguard.unwrap(), dir.path().join("forgeguard.jar"));
     }
@@ -261,13 +256,13 @@ mod tests {
             std::fs::write(path, b"jar").unwrap();
         }
         let manifest = serde_json::json!({
-            "schema": 1, "kotlin": &names[0..5], "zstd": &names[5..6], "media": &names[6..8],
-            "mediaNative": names[7], "mediaPlatform": "windows-x86_64-gpl", "forgeguard": null,
+            "schema": 2, "zstd": &names[0..1], "media": &names[1..3],
+            "mediaNative": names[2], "mediaPlatform": "windows-x86_64-gpl", "forgeguard": null,
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         let runtime = GameRuntime::load(dir.path()).unwrap();
-        assert_eq!(runtime.kotlin[0], dir.path().join("0000000000/k1.jar"));
-        assert_eq!(runtime.media_native, dir.path().join("0000000007/ffmpeg-windows-x86_64-gpl.jar"));
+        assert_eq!(runtime.zstd[0], dir.path().join("0000000000/zstd.jar"));
+        assert_eq!(runtime.media_native, dir.path().join("0000000002/ffmpeg-windows-x86_64-gpl.jar"));
     }
 
     #[test]
@@ -285,10 +280,10 @@ mod tests {
         let empty = tempfile_dir::Dir::new();
         assert_eq!(GameRuntime::load(empty.path()).unwrap_err().to_string(), MISSING);
         let dir = folder(&NAMES, false);
-        std::fs::remove_file(dir.path().join("k3.jar")).unwrap();
-        assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: k3.jar");
+        std::fs::remove_file(dir.path().join("media.jar")).unwrap();
+        assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: media.jar");
         let dir = folder(&NAMES, false);
-        let text = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap().replace("\"schema\":1", "\"schema\":2");
+        let text = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap().replace("\"schema\":2", "\"schema\":1");
         std::fs::write(dir.path().join("manifest.json"), text).unwrap();
         assert!(GameRuntime::load(dir.path()).unwrap_err().to_string().contains("版本不匹配"));
         assert!(GameRuntime::load(folder(&NAMES, false).path()).unwrap().forgeguard.is_none());

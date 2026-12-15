@@ -233,7 +233,7 @@ object ModpackVersionService {
         it.copy(downloadUrls = it.downloadUrls.toList())
     }.toMutableList()
 
-    private suspend fun prepareServerMod(mod: Mod) {
+    internal suspend fun prepareServerMod(mod: Mod) {
         val platform = mod.platform.trim().lowercase()
         if (platform !in setOf("cf", "mr", "github")) {
             throw RequestError("准备Mod《${mod.displayName()}》失败：不支持的Mod平台$platform")
@@ -306,6 +306,9 @@ object ModpackVersionService {
             val oldMods = freshVersion.mods.copyVersionMods()
             val updatedMods = oldMods.copyVersionMods()
             mutator(updatedMods)
+            if (oldMods.filter(ManagedKotlin::matches) != updatedMods.filter(ManagedKotlin::matches)) {
+                ManagedKotlin.rejectChanges(freshPack, oldMods + updatedMods)
+            }
             val processedMods = ModpackModProcessor.processMods(updatedMods, modpack.modloader).map {
                 it.copy(
                     platform = it.platform.trim().lowercase(),

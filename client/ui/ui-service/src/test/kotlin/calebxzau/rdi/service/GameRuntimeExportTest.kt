@@ -25,15 +25,15 @@ class GameRuntimeExportTest {
             val manifest = serdesJson.parseToJsonElement(output.resolve("manifest.json").readText()).jsonObject
             fun names(key: String) = manifest.getValue(key).jsonArray.map { it.jsonPrimitive.content }
             assertEquals(GAME_RUNTIME_SCHEMA, manifest.getValue("schema").jsonPrimitive.int)
-            assertEquals(expected.kotlin.map { it.name }, names("kotlin"))
-            assertEquals(5, names("kotlin").size)
+            assertTrue("kotlin" !in manifest)
+            assertTrue(names("media").none { "mediaproc" in it })
             assertEquals(expected.zstd.map { it.name }, names("zstd"))
             assertEquals(expected.media.map { it.name }, names("media"))
             assertEquals(expected.mediaNative.name, manifest.getValue("mediaNative").jsonPrimitive.content)
             assertTrue(expected.mediaNative.name in names("media"))
             assertEquals(expected.mediaPlatform, manifest.getValue("mediaPlatform").jsonPrimitive.content)
             assertEquals("forgeguard.jar", manifest.getValue("forgeguard").jsonPrimitive.content)
-            (expected.kotlin + expected.zstd + expected.media).forEach { file ->
+            (expected.zstd + expected.media).forEach { file ->
                 assertTrue(output.resolve(file.name).readBytes().contentEquals(file.readBytes()), file.name)
             }
             assertTrue(!output.resolve("stale.jar").exists(), "旧文件应被移除")

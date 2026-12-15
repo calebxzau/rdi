@@ -585,7 +585,7 @@ object ModpackUploadService {
             name = verName,
             changelog = "新上传",
             status = Modpack.Status.WAIT,
-            mods = ModpackModProcessor.processMods(mods, modpack.modloader),
+            mods = ManagedKotlin.normalize(modpack, ModpackModProcessor.processMods(mods, modpack.modloader)),
             clientExtras = clientExtras,
             time = System.currentTimeMillis(),
             uploaderId = uploaderId,

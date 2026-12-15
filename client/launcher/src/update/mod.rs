@@ -205,7 +205,6 @@ fn verify_installed_runtime(platform: Platform, runtime_dir: &Path) -> Result<()
 #[serde(rename_all = "camelCase")]
 struct CheckRuntimeManifest {
     schema: u32,
-    kotlin: Vec<String>,
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
@@ -222,7 +221,6 @@ fn verify_game_runtime_manifest(
         .with_context(|| format!("读取游戏运行库清单失败: {}", manifest_path.display()))?;
     let manifest: CheckRuntimeManifest = serde_json::from_str(&text).context("游戏运行库清单格式无效")?;
     ensure!(manifest.schema == crate::play::runtime::SCHEMA, "游戏运行库清单schema无效: {}", manifest.schema);
-    ensure!(manifest.kotlin.len() == 5, "游戏运行库清单缺少Kotlin库: {}", manifest.kotlin.len());
     ensure!(
         manifest.media_platform == platform.media_platform(),
         "游戏运行库mediaPlatform是{}，当前平台要求{}",
@@ -240,10 +238,7 @@ fn verify_game_runtime_manifest(
     for jar in &manifest.zstd {
         ensure!(jar.ends_with(&zstd_suffix), "zstd库({jar})不匹配当前平台({zstd_suffix})");
     }
-    for jar in manifest
-        .kotlin
-        .iter()
-        .chain(&manifest.zstd)
+    for jar in manifest.zstd.iter()
         .chain(&manifest.media)
         .chain(std::iter::once(&manifest.media_native))
         .chain(manifest.forgeguard.iter())

@@ -31,7 +31,7 @@ val forgeguardAgent = configurations.create("forgeguardAgent") {
 dependencies { forgeguardAgent(project(":forgeguard")) }
 tasks.register<JavaExec>("gameRuntime") {
     group = "rdi"
-    description = "Writes build/game-runtime: Kotlin, zstd-jni, mediaproc and Forgeguard jars plus manifest.json."
+    description = "Writes build/game-runtime: zstd-jni, JavaCPP, FFmpeg and Forgeguard jars plus manifest.json."
     val output = layout.buildDirectory.dir("game-runtime")
     // A plain file collection, because the configuration cache cannot store a Configuration.
     val agent = files(forgeguardAgent)

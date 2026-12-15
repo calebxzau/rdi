@@ -872,9 +872,6 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
     }
     let runtime = crate::play::runtime::GameRuntime::load(&deps.runtime_dir)?;
     let selection = crate::play::runtime::Selection::for_room(&input.mc_version, &input.loader);
-    if selection.kotlin {
-        crate::play::thin::thin_mods(&dir.join("mods"), &deps.tools.join("kotlin-runtime")).map_err(|e| anyhow!("Kotlin运行库准备失败：{e}"))?;
-    }
     say("准备游戏媒体运行库".into());
     let natives = if selection.media {
         Some(runtime.prepare_media_natives(&deps.tools).map_err(|e| {

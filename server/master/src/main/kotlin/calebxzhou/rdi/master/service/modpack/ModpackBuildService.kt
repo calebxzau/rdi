@@ -143,7 +143,7 @@ object ModpackBuildService {
                     val msg = "重新处理版本Mod信息"
                     progress(msg)
                     ctx.emit(LoadProgress.Phase(msg))
-                    val processedMods = ModpackModProcessor.processMods(version.mods, modpack.modloader)
+                    val processedMods = ManagedKotlin.normalize(modpack, ModpackModProcessor.processMods(version.mods, modpack.modloader))
                     version.mods.clear()
                     version.mods += processedMods
                     version.mods.sortBy { it.slug.lowercase() }
@@ -179,7 +179,7 @@ object ModpackBuildService {
             })
 
             val effective = if (reprocessMods) {
-                ModpackModProcessor.processMods(version.mods, modpack.modloader)
+                ManagedKotlin.normalize(modpack, ModpackModProcessor.processMods(version.mods, modpack.modloader))
             } else {
                 version.mods
             }

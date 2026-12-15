@@ -65,7 +65,6 @@ impl Source {
 #[serde(rename_all = "camelCase")]
 struct RuntimeManifest {
     schema: u32,
-    kotlin: Vec<String>,
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
@@ -74,7 +73,7 @@ struct RuntimeManifest {
 }
 
 /// The schema `play/runtime.rs` accepts.
-const RUNTIME_SCHEMA: u32 = 1;
+const RUNTIME_SCHEMA: u32 = 2;
 
 /// Every file of the package with its slot, sorted by path. Only jars the runtime manifest names
 /// are taken, so stale jars in the Gradle output stay out.
@@ -104,7 +103,7 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         .with_context(|| format!("游戏运行库清单格式无效: {}", manifest_path.display()))?;
     validate_runtime_manifest(platform, &manifest, false)?;
 
-    let mut jars: Vec<&String> = manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).collect();
+    let mut jars: Vec<&String> = manifest.zstd.iter().chain(&manifest.media).collect();
     jars.extend(manifest.forgeguard.as_ref());
     jars.sort();
     jars.dedup();
@@ -155,7 +154,6 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
 
 fn validate_runtime_manifest(platform: Platform, manifest: &RuntimeManifest, rewritten: bool) -> Result<()> {
     ensure!(manifest.schema == RUNTIME_SCHEMA, "游戏运行库清单版本{}，启动器只认{RUNTIME_SCHEMA}", manifest.schema);
-    ensure!(!manifest.kotlin.is_empty(), "游戏运行库清单缺少kotlin运行库");
     ensure!(
         manifest.media_platform == platform.media_platform(),
         "游戏运行库mediaPlatform是{}，不是{platform}要求的{}",
@@ -177,7 +175,7 @@ fn validate_runtime_manifest(platform: Platform, manifest: &RuntimeManifest, rew
     let forgeguard = manifest.forgeguard.as_deref().context("游戏运行库清单缺少forgeguard")?;
     ensure!(!forgeguard.is_empty(), "游戏运行库清单forgeguard为空");
     if rewritten {
-        for jar in manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).chain(std::iter::once(&manifest.media_native)).chain(manifest.forgeguard.iter()) {
+        for jar in manifest.zstd.iter().chain(&manifest.media).chain(std::iter::once(&manifest.media_native)).chain(manifest.forgeguard.iter()) {
             let mut parts = jar.split('/');
             let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
                 bail!("改写后的运行库清单路径格式错误: {jar}");
@@ -281,7 +279,7 @@ fn rename_runtime_jars(manifest: &str, renamed: &BTreeMap<String, String>) -> Re
         *name = serde_json::Value::String(renamed.get(old).with_context(|| format!("没有打包{old}"))?.clone());
         Ok(())
     };
-    for list in ["kotlin", "zstd", "media"] {
+    for list in ["zstd", "media"] {
         for name in value[list].as_array_mut().with_context(|| format!("游戏运行库清单缺少{list}"))? {
             rename(name)?;
         }
@@ -511,10 +509,7 @@ fn verify_inner(path: &Path, complete: bool) -> Result<Installed> {
     if let Some(manifest_bytes) = &read.runtime_manifest {
         let manifest: RuntimeManifest = serde_json::from_slice(manifest_bytes).context("包内游戏运行库清单格式无效")?;
         validate_runtime_manifest(platform, &manifest, true)?;
-        for jar in manifest
-            .kotlin
-            .iter()
-            .chain(&manifest.zstd)
+        for jar in manifest.zstd.iter()
             .chain(&manifest.media)
             .chain(std::iter::once(&manifest.media_native))
             .chain(manifest.forgeguard.iter())
@@ -641,7 +636,7 @@ mod tests {
         let media = platform.media_platform();
         let zstd = platform.zstd_classifier();
         format!(
-            r#"{{"schema":1,"kotlin":["kotlin-stdlib-2.4.21.jar","kotlin-reflect-1.8.10.jar"],"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["rdi-mediaproc.jar","ffmpeg-8.0.1-1.5.13.jar","ffmpeg-8.0.1-rdi2-{media}.jar"],"mediaNative":"ffmpeg-8.0.1-rdi2-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
+            r#"{{"schema":2,"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["javacpp-1.5.13.jar","ffmpeg-8.0.1-1.5.13.jar","ffmpeg-8.0.1-rdi2-{media}.jar"],"mediaNative":"ffmpeg-8.0.1-rdi2-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
         )
     }
 
@@ -682,7 +677,7 @@ mod tests {
         let manifest_json = runtime_manifest(platform);
         write("game-runtime/manifest.json", manifest_json.as_bytes());
         let manifest: RuntimeManifest = serde_json::from_str(&manifest_json).unwrap();
-        for jar in manifest.kotlin.iter().chain(&manifest.zstd).chain(&manifest.media).chain(manifest.forgeguard.as_ref()) {
+        for jar in manifest.zstd.iter().chain(&manifest.media).chain(manifest.forgeguard.as_ref()) {
             write(&format!("game-runtime/{jar}"), jar.as_bytes());
         }
         write("game-runtime/stale-0.1.jar", b"not in the manifest");
@@ -708,7 +703,7 @@ mod tests {
         assert_eq!(jar_slot("kotlinx-coroutines-core-jvm-1.11.0.jar"), "kotlinx-coroutines-core-jvm");
         assert_eq!(jar_slot("zstd-jni-1.5.7-23-win_amd64.jar"), "zstd-jni");
         assert_eq!(jar_slot("ffmpeg-8.0.1-1.5.13.jar"), "ffmpeg");
-        assert_eq!(jar_slot("rdi-mediaproc.jar"), "rdi-mediaproc");
+        assert_eq!(jar_slot("javacpp-1.5.13.jar"), "javacpp");
         assert_eq!(jar_slot("forgeguard.jar"), "forgeguard");
     }
 
@@ -719,7 +714,7 @@ mod tests {
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("stale")));
-        assert_eq!(items.len(), 6 + 7);
+        assert_eq!(items.len(), 6 + 5);
         let slot = |path: &str| items.iter().find(|i| i.path.ends_with(path)).unwrap().slot.as_str();
         assert_eq!(slot("start.exe"), "launcher");
         assert_eq!(slot("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "ffmpeg-natives");
@@ -732,17 +727,17 @@ mod tests {
         let dir = TempDir::new("jar-folders");
         let items = plan(&fixture(&dir.0)).unwrap();
         // The fixture jar's content is its own name.
-        let stdlib = items.iter().find(|i| i.path.ends_with("/kotlin-stdlib-2.4.21.jar")).unwrap();
-        let folder = &rdi_update_format::sha1_hex(b"kotlin-stdlib-2.4.21.jar")[..10];
-        assert_eq!(stdlib.path, format!("runtime/game-runtime/{folder}/kotlin-stdlib-2.4.21.jar"));
+        let binding = items.iter().find(|i| i.path.ends_with("/javacpp-1.5.13.jar")).unwrap();
+        let folder = &rdi_update_format::sha1_hex(b"javacpp-1.5.13.jar")[..10];
+        assert_eq!(binding.path, format!("runtime/game-runtime/{folder}/javacpp-1.5.13.jar"));
         let manifest = items.iter().find(|i| i.path == "runtime/game-runtime/manifest.json").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&manifest.source.read().unwrap()).unwrap();
-        assert_eq!(value["kotlin"][0], format!("{folder}/kotlin-stdlib-2.4.21.jar"));
+        assert_eq!(value["media"][0], format!("{folder}/javacpp-1.5.13.jar"));
         assert_eq!(value["mediaPlatform"], "windows-x86_64-gpl");
         let native = value["mediaNative"].as_str().unwrap();
         assert!(native.ends_with("/ffmpeg-8.0.1-rdi2-windows-x86_64-gpl.jar"), "{native}");
         assert!(value["media"].as_array().unwrap().iter().any(|m| m == native));
-        for list in ["kotlin", "zstd", "media"] {
+        for list in ["zstd", "media"] {
             for name in value[list].as_array().unwrap() {
                 let path = format!("runtime/game-runtime/{}", name.as_str().unwrap());
                 assert!(items.iter().any(|i| i.path == path), "{path}");
@@ -764,7 +759,7 @@ mod tests {
         let dir = TempDir::new("slots");
         let inputs = fixture(&dir.0);
         let manifest = runtime_manifest(Platform::WindowsX64)
-            .replace(r#""rdi-mediaproc.jar","#, r#""rdi-mediaproc.jar","javacpp-1.5.13.jar","javacpp-1.5.12.jar","#);
+            .replace(r#""javacpp-1.5.13.jar","#, r#""javacpp-1.5.13.jar","javacpp-1.5.12.jar","#);
         std::fs::write(inputs.game_runtime.join("manifest.json"), manifest).unwrap();
         std::fs::write(inputs.game_runtime.join("javacpp-1.5.13.jar"), "a").unwrap();
         std::fs::write(inputs.game_runtime.join("javacpp-1.5.12.jar"), "b").unwrap();

@@ -538,7 +538,7 @@ fn unix_release(platform: Platform, n: u8) -> Vec<(&'static str, &'static str, V
     let media = platform.media_platform();
     let zstd = platform.zstd_classifier();
     let manifest = format!(
-        r#"{{"schema":1,"kotlin":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"media":["0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar","rev":{n}}}"#
+        r#"{{"schema":2,"media":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar","0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar","rev":{n}}}"#
     );
     vec![
         ("start", "launcher", build(11, n)),
@@ -771,7 +771,7 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     std::fs::create_dir_all(install.staging()).unwrap();
     std::fs::write(&staged_catalog, b"db").unwrap();
     let manifest_json = format!(
-        r#"{{"schema":1,"kotlin":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"media":["0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
+        r#"{{"schema":2,"media":["0000000001/k1.jar","0000000002/k2.jar","0000000003/k3.jar","0000000004/k4.jar","0000000005/k5.jar","0000000007/m.jar","0000000008/ffmpeg-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/ffmpeg-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
     );
     std::fs::write(&staged_manifest, &manifest_json).unwrap();
 

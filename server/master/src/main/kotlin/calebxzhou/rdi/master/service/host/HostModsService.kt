@@ -20,6 +20,7 @@ import calebxzhou.rdi.common.service.ModService
 import calebxzhou.rdi.common.service.ModrinthService
 import calebxzhou.rdi.common.service.runInline
 import calebxzhou.rdi.master.service.MailService
+import calebxzhou.rdi.master.service.modpack.ManagedKotlin
 import calebxzhou.rdi.master.service.ModpackService
 import calebxzhou.rdi.master.service.modpack.ModpackQueryService.getVersion
 import calebxzhou.rdi.master.service.ServerTaskManager
@@ -181,6 +182,7 @@ object HostModsService {
 
         val modpack = calebxzhou.rdi.master.service.modpack.ModpackQueryService.getById(host.modpackId) ?: throw RequestError("无此整合包")
         val baseVersion = modpack.getVersion(host.packVer) ?: throw RequestError("无此整合包版本: ${host.packVer}")
+        ManagedKotlin.rejectChanges(modpack, mods)
         val activeBaseMods = host.effectiveBaseMods(baseVersion)
         val existingProjectIds = (host.extraMods + activeBaseMods).map(::projectIdentity).toSet()
         val duplicateExistingIds = mods.map(::projectIdentity).filter { it in existingProjectIds }
@@ -212,6 +214,7 @@ object HostModsService {
             baseVersion.mods.firstOrNull { sameMod(it, requestMod) }
                 ?: throw RequestError("整合包未安装此Mod: ${requestMod.displaySlugOrProject}")
         }.distinctBySameMod()
+        ManagedKotlin.rejectChanges(modpack, matchedMods)
         val alreadyDisabled = matchedMods.filter { matched ->
             host.disabledMods.any { sameMod(it, matched) }
         }
