@@ -123,7 +123,7 @@ fn legacy_name(file_name: &str) -> Option<(Platform, String)> {
     let lower = file_name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".jar").map(|s| &file_name[..s.len()])?;
     let prefix = "rdi-5-mc-client-";
-    if stem.len() > prefix.len() && stem[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if stem.len() > prefix.len() && lower.starts_with(prefix) {
         return Some((Platform::RdiCore, String::new()));
     }
     let stem_lower = stem.to_ascii_lowercase();
@@ -501,6 +501,12 @@ mod tests {
         d.register("x/y", false).unwrap();
         assert!(d.register("x", false).unwrap_err().to_string().contains("文件/目录冲突"));
     }
+    #[test]
+    fn mod_names_with_multibyte_chars_across_prefix_boundary() {
+        assert_eq!(cache_candidate("mods/12345678901234优化.jar"), None);
+        assert_eq!(cache_candidate("mods/12345678901234优化_MR_AbC.JAR"), Some((Platform::Modrinth, "AbC".into())));
+    }
+
     #[test]
     fn exclusions_and_names() {
         assert!(excluded("logs/latest.log", false) && excluded("saves", true) && excluded("config/a.log", false));
