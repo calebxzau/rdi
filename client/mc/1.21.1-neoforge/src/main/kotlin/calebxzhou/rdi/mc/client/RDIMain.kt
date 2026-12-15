@@ -1,7 +1,7 @@
 package calebxzhou.rdi.mc.client
 
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
-import calebxzau.rdi.mediaproc.MediaProcWarmup
+import calebxzau.rdi.media.MediaLibrary
 import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
 import calebxzhou.rdi.mc.client.mcpimpl211.McpGameImpl
 import calebxzhou.rdi.mc.client.mcpimpl211.Search
@@ -90,10 +90,10 @@ class RDIMain {
             StandardMcpServer.start(McpGameImpl, null)
                 .onSuccess { port -> LoggerFactory.getLogger(RDIMain::class.java).info("AI MCP URL: {}", StandardMcpServer.url(port)) }
                 .onFailure { error -> LoggerFactory.getLogger(RDIMain::class.java).error("Failed to start the AI MCP server", error) }
-            // Loading FFmpeg the first time takes a while; keep it off the render thread and the first sound.
-            Thread.ofPlatform().daemon().name("rdi-mediaproc-warmup").start {
-                MediaProcWarmup.warmUp().onFailure { error ->
-                    LoggerFactory.getLogger(RDIMain::class.java).error("Failed to load the FFmpeg media runtime", error)
+            // Loading Opus the first time takes a while; keep it off the render thread and the first sound.
+            Thread.ofPlatform().daemon().name("rdi-media-warmup").start {
+                runCatching { MediaLibrary.load() }.onFailure { error ->
+                    LoggerFactory.getLogger(RDIMain::class.java).error("Failed to load the Opus media runtime", error)
                 }
             }
         }

@@ -1,8 +1,6 @@
 package calebxzhou.rdi.mc.client.sound
 
-import calebxzau.rdi.mediaproc.FfmpegPcmDecoder
-import calebxzau.rdi.mediaproc.OggAudioCodec
-import calebxzau.rdi.mediaproc.OggCodecDetector
+import calebxzau.rdi.media.OpusStream
 import com.mojang.blaze3d.audio.OggAudioStream
 import net.minecraft.client.sounds.AudioStream
 import org.slf4j.LoggerFactory
@@ -34,20 +32,20 @@ object RSoundStreamFactory {
     @Throws(IOException::class)
     fun openOpusOrNull(input: BufferedInputStream): AudioStream? {
         val codec = try {
-            OggCodecDetector.detect(input).getOrElse { error ->
+            runCatching { OpusStream.isOpus(input) }.getOrElse { error ->
                 throw IOException("Failed to inspect OGG audio", error)
             }
         } catch (error: Throwable) {
             runCatching { input.close() }
             throw if (error is IOException) error else IOException("Failed to inspect OGG audio", error)
         }
-        if (codec != OggAudioCodec.OPUS) {
+        if (!codec) {
             return null
         }
 
-        lgr.info("RDI Opus audio routed to FFmpeg decoder")
-        return FfmpegAudioStream(
-            FfmpegPcmDecoder.open(input).getOrElse { error ->
+        lgr.info("RDI Opus audio routed to Opus decoder")
+        return OpusAudioStream(
+            runCatching { OpusStream(input) }.getOrElse { error ->
                 lgr.error("Opus OGG初始化失败", error)
                 throw IOException("Failed to open Opus OGG audio", error)
             }

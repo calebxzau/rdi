@@ -352,7 +352,7 @@ fn real_pack_read() {
             let started = std::time::Instant::now();
             let input = super::archive::Input { root: &loaded.source_dir, base_name: &loaded.summary.name, server_extras: &[], excluded: &loaded.embedded_extras, client_extras: &loaded.extras };
             let encoders = std::env::var("RDI_MEDIA_NATIVES").ok().filter(|v| !v.trim().is_empty()).map(|natives| {
-                let encoders = super::media::Encoders::load(Path::new(&natives), &dir.join("media")).unwrap();
+                let encoders = super::media::Encoders::load(Path::new(&natives)).unwrap();
                 encoders.ready().unwrap();
                 encoders
             });

@@ -1,0 +1,22 @@
+name: Build rdi-media
+description: Build the shared library and the platform game runtime archive
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v nasm >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y nasm
+        fi
+    - shell: bash
+      working-directory: common/media-rs
+      run: |
+        python -m pip install meson==1.7.2 ninja==1.11.1.4
+        python native/build.py
+        cargo build --locked --release
+        python native/package.py

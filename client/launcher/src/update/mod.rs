@@ -208,6 +208,7 @@ struct CheckRuntimeManifest {
     zstd: Vec<String>,
     media: Vec<String>,
     media_native: String,
+    media_abi: u32,
     media_platform: String,
     forgeguard: Option<String>,
 }
@@ -227,7 +228,7 @@ fn verify_game_runtime_manifest(
         manifest.media_platform,
         platform.media_platform()
     );
-    ensure!(manifest.media.contains(&manifest.media_native), "游戏运行库清单的mediaNative不在media里");
+    ensure!(manifest.media.len() == 1 && manifest.media[0] == manifest.media_native && manifest.media_abi == 2, "游戏运行库媒体文件或版本不匹配");
     ensure!(
         manifest.media_native.contains(platform.media_platform()),
         "游戏运行库mediaNative({})不匹配当前平台",

@@ -26,6 +26,8 @@ on:
       - 'mc/forgeguard/**'
       - 'client/local-proxy-rs/**'
       - 'common/session-resume-rs/**'
+      - 'common/media-rs/**'
+      - '.github/actions/build-media/**'
       - 'common/anvilrw-rs/**'
       - '.github/workflows/launcher-platforms.yml'
 permissions:
@@ -81,7 +83,7 @@ jobs:
 
   build-linux:
     if: inputs.os != 'macos'
-    # Built on Ubuntu 22.04 so the binary needs at most glibc 2.35, the floor of the FFmpeg natives.
+    # Built on Ubuntu 22.04 so the binary needs at most glibc 2.35, the supported glibc floor.
     runs-on: ubuntu-24.04
     container: ubuntu:22.04
     timeout-minutes: 60
@@ -95,11 +97,12 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config binutils python3 \
+            ca-certificates curl git build-essential pkg-config binutils python3 cmake nasm perl \
             libfontconfig1-dev libxkbcommon-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
             libxinerama-dev libwayland-dev libvulkan-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/build-media
       - name: Workspace tests
         run: |
           mkdir -p target/ci-out
@@ -113,12 +116,16 @@ jobs:
             | head -1 | xargs -I{} cp {} target/ci-out/join-test
       - name: glibc floor 2.35
         run: |
-          newest=$(objdump -T target/preview/start target/ci-out/join-test | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          newest=$(objdump -T target/preview/start target/ci-out/join-test ../../common/media-rs/target/release/librdi_media.so | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
           echo "newest glibc symbol: $newest" | tee target/ci-out/glibc.txt
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
       - name: Collect
         if: always()
-        run: cp target/preview/start target/ci-out/ 2>/dev/null || true
+        run: |
+          cp target/preview/start target/ci-out/ 2>/dev/null || true
+          for lib in ../../common/media-rs/target/release/librdi_media.{so,dylib}; do
+            if test -f "$lib"; then cp "$lib" target/ci-out/; fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -136,6 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/build-media
       - name: Workspace tests
         run: |
           mkdir -p target/ci-out
@@ -149,7 +157,11 @@ jobs:
             | head -1 | xargs -I{} cp {} target/ci-out/join-test
       - name: Collect
         if: always()
-        run: cp target/preview/start target/ci-out/ 2>/dev/null || true
+        run: |
+          cp target/preview/start target/ci-out/ 2>/dev/null || true
+          for lib in ../../common/media-rs/target/release/librdi_media.{so,dylib}; do
+            if test -f "$lib"; then cp "$lib" target/ci-out/; fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -176,6 +188,10 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: client/launcher/target/ci-bin
+      - name: Restore the development media library
+        run: |
+          mkdir -p ../../common/media-rs/target/release
+          cp target/ci-bin/librdi_media.* ../../common/media-rs/target/release/
       - name: Build-time paths
         # The Linux binary was built in a container, where the workspace is under /__w; dev builds
         # read a few repository files (mod catalog, fixtures) by that path.
@@ -244,6 +260,7 @@ jobs:
             build-essential pkg-config binutils libfontconfig1-dev libxkbcommon-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev \
             mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libfontconfig1 xvfb openbox
+      - uses: ./.github/actions/build-media
       - name: Export game runtime for this runner
         working-directory: client/game-runtime
         run: >-
@@ -330,6 +347,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
+      - uses: ./.github/actions/build-media
       - name: Game runtime jars
         working-directory: client/game-runtime
         run: >-
@@ -338,6 +356,10 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: client/launcher/target/ci-bin
+      - name: Restore the development media library
+        run: |
+          mkdir -p ../../common/media-rs/target/release
+          cp target/ci-bin/librdi_media.* ../../common/media-rs/target/release/
       - name: Build-time paths
         # The Linux binary was built in a container, where the workspace is under /__w; dev builds
         # read a few repository files (mod catalog, fixtures) by that path.

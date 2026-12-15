@@ -100,7 +100,7 @@ See `REPORT.md` for results and `PROGRESS.md` for the work log.
 
 ## 开发环境的游戏运行库
 
-在 `client/game-runtime` 运行当前平台对应的命令。此工程独立构建Forgeguard并解析Zstd、JavaCPP和FFmpeg，要求JDK 25和Forgeguard使用的JDK 21工具链。默认目标平台为Windows x64。
+在 `client/game-runtime` 运行当前平台对应的命令。先按[媒体库构建说明](../../common/media-rs/README.md)生成目标平台的`rdi-media-<平台>.jar`。此工程独立构建Forgeguard并打包Zstd和媒体库，要求JDK 25和Forgeguard使用的JDK 21工具链。默认目标平台为Windows x64。
 
 ```sh
 # Windows PowerShell

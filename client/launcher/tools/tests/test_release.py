@@ -186,9 +186,10 @@ class ReleaseTest(unittest.TestCase):
             self.original_windows(self.base)
         commands = [args.args[-1] for args in call.call_args_list if args.args[0] == "pwsh.exe"]
         self.assertIn("target-feature=+crt-static", commands[0])
-        self.assertIn(r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'", commands[1])
-        self.assertIn("RDI_INSTALLER_PACKAGE", commands[2])
-        self.assertIn(str(self.base / PACKAGE), commands[2])
+        self.assertIn("python native/package.py", commands[1])
+        self.assertIn(r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'", commands[2])
+        self.assertIn("RDI_INSTALLER_PACKAGE", commands[3])
+        self.assertIn(str(self.base / PACKAGE), commands[3])
 
     def test_partial_failures_and_recovery(self):
         self.ci.return_value.download.side_effect = OSError("CI failure")
