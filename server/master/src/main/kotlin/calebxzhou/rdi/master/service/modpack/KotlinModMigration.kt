@@ -1,75 +1,72 @@
 package calebxzhou.rdi.master.service.modpack
 
-import calebxzhou.rdi.common.model.Host
+import calebxzhou.rdi.common.model.Mod
 import calebxzhou.rdi.common.model.Modpack
 import calebxzhou.rdi.master.DB
-import com.mongodb.client.model.Filters.and
 import com.mongodb.client.model.Filters.eq
-import com.mongodb.client.model.Filters.exists
-import com.mongodb.client.model.Updates.combine
 import com.mongodb.client.model.Updates.set
-import kotlinx.coroutines.flow.first
-import org.bson.Document
-import org.bson.json.JsonMode
-import org.bson.json.JsonWriterSettings
-import java.nio.file.Files
+import org.bson.BsonArray
+import org.bson.BsonDocument
+import org.bson.BsonDocumentReader
+import org.bson.BsonInt64
+import org.bson.codecs.DecoderContext
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE_NEW
 
-/** Offline maintenance only. Compare the original BSON arrays, including absent fields and legacy defaults. */
+private fun BsonDocument.project(vararg keys: String) = BsonDocument().also { out ->
+    keys.forEach { key -> this[key]?.let { out[key] = it } }
+}
+
+private inline fun <reified T> BsonDocument.decode(): T =
+    DB.codecRegistry.get(T::class.java).decode(BsonDocumentReader(this), DecoderContext.builder().build())
+
+// Retain the original BSON for other mods, including fields unknown to this Master.
+private fun BsonArray.withoutKotlin() = BsonArray(filterNot { ManagedKotlin.matches(it.asDocument().decode<Mod>()) })
+
+/** Offline maintenance only. Finish and verify the backup before updating any document. */
 internal suspend fun migrateKotlinMods(backup: Path?) {
-    val packs = DB.getCollection<Modpack>("modpack")
-    val hosts = DB.getCollection<Host>("host")
-    val prepared = mutableSetOf<String>()
-    val json = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build()
+    val packs = DB.getCollection<BsonDocument>("modpack")
+    val hosts = DB.getCollection<BsonDocument>("host")
+    val targets = linkedSetOf<Mod>()
+    val changes = mutableListOf<KotlinModChange>()
     var versions = 0
     var rooms = 0
-    backup?.let { Files.newBufferedWriter(it, CREATE_NEW) }.use { out ->
-        fun save(collection: String, original: Document) {
-            out?.write(Document("collection", collection).append("before", original).toJson(json))
-            out?.newLine()
-            out?.flush()
+    packs.find().collect { raw ->
+        val pack = raw.decode<Modpack>()
+        val target = ManagedKotlin.target(pack.mcVer, pack.modloader) ?: return@collect
+        targets += target
+        val before = raw.project("_id", "mcVer", "modloader", "versions")
+        val after = before.clone()
+        val managed = set("mod", target).toBsonDocument(BsonDocument::class.java, DB.codecRegistry).getDocument("\$set").getDocument("mod")
+        pack.versions.forEachIndexed { index, version ->
+            val old = version.mods.filter(ManagedKotlin::matches)
+            if (old == listOf(target)) return@forEachIndexed
+            val v = after.getArray("versions")[index].asDocument()
+            val mods = v.getArray("mods", BsonArray()).withoutKotlin()
+            mods.add(managed)
+            v["mods"] = BsonArray(mods.sortedBy { it.asDocument().getString("slug").value.lowercase() })
+            v["time"] = BsonInt64(System.currentTimeMillis())
+            versions++
+            println("整合包 ${pack._id} ${pack.name} ${version.name} -> ${target.fileId} ${if (old.isEmpty()) "添加" else "替换"}")
         }
-        packs.find().collect { pack ->
-            val target = ManagedKotlin.target(pack.mcVer, pack.modloader) ?: return@collect
-            val id = eq("_id", pack._id)
-            val original = DB.getCollection<Document>("modpack").find(id).first()
-            // Read the typed snapshot after the raw one. Refuse concurrent changes before updating.
-            val current = packs.find(id).first()
-            check(current.mcVer == pack.mcVer && current.modloader == pack.modloader)
-            val changes = current.versions.flatMapIndexed { index, version ->
-                if (version.mods.filter(ManagedKotlin::matches) == listOf(target)) return@flatMapIndexed emptyList()
-                versions++
-                println("整合包 ${pack._id} ${pack.name} ${version.name} -> ${target.fileId}")
-                val mods = ManagedKotlin.normalize(pack, version.mods).sortedBy { it.slug.lowercase() }
-                listOf(set("versions.${index}.mods", mods), set("versions.${index}.time", System.currentTimeMillis()))
+        if (before != after) changes += KotlinModChange("modpack", before, after)
+
+        hosts.find(eq("modpackId", pack._id)).collect { host ->
+            val original = host.project("_id", "modpackId", "extraMods", "disabledMods")
+            val updated = original.clone()
+            for (key in listOf("extraMods", "disabledMods")) {
+                if (original.containsKey(key)) updated[key] = original.getArray(key).withoutKotlin()
             }
-            if (out != null) {
-                if (prepared.add(target.hash)) ModpackVersionService.prepareServerMod(target)
-                if (changes.isNotEmpty()) {
-                    save("modpack", original)
-                    val filter = and(id, eq("versions", original["versions"]), eq("mcVer", pack.mcVer), eq("modloader", pack.modloader))
-                    check(packs.updateOne(filter, combine(changes)).matchedCount == 1L) { "整合包${pack._id}已变化，请重新预览" }
-                }
-            }
-            DB.getCollection<Document>("host").find(eq("modpackId", pack._id)).collect hostLoop@{ raw ->
-                val hostId = eq("_id", raw["_id"])
-                val host = hosts.find(hostId).first()
-                check(host.modpackId == pack._id)
-                val extra = host.extraMods.filterNot(ManagedKotlin::matches)
-                val disabled = host.disabledMods.filterNot(ManagedKotlin::matches)
-                if (extra == host.extraMods && disabled == host.disabledMods) return@hostLoop
+            if (original != updated) {
+                changes += KotlinModChange("host", original, updated)
                 rooms++
-                println("房间 ${host._id} ${host.name} 清理Kotlin运行库附加和停用记录")
-                if (out != null) {
-                    save("host", raw)
-                    fun unchanged(key: String) = if (raw.containsKey(key)) eq(key, raw[key]) else exists(key, false)
-                    val filter = and(hostId, eq("modpackId", pack._id), unchanged("extraMods"), unchanged("disabledMods"))
-                    val update = combine(set("extraMods", extra), set("disabledMods", disabled))
-                    check(hosts.updateOne(filter, update).matchedCount == 1L) { "房间${host._id}已变化，请重新预览" }
-                }
+                println("房间 ${host.getObjectId("_id").value} 清理Kotlin运行库附加和停用记录")
             }
         }
+    }
+    if (backup != null) {
+        targets.forEach { ModpackVersionService.prepareServerMod(it) }
+        KotlinModBackup.write(backup, DB.name, changes)
+        changes.forEach { it.applyTo(DB, restore = false) }
     }
     println("Kotlin运行库 ${if (backup == null) "预览" else "迁移完成"}，整合包版本${versions}个，房间${rooms}个")
 }

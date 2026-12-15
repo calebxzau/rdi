@@ -110,6 +110,14 @@ fun main(args: Array<String>): Unit = runBlocking {
     CommonConfig.updateProxyConfig(CONF.proxy)
     ModService.preferMirror = CONF.download.useMirror
 
+    if (args.firstOrNull() == "--restore-kotlin-mods") {
+        require(args.size == 2 || (args.size == 3 && args[2] == "--apply")) {
+            "用法 --restore-kotlin-mods <备份文件.jsonl> [--apply]"
+        }
+        calebxzhou.rdi.master.service.modpack.restoreKotlinMods(DB, java.nio.file.Path.of(args[1]), args.size == 3)
+        return@runBlocking
+    }
+
     if (args.firstOrNull() == "--migrate-kotlin-mods") {
         val backup = when {
             args.size == 1 -> null

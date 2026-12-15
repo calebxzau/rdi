@@ -19,8 +19,8 @@ internal object ManagedKotlin {
         McVersion.V211 to ModLoader.neoforge -> release("5.13.0", "9ZlVvei8", "b1d5563f4e3db9ec4a4a2b371560aa171d6de237")
         McVersion.V201 to ModLoader.Fabric -> Mod(
             platform = "mr", projectId = "Ha28R6CL", slug = "fabric-language-kotlin",
-            fileId = "SKW1BTL3", hash = "f1d4ab6ecd54d9782521333a87eb50724ecb03e0", side = Mod.Side.BOTH,
-            downloadUrls = listOf("https://cdn.modrinth.com/data/Ha28R6CL/versions/SKW1BTL3/fabric-language-kotlin-1.14.2%2Bkotlin.2.4.21.jar")
+            fileId = "5gm6MHc3", hash = "0f6486d270a42d8004139b593fee2367756a3b2b", side = Mod.Side.BOTH,
+            downloadUrls = listOf("https://cdn.modrinth.com/data/Ha28R6CL/versions/5gm6MHc3/fabric-language-kotlin-1.14.4%2Bkotlin.2.5.0.jar")
         )
         else -> null
     }
