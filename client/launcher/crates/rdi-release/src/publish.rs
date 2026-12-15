@@ -11,10 +11,9 @@
 //!
 //! Every file is written to a temporary name and renamed; `latest.txt` comes last, so a mirror
 //! synced halfway never offers a release whose files are missing. Nothing is ever deleted.
-use crate::pack;
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::{
-    HashingWriter, INSTALLED_PATH, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
+    HashingWriter, INSTALLED_PATH, Installed, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
     PATCH_KEEP_RATIO, Patch, Platform, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, is_sha1,
     sha1_hex,
 };
@@ -61,21 +60,12 @@ pub enum PatchOutcome {
     BaseMissing,
 }
 
-pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
-    let installed = pack::verify(package).context("安装包校验失败")?;
-    let mirror = std::path::absolute(mirror)?;
-    let platform_dir = mirror.join(&installed.platform);
-    let previous = read_manifests(&platform_dir, &installed.platform)?;
-    if let Some(newest) = previous.first() {
-        ensure!(
-            compare_versions(&installed.version, &newest.version)? == Ordering::Greater,
-            "版本{}不高于已发布的{}，请先改client/launcher/Cargo.toml的version",
-            installed.version,
-            newest.version
-        );
-    }
+mod candidate;
+pub mod server;
+pub use candidate::{prepare, publish_package, publish_prepared};
 
-    let mut report = Report { manifest: empty_manifest(&installed), new_blobs: vec![], patches: vec![], archived: vec![] };
+fn build(package: &Path, installed: &Installed, mirror: &Path, out: &Path, previous: &[Manifest]) -> Result<Report> {
+    let mut report = Report { manifest: empty_manifest(installed), new_blobs: vec![], patches: vec![], archived: vec![] };
     let mut files = Vec::with_capacity(installed.files.len());
     let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(File::open(package)?)?);
     for entry in archive.entries()? {
@@ -89,13 +79,14 @@ pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
         entry.read_to_end(&mut bytes)?;
         ensure!(sha1_hex(&bytes) == file.sha1, "{name}与installed.json不符");
 
-        let blob = mirror.join(BLOBS_DIR).join(format!("{}.zst", file.sha1));
+        let rel = PathBuf::from(BLOBS_DIR).join(format!("{}.zst", file.sha1));
+        let blob = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
         if !blob.is_file() {
             write_atomic(&blob, |out| encode_blob(bytes.as_slice(), out).map(drop))?;
             report.new_blobs.push(file.path.clone());
         }
         let zst_size = std::fs::metadata(&blob)?.len();
-        let patches = make_patches(&mirror, &previous, file, &bytes, zst_size, &mut report.patches)?;
+        let patches = make_patches(mirror, out, previous, file, &bytes, zst_size, &mut report.patches)?;
         files.push(ManifestFile {
             path: file.path.clone(),
             slot: file.slot.clone(),
@@ -107,14 +98,10 @@ pub fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
     }
     ensure!(files.len() == installed.files.len(), "安装包有{}个文件，installed.json有{}个", files.len(), installed.files.len());
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let manifest = Manifest { files, ..empty_manifest(&installed) };
+    let manifest = Manifest { files, ..empty_manifest(installed) };
     manifest.validate(&installed.platform)?;
 
-    let json = serde_json::to_vec_pretty(&manifest)?;
-    write_atomic(&platform_dir.join(format!("{}.json", manifest.version)), |out| out.write_all(&json))?;
-    write_atomic(&platform_dir.join(LATEST_FILE), |out| out.write_all(format!("{}\n", manifest.version).as_bytes()))?;
     report.manifest = manifest;
-    report.archived = retain(&mirror, &report.manifest.version, keep)?;
     Ok(report)
 }
 
@@ -183,6 +170,7 @@ fn empty_manifest(installed: &rdi_update_format::Installed) -> Manifest {
 /// Patches against the last [`PATCH_BASES`] distinct contents of the file's slot, newest first.
 fn make_patches(
     mirror: &Path,
+    out: &Path,
     previous: &[Manifest],
     file: &InstalledFile,
     target: &[u8],
@@ -205,7 +193,8 @@ fn make_patches(
     let mut patches = vec![];
     for base in bases {
         let mut note = |outcome| notes.push(PatchNote { path: file.path.clone(), from: base.to_owned(), outcome });
-        let path = mirror.join(PATCHES_DIR).join(format!("{base}-{}.zst", file.sha1));
+        let rel = PathBuf::from(PATCHES_DIR).join(format!("{base}-{}.zst", file.sha1));
+        let path = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
         if path.is_file() {
             let size = std::fs::metadata(&path)?.len();
             if size < limit {
@@ -230,11 +219,7 @@ fn make_patches(
             note(PatchOutcome::TooLarge { patch: size, blob: zst_size });
             continue;
         }
-        // Decode it as the launcher will before it is kept.
-        let mut check = HashingWriter::new(std::io::sink());
-        decode_patch(&base_bytes, patch.as_slice(), &mut check)?;
-        let (_, sha1, _) = check.finish();
-        ensure!(sha1 == file.sha1, "{}的补丁解出的内容不对", file.path);
+        // The candidate check decodes every patch, including reused ones.
         write_atomic(&path, |out| out.write_all(&patch))?;
         patches.push(Patch { from: base.to_owned(), size });
         note(PatchOutcome::Made(size));

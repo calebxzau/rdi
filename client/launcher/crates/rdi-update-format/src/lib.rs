@@ -27,7 +27,7 @@ pub const ZSTD_WINDOW_LOG: u32 = 27;
 /// A patch is kept only if it is smaller than this share of the file's blob (decision D4).
 pub const PATCH_KEEP_RATIO: f64 = 0.8;
 /// Patches are made from this many earlier distinct contents of a slot (decision D4).
-pub const PATCH_BASES: usize = 3;
+pub const PATCH_BASES: usize = 20;
 /// Hex digits of a jar's sha1 that name its folder under `runtime/game-runtime/` (section 6).
 pub const JAR_DIR_HEX: usize = 10;
 

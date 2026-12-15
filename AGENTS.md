@@ -35,7 +35,7 @@ Some modules have their own `AGENTS.md` (for example `client/ui/`, `client/bg-re
 
 The Rust + Slint launcher, crate `rdi-launcher`. Windows players run it as `start.exe` since 2026-12-09. New launcher features go here.
 Build and test with Cargo from this directory (Windows toolchain, through `pwsh.exe`).
-Releases follow the switch runbook in `client/launcher/J6-PLAN.md`.
+Releases use the WSL entry `client/launcher/release.sh` (forwards to Python 3.11+ `release.py`, `prepare`, `publish`, `rollback`, `cleanup`, backed by Windows native `rdi-release.exe`); follow `client/launcher/N3-RUNBOOK.md` (historical 2026-12-09 switch record lives in `client/launcher/J6-PLAN.md`). Production operations require explicit owner approval.
 
 ### `client/ui/`
 

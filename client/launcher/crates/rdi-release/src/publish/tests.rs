@@ -1,5 +1,9 @@
 use super::*;
-use crate::pack::{Item, Source, write_package};
+use crate::pack::{self, Item, Source, write_package};
+
+fn publish(package: &Path, mirror: &Path, keep: usize) -> Result<Report> {
+    publish_package(package, &pack::verify(package)?, mirror, keep)
+}
 
 struct TempDir(PathBuf);
 
@@ -134,16 +138,16 @@ fn a_patch_not_under_80_percent_is_dropped() {
 }
 
 #[test]
-fn patches_come_from_the_last_three_contents_of_the_slot() {
+fn patches_cover_distinct_contents_beyond_three_releases() {
     let dir = TempDir::new("bases");
     let mirror = dir.0.join("launcher");
-    // 6.8.2 repeats 6.8.1's launcher, so the bases of 6.8.4 are 3, 2 and 1, not 0.
+    // 6.8.2 repeats 6.8.1's launcher, so 6.8.5 has four distinct bases.
     for (version, n) in [("6.8.0", 0), ("6.8.1", 1), ("6.8.2", 1), ("6.8.3", 2), ("6.8.4", 3), ("6.8.5", 4)] {
         publish(&package(&dir.0, version, launcher(n), b"catalog"), &mirror, KEEP_VERSIONS).unwrap();
     }
     let sha1 = |n| sha1_hex(&launcher(n));
     let froms: Vec<String> = file(&read_manifest(&mirror, "6.8.5"), "start.exe").patches.iter().map(|p| p.from.clone()).collect();
-    assert_eq!(froms, [sha1(3), sha1(2), sha1(1)]);
+    assert_eq!(froms, [sha1(3), sha1(2), sha1(1), sha1(0)]);
     // An unchanged launcher still names the patch from the build before, for players on 6.8.0.
     let same: Vec<String> = file(&read_manifest(&mirror, "6.8.2"), "start.exe").patches.iter().map(|p| p.from.clone()).collect();
     assert_eq!(same, [sha1(0)]);
@@ -365,4 +369,116 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut files: Vec<_> = walk(root).into_iter().map(|p| {
+        let hash = sha1_hex(&std::fs::read(&p).unwrap());
+        (p, hash)
+    }).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn preparation_is_repeatable_and_never_mutates_the_source() -> Result<()> {
+    let dir = TempDir::new("prepare");
+    let mirror = dir.0.join("launcher");
+    let out = dir.0.join("候选 1");
+    let win = Platform::WindowsX64;
+    publish(&package(&dir.0, "6.8.0", launcher(0), b"catalog"), &mirror, KEEP_VERSIONS)?;
+    let before = snapshot(&mirror);
+    let pkg = package(&dir.0, "6.8.1", launcher(1), b"catalog");
+    let installed = pack::verify(&pkg)?;
+    assert!(prepare(&pkg, &installed, &mirror, &out, win, "6.8.2").is_err());
+    assert!(prepare(&pkg, &installed, &mirror, &out, Platform::LinuxX64, "6.8.1").is_err());
+    assert!(prepare(&pkg, &installed, &mirror, &mirror.join("bad"), win, "6.8.1").is_err());
+    assert!(!out.exists());
+    let m = prepare(&pkg, &installed, &mirror, &out, win, "6.8.1")?;
+    assert_eq!(walk(&out.join(BLOBS_DIR)).len(), 1);
+    assert_eq!(walk(&out.join(PATCHES_DIR)).len(), 1);
+    assert!(!out.join("windows-x64/latest.txt").exists());
+    let staged = snapshot(&out);
+    assert_eq!(prepare(&pkg, &installed, &mirror, &out, win, "6.8.1")?, m);
+    let other = package(&dir.0, "6.8.1", launcher(2), b"catalog");
+    assert!(prepare(&other, &pack::verify(&other)?, &mirror, &out, win, "6.8.1").is_err());
+    assert_eq!(staged, snapshot(&out));
+    assert_eq!(before, snapshot(&mirror));
+    std::fs::remove_dir_all(&out)?;
+    assert_eq!(before, snapshot(&mirror));
+    Ok(())
+}
+
+#[test]
+fn prepared_publish_checks_the_base_and_every_file_before_copying() -> Result<()> {
+    let dir = TempDir::new("preflight");
+    let mirror = dir.0.join("launcher");
+    let out = dir.0.join("prepared");
+    let win = Platform::WindowsX64;
+    for n in 0..2 {
+        publish(&package(&dir.0, &format!("6.8.{n}"), launcher(n), b"catalog"), &mirror, KEEP_VERSIONS)?;
+    }
+    let pkg = package(&dir.0, "6.8.2", launcher(2), b"catalog");
+    let m = prepare(&pkg, &pack::verify(&pkg)?, &mirror, &out, win, "6.8.2")?;
+    let commit = || publish_prepared(&out, &mirror, win, "6.8.2");
+    let pointer = mirror.join("windows-x64/latest.txt");
+    std::fs::write(&pointer, "6.8.0\n")?;
+    let rolled = snapshot(&mirror);
+    assert!(commit().is_err());
+    assert_eq!(rolled, snapshot(&mirror));
+    std::fs::write(&pointer, "6.8.1\n")?;
+    let before = snapshot(&mirror);
+    for path in walk(&out) {
+        let original = std::fs::read(&path)?;
+        std::fs::write(&path, vec![0; original.len()])?;
+        assert!(commit().is_err(), "{}", path.display());
+        assert_eq!(before, snapshot(&mirror));
+        std::fs::write(&path, original)?;
+    }
+    // A prior attempt copied a blob but never switched latest.txt.
+    let first = walk(&out.join(BLOBS_DIR)).pop().unwrap();
+    std::fs::copy(&first, mirror.join(BLOBS_DIR).join(first.file_name().unwrap()))?;
+    assert_eq!(commit()?.manifest, m);
+    let after = snapshot(&mirror);
+    assert_eq!(commit()?.manifest, m);
+    assert_eq!(after, snapshot(&mirror));
+    assert_eq!(read_manifest(&mirror, "6.8.2"), m);
+    assert_eq!(std::fs::read_to_string(pointer)?, "6.8.2\n");
+    std::fs::write(mirror.join(BLOBS_DIR).join(first.file_name().unwrap()), b"bad")?;
+    assert!(commit().is_err());
+    Ok(())
+}
+
+#[test]
+fn twenty_bases_survive_the_twenty_first_release_as_direct_patches() -> Result<()> {
+    let dir = TempDir::new("twenty");
+    let mirror = dir.0.join("launcher");
+    let out = dir.0.join("prepared");
+    let win = Platform::WindowsX64;
+    // Seed independent historical releases without generating every intermediate patch.
+    let mut bases = vec![];
+    for n in 0..20 {
+        let version = format!("6.8.{n}");
+        let bytes = launcher(n);
+        bases.push(sha1_hex(&bytes));
+        let pkg = package(&dir.0, &version, bytes, b"catalog");
+        let m = build(&pkg, &pack::verify(&pkg)?, &mirror, &mirror, &[])?.manifest;
+        write_atomic(&mirror.join(format!("{win}/{version}.json")), |w| w.write_all(&serde_json::to_vec(&m)?))?;
+    }
+    std::fs::write(mirror.join("windows-x64/latest.txt"), "6.8.19\n")?;
+    let pkg = package(&dir.0, "6.8.20", launcher(20), b"catalog");
+    let m = prepare(&pkg, &pack::verify(&pkg)?, &mirror, &out, win, "6.8.20")?;
+    let exe = file(&m, "start.exe");
+    assert_eq!(exe.patches.len(), 20);
+    assert!(exe.patches.iter().map(|p| &p.from).eq(bases.iter().rev()));
+    assert!(!dir.0.join(ARCHIVE_DIR).exists());
+    let report = publish_prepared(&out, &mirror, win, "6.8.20")?;
+    assert_eq!(read_manifests(&mirror.join(win.id()), win.id())?.len(), 20);
+    assert!(report.archived.contains(&dir.0.join("launcher-archive/6.8.20/windows-x64/6.8.0.json")));
+    assert!(publish_prepared(&out, &mirror, win, "6.8.20")?.archived.is_empty());
+    let patch = mirror.join(format!("patches/{}-{}.zst", bases[0], exe.sha1));
+    let mut restored = Vec::new();
+    decode_patch(&launcher(0), File::open(patch)?, &mut restored)?;
+    assert_eq!(restored, launcher(20));
+    Ok(())
 }

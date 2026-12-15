@@ -472,6 +472,7 @@ fn read_package_full(path: &Path) -> Result<PackageRead> {
 /// Every entry matches `installed.json`, permissions are 0755/0644, and `installed.json` passes
 /// platform rules. If `game-runtime/manifest.json` is present, its platform natives and jar paths
 /// are verified as well.
+#[cfg(test)]
 pub fn verify(path: &Path) -> Result<Installed> {
     verify_inner(path, false)
 }

@@ -1,7 +1,7 @@
 # rdi-launcher
 
 The Rust + Slint launcher, which replaces the Compose launcher. It is built with Cargo, outside Gradle; releases are
-made with `tools/release-pack.ps1` (`J6-PLAN.md`).
+orchestrated from WSL with `./release.sh` (`N3-RUNBOOK.md`; Python 3.11+ orchestrates builds and Windows-native Rust verifies packages).
 
 ## Build and run (Windows, MSVC toolchain)
 
@@ -89,7 +89,9 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
   `examples/p1_precision_audit.rs` retains the original off-grid source examples that motivated approval.
 - `examples/baseline.rs` — empty Slint window for measuring the renderer/driver floor:
   `cargo run --release --example baseline -- femtovg-wgpu` (or `software`; set `WGPU_BACKEND=dx12`).
-- `tools/release-pack.ps1` — installer and update files (`J6-PLAN.md`). `tools/ci/` — the macOS and Linux CI
+- `release.sh` — unified WSL release entry (`prepare`, `publish`, `rollback`, `cleanup`; see `N3-RUNBOOK.md`).
+- `release.py` and `tools/release/` — Python standard library release orchestration. Run offline tests with `python3 -B -m unittest discover -s tools/tests`.
+- `tools/ci/` — the macOS and Linux CI
   checks of `.github/workflows/launcher-platforms.yml` (`UNIX-CI-PLAN.md`): `ui_smoke.py` drives the window
   through Slint MCP against a local stub server, `sample_pack.py` and `packs/` feed the game join test.
   `evidence/` — local, git-ignored output (scene captures, gallery log exports); created when needed.

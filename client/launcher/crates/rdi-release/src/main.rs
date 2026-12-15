@@ -1,8 +1,10 @@
 //! `rdi-release pack ...`: builds `client.tar.zst` for Windows, Linux or macOS (J6a/N3b).
+//! `rdi-release prepare`: verifies a package and stages only new files outside the local mirror.
 //! `rdi-release publish ...`: turns that package into update files in a local mirror of the
 //! master's `client-libs/launcher/` (J6b/N3b); with `--updater` (Windows only), also updates
 //! `client-libs/updaters/` for Compose migration.
 //! `rdi-release verify ...` / `extract ...`: verifies and unpacks a standard `client.tar.zst`.
+mod installer;
 mod pack;
 mod publish;
 
@@ -13,20 +15,64 @@ use std::path::PathBuf;
 const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-arm64>] --cargo-toml <launcher Cargo.toml> --launcher <bin> \
 [--dxcompiler <dll> --dxc-license <txt>] --license <txt> --game-runtime <dir> --mod-catalog <db> \
 --out <client.tar.zst>
+       rdi-release prepare --package <client.tar.zst> [--installer <exe>] --platform <id> --version <version> --mirror <dir> --out <dir>
+       rdi-release publish --prepared <dir> --platform <id> --version <version> --mirror <dir> [--updater <dir>]
        rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher> \
 [--updater <client-libs/updaters>]
+       rdi-release deploy --package <client.tar.zst> [--installer <exe>] --server <dir> --mirror <dir> --prepared <dir> --platform <id> --version <version> [--updater <dir>] (--dry-run | --confirm)
+       rdi-release rollback --server <dir> --mirror <dir> --platform <id> --version <version> [--updater <dir>] (--dry-run | --confirm)
+       rdi-release cleanup --server <dir> (--dry-run | --confirm)
        rdi-release verify --package <client.tar.zst> [--platform <id>]
        rdi-release extract --package <client.tar.zst> --out <dir> [--platform <id>]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some(command @ ("deploy" | "rollback" | "cleanup")) => run_server(command, args),
         Some("pack") => run_pack(args),
+        Some("prepare") => run_prepare(args),
         Some("publish") => run_publish(args),
         Some("verify") => run_verify(args),
         Some("extract") => run_extract(args),
         _ => bail!("用法: {USAGE}"),
     }
+}
+
+fn run_server(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let mut args: Vec<_> = args.collect();
+    let flags: Vec<_> = args.iter().filter(|s| matches!(s.as_str(), "--confirm" | "--dry-run")).collect();
+    ensure!(flags.len() == 1, "请指定--dry-run预演，获得发布授权后使用--confirm，二者只能选一个");
+    let dry = flags[0] == "--dry-run";
+    args.retain(|s| !matches!(s.as_str(), "--confirm" | "--dry-run"));
+    let mut options = Options::parse(args.into_iter())?;
+    let server = options.take("--server")?;
+    if command == "cleanup" {
+        options.finish()?;
+        return publish::server::cleanup(&server, dry);
+    }
+    let prepared = if command == "deploy" { Some(options.take("--prepared")?) } else { None };
+    let (platform, version) = options.identity()?;
+    let installed = if prepared.is_some() {
+        let package = options.take("--package")?;
+        let installed = pack::verify_complete(&package).context("标准包校验失败")?;
+        if platform.is_windows() {
+            installer::verify(&options.take("--installer")?, &package)?;
+        }
+        Some(installed)
+    } else {
+        None
+    };
+    let request = publish::server::Request {
+        installed,
+        server,
+        platform,
+        version,
+        prepared,
+        mirror: options.take("--mirror")?,
+        updater: options.take_optional("--updater"),
+    };
+    options.finish()?;
+    request.run(dry)
 }
 
 fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
@@ -71,19 +117,43 @@ fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
+fn run_prepare(args: impl Iterator<Item = String>) -> Result<()> {
     let mut options = Options::parse(args)?;
     let package = options.take("--package")?;
     let mirror = options.take("--mirror")?;
-    let updater = options.take_optional("--updater");
-    options.finish()?;
-    let preview = pack::verify(&package).context("安装包校验失败")?;
-    let platform = Platform::parse(&preview.platform)?;
-    if updater.is_some() {
-        ensure!(platform.is_windows(), "--updater只支持Windows平台，不能用于{platform}");
+    let out = options.take("--out")?;
+    let (platform, version) = options.identity()?;
+    if let Some(path) = options.take_optional("--installer") {
+        ensure!(platform.is_windows(), "--installer仅适用于Windows");
+        installer::verify(&path, &package)?;
     }
+    options.finish()?;
+    let installed = pack::verify_complete(&package).context("安装包校验失败")?;
+    publish::prepare(&package, &installed, &mirror, &out, platform, &version)?;
+    Ok(())
+}
+
+fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut options = Options::parse(args)?;
+    let mirror = options.take("--mirror")?;
+    let updater = options.take_optional("--updater");
     let started = std::time::Instant::now();
-    let report = publish::publish(&package, &mirror, publish::KEEP_VERSIONS)?;
+    let check_updater = |platform: Platform| -> Result<()> {
+        ensure!(updater.is_none() || platform.is_windows(), "--updater只支持Windows平台，不能用于{platform}");
+        Ok(())
+    };
+    let report = if let Some(out) = options.take_optional("--prepared") {
+        let (platform, version) = options.identity()?;
+        options.finish()?;
+        check_updater(platform)?;
+        publish::publish_prepared(&out, &mirror, platform, &version)?
+    } else {
+        let package = options.take("--package")?;
+        options.finish()?;
+        let installed = pack::verify_complete(&package).context("安装包校验失败")?;
+        check_updater(Platform::parse(&installed.platform)?)?;
+        publish::publish_package(&package, &installed, &mirror, publish::KEEP_VERSIONS)?
+    };
     let manifest = &report.manifest;
     let mut full = 0;
     for file in &manifest.files {
@@ -114,9 +184,6 @@ fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {
         started.elapsed().as_secs_f64(),
         std::path::absolute(&mirror)?.display()
     );
-    if !report.archived.is_empty() {
-        println!("服务器上的client-libs/launcher也请把上面归档的文件移走（不移也能用，只是多占空间）。");
-    }
     if let Some(dir) = updater {
         let written = publish::write_updater(&mirror, manifest, &dir)?;
         if let Some(path) = &written.archived {
@@ -203,6 +270,12 @@ impl Options {
     fn take_optional_str(&mut self, name: &str) -> Option<String> {
         let index = self.0.iter().position(|(n, _)| n == name)?;
         Some(self.0.remove(index).1)
+    }
+
+    fn identity(&mut self) -> Result<(Platform, String)> {
+        let platform = self.take_optional_str("--platform").context("缺少--platform")?;
+        let version = self.take_optional_str("--version").context("缺少--version")?;
+        Ok((Platform::parse(&platform)?, version))
     }
 
     fn finish(self) -> Result<()> {

@@ -1,5 +1,7 @@
 # J6 plan: Slint launcher install and update
 
+> **Note (2026-12-15):** This document is preserved as the historical design and 2026-12-08/09 production switch record. Current cross-platform release, rollback, and cleanup operations use the WSL entry `client/launcher/release.sh` (forwards to Python 3.11+ `release.py`, backed by Windows native `rdi-release.exe`); see `client/launcher/N3-RUNBOOK.md`. Legacy PowerShell sync/prepare/rollback scripts have been archived.
+
 Written 2026-11-25 for an agent with no prior context. **The owner approved the design on
 2026-11-25** (decisions below). Draft v1 was reviewed by a second agent session the same day
 (1 blocker, 3 high, 5 medium, 1 low); every finding is taken in here.
