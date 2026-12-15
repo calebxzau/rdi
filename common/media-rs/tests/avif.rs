@@ -1,4 +1,6 @@
-use libloading::{Library, library_filename};
+mod support;
+
+use libloading::Library;
 use std::path::Path;
 use std::ptr;
 
@@ -14,9 +16,7 @@ type Decode = unsafe extern "C" fn(*const u8, usize, u32, u32, *mut Image) -> i3
 type Free = unsafe extern "C" fn(*mut Image);
 
 fn decode(bytes: &[u8], limit: u32, texture: bool) -> Result<(u32, u32, Vec<u8>), i32> {
-    let path = std::env::current_exe()
-        .unwrap()
-        .with_file_name(library_filename("rdi_media"));
+    let path = support::library_path();
     // SAFETY: include/rdi_media.h signatures. Copy before releasing the unique image.
     unsafe {
         let lib = Library::new(path).unwrap();
@@ -140,9 +140,7 @@ fn new_encodes_are_standard_and_preserve_alpha() {
         len: usize,
     }
     type Encode = unsafe extern "C" fn(*const u8, usize, u32, u32, u32, u32, *mut Buffer) -> i32;
-    let path = std::env::current_exe()
-        .unwrap()
-        .with_file_name(library_filename("rdi_media"));
+    let path = support::library_path();
     let pixels: Vec<_> = (0..63 * 65).flat_map(|i| [128, 64, 200, i as u8]).collect();
     for high in [0, 1] {
         let bytes = unsafe {

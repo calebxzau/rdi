@@ -1,5 +1,7 @@
 //! Exercise the real cdylib via the same libloading version as the launcher.
-use libloading::{Library, library_filename};
+mod support;
+
+use libloading::Library;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -18,9 +20,7 @@ unsafe extern "C" fn feed(context: Stream, dst: *mut u8, size: i32) -> i32 {
 }
 
 fn decode(mut source: &[u8]) -> Result<(i32, Vec<u8>), i32> {
-    let library = std::env::current_exe()
-        .unwrap()
-        .with_file_name(library_filename("rdi_media"));
+    let library = support::library_path();
     // SAFETY: include/rdi_media.h signatures. The library and input both
     // outlive every call. No callback touches the same stream recursively.
     unsafe {
@@ -124,9 +124,7 @@ struct Buffer {
 
 fn transcode(bytes: &[u8]) -> Result<Vec<u8>, i32> {
     type Transcode = unsafe extern "C" fn(*const u8, usize, *mut Buffer) -> i32;
-    let path = std::env::current_exe()
-        .unwrap()
-        .with_file_name(library_filename("rdi_media"));
+    let path = support::library_path();
     unsafe {
         let lib = Library::new(path).unwrap();
         let convert = lib.get::<Transcode>(b"rdi_ogg_transcode").unwrap();
