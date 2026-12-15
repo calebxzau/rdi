@@ -213,7 +213,7 @@ class ModpackServiceBuildTest {
         val root = task as Task2.Sequence
         val downloadGroup = root.children.filterIsInstance<Task2.Group>().first { it.title == "下载Mod" }
         val serverSequence = downloadGroup.children.filterIsInstance<Task2.Sequence>().first()
-        assertEquals("下载1个Mod", serverSequence.children[1].title)
+        assertEquals("下载2个Mod", serverSequence.children[1].title)
         assertEquals(1, (downloadGroup.children[1] as Task2.Group).children.size)
     }
 
@@ -244,9 +244,9 @@ class ModpackServiceBuildTest {
             val root = task as Task2.Sequence
             root.children[1].runInline(Task2Context(emitProgress = {}))
             val downloadGroup = root.children.filterIsInstance<Task2.Group>().first { it.title == "下载Mod" }
-            assertEquals(listOf("server-addon"), serverMods!!.map { it.slug })
+            assertEquals(listOf("kotlin-for-forge", "server-addon"), serverMods!!.map { it.slug }.sorted())
             assertEquals(listOf("status-effect-bars-reforged"), clientMods!!.map { it.slug })
-            assertEquals(listOf("server-addon", "status-effect-bars-reforged"), version.mods.map { it.slug }.sorted())
+            assertEquals(listOf("kotlin-for-forge", "server-addon", "status-effect-bars-reforged"), version.mods.map { it.slug }.sorted())
             assertEquals(Mod.Side.CLIENT, version.mods.first { it.slug == "status-effect-bars-reforged" }.side)
             assertEquals(2, downloadGroup.children.size)
         } finally {

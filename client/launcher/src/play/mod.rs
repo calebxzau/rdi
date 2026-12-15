@@ -10,7 +10,7 @@ pub mod recovery;
 pub mod restart;
 pub mod room;
 pub mod runtime;
-pub mod thin;
+mod kotlin_migration;
 pub mod window;
 #[cfg(test)]
 mod tests;

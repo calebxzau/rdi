@@ -2,7 +2,7 @@
 //! `McPlayController.startSession` with `withRdiCore = true`, for Forge 1.20.1, NeoForge 1.21.1
 //! (J5b), Fabric 1.20.1 and GTNH (J5c).
 //! Console lines keep the Kotlin wording. No Slint types, so the planned launcher MCP can call it.
-use super::{Admitted, Deps, JavaMissing, is_window_jvm_arg, mods_sync, root_message};
+use super::{Admitted, Deps, JavaMissing, is_window_jvm_arg, kotlin_migration, mods_sync, root_message};
 use crate::download::Progress;
 use crate::mc_launch::{self, Account};
 use crate::pack_install::mods::{Mod, Side};
@@ -488,6 +488,12 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, dm_host: Option<(uuid
     let uuid = uuid_of(&deps.uid)?;
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
     ensure!(dm_host.is_none() || (mc_version, loader) == ("1.21.1", "neoforge"), "当前仅1.21.1 NeoForge整合包支持DM房间");
+    let active = if kotlin_migration::supported(mc_version, loader) {
+        let version: Version = server.get(&format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name))).await.context("获取整合包版本信息失败")?;
+        version.mods
+    } else {
+        Vec::new()
+    };
     let title = dm_host.as_ref().map_or_else(|| format!("单机 - {}", pack.name), |(_, name)| format!("游玩 {name}.dm"));
     let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
@@ -506,7 +512,7 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, dm_host: Option<(uuid
         loader,
         version_id: request.version_id,
         version_name,
-        active: vec![],
+        active,
         play_arg,
         overrides: LaunchOverrides::default(),
     };
@@ -547,6 +553,44 @@ async fn sync_mods(deps: &RoomDeps, id: &str, mods_dir: &Path, list: Vec<Mod>, e
     let cancel = deps.play.sessions.cancel(id).context("该游戏已结束")?;
     let progress = progress_lines(&deps.play.sessions, id, label);
     deps.install.store.materialize(&requests, mods_dir, &cancel, &progress).await
+}
+
+// The content store refuses to overwrite a differing file. Verify the entire download
+// in a staging directory before replacing any installed file.
+async fn restore_mods(deps: &RoomDeps, id: &str, dir: &Path, mods: Vec<Mod>, extra: bool) -> Result<()> {
+    if mods.is_empty() { return Ok(()); }
+    let stage = dir.join(format!(".rdi-restore-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir(&stage)?;
+    let result = async {
+        sync_mods(deps, id, &stage, mods.clone(), extra, "恢复游戏依赖").await?;
+        for m in mods {
+            let name = if extra { mods_sync::extra_name(&m) } else { m.file_name() };
+            ensure!(name != ".." && !name.contains(['/', '\\', ':']), "Mod文件名无效");
+            std::fs::rename(stage.join(&name), dir.join(&name))
+                .with_context(|| format!("无法恢复{name}，请关闭正在运行的游戏再试"))?;
+        }
+        Ok(())
+    }.await;
+    if let Err(error) = std::fs::remove_dir_all(&stage) {
+        tracing::warn!(%error, "清理游戏依赖临时目录失败");
+    }
+    result
+}
+
+async fn prepare_kotlin_mods(deps: &RoomDeps, id: &str, p: &Prepared, dir: &Path) -> Result<()> {
+    let fabric = p.loader == "Fabric";
+    let provider = kotlin_migration::target(&p.active, fabric)?;
+    let path = dir.join(provider.file_name());
+    if !path.is_file() || crate::mc_install::sha1_file(&path)? != provider.hash {
+        restore_mods(deps, id, dir, vec![provider.clone()], false).await?;
+    }
+    let base = p.active.clone();
+    let extra = p.room.as_ref().map(|r| r.extra_mods.clone()).unwrap_or_default();
+    let mods = dir.to_owned();
+    let cache = deps.tools.join("kotlin-runtime");
+    let plan = tokio::task::spawn_blocking(move || kotlin_migration::repair(&mods, &cache, &base, &extra, fabric)).await??;
+    restore_mods(deps, id, dir, plan.base, false).await?;
+    restore_mods(deps, id, dir, plan.extra, true).await
 }
 
 /// `syncHostManagedBaseMods` and `syncHostExtraMods` for a room game.
@@ -592,6 +636,11 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         if stopped() {
             return Ok(());
         }
+    }
+
+    if kotlin_migration::supported(p.mc_version, p.loader) {
+        cancel.check()?;
+        prepare_kotlin_mods(deps, session, p, &mods_dir).await?;
     }
 
     for name in mods_sync::cleanup_removed(&p.version_dir, fabric)? {
@@ -677,14 +726,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         return Ok(());
     }
 
-    // `GameKotlinRuntime.prepare` and the media runtime, as `launchInternal` does before the command.
     let selection = crate::play::runtime::Selection::for_room(p.mc_version, p.loader);
-    if selection.kotlin {
-        let (mods, cache) = (mods_dir.clone(), deps.tools.join("kotlin-runtime"));
-        tokio::task::spawn_blocking(move || super::thin::thin_mods(&mods, &cache))
-            .await?
-            .map_err(|e| anyhow::anyhow!("Kotlin运行库准备失败：{e}"))?;
-    }
     let natives = if selection.media {
         let (rt, tools) = (runtime.clone(), deps.tools.clone());
         Some(tokio::task::spawn_blocking(move || rt.prepare_media_natives(&tools)).await?.map_err(|e| {

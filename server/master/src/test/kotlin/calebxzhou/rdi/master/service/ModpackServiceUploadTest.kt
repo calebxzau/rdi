@@ -319,14 +319,14 @@ class ModpackServiceUploadTest {
     }
 
     @Test
-    fun `create preflight rejects Fabric before querying or mutating upload state`(): Unit = runTest {
+    fun `create preflight rejects unsupported Fabric loader before querying or mutating upload state`(): Unit = runTest {
         val player = ModpackServiceTestFixtures.account()
         var submitted = false
         ServerTaskManager.testSubmitter = { _, _, _ -> submitted = true; "unexpected" }
         val dto = ModpackUploadPreflightDto(
             name = "Fabric Pack",
             verName = "1.0.0",
-            mcVer = McVersion.V201,
+            mcVer = McVersion.V211,
             modLoader = ModLoader.Fabric,
             iconUrl = "https://modrinth.com/icon.png",
             info = "valid description with enough characters",
@@ -336,7 +336,7 @@ class ModpackServiceUploadTest {
         try {
             val error = assertFailsWith<RequestError> { dto.preflight(player) }
 
-            assertEquals("当前版本暂不支持上传Minecraft1.20.1／Fabric整合包", error.message)
+            assertEquals("当前版本暂不支持上传Minecraft1.21.1／Fabric整合包", error.message)
             coVerify(exactly = 0) { collection.countDocuments(any<Bson>()) }
             coVerify(exactly = 0) { collection.insertOne(any<Modpack>(), any()) }
             assertFalse(submitted)
@@ -346,13 +346,13 @@ class ModpackServiceUploadTest {
     }
 
     @Test
-    fun `direct create rejects Fabric before creating storage or enqueuing build`(): Unit = runTest {
+    fun `direct create rejects unsupported Fabric loader before creating storage or enqueuing build`(): Unit = runTest {
         val player = ModpackServiceTestFixtures.account()
         var submitted = false
         ServerTaskManager.testSubmitter = { _, _, _ -> submitted = true; "unexpected" }
         val dto = Modpack.CreateWithVersionDto(
             name = "Fabric_Direct_Pack",
-            mcVer = McVersion.V201,
+            mcVer = McVersion.V211,
             modLoader = ModLoader.Fabric,
             verName = "1.0.0",
             info = "valid description with enough characters",
@@ -365,7 +365,7 @@ class ModpackServiceUploadTest {
         try {
             val error = assertFailsWith<RequestError> { dto.createWithVersion(player, archive) }
 
-            assertEquals("当前版本暂不支持上传Minecraft1.20.1／Fabric整合包", error.message)
+            assertEquals("当前版本暂不支持上传Minecraft1.21.1／Fabric整合包", error.message)
             assertTrue(archive.exists())
             coVerify(exactly = 0) { collection.countDocuments(any<Bson>()) }
             coVerify(exactly = 0) { collection.insertOne(any<Modpack>(), any()) }
@@ -384,7 +384,7 @@ class ModpackServiceUploadTest {
         val pack = Modpack(
             name = "Legacy_Fabric_Pack",
             authorId = owner._id,
-            mcVer = McVersion.V201,
+            mcVer = McVersion.V211,
             modloader = ModLoader.Fabric,
         )
         stubPack(pack)
@@ -398,7 +398,7 @@ class ModpackServiceUploadTest {
                 modLoader = pack.modloader,
             ).preflight(owner)
         }
-        assertEquals("当前版本暂不支持上传Minecraft1.20.1／Fabric整合包", preflightError.message)
+        assertEquals("当前版本暂不支持上传Minecraft1.21.1／Fabric整合包", preflightError.message)
 
         val root = ModpackServiceTestFixtures.tempRoot("fabric-version-rejected")
         val archive = ModpackServiceTestFixtures.writeTarZst(root, "overrides/config/test.txt" to byteArrayOf(1))
@@ -407,7 +407,7 @@ class ModpackServiceUploadTest {
                 ModpackContext(owner, pack, null).createVersion("2.0.0", archive, mutableListOf())
             }
 
-            assertEquals("当前版本暂不支持上传Minecraft1.20.1／Fabric整合包", uploadError.message)
+            assertEquals("当前版本暂不支持上传Minecraft1.21.1／Fabric整合包", uploadError.message)
             assertTrue(archive.exists())
             assertFalse(pack.dir.exists())
             coVerify(exactly = 0) { collection.updateOne(any<Bson>(), any<Bson>(), any()) }
@@ -574,8 +574,8 @@ class ModpackServiceUploadTest {
             dto.createWithVersion(player, archive)
             val stored = inserted.captured
             assertEquals(1, stored.versions.size)
-            assertEquals(listOf("status-effect-bars-reforged"), stored.versions.single().mods.map { it.slug })
-            assertEquals(Mod.Side.CLIENT, stored.versions.single().mods.single().side)
+            assertEquals(listOf("kotlin-for-forge", "status-effect-bars-reforged"), stored.versions.single().mods.map { it.slug })
+            assertEquals(Mod.Side.CLIENT, stored.versions.single().mods.single { it.slug == "status-effect-bars-reforged" }.side)
             assertTrue(stored.dir.resolve("1.0.0.tar.zst").exists())
         } finally {
             if (inserted.isCaptured) inserted.captured.dir.deleteRecursivelyNoSymlink()

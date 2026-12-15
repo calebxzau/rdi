@@ -98,7 +98,7 @@ val DL_MODS_CLIENT_DIR = storageDir(CONF.storage.dlModsClientDir, "dl-mods-clien
 
 class RDI {}
 
-fun main(): Unit = runBlocking {
+fun main(args: Array<String>): Unit = runBlocking {
     if (DEBUG) {
         System.setProperty("javax.net.ssl.trustStoreType", "Windows-ROOT")
     }
@@ -109,6 +109,16 @@ fun main(): Unit = runBlocking {
     ModStorage.prepareDirectories(DL_MOD_DIR, DL_MODS_CLIENT_DIR).getOrThrow()
     CommonConfig.updateProxyConfig(CONF.proxy)
     ModService.preferMirror = CONF.download.useMirror
+
+    if (args.firstOrNull() == "--migrate-kotlin-mods") {
+        val backup = when {
+            args.size == 1 -> null
+            args.size == 3 && args[1] == "--apply" -> java.nio.file.Path.of(args[2])
+            else -> error("用法 --migrate-kotlin-mods [--apply <新备份文件.jsonl>]")
+        }
+        calebxzhou.rdi.master.service.modpack.migrateKotlinMods(backup)
+        return@runBlocking
+    }
 
     CRASH_REPORT_DIR.mkdirs()
     MODPACK_DATA_DIR.mkdirs()

@@ -132,6 +132,7 @@ tasks.register<Test>("modpackServiceTest") {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     include("**/calebxzhou/rdi/master/service/ModpackService*Test.class")
+    include("**/calebxzhou/rdi/master/service/host/HostControlServiceTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackRoutesTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackParallelUploadServiceTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackUploadTempStorageTest.class")
