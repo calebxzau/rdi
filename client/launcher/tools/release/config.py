@@ -23,9 +23,7 @@ client/launcher/build.rs client/launcher/src client/launcher/ui client/launcher/
 client/launcher/crates client/launcher/third_party client/launcher/tools/release
 client/launcher/release.py client/launcher/release.sh client/installer client/local-proxy-rs
 common/session-resume-rs common/anvilrw-rs common/misc common/model common/net common/archive
-mc/forgeguard client/mediaproc client/ui/assets client/ui/ui-service client/ui/client-core
-client/ui/mod-catalog client/ui/build.gradle.kts client/ui/settings.gradle.kts
-client/ui/gradle.properties client/ui/gradle client/ui/gradlew client/ui/gradlew.bat
+mc/forgeguard client/game-runtime client/gradle client/ui/assets client/ui/mod-catalog
 """.split()
 
 

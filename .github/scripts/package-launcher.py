@@ -58,7 +58,7 @@ def package(platform: str) -> None:
             "--license",
             "../../LICENSE",
             "--game-runtime",
-            "../ui/ui-service/build/game-runtime",
+            "../game-runtime/build/game-runtime",
             "--mod-catalog",
             "../ui/mod-catalog/src/main/resources/mod_catalog.db",
             "--out",
