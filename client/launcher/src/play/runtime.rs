@@ -1,8 +1,5 @@
-//! J5b: the jars a room game gets on its class path (J5 decision D4). The Gradle task
-//! `:ui-service:gameRuntime` writes them with `manifest.json` into a `game-runtime` folder;
-//! Kotlin's `GameRuntimeExportTest` checks the manifest against the service's own resolvers.
-//! The FFmpeg natives are unpacked like `MediaProcNativeRuntime.prepare`, into the same cache
-//! folder and under the same lock file, so Compose and Rust share one extraction.
+//! The standalone client/game-runtime build exports the Minecraft classpath and manifest.
+//! Keep the FFmpeg extraction cache and lock compatible with legacy installations.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::io::Read;
@@ -56,7 +53,7 @@ pub fn default_dir() -> PathBuf {
     crate::paths::choose(
         std::env::var_os("RDI_GAME_RUNTIME_DIR").map(PathBuf::from),
         crate::paths::runtime_dir().map(|dir| dir.join("game-runtime")),
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/ui-service/build/game-runtime"),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../game-runtime/build/game-runtime"),
     )
 }
 
@@ -65,7 +62,7 @@ impl GameRuntime {
         let text = match std::fs::read_to_string(dir.join("manifest.json")) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracing::error!(dir = %dir.display(), "缺少游戏运行库；开发环境请在client/ui运行 gradlew :ui-service:gameRuntime");
+                tracing::error!(dir = %dir.display(), "缺少游戏运行库；开发环境请在client/game-runtime运行 gradlew gameRuntime");
                 bail!("{MISSING}");
             }
             Err(error) => return Err(error).context("读取游戏运行库清单失败"),

@@ -97,3 +97,18 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
   `evidence/` — local, git-ignored output (scene captures, gallery log exports); created when needed.
 
 See `REPORT.md` for results and `PROGRESS.md` for the work log.
+
+## 开发环境的游戏运行库
+
+在 `client/game-runtime` 运行当前平台对应的命令。此工程独立构建Forgeguard并解析Zstd、JavaCPP和FFmpeg，要求JDK 25和Forgeguard使用的JDK 21工具链。默认目标平台为Windows x64。
+
+```sh
+# Windows PowerShell
+.\gradlew.bat check gameRuntime "-Prdi.targetPlatform=windows-x64"
+# Linux x64
+bash ./gradlew check gameRuntime -Prdi.targetPlatform=linux-x64
+# macOS ARM64
+bash ./gradlew check gameRuntime -Prdi.targetPlatform=macos-arm64
+```
+
+开发版读取 `client/game-runtime/build/game-runtime`，可用 `RDI_GAME_RUNTIME_DIR` 指向另一份导出目录。切换平台会替换上一次的导出结果。发布包继续使用 `runtime/game-runtime`。

@@ -21,6 +21,9 @@ on:
   push:
     paths:
       - 'client/launcher/**'
+      - 'client/game-runtime/**'
+      - 'client/gradle/**'
+      - 'mc/forgeguard/**'
       - 'client/local-proxy-rs/**'
       - 'common/session-resume-rs/**'
       - 'common/anvilrw-rs/**'
@@ -242,10 +245,9 @@ jobs:
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev \
             mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libfontconfig1 xvfb openbox
       - name: Export game runtime for this runner
-        working-directory: client/ui
+        working-directory: client/game-runtime
         run: >-
-          bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
-          -x :local-proxy-natives:buildLocalProxy
+          bash ./gradlew check gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
       - name: Build two real Release packages (A and B)
         run: |
           cargo build --locked --release -p rdi-release
@@ -256,7 +258,7 @@ jobs:
             --cargo-toml Cargo.toml \
             --launcher target/release/start \
             --license ../../LICENSE \
-            --game-runtime ../ui/ui-service/build/game-runtime \
+            --game-runtime ../game-runtime/build/game-runtime \
             --mod-catalog ../ui/mod-catalog/src/main/resources/mod_catalog.db \
             --out target/e2e-pkgs/client-a.tar.zst
 
@@ -284,7 +286,7 @@ jobs:
             --cargo-toml Cargo.toml \
             --launcher target/release/start \
             --license ../../LICENSE \
-            --game-runtime ../ui/ui-service/build/game-runtime \
+            --game-runtime ../game-runtime/build/game-runtime \
             --mod-catalog ../ui/mod-catalog/src/main/resources/mod_catalog.db \
             --out target/e2e-pkgs/client-b.tar.zst
           git checkout -- Cargo.toml Cargo.lock
@@ -329,13 +331,9 @@ jobs:
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
       - name: Game runtime jars
-        # FfmpegNativePlatform.current decides the media natives, so each OS writes its own. The
-        # export runs on ui-service's class path, which holds the local proxy natives jar, but
-        # game-runtime never ships that jar, so its Zig cross build is skipped.
-        working-directory: client/ui
+        working-directory: client/game-runtime
         run: >-
-          bash ./gradlew :ui-service:gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
-          -x :local-proxy-natives:buildLocalProxy
+          bash ./gradlew check gameRuntime --no-daemon "-Prdi.targetPlatform=${{ matrix.platform }}"
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -359,7 +357,7 @@ jobs:
           echo "JDK_JAVA_OPTIONS=-agentpath:$RUNNER_TEMP/swgl.dylib" >> "$GITHUB_ENV"
       - name: Join tests
         env:
-          RDI_GAME_RUNTIME_DIR: ${{ github.workspace }}/client/ui/ui-service/build/game-runtime
+          RDI_GAME_RUNTIME_DIR: ${{ github.workspace }}/client/game-runtime/build/game-runtime
           RDI_PREFER_MIRROR: '0'
         run: |
           chmod +x target/ci-bin/join-test
