@@ -132,8 +132,8 @@ fn opus_pcm(bytes: &[u8]) -> Result<Vec<f32>, i32> {
         if pcm.len() + n / decoder.channels() > 48000 * 10 * 2 {
             return Err(TOO_LONG);
         }
-        for sample in data[..n].chunks_exact(2) {
-            let v = i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.;
+        for sample in data[..n].as_chunks::<2>().0 {
+            let v = i16::from_le_bytes(*sample) as f32 / 32768.;
             if decoder.channels() == 1 {
                 pcm.extend([v * std::f32::consts::FRAC_1_SQRT_2; 2]);
             } else {

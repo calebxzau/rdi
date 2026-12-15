@@ -267,7 +267,7 @@ fn legacy_pixels(image: &avifImage, out: &mut [u8]) -> Result<(), i32> {
     };
     for (row, line) in out.chunks_exact_mut(w * 4).enumerate() {
         let vtap = Tap::new(row, h);
-        for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let luma = y.get(x, row);
             let chroma = |p: &Plane| {
                 if !sub {

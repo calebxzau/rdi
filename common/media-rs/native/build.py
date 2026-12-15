@@ -97,6 +97,16 @@ def build_dav1d(src, out, host):
              "--prefix", dest, "--libdir", "lib", "-Denable_tools=false",
              "-Denable_tests=false", "-Dlogging=false"]
     if host.endswith("msvc"):
+        # MSVC's conforming preprocessor parses both sides of dav1d's clang-only
+        # __has_include_next probe. Supply a fallback only for this dependency.
+        header = src / "include/compat/msvc/stdatomic.h"
+        probe = "#if defined(__clang__) && __has_include_next(<stdatomic.h>)"
+        fallback = "#ifndef __has_include_next\n#define __has_include_next(header) 0\n#endif\n"
+        text = header.read_text()
+        if probe not in text:
+            raise RuntimeError("Review stdatomic.h compatibility for the new dav1d version")
+        if fallback not in text:
+            header.write_text(text.replace(probe, fallback + probe), newline="\n")
         setup += ["--vsenv", "-Db_vscrt=mt"]
     subprocess.run(setup, check=True)
     subprocess.run(["meson", "compile", "-C", build, "-j", "8"], check=True)

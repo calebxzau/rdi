@@ -169,7 +169,12 @@ fn new_encodes_are_standard_and_preserve_alpha() {
         );
         let (_, _, rgba) = decode(&bytes, 65, false).unwrap();
         assert_eq!(decode(&bytes, 65, true).unwrap().2, rgba);
-        for (a, b) in pixels.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        for (a, b) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks::<4>().0)
+        {
             assert_eq!(a[3], b[3]);
             for i in 0..3 {
                 assert!(a[i].abs_diff(b[i]) <= 5, "{b:?}");
