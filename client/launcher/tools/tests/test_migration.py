@@ -22,7 +22,7 @@ class Migration(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="迁移 test ")
         self.addCleanup(tmp.cleanup)
-        self.root = root = Path(tmp.name)
+        self.root = root = Path(tmp.name).resolve()
         os_id = "linux-x64" if platform.system() == "Linux" else "macos-arm64"
         arch = "amd64" if os_id == "linux-x64" else "aarch64"
         (root / "lib").mkdir()
@@ -71,6 +71,7 @@ echo ' INFO First frame' >logs/launcher.log
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertFalse((self.root / ".rdi-update.lock").exists())
         self.assertEqual((self.root / "lib/rdi-ui.jar").read_text(), "legacy")
+        self.assertTrue((self.root / "calls").exists(), (p.stdout.decode(), p.stderr.decode()))
         return (self.root / "calls").read_text().splitlines()
 
     def test_bad_download(self):
