@@ -22,14 +22,14 @@ import kotlin.test.assertFailsWith
 
 class ModpackUploadRuntimeGuardTest {
     @Test
-    fun `upload task rejects Fabric before test bypass can create a task`(): Unit = runBlocking {
+    fun `upload task rejects Fabric 1_21_1 before test bypass can create a task`(): Unit = runBlocking {
         val root = Files.createTempDirectory("rdi-fabric-upload-guard").toFile()
         try {
             val payload = UploadPayload(
                 sourceType = LocalModpackSourceType.MODRINTH,
                 sourceDir = root,
                 mods = mutableListOf(),
-                mcVersion = McVersion.V201,
+                mcVersion = McVersion.V211,
                 modloader = ModLoader.Fabric,
                 sourceName = "Fabric",
                 sourceVersion = "1.0",

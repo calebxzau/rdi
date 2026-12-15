@@ -6,24 +6,17 @@ knbt = "0.11.9"
 okhttp = "5.5.0"
 java = "25"
 kotlin = "2.4.21"
-compose-plugin = "1.12.1"
 zstd = "1.5.7-23"
 netty = "4.2.19.Final"
 ktor = "3.6.1"
-compose = "1.12.1"
-compose-material3 = "1.12.0-alpha03"
-markdown-renderer = "0.46.0"
 bson = "5.13.0"
 kotlinx-io-core = "0.9.1"
 kotlinx-coroutines = "1.11.0"
 kotlinx-serialization-json = "1.11.0"
-joml = "1.10.9"
 minecraft-auth = "5.0.2"
 kotlin-logging = "8.0.4"
-navigation-compose = "2.9.2"
 tomlkt = "0.5.0"
 androidx-lifecycle = "2.11.0"
-koin = "4.2.2"
 jna = "5.19.1"
 lwjgl = "3.4.3"
 oshi-desktop = "7.7.1"
@@ -38,22 +31,15 @@ fastutil = "8.5.19"
 sqldelight = "2.3.2"
 sqlite = "3.53.4.0"
 pinyin-pro = "0.1.0"
-haze = "2.0.1"
 [libraries]
 annotations = { module = "org.jetbrains:annotations", version.ref = "annotations" }
 commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commons-compress" }
-compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose" }
-compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }
-compose-ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "compose" }
 knbt = { module = "net.benwoodworth.knbt:knbt", version.ref = "knbt" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
 kotlinx-io-core = { module = "org.jetbrains.kotlinx:kotlinx-io-core", version.ref = "kotlinx-io-core" }
 ktor-http = { module = "io.ktor:ktor-http", version.ref = "ktor" }
 ktor-sse = { module = "io.ktor:ktor-sse", version.ref = "ktor" }
-markdown-renderer = { module = "com.mikepenz:multiplatform-markdown-renderer", version.ref = "markdown-renderer" }
-markdown-renderer-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "markdown-renderer" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization-json" }
-joml = { module = "org.joml:joml", version.ref = "joml" }
 minecraft-auth = { module = "net.raphimc:MinecraftAuth", version.ref = "minecraft-auth" }
 ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
 ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negotiation", version.ref = "ktor" }
@@ -66,17 +52,7 @@ kotlin-logging-jvm = { module = "io.github.oshai:kotlin-logging-jvm", version.re
 slf4j-api = { module = "org.slf4j:slf4j-api", version.ref = "slf4j-api" }
 mongodb-bson = { module = "org.mongodb:bson", version.ref = "bson" }
 mongodb-bson-kotlinx = { module = "org.mongodb:bson-kotlinx", version.ref = "bson" }
-navigation-compose = { module = "org.jetbrains.androidx.navigation:navigation-compose", version.ref = "navigation-compose" }
-androidx-lifecycle-runtime-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose", version.ref = "androidx-lifecycle" }
 androidx-lifecycle-viewmodel = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel", version.ref = "androidx-lifecycle" }
-androidx-lifecycle-viewmodel-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "androidx-lifecycle" }
-koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
-koin-compose = { module = "io.insert-koin:koin-compose", version.ref = "koin" }
-koin-compose-viewmodel = { module = "io.insert-koin:koin-compose-viewmodel", version.ref = "koin" }
-compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "compose-material3" }
-compose-material3-desktop = { module = "org.jetbrains.compose.material3:material3-desktop", version.ref = "compose-material3" }
-haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
-haze-glass = { module = "dev.chrisbanes.haze:haze-glass", version.ref = "haze" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 tomlkt = { module = "net.peanuuutz.tomlkt:tomlkt", version.ref = "tomlkt" }
 oshi-core-desktop = { module = "com.github.oshi:oshi-core", version.ref = "oshi-desktop" }
@@ -108,6 +84,4 @@ netty-desktop = ["netty-common", "netty-buffer", "netty-transport", "netty-resol
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
-kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-compose = { id = "org.jetbrains.compose", version.ref = "compose-plugin" }
 sqldelight = { id = "app.cash.sqldelight", version.ref = "sqldelight" }

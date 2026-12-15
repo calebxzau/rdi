@@ -12,34 +12,12 @@ kotlin {
     }
 }
 dependencies {
-    implementation(project(":client-core"))
-    implementation(libs.kotlinx.serialization.json)
+    testImplementation(project(":client-core"))
+    testImplementation(libs.kotlinx.serialization.json)
     testImplementation(project(":ui-logic"))
     testImplementation(kotlin("test"))
 }
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     workingDir = rootProject.projectDir
-}
-
-// The launcher, release script and platform CI all use build/game-runtime.
-val forgeguardAgent = configurations.create("forgeguardAgent") {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-    isTransitive = false
-}
-dependencies { forgeguardAgent(project(":forgeguard")) }
-tasks.register<JavaExec>("gameRuntime") {
-    group = "rdi"
-    description = "Writes build/game-runtime: zstd-jni, JavaCPP, FFmpeg and Forgeguard jars plus manifest.json."
-    val output = layout.buildDirectory.dir("game-runtime")
-    // A plain file collection, because the configuration cache cannot store a Configuration.
-    val agent = files(forgeguardAgent)
-    classpath = sourceSets.main.get().runtimeClasspath
-    mainClass.set("calebxzau.rdi.service.GameRuntimeExportKt")
-    inputs.files(agent)
-    outputs.dir(output)
-    argumentProviders.add(CommandLineArgumentProvider {
-        listOf(output.get().asFile.absolutePath, agent.singleFile.absolutePath)
-    })
 }
