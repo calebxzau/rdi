@@ -895,8 +895,10 @@ impl App {
                 })
                 ).collect()
         } else {
+            let query = self.ui.upgrade().map(|ui| ui.get_installed_query().trim().to_lowercase()).unwrap_or_default();
             self.packs
                 .iter()
+                .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
                 .map(|m| Entry {
                     name: m.name.clone(),
                     initial: name_placeholder(&m.name),
@@ -1107,15 +1109,13 @@ impl App {
             sync_rows(&self.host_list_rows, rows);
         }
         // The viewport can fit these rows even before the new entries reach the Slint model.
-        let viewport_height = ui.get_menu_grid_height();
         let columns = ui.get_menu_grid_columns().max(1) as usize;
-        let pitch = ui.get_menu_grid_row_pitch();
         for tab in 0..self.tiles.len() {
             let entries = self.entries(tab);
-            let scroll = if tab == 0 {
-                ui.get_host_scroll()
+            let (scroll, viewport_height, pitch) = if tab == 0 {
+                (ui.get_host_scroll(), ui.get_menu_grid_height(), ui.get_menu_grid_row_pitch())
             } else {
-                ui.get_modpack_scroll()
+                (ui.get_modpack_scroll(), ui.get_pack_grid_height(), ui.get_pack_grid_row_pitch())
             };
             let rows = hosts::visible_rows(
                 scroll,

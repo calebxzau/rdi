@@ -49,7 +49,7 @@ export component TileGrid inherits Rectangle {
     property <length> caption-gap: 8px;
     property <length> caption-height: 14px;
     property <length> row-gap: 14px;
-    out property <length> row-pitch: root.captions ? (root.viewport-height - 32px) / 3 : Theme.pitch;
+    out property <length> row-pitch: root.captions ? (min(root.viewport-height, 476px) - 32px) / 3 : Theme.pitch;
     out property <length> tile-size: root.captions ? min(Theme.tile, root.row-pitch - root.caption-gap - root.caption-height - root.row-gap) : Theme.tile;
     callback hover(int,bool);
     callback press(int,bool);

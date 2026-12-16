@@ -1,3 +1,5 @@
+import { PageTransition } from "components/page_transition.slint";
+import { TextField } from "components/fields.slint";
 import "../assets/fonts/1oppo.ttf";
 // The log font, as Compose CodeFontFamily.
 import "../assets/fonts/jetbrainsmono.ttf";
@@ -9,7 +11,7 @@ import { LocalModpackInstall, ModpackLocalAdvanceOption, LocalPlay, CandidateRow
 import { GlassSurface } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
 import { ComponentGallery } from "gallery.slint";
-import { SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingState } from "components/shared.slint";
+import { RScrollbar, SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingState } from "components/shared.slint";
 import { InstallPackDialog } from "components/install_dialog.slint";
 import { PackMenuDialog } from "components/pack_menu_dialog.slint";
 import { Hint, HintLayer } from "components/hint.slint";
@@ -298,26 +300,32 @@ export component AppWindow inherits Window {
     in property <bool> loading-more;
     in property <int> selected: 0;
     in-out property <length> host-scroll: 0px;
+    in-out property <string> installed-query;
+    changed installed-query => { root.modpack-scroll = 0px; root.scroll-changed(); }
     in-out property <length> modpack-scroll: 0px;
     in property <int> host-pressed: -1;
     in property <int> modpack-pressed: -1;
     in property <float> host-scale: 1;
     in property <float> modpack-scale: 1;
+    private property <bool> home-active: !root.login-visible && !root.ui-proof && !root.gallery && root.pack-screen == 0 && !root.wardrobe-visible && !root.host-list-visible && Rooms.screen == 0 && RoomPages.screen == 0 && Account.screen == 0 && Inbox.screen == 0 && Settings.screen == 0 && Content.screen == 0 && Worlds.screen == 0 && Closet.screen == 0;
+    private property <bool> plaza-stack: root.home-active || (!root.login-visible && root.pack-screen >= 3 && root.pack-screen <= 5);
     out property <float> tab-position: root.selected;
-    animate tab-position { duration: 350ms; easing: cubic-bezier(0.4,0,0.2,1); }
+    animate tab-position { duration: 280ms; easing: cubic-bezier(0.4,0,0.2,1); }
     out property <float> logical-width: self.width / 1px;
     out property <float> logical-height: self.height / 1px;
     property <length> room-grid-top: title-bar.height + 16px;
     property <length> room-grid-space: self.height - root.room-grid-top - 86px;
     private property <length> parade-top: root.height - 56px;
-    // Read each frame by the parade renderer: the players show on the home menu and the login screen only.
-    out property <bool> parade-visible: menu.visible || root.login-visible;
+    // Read each frame by the parade renderer: the players show on the host tab and the login screen only.
+    out property <bool> parade-visible: (home-page.visible && root.tab-position < 1) || root.login-visible;
     // Read each tick: the 多人房间 grid on screen, so src/app.rs asks /host/my again (src/hosts.rs MineRefresh).
-    out property <bool> host-tab-shown: menu.visible && root.selected == 0 && !root.loading && root.error == "";
+    out property <bool> host-tab-shown: root.home-active && root.selected == 0 && !root.loading && root.error == "";
     private property <length> shortcut-size: 48px;
     private property <length> menu-grid-bottom-limit: root.parade-top - root.shortcut-size - 12px;
-    out property <length> menu-grid-height: min(476px, root.room-grid-space,
-        root.menu-grid-bottom-limit - root.room-grid-top);
+    private property <length> pack-grid-top: title-bar.height + 8px + root.shortcut-size;
+    out property <length> pack-grid-height: root.height - root.pack-grid-top;
+    out property <float> pack-grid-row-pitch: pack-grid.row-pitch / 1px;
+    out property <length> menu-grid-height: min(476px, root.room-grid-space, root.menu-grid-bottom-limit - root.room-grid-top);
     private property <length> centered-grid-y: root.room-grid-top + (root.room-grid-space - root.menu-grid-height) / 2;
     out property <float> grid-y: min(root.centered-grid-y, root.menu-grid-bottom-limit - root.menu-grid-height) / 1px;
     out property <int> menu-grid-columns: host-grid.columns;
@@ -358,9 +366,9 @@ export component AppWindow inherits Window {
             if e.modifiers.alt && e.text == Key.LeftArrow {root.navigate("back"); return accept;}
             return reject;
         }
-    Image { y: parent.height - root.parade-height; width: parent.width; height: root.parade-height; source: root.parade-revision >= 0 ? root.parade : root.parade; image-fit: fill; }
+    if root.parade-visible: Image { x: root.login-visible ? 0px : home-page.x - root.tab-position * root.width; opacity: root.login-visible ? 1 : home-page.opacity * (1 - root.tab-position); y: parent.height - root.parade-height; width: parent.width; height: root.parade-height; source: root.parade-revision >= 0 ? root.parade : root.parade; image-fit: fill; }
     title-bar := TitleBar { y: 0px; width: parent.width; player-name: root.player-name; head: root.player-head; account => {if !root.login-visible {root.account-menu = !root.account-menu;}} action(a) => {root.window-action(a);} can-back: root.can-back; host-list-visible: root.host-list-visible; gallery-enabled: root.gallery-enabled; navigate(s) => {root.navigate(s);}
-        home: menu.visible; tabs-enabled: menu.enabled; window-radius: window-content.border-radius;
+        home: root.home-active; tabs-enabled: menu.enabled; window-radius: window-content.border-radius;
         selected: root.selected; tab-position: root.tab-position;
         select-tab(t) => { root.select-tab(t); }
         mcp-state: root.mcp-state;
@@ -375,26 +383,44 @@ export component AppWindow inherits Window {
     }
     // The prompt reaches the clipboard through this hidden input's copy(); Slint has no clipboard API.
     mcp-clip := TextInput { x: 0px; y: 0px; width: 1px; height: 1px; text: ""; read-only: true; color: transparent; single-line: true; font-size: 1px; }
-    menu := FocusScope { x: 0px; y: 40px; width: parent.width; height: parent.height - 40px; visible: !root.login-visible && !root.ui-proof && !root.gallery && root.pack-screen == 0 && !root.wardrobe-visible && !root.host-list-visible && Rooms.screen == 0 && RoomPages.screen == 0 && Account.screen == 0 && Inbox.screen == 0 && Settings.screen == 0 && Content.screen == 0 && Worlds.screen == 0 && Closet.screen == 0; enabled: !root.modal-open && root.activity-panel == 0;
-    Rectangle { y: root.grid-y * 1px - 40px; width: parent.width; height: root.menu-grid-height; clip: true;
+    home-page := PageTransition {
+        page: 0; current: root.pack-screen; in-stack: root.plaza-stack;
+        y: 40px; width: root.width; height: root.height - 40px;
+    menu := FocusScope { x: 0px; y: 0px; width: parent.width; height: parent.height;
+        enabled: root.home-active && !root.modal-open && root.activity-panel == 0;
+    Rectangle { x: -root.tab-position * parent.width; y: root.grid-y * 1px - 40px; width: parent.width; height: root.menu-grid-height; clip: true;
         // Tile leaves fade individually to avoid an offscreen layer for each grid.
         host-grid := MenuTileGrid {
-            x: -root.tab-position * parent.width; width: parent.width; viewport-height: parent.height;
+            x: 0px; width: parent.width; viewport-height: parent.height;
             visible: !root.loading && root.error == "" && root.tab-position < 1;
             tiles: root.hosts; scroll <=> root.host-scroll; fade: 1 - root.tab-position;
             pressed: root.host-pressed; press-scale: root.host-scale;
             press(i,on) => {root.tile-press(0,i,on);} action(i,r) => {root.tile-action(0,i,r);} moved => {root.scroll-changed();}
         }
+    }
+    Rectangle { x: (1 - root.tab-position) * parent.width; y: root.pack-grid-top - 40px;
+        width: parent.width; height: root.pack-grid-height; clip: true;
         pack-grid := MenuTileGrid {
-            x: (1 - root.tab-position) * parent.width; width: parent.width; viewport-height: parent.height;
+            x: 0px; width: parent.width; viewport-height: parent.height;
             visible: !root.loading && !root.packs-loading && root.packs-error == "" && root.error == "" && root.tab-position > 0;
             tiles: root.modpacks; scroll <=> root.modpack-scroll; fade: root.tab-position;
             pressed: root.modpack-pressed; press-scale: root.modpack-scale;
             press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
         }
+        if pack-grid.visible: RScrollbar {
+            opacity: root.tab-position;
+            x: parent.width - 12px; y: 8px; width: 6px; height: parent.height - 24px;
+            viewport: pack-grid.height; extent: pack-grid.scroll-extent; position: -pack-grid.scroll;
+            scrolled(offset) => { pack-grid.scroll = -offset; }
+        }
+    }
+    Rectangle {
+        x: 0px; y: root.selected == 1 ? root.pack-grid-top - 40px : root.grid-y * 1px - 40px;
+        width: parent.width; height: root.selected == 1 ? root.pack-grid-height : root.menu-grid-height;
+        opacity: root.selected == 1 ? root.tab-position : 1 - root.tab-position;
         if root.loading || (root.selected == 1 && root.packs-loading): LoadingState { width: parent.width; height: parent.height; font-size: 18px; }
         if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
-            text: root.selected == 1 ? "还没有整合包，去整合广场看看吧" : "暂无可游玩的房间";
+            text: root.selected == 0 ? "暂无可游玩的房间" : root.installed-query != "" ? "没有匹配的整合包" : "还没有整合包，去整合广场看看吧";
             color: Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height;
         }
         if root.error != "": VerticalLayout { padding: 64px; alignment: center; spacing: 16px;
@@ -402,49 +428,74 @@ export component AppWindow inherits Window {
             GlassButton { width: 120px; label: "重试"; glyph: "\u{f021}"; clicked => {root.retry();} }
         }
     }
+    HorizontalLayout {
+        visible: root.tab-position > 0; opacity: root.tab-position;
+        x: 16px + (1 - root.tab-position) * parent.width; y: 10px; height: 40px; width: parent.width - 32px; spacing: 8px;
+        TextField {
+            width: 220px; hint: "搜索整合包…"; leading-glyph: "\u{f002}"; reserve-error: false;
+            text <=> root.installed-query;
+            enabled: menu.enabled && !root.account-menu;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        plaza-button := GlassButton {
+            height: 40px; label: "整合广场"; glyph: "\u{f19d5}"; filled: true;
+            background: self.pressed ? #171717 : self.hovered ? #484848 : #303030;
+            enabled: menu.enabled && !root.account-menu;
+            clicked => { root.navigate("plaza"); }
+        }
+        GlassButton {
+            height: 40px; label: "导入rdipack2"; glyph: "\u{f019}"; surface: true;
+            enabled: plaza-button.enabled;
+            clicked => { root.rdipack2("import", ""); }
+        }
+        CircleIconButton {
+            height: 40px; glyph: "\u{eaef}"; surface: true;
+            accessible-label: "整合包本地安装"; hint: "整合包本地安装";
+            enabled: plaza-button.enabled;
+            clicked => { root.navigate("install"); }
+        }
+    }
     home-shortcuts := Rectangle {
-        private property <bool> modpacks: root.selected == 1;
+        visible: root.tab-position < 1; opacity: 1 - root.tab-position;
         private property <length> step: root.shortcut-size + 16px;
-        private property <length> grid-bottom: self.modpacks
-            ? pack-grid.absolute-position.y + pack-grid.height
-            : host-grid.absolute-position.y + host-grid.height;
-        x: (parent.width - self.width) / 2;
-        y: (self.grid-bottom + root.parade-top - self.height) / 2 - menu.absolute-position.y;
+        private property <length> host-bottom: host-grid.absolute-position.y + host-grid.height;
+        x: (parent.width - self.width) / 2 - root.tab-position * parent.width;
+        y: (self.host-bottom + root.parade-top - self.height) / 2 - menu.absolute-position.y;
         width: root.shortcut-size + 2 * self.step;
         height: root.shortcut-size;
 
         first-shortcut := CircleIconButton {
             x: 0px;
             height: root.shortcut-size;
-            glyph: home-shortcuts.modpacks ? "\u{f19d5}" : "\u{f03a}";
-            accessible-label: home-shortcuts.modpacks ? "整合广场" : "房间列表";
+            glyph: "\u{f03a}";
+            accessible-label: "房间列表";
             enabled: menu.enabled && !root.account-menu;
-            clicked => {root.navigate(home-shortcuts.modpacks ? "plaza" : "host-list");}
+            clicked => {root.navigate("host-list");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
-            hint: home-shortcuts.modpacks ? "整合广场" : "房间列表";
+            hint: "房间列表";
         }
         second-shortcut := CircleIconButton {
             x: home-shortcuts.step;
             height: root.shortcut-size;
-            glyph: home-shortcuts.modpacks ? "\u{eaef}" : "\u{ee1c}";
-            accessible-label: home-shortcuts.modpacks ? "整合包本地安装" : "衣柜";
+            glyph: "\u{ee1c}";
+            accessible-label: "衣柜";
             enabled: first-shortcut.enabled;
-            clicked => {root.navigate(home-shortcuts.modpacks ? "install" : "wardrobe");}
+            clicked => {root.navigate("wardrobe");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
-            hint: home-shortcuts.modpacks ? "整合包本地安装" : "衣柜";
+            hint: "衣柜";
         }
         third-shortcut := CircleIconButton {
             x: 2 * home-shortcuts.step;
             height: root.shortcut-size;
-            glyph: home-shortcuts.modpacks ? "\u{f019}" : "\u{f067}";
-            accessible-label: home-shortcuts.modpacks ? "导入rdipack2" : "创建房间";
+            glyph: "\u{f067}";
+            accessible-label: "创建房间";
             enabled: first-shortcut.enabled;
-            clicked => {if home-shortcuts.modpacks {root.rdipack2("import", "");} else {Rooms.action("guide", "");} }
+            clicked => {Rooms.action("guide", ""); }
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
-            hint: home-shortcuts.modpacks ? "导入rdipack2" : "创建房间";
+            hint: "创建房间";
         }
     }
     if menu.enabled && !root.account-menu && (root.selected == 0
@@ -456,8 +507,10 @@ export component AppWindow inherits Window {
         anchor-top: (self.modpack ? pack-grid.hovered-top-y : host-grid.hovered-top-y) - menu.absolute-position.y;
         anchor-bottom: (self.modpack ? pack-grid.hovered-bottom-y : host-grid.hovered-bottom-y) - menu.absolute-position.y;
         available-width: menu.width;
-        available-height: home-shortcuts.y;
+        available-height: root.selected == 1 ? menu.height : home-shortcuts.y;
     }
+    }
+    if root.tab-position > 0 && root.tab-position < 1: TouchArea {}
     }
     login-view := LoginScreen { visible: root.login-visible && Account.page == 0; enabled: !root.modal-open;
         x: (root.width - self.width) / 2; y: 40px + (root.height - 40px - self.height) / 2;
@@ -488,30 +541,38 @@ export component AppWindow inherits Window {
         error: root.options-error; total-memory: root.options-total-memory; draft <=> root.options-draft;
         action(a,v) => {if a == "back" {root.navigate("back");} else {root.pack-action("options." + a,v);} }
     }
-    ModpackPlaza {
-        x: 24px; y: 56px; width: root.width - 48px; height: root.height - self.y - 16px;
-        visible: root.pack-screen == 3 && !root.login-visible;
-        enabled: self.visible && !root.modal-open && root.activity-panel == 0;
-        cards: root.plaza-cards; sorts: root.plaza-sorts;
-        loading: root.plaza-loading; more: root.plaza-more; error: root.plaza-error;
-        keyword <=> root.plaza-query; filters <=> root.plaza-filters; scroll <=> root.plaza-scroll; base-worlds: root.plaza-base-worlds;
-        action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
+    plaza-page := PageTransition {
+        page: 3; current: root.pack-screen; in-stack: root.plaza-stack;
+        y: 40px; width: root.width; height: root.height - 40px;
+        ModpackPlaza {
+            x: 24px; y: 16px; width: root.width - 48px; height: parent.height - self.y - 16px;
+            visible: plaza-page.visible;
+            enabled: plaza-page.active && !root.modal-open && root.activity-panel == 0;
+            cards: root.plaza-cards; sorts: root.plaza-sorts;
+            loading: root.plaza-loading; more: root.plaza-more; error: root.plaza-error;
+            keyword <=> root.plaza-query; filters <=> root.plaza-filters; scroll <=> root.plaza-scroll; base-worlds: root.plaza-base-worlds;
+            action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
+        }
     }
-    ModpackDetails {
-        // 2026-11-28 owner: the version page uses the whole window width, as the plaza list does;
-        // the pack page keeps its 920px column.
-        x: (root.width - self.width) / 2; y: 56px; width: root.pack-screen == 5 ? root.width - 48px : min(920px, root.width - 48px);
-        height: root.height - self.y - 16px;
-        visible: (root.pack-screen == 4 || root.pack-screen == 5) && !root.login-visible;
-        enabled: self.visible && !root.modal-open && root.activity-panel == 0;
-        version-page: root.pack-screen == 5;
-        loading: root.plaza-detail-loading; error: root.plaza-detail-error; pack: root.plaza-pack; author-head: root.plaza-author-head;
-        versions: root.plaza-versions; version: root.plaza-version;
-        base-world: root.plaza-base-world; base-world-manage: root.plaza-base-world-manage; install-state: root.plaza-install;
-        uploaded: root.plaza-uploaded; uploader-name: root.plaza-uploader-name; uploader-head: root.plaza-uploader-head;
-        extras: root.plaza-extras; mods: root.plaza-mods; mod-count: root.plaza-mod-count;
-        mods-hydrating: root.plaza-mods-hydrating; mod-query <=> root.plaza-mod-query;
-        action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
+    for screen in [4, 5]: PageTransition {
+        page: screen; current: root.pack-screen; in-stack: root.plaza-stack;
+        y: 40px; width: root.width; height: root.height - 40px;
+        ModpackDetails {
+            // 2026-11-28 owner: the version page uses the whole window width, as the plaza list does;
+            // the pack page keeps its 920px column.
+            x: (root.width - self.width) / 2; y: 16px; width: screen == 5 ? root.width - 48px : min(920px, root.width - 48px);
+            height: parent.height - self.y - 16px;
+            visible: parent.visible;
+            enabled: parent.active && !root.modal-open && root.activity-panel == 0;
+            version-page: screen == 5;
+            loading: root.plaza-detail-loading; error: root.plaza-detail-error; pack: root.plaza-pack; author-head: root.plaza-author-head;
+            versions: root.plaza-versions; version: root.plaza-version;
+            base-world: root.plaza-base-world; base-world-manage: root.plaza-base-world-manage; install-state: root.plaza-install;
+            uploaded: root.plaza-uploaded; uploader-name: root.plaza-uploader-name; uploader-head: root.plaza-uploader-head;
+            extras: root.plaza-extras; mods: root.plaza-mods; mod-count: root.plaza-mod-count;
+            mods-hydrating: root.plaza-mods-hydrating; mod-query <=> root.plaza-mod-query;
+            action(a, v) => { if a == "back" { root.navigate("back"); } else { root.plaza-action(a, v); } }
+        }
     }
     // 版本上传权限, opened from the pack page's 谁能上传版本.
     ModpackUploaders {

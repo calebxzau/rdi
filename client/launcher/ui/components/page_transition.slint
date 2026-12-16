@@ -1,0 +1,16 @@
+// Each page follows its own target, so reversing or skipping a page needs no timer.
+export component PageTransition inherits Rectangle {
+    in property <int> page;
+    in property <int> current;
+    in property <bool> in-stack;
+    out property <bool> active: root.in-stack && root.current == root.page;
+    private property <float> progress: root.current == root.page ? 1 : 0;
+    private property <length> offset: root.current == root.page ? 0px : root.current > root.page ? -24px : 32px;
+    animate progress, offset { duration: 220ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    visible: root.in-stack && (root.active || root.progress > 0);
+    opacity: root.progress;
+    x: root.offset;
+    @children
+    // Keep an outgoing page from passing clicks to its controls.
+    if !root.active: TouchArea {}
+}
