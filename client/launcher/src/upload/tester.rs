@@ -500,6 +500,7 @@ pub struct Input {
     pub name: String,
     /// `LoadedLocalModpack.sourceDir`.
     pub source: PathBuf,
+    pub server_files: Vec<super::server_pack::ServerExtra>,
     /// Where the test folders go (inside the draft's work folder).
     pub work: PathBuf,
     /// The draft's mods; the run processes them as `start` does.
@@ -619,6 +620,7 @@ fn prepare_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
     let dir = tests.new_dir(target, run, || testrun::create_server_dir(&input.source, &input.work, &libraries))?;
     materialize_mods(deps, &dir, mods, cancel, &say)?;
     testrun::prepare_server_content(&dir, &input.source, mods)?;
+    testrun::apply_server_files(&dir, &input.server_files)?;
     tests.check(target, run, cancel)?;
     let command = server_command(&runtime, install, &dir)?;
     Ok((command, dir, runtime == ServerRuntime::Fabric))

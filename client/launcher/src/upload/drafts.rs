@@ -46,8 +46,6 @@ pub enum Phase {
 
 #[derive(Debug)]
 pub struct ServerPack {
-    /// `buildServerPackName`.
-    pub name: String,
     /// Its extra files go into the archive under `server/`.
     pub loaded: LoadedServer,
 }
@@ -80,6 +78,17 @@ fn declared_sides(cache: &Path, mods: &[Mod], fabric: bool) -> BTreeSet<String> 
         .collect()
 }
 
+impl ServerPack {
+    fn name(&self) -> String {
+        let mut name = format!("已选择服务端({}个mod", self.loaded.mods.len());
+        if !self.loaded.extras.is_empty() {
+            name.push_str(&format!("+{}个额外文件", self.loaded.extras.len()));
+        }
+        name.push(')');
+        name
+    }
+}
+
 impl Pack {
     fn new(loaded: Loaded, cache: &Path, warnings: Vec<String>) -> Self {
         let fabric = loaded.summary.loader == "Fabric";
@@ -96,14 +105,9 @@ impl Pack {
         if loaded.contains_mca && !self.warnings.iter().any(|w| w == MCA_WARNING) {
             self.warnings.insert(0, MCA_WARNING.to_owned());
         }
-        let mut name = format!("已选择服务端({}个mod", loaded.mods.len());
-        if !loaded.extras.is_empty() {
-            name.push_str(&format!("+{}个额外文件", loaded.extras.len()));
-        }
-        name.push(')');
         self.locked = declared_sides(cache, &merged, self.fabric);
         self.mods = merged;
-        self.server = Some(ServerPack { name, loaded });
+        self.server = Some(ServerPack { loaded });
     }
 }
 
@@ -154,6 +158,38 @@ impl Draft {
             Phase::Ready => {}
         }
         self.pack.as_mut().ok_or_else(|| anyhow::anyhow!(READING))
+    }
+
+    pub(crate) fn mods_for_edit(&mut self) -> Result<Vec<Mod>> {
+        ensure!(!self.tests.busy(), "请等整合包测试结束后再修改Mod");
+        Ok(self.pack_mut()?.mods.clone())
+    }
+
+    /// Catalog matching runs outside the lock. Commit only against the original list.
+    pub(crate) fn replace_mods(&mut self, before: &[Mod], next: Vec<Mod>) -> Result<bool> {
+        ensure!(!self.tests.busy(), "请等整合包测试结束后再修改Mod");
+        let cache = self.cache.clone();
+        let pack = self.pack_mut()?;
+        ensure!(pack.mods == before, "草稿Mod列表已改变，请重新读取后再试");
+        if next == before {
+            return Ok(false);
+        }
+        let mut files = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for m in &next {
+            ensure!(files.insert(m.file_name().to_lowercase()) && ids.insert((&m.platform, &m.project_id, &m.file_id)), "Mod文件重复：{}", m.slug);
+            if pack.fabric && let Some(side) = prepare::cached(&cache, m).and_then(|path| jar_meta::read(&path)).and_then(|meta| meta.side) {
+                ensure!(m.side == side, "{}的运行端由Mod文件(fabric.mod.json)声明为{}", m.slug, side_name(side));
+            }
+        }
+        let processed = crate::pack_install::mods::process_mods(&next, pack.fabric);
+        for m in &next {
+            ensure!(before.contains(m) || processed.contains(m), "{}与启动器的Mod过滤或分端规则冲突", m.slug);
+        }
+        pack.locked = declared_sides(&cache, &next, pack.fabric);
+        pack.mods = next;
+        self.tests.mods_changed();
+        Ok(true)
     }
 
     /// `updateModSide` for each change; all of them are checked before any is applied. A mod is
@@ -271,7 +307,7 @@ impl Draft {
             value["jars_missing"] = json!(missing);
             value["warnings"] = json!(pack.warnings);
             value["extras"] = json!(pack.loaded.extras.len());
-            value["server_pack"] = json!(pack.server.as_ref().map(|s| s.name.clone()));
+            value["server_pack"] = json!(pack.server.as_ref().map(ServerPack::name));
         }
         value
     }
@@ -509,37 +545,43 @@ impl Drafts {
 
     /// Starts the join or server test of a read draft as a launcher task. Missing jars are not downloaded here (owner decision E11).
     pub fn start_test(&self, id: &str, target: Target, needs: tester::Needs) -> Result<String> {
-        let (input, tests) = self.test_input(id, target)?;
-        tester::start(&tests, input, needs)
+        // Reserve the test under the same draft lock used by file edits.
+        self.with(id, |draft| {
+            let (input, tests) = Self::input(draft, target)?;
+            tester::start(&tests, input, needs)
+        })
     }
 
-    /// The checks of `start_test` and what its run needs from the draft.
+    #[cfg(test)]
     pub(super) fn test_input(&self, id: &str, target: Target) -> Result<(tester::Input, Tests)> {
-        self.with(id, |draft| {
-            let (summary, work, cache, tests, draft_id) = (draft.summary.clone(), draft.work_dir.join("tests"), draft.cache.clone(), draft.tests.clone(), draft.id.clone());
-            let pack = draft.pack_mut()?;
-            let label = target.label();
-            let missing = prepare::missing_mods(&cache, &pack.mods).len();
-            ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用modpack_upload_draft_mod_download下载");
-            let mc_version = crate::import::scanner::version_label(&summary.mc_version).to_owned();
-            if crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
-                bail!("不支持{mc_version} {}测试服务端", summary.loader);
-            }
-            let input = tester::Input {
-                target,
-                draft_id,
-                name: summary.name.clone(),
-                source: pack.loaded.source_dir.clone(),
-                work,
-                mods: pack.mods.clone(),
-                fabric: pack.fabric,
-                extras: pack.loaded.extras.clone(),
-                mc_label: summary.mc_version.clone(),
-                mc_version,
-                loader: summary.loader.clone(),
-            };
-            Ok((input, tests))
-        })
+        self.with(id, |draft| Self::input(draft, target))
+    }
+
+    fn input(draft: &mut Draft, target: Target) -> Result<(tester::Input, Tests)> {
+        let (summary, work, cache, tests, draft_id) = (draft.summary.clone(), draft.work_dir.join("tests"), draft.cache.clone(), draft.tests.clone(), draft.id.clone());
+        let pack = draft.pack_mut()?;
+        let label = target.label();
+        let missing = prepare::missing_mods(&cache, &pack.mods).len();
+        ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用modpack_upload_draft_mod_download下载");
+        let mc_version = crate::import::scanner::version_label(&summary.mc_version).to_owned();
+        if crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
+            bail!("不支持{mc_version} {}测试服务端", summary.loader);
+        }
+        let input = tester::Input {
+            target,
+            draft_id,
+            name: summary.name.clone(),
+            source: pack.loaded.source_dir.clone(),
+            server_files: pack.server.as_ref().map(|s| s.loaded.extras.clone()).unwrap_or_default(),
+            work,
+            mods: pack.mods.clone(),
+            fabric: pack.fabric,
+            extras: pack.loaded.extras.clone(),
+            mc_label: summary.mc_version.clone(),
+            mc_version,
+            loader: summary.loader.clone(),
+        };
+        Ok((input, tests))
     }
 
     /// Starts a download of the jars the content store does not hold yet, so the agent can
@@ -612,7 +654,7 @@ pub(super) fn download(deps: &Deps, ctx: &crate::tasks::Context, mods: Vec<Mod>)
 #[cfg(test)]
 impl Drafts {
     /// A draft whose client pack is read, as the read task leaves it.
-    pub(super) fn insert_read(&self, loaded: Loaded, cache: &Path) -> String {
+    pub(crate) fn insert_read(&self, loaded: Loaded, cache: &Path) -> String {
         let summary = loaded.summary.clone();
         let check = super::Check { summary, draft: draft::Draft::default(), update: None, problems: vec![], preflight: None };
         let (id, _) = self.create(check, PathBuf::from("pack.zip"), cache.to_path_buf());

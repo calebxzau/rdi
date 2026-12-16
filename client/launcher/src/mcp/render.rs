@@ -70,6 +70,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_uploadable_list" => my_modpacks(value),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
+        "modpack_upload_draft_exec" => return value.to_string(),
         "modpack_upload_draft_edit" => edited(value),
         "modpack_upload_draft_mod_download" => downloads(value),
         "modpack_upload_draft_test" => test_started(value),
@@ -609,6 +610,11 @@ fn edited(v: &Value) -> String {
     }
     if let Some(task) = present(&v["server_pack_task_id"]) {
         let _ = write!(out, "\nReading the server pack, task_id={task}; both tests start over once it is read.");
+    }
+    if v["mods_changed"] == true {
+        out.push_str("\nMod list changed. Previous passes no longer count. Download missing jars and rerun the join test.");
+    } else if v["mods_changed"] == false {
+        out.push_str("\nNo mod changes.");
     }
     if changed.is_some_and(|count| count > 0) {
         out.push_str("\nThe test results below are from before the side change; a passed test no longer counts.");

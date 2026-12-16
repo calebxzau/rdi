@@ -2,6 +2,7 @@
 //! modpack version as the plaza version page does (`plaza::edit`, `plaza::model`). The server
 //! decides who may change a version (its uploader, the pack's author, davickk) and refuses every
 //! deletion while any host uses the pack; the checks here only give a clear answer sooner.
+use super::mod_ops;
 use super::tools::{Context, optional_string, signed_in, string_arg};
 use crate::{
     api::Client,
@@ -76,29 +77,8 @@ impl Target {
         mod_names(&self.mods)
     }
 
-    /// The mods the agent named, by the names `modpack_version_mod_list` shows.
     fn resolve(&self, wanted: &[String]) -> Result<Vec<usize>> {
-        let names = self.names();
-        let mut found = Vec::new();
-        let mut problems = Vec::new();
-        for name in wanted {
-            let name = name.trim();
-            let by_id: Vec<usize> = (0..self.mods.len()).filter(|i| mod_id(&self.mods[*i]).eq_ignore_ascii_case(name)).collect();
-            let candidates = if by_id.is_empty() {
-                (0..self.mods.len()).filter(|i| self.mods[*i].slug.trim().eq_ignore_ascii_case(name) || names[*i].eq_ignore_ascii_case(name)).collect()
-            } else {
-                by_id
-            };
-            match candidates.as_slice() {
-                [] => problems.push(format!("找不到Mod：{name}")),
-                [index] if found.contains(index) => problems.push(format!("Mod重复：{name}")),
-                [index] => found.push(*index),
-                _ => problems.push(format!("有多个Mod叫{name}，请用id指定")),
-            }
-        }
-        ensure!(problems.is_empty(), "{}", problems.join("；"));
-        ensure!(!found.is_empty(), "没有指定Mod");
-        Ok(found)
+        mod_ops::resolve(&self.mods, wanted, mod_id)
     }
 
     fn base(&self) -> Value {
@@ -180,25 +160,7 @@ pub(super) async fn edit(context: &Context, arguments: &Value) -> Result<Value> 
     let mut items = Vec::new();
     for (change, index) in changes.iter().zip(&indices) {
         let m = &target.mods[*index];
-        let mut state = edit::EditState::new(m, names[*index].clone());
-        let mut touched = false;
-        for (field, key) in [("platform", "platform"), ("project_id", "projectId"), ("slug", "slug"), ("file_id", "fileId"), ("hash", "hash")] {
-            if let Some(value) = change.get(field).filter(|v| !v.is_null()) {
-                state.set(key, value.as_str().with_context(|| format!("{field}必须是字符串"))?);
-                touched = true;
-            }
-        }
-        if let Some(urls) = change.get("urls").filter(|v| !v.is_null()) {
-            let urls = urls.as_array().context("urls必须是字符串数组")?;
-            state.urls = urls.iter().map(|u| u.as_str().map(str::trim).context("urls必须是字符串数组")).collect::<Result<Vec<_>>>()?.join("\n");
-            touched = true;
-        }
-        if let Some(side) = change.get("side").filter(|v| !v.is_null()) {
-            state.side = parse_side(side.as_str().context("side必须是字符串")?)?;
-            touched = true;
-        }
-        ensure!(touched, "{}没有要修改的内容", names[*index]);
-        items.push(state.replace_item().with_context(|| format!("{}的修改无效", names[*index]))?);
+        items.push(mod_ops::replacement(m, &names[*index], change)?);
     }
     let body = serde_json::to_value(&items)?;
     target.api.server().put::<Value>(&edit::batch_path(&target.pack_id, &target.version), Some(&body)).await.context("修改Mod失败")?;
@@ -244,9 +206,7 @@ fn jar_paths(arguments: &Value) -> Result<Vec<std::path::PathBuf>> {
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     for item in items {
         let path = std::path::PathBuf::from(item.as_str().context("参数jar_paths必须是jar文件完整路径的数组")?.trim());
-        ensure!(path.is_absolute(), "请提供jar文件的完整路径：{}", path.display());
-        ensure!(path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")), "不是jar文件：{}", path.display());
-        ensure!(path.is_file(), "找不到文件：{}", path.display());
+        mod_ops::check_jar(&path)?;
         if !paths.contains(&path) {
             paths.push(path);
         }

@@ -8,6 +8,8 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod tools;
+mod mod_ops;
+mod draft_mods;
 mod versions;
 #[cfg(test)]
 mod versions_tests;

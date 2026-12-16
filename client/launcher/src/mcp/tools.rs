@@ -117,17 +117,21 @@ fn version_mod_add_schema() -> Value {
         "jar_paths": {"type": "array", "items": {"type": "string"}, "description": "Full paths of the mod jars on this computer."},
         "side": {"type": "string", "enum": ["client", "server", "both"], "description": "Give every added mod this side instead of the platforms' tags."}}), &["jar_paths"])
 }
-fn version_mod_edit_schema() -> Value {
-    version_schema_with(json!({
-        "changes": {"type": "array", "description": "One entry per mod; fields left out stay as they are.", "items": {"type": "object", "properties": {
-            "mod": {"type": "string", "description": "The mod as modpack_version_mod_list names it: its slug, or its full id when slugs repeat."},
+fn mod_fields() -> Value {
+    json!({
+            "mod": {"type": "string", "description": "The mod as the mod list names it: its slug, or its full id when slugs repeat."},
             "side": {"type": "string", "enum": ["client", "server", "both"]},
             "platform": {"type": "string"},
             "project_id": {"type": "string"},
             "slug": {"type": "string"},
             "file_id": {"type": "string"},
             "hash": {"type": "string"},
-            "urls": {"type": "array", "items": {"type": "string"}, "description": "Download addresses; replaces the old ones."}},
+            "urls": {"type": "array", "items": {"type": "string"}, "description": "Download addresses; replaces the old ones."}
+    })
+}
+fn version_mod_edit_schema() -> Value {
+    version_schema_with(json!({
+        "changes": {"type": "array", "description": "One entry per mod; fields left out stay as they are.", "items": {"type": "object", "properties": mod_fields(),
             "required": ["mod"], "additionalProperties": false}}}), &["changes"])
 }
 fn version_mod_delete_schema() -> Value {
@@ -147,7 +151,11 @@ fn upload_test_schema() -> Value {
         "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
+
 fn upload_edit_schema() -> Value {
+    let mut fields = mod_fields();
+    fields["op"] = json!({"type":"string","enum":["add","edit","delete"]});
+    fields["jar_path"] = json!({"type":"string","description":"Absolute path of a local Modrinth or CurseForge jar to add or replace a mod. Optional side."});
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
@@ -157,6 +165,8 @@ fn upload_edit_schema() -> Value {
         "info": {"type": "string", "description": "Short introduction (简介) of a new pack, 10 to 100 characters."},
         "icon_url": {"type": "string", "description": "Icon image address of a new pack."},
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
+        "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
+            "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
         "mod_sides": {"type": "array", "description": "Sides to set. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
                 "mod": {"type": "string", "description": "The mod as the mod column of modpack_upload_draft_get names it: its slug, or its full id when slugs repeat."},
@@ -266,8 +276,17 @@ const TOOLS: &[Tool] = &[
         schema: upload_draft_schema,
     },
     Tool {
+        name: "modpack_upload_draft_exec",
+        description: "Run Bashkit directly in the ready upload draft. The working directory is /pack (the unpacked export), /server holds attached server files. Use grep, sed -i, jq, pipes, redirects, mv, rm etc. Writes persist immediately even if the script fails. Writable calls invalidate test passes. Use read_only=true for inspection. No host executables. Use draft_edit for the recognized Mod list and form. Upload filters still apply.",
+        schema: || json!({"type":"object","properties":{
+            "draft_id":{"type":"string"},
+            "command":{"type":"string","description":"Bashkit script. Each call starts a fresh shell in /pack."},
+            "read_only":{"type":"boolean","description":"Mount the draft read-only and preserve test results. Default false."}
+        },"required":["draft_id","command"],"additionalProperties":false}),
+    },
+    Tool {
         name: "modpack_upload_draft_edit",
-        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
+        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Use mod_changes to add, delete, change versions or edit mod fields without rewriting the export. List changes invalidate passed tests. Download missing jars before testing. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -383,6 +402,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "modpack_uploadable_list" => list_my_modpacks(context).await,
         "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,
         "modpack_upload_draft_get" => get_upload_draft(context, arguments).await,
+        "modpack_upload_draft_exec" => draft_exec(context, arguments).await,
         "modpack_upload_draft_edit" => upload_modpack_edit(context, arguments).await,
         "modpack_upload_draft_mod_download" => upload_modpack_download_mods(context, arguments).await,
         "modpack_upload_draft_discard" => upload_modpack_discard(context, arguments),
@@ -828,6 +848,16 @@ async fn draft_view(context: &Context, id: &str) -> Result<Value> {
     tokio::task::spawn_blocking(move || drafts.with(&id, |draft| Ok(draft.view()))).await.context("读取上传草稿失败")?
 }
 
+async fn draft_exec(context: &Context, arguments: &Value) -> Result<Value> {
+    let id = draft_id(arguments)?.to_owned();
+    let mut args = arguments.clone();
+    args.as_object_mut().context("缺少草稿命令参数")?.remove("draft_id");
+    let request = serde_json::from_value(args).context("草稿命令参数无效")?;
+    let drafts = context.drafts.clone();
+    tokio::task::spawn_blocking(move || drafts.with(&id, |draft| crate::upload::files::exec(draft, request)))
+        .await.context("草稿命令执行失败")?
+}
+
 async fn get_upload_draft(context: &Context, arguments: &Value) -> Result<Value> {
     // `render` lists the mods `mods` names; checked here so a typo is an error, not an empty list.
     if let Some(mods) = optional_string(arguments, "mods")?
@@ -868,6 +898,24 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     let server_pack = optional_string(arguments, "server_pack_path")?.map(std::path::PathBuf::from);
     if server_pack.as_ref().is_some_and(|p| !p.is_absolute()) {
         bail!("请提供服务端整合包的完整路径");
+    }
+    if let Some(changes) = arguments.get("mod_changes").filter(|v| !v.is_null()) {
+        if !sides.is_empty() || !change.is_empty() || server_pack.is_some() {
+            bail!("请单独提交mod_changes，可在其中同时指定运行端");
+        }
+        let changes = changes.as_array().context("mod_changes必须是数组")?.clone();
+        let deps = if changes.iter().any(|c| c.get("jar_path").is_some()) {
+            Some(install_deps(context).await?)
+        } else {
+            None
+        };
+        let drafts = context.drafts.clone();
+        let key = id.clone();
+        let changed = tokio::task::spawn_blocking(move || super::draft_mods::apply(&drafts, &key, &changes, deps.as_ref()))
+            .await.context("修改草稿Mod失败")??;
+        let mut view = draft_view(context, &id).await?;
+        view["mods_changed"] = json!(changed);
+        return Ok(view);
     }
     let changed_sides = if sides.is_empty() { None } else { Some(context.drafts.with(&id, |draft| draft.set_sides(&sides))?) };
     if !change.is_empty() {

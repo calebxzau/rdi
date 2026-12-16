@@ -510,6 +510,17 @@ pub fn prepare_server_content(dir: &Path, source: &Path, mods: &[Mod]) -> Result
     Ok(())
 }
 
+/// Apply the same server-only files that the uploader adds under server/.
+pub fn apply_server_files(dir: &Path, files: &[super::server_pack::ServerExtra]) -> Result<()> {
+    for file in files {
+        let relative = crate::pack_install::archive::normalize_safe_path(&file.relative)?;
+        let target = dir.join(relative);
+        std::fs::create_dir_all(target.parent().context("服务端文件目录无效")?)?;
+        copy_replacing(&file.source, &target)?;
+    }
+    Ok(())
+}
+
 /// The logs of a test folder that exist: `latest.log`, then crash reports and JVM crash logs with
 /// the newest first. The folder is new for every run.
 pub fn log_files(dir: &Path) -> Vec<PathBuf> {

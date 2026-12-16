@@ -284,3 +284,128 @@ fn archive_follows_layers_limits_and_failures() {
     assert_eq!(archive::human_size_for_test(800 * 1024 * 1024), "800.0MB");
     assert_eq!(archive::human_size_for_test(3 * 1024 * 1024 * 1024), "3.0GB");
 }
+
+#[test]
+fn draft_files_edit_config_in_test_and_published_archive() {
+    use super::{
+        drafts::Drafts,
+        testrun::{self, Status, Target},
+    };
+    use crate::mcp::tests::{call, call_text, context_with_ui, runtime};
+    use serde_json::json;
+    let (mut context, _ui) = context_with_ui();
+    let runtime = runtime();
+    let dir = TestDir::new("rdi-draft-file-test");
+    context.drafts = Drafts::new(dir.join("drafts"));
+    let drafts = &context.drafts;
+    let id = drafts.insert_read(super::drafts_tests::loaded("forge", vec![], false), &dir.join("cache"));
+    let root = drafts.work_dir_of(&id).join("pack-test");
+    let config = "overrides/config/测试.toml";
+    write(&root, &[(config, b"key = true\r\nother = true\r\n")]);
+    let tests = drafts
+        .with(&id, |d| {
+            d.pack_mut()?.loaded.source_dir = root.clone();
+            Ok(d.tests.clone())
+        })
+        .unwrap();
+    let exec = |command: &str, read_only: bool| {
+        call(&context, &runtime, "modpack_upload_draft_exec", json!({"draft_id":id,"command":command,"read_only":read_only}))
+    };
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    assert!(exec("rm overrides/config/测试.toml", false).0);
+    tests.pass(Target::Join, run);
+    tests.end(Target::Join, run, None, None);
+    let (err, output) = exec("echo bad > overrides/config/测试.toml", true);
+    assert!(!err && output["exit_code"] != 0, "{output}");
+    assert_eq!(tests.state(Target::Join).status, Status::Passed);
+    let (err, text) = call_text(&context, &runtime, "modpack_upload_draft_exec",
+        json!({"draft_id":id,"command":"grep 'key =' overrides/config/测试.toml", "read_only":true}));
+    assert!(!err && text.contains("key = true"), "{text}");
+    let (err, output) = exec("sed -i 's/key = true/key = false/' overrides/config/测试.toml && echo '{\"n\":2}' | jq .n", false);
+    assert!(!err && output["exit_code"] == 0, "{output}");
+    assert_eq!(output["stdout"].as_str().unwrap().trim(), "2");
+    assert_eq!(tests.state(Target::Join).status, Status::NotRun);
+    let expected = std::fs::read_to_string(root.join(config)).unwrap();
+    assert!(expected.contains("key = false") && expected.contains("other = true"), "{expected}");
+    let (err, output) = exec("echo saved > partial.txt && false", false);
+    assert!(!err && output["exit_code"] == 1, "{output}");
+    assert_eq!(std::fs::read_to_string(root.join("partial.txt")).unwrap(), "saved\n");
+    let (err, output) = exec("mv partial.txt renamed.txt && rm renamed.txt", false);
+    assert!(!err && output["exit_code"] == 0, "{output}");
+    assert!(!root.join("renamed.txt").exists() && !root.join("partial.txt").exists());
+    let sibling = drafts.work_dir_of(&id).join("outside.txt");
+    std::fs::write(&sibling, "unchanged").unwrap();
+    let (_, output) = exec("cat /pack/../outside.txt", true);
+    assert_ne!(output["exit_code"], 0);
+    exec("echo changed > /pack/../outside.txt", false);
+    assert_eq!(std::fs::read_to_string(sibling).unwrap(), "unchanged");
+    let (input, _) = drafts.test_input(&id, Target::Join).unwrap();
+    let game = testrun::create_client_dir(&input.source, &input.work, &input.mc_label).unwrap();
+    assert_eq!(std::fs::read_to_string(game.join("config/测试.toml")).unwrap(), expected);
+    let (archive, _) = build(
+        &dir,
+        &Input {
+            root: &root,
+            base_name: "draft",
+            server_extras: &[],
+            excluded: &[],
+            client_extras: &[],
+        },
+    );
+    assert!(read_archive(&archive.unwrap()).contains(&(config.into(), expected.as_bytes().to_vec())));
+}
+
+#[test]
+fn server_file_changes_are_private_and_reach_server_test_and_archive() {
+    use super::{
+        drafts::{Drafts, ServerPack},
+        files, server_pack, testrun,
+    };
+    use serde_json::json;
+    let dir = TestDir::new("rdi-draft-server-test");
+    let source = dir.join("chosen-folder");
+    let jar = super::reader_tests::jar("test");
+    write(&source, &[("mods/test.jar", &jar), ("config/a.toml", b"old")]);
+    let drafts = Drafts::new(dir.join("drafts"));
+    let id = drafts.insert_read(super::drafts_tests::loaded("forge", vec![], false), &dir.join("cache"));
+    let work = drafts.work_dir_of(&id);
+    let root = work.join("pack-client");
+    write(&root, &[("overrides/config/a.toml", b"base")]);
+    let (loaded, _, _) = with_ctx(
+        &work,
+        super::reader_tests::modrinth(vec![(sha1(&jar), ["v", "p", "test", "unsupported", "required"])]),
+        |ctx| server_pack::load(ctx, &source, &[], &[], false),
+    );
+    let loaded = loaded.unwrap();
+    let runtime = crate::mcp::tests::runtime();
+    let _guard = runtime.enter();
+    let extras = drafts
+        .with(&id, |d| {
+            d.pack_mut()?.loaded.source_dir = root.clone();
+            d.pack_mut()?.server = Some(ServerPack { loaded });
+            let output = files::exec(d, serde_json::from_value(json!({"command":"printf new > /server/config/a.toml && printf ok > /server/config/b.toml"}))?)?;
+            assert_eq!(output["exit_code"], 0, "{output}");
+            Ok(d.pack_mut()?.server.as_ref().unwrap().loaded.extras.clone())
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(source.join("config/a.toml")).unwrap(), b"old");
+    let server = testrun::create_server_dir(&root, &work, &dir.join("absent")).unwrap();
+    testrun::apply_server_files(&server, &extras).unwrap();
+    assert_eq!(std::fs::read(server.join("config/a.toml")).unwrap(), b"new");
+    assert_eq!(std::fs::read(server.join("config/b.toml")).unwrap(), b"ok");
+    drop(_guard);
+    let (archive, _) = build(
+        &dir,
+        &Input {
+            root: &root,
+            base_name: "draft",
+            server_extras: &extras,
+            excluded: &[],
+            client_extras: &[],
+        },
+    );
+    let entries = read_archive(&archive.unwrap());
+    assert!(entries.contains(&("server/config/a.toml".into(), b"new".to_vec())));
+    assert!(entries.contains(&("server/config/b.toml".into(), b"ok".to_vec())));
+    assert!(entries.contains(&("overrides/config/a.toml".into(), b"base".to_vec())));
+}

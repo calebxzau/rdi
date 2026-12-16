@@ -13,13 +13,13 @@ fn temp() -> crate::test_dir::TestDir {
 type Make<T> = Arc<Mutex<Option<Box<dyn Fn() -> T + Send>>>>;
 
 /// Answers bridge requests the way `App::tick` would, from a plain thread.
-pub(super) struct FakeUi {
+pub(crate) struct FakeUi {
     pub account: Arc<Mutex<Option<(crate::api::Client, String)>>>,
     pub room: Make<bridge::RoomKit>,
     pub install: Make<bridge::InstallKit>,
 }
 
-pub(super) fn context_with_ui() -> (tools::Context, FakeUi) {
+pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
     let (bridge, requests) = bridge::Bridge::new();
     let ui = FakeUi { account: Default::default(), room: Default::default(), install: Default::default() };
     let (account, room, install) = (ui.account.clone(), ui.room.clone(), ui.install.clone());
@@ -55,7 +55,7 @@ pub(super) fn context_with_ui() -> (tools::Context, FakeUi) {
     (context, ui)
 }
 
-pub(super) fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
@@ -319,7 +319,7 @@ fn secrets_compare_whole_values() {
 
 /// A tool's structured result (`tools::run`), or its error message; the text the agent reads
 /// is checked in `render_tests`.
-pub(super) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, Value) {
+pub(crate) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, Value) {
     match runtime.block_on(tools::run(context, name, &arguments)).unwrap() {
         Ok(value) => (false, value),
         Err(error) => (true, Value::String(format!("{error:#}"))),
@@ -327,7 +327,7 @@ pub(super) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, 
 }
 
 /// The text the agent reads, and whether it is an error.
-pub(super) fn call_text(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, String) {
+pub(crate) fn call_text(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, String) {
     let result = runtime.block_on(tools::call(context, name, &arguments)).unwrap();
     (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_owned())
 }

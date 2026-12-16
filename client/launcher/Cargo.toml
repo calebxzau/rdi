@@ -19,6 +19,7 @@ allocation-probe = ["rdi-renderer/allocation-probe"]
 release-layout = []
 
 [dependencies]
+bashkit = { version = "=0.24.0", default-features = false, features = ["realfs", "jq"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 sha1 = "=0.10.7"
 # J5a: offline player UUIDs are MD5 name UUIDs, as Java UUID.nameUUIDFromBytes.

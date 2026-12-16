@@ -30,6 +30,7 @@ pub struct ServerExtra {
 /// `LoadedServerPackResult`.
 #[derive(Debug)]
 pub struct LoadedServer {
+    pub files_root: PathBuf,
     pub mods: Vec<Mod>,
     pub extras: Vec<ServerExtra>,
     pub embedded_mods: Vec<EmbeddedMod>,
@@ -231,7 +232,7 @@ fn skip_file(relative: &str, file: &Path) -> bool {
 
 /// `collectServerPackExtraFiles`: every file of the server folder that is not a recognised mod
 /// and that no rule leaves out.
-fn collect_extras(root: &Path, matched: &[PathBuf]) -> Result<(Vec<ServerExtra>, bool)> {
+pub(super) fn collect_extras(root: &Path, matched: &[PathBuf]) -> Result<(Vec<ServerExtra>, bool)> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let matched: Vec<PathBuf> = matched.iter().map(|f| canonical(f)).collect();
     fn visit(root: &Path, dir: &Path, matched: &[PathBuf], files: &mut Vec<ServerExtra>) -> Result<()> {
@@ -305,9 +306,20 @@ pub fn load(ctx: &Context, file: &Path, client_mods: &[Mod], client_sources: &[(
     if !fabric {
         rules::post_process_sides(&mut mods);
     }
-    let (extras, contains_mca) = collect_extras(&root, &matched_files)?;
+    let (mut extras, contains_mca) = collect_extras(&root, &matched_files)?;
+    // A folder selected by the player is still the original. Only expose a private copy.
+    let files_root = ctx.temp("server-files-", "");
+    std::fs::create_dir(&files_root)?;
+    for extra in &mut extras {
+        ctx.cancel.check()?;
+        let relative = normalize_safe_path(&extra.relative)?;
+        let target = files_root.join(relative);
+        std::fs::create_dir_all(target.parent().context("无效的服务端文件路径")?)?;
+        std::fs::copy(&extra.source, &target)?;
+        extra.source = target;
+    }
     let embedded_mods = reader::stage_mods(ctx, &matches)?;
-    Ok(LoadedServer { mods, extras, embedded_mods, contains_mca })
+    Ok(LoadedServer { files_root, mods, extras, embedded_mods, contains_mca })
 }
 
 #[cfg(test)]

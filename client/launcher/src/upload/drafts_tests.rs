@@ -32,7 +32,7 @@ fn mr(slug: &str, n: u8, side: Side) -> Mod {
     }
 }
 
-fn loaded(loader: &str, mods: Vec<Mod>, mca: bool) -> Loaded {
+pub(super) fn loaded(loader: &str, mods: Vec<Mod>, mca: bool) -> Loaded {
     Loaded {
         summary: summary(loader),
         source_dir: "work".into(),
@@ -181,4 +181,29 @@ fn a_new_version_keeps_the_pack_fields() {
     change.apply(&mut form, false);
     assert_eq!((form.name.as_str(), form.info.as_str()), ("新名", "x"));
     assert!(super::FormChange::default().is_empty());
+}
+
+#[test]
+fn replacing_a_draft_mod_invalidates_passes_and_updates_the_test_input() {
+    use super::testrun::{Target, Status};
+    let dir = TestDir::new("rdi-draft-mods");
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(dir.join("root"));
+    let old = vec![mr("a", 1, Side::Both)];
+    let new = vec![mr("a", 2, Side::Both)];
+    cache_jar(&cache, &new[0], "fabric.mod.json", r#"{"id":"a","version":"2"}"#);
+    let id = drafts.insert_read(loaded("Fabric", old.clone(), false), &cache);
+    drafts.with(&id, |draft| {
+        let run = draft.tests.begin(Target::Join, "sig".into())?;
+        assert!(draft.replace_mods(&old, new.clone()).is_err());
+        draft.tests.pass(Target::Join, run);
+        draft.tests.end(Target::Join, run, None, None);
+        assert!(!draft.replace_mods(&old, old.clone())?);
+        assert_eq!(draft.tests.state(Target::Join).status, Status::Passed);
+        assert!(draft.replace_mods(&old, new.clone())?);
+        assert_eq!(draft.tests.state(Target::Join).status, Status::NotRun);
+        assert!(draft.replace_mods(&old, vec![]).is_err());
+        Ok(())
+    }).unwrap();
+    assert_eq!(drafts.test_input(&id, Target::Join).unwrap().0.mods, new);
 }
