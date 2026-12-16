@@ -162,6 +162,12 @@ fn status_text(status: &str) -> &str {
     }
 }
 
+fn visible_versions<'a>(detail: &'a Detail, uid: &str, is_author: bool) -> Vec<&'a Version> {
+    let mut versions: Vec<_> = detail.versions.iter().filter(|v| visible(v, uid, is_author)).collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(v.time));
+    versions
+}
+
 impl Version {
     fn summary(&self) -> PlazaVersion {
         let mut metadata = vec![format!("{}个Mod", self.mods.len()), ago(self.time)];
@@ -882,12 +888,7 @@ impl Plaza {
         let uid = api.uid()?;
         let is_author = author::is_author(&detail, &uid, api.is_dav);
         self.show_tools(ui, is_author);
-        let versions: Vec<_> = detail
-            .versions
-            .iter()
-            .filter(|version| visible(version, &uid, is_author))
-            .map(Version::summary)
-            .collect();
+        let versions: Vec<_> = visible_versions(&detail, &uid, is_author).into_iter().map(Version::summary).collect();
         let minecraft = local_packs::mc_version_name(&detail.mc_ver).unwrap_or(&detail.mc_ver);
         self.author = detail.author_id.clone();
         self.show_author(ui, api.clone());
@@ -1505,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn versions_follow_compose_visibility_with_omitted_defaults() {
+    fn visible_versions_are_newest_first() {
         let detail: Detail = serde_json::from_value(json!({
             "name":"包", "authorId":"author", "modloader":"Fabric", "mcVer":"V201",
             "versions":[
@@ -1516,16 +1517,14 @@ mod tests {
         }))
         .unwrap();
         let names = |uid, author| {
-            detail
-                .versions
-                .iter()
-                .filter(|v| visible(v, uid, author))
+            visible_versions(&detail, uid, author)
+                .into_iter()
                 .map(|v| v.name.as_str())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names("mine", false), ["1.0", "2.0"]);
+        assert_eq!(names("mine", false), ["2.0", "1.0"]);
         assert_eq!(names("other", false), ["1.0"]);
-        assert_eq!(names("author", true), ["1.0", "2.0", "3.0"]);
+        assert_eq!(names("author", true), ["3.0", "2.0", "1.0"]);
     }
 
     #[test]

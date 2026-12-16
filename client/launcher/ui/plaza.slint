@@ -404,7 +404,9 @@ export component ModpackDetails inherits Rectangle {
         if !root.loading && root.error == "" && root.pack.name != "" && !root.version-page: ScrollView {
             x: 20px; y: 68px; width: parent.width - 40px; height: parent.height - self.y - 18px;
             content-height: pack-body.preferred-height;
-            pack-body := VerticalLayout { width: parent.width; height: self.preferred-height; spacing: 10px; padding-right: 14px; padding-bottom: 6px;
+            pack-body := VerticalLayout {
+                private property <bool> expanded;
+                width: parent.width; height: self.preferred-height; spacing: 10px; padding-right: 14px; padding-bottom: 6px;
                 // The author's head only; the name shows on hover.
                 if root.pack.author != "": HorizontalLayout { spacing: 6px; alignment: start; height: 26px;
                     Text { text: "作者"; color: #526050; font-size: 14px; vertical-alignment: center; }
@@ -425,9 +427,15 @@ export component ModpackDetails inherits Rectangle {
                     CopyText { label: "mid"; value: root.pack.id; copied => { root.action("copied", "mid"); } }
                 }
                 if root.versions.length == 0: Text { text: "暂无可用版本"; color: #616c5f; font-size: 14px; }
-                for version in root.versions: VersionCard {
+                for version in (pack-body.expanded || root.versions.length <= 1 ? root.versions : [root.versions[0]]): VersionCard {
                     max-width: 520px; version: version; enabled: root.enabled;
                     clicked => { root.action("version", version.name); }
+                }
+                if root.versions.length > 1: HorizontalLayout { alignment: start;
+                    GlassButton {
+                        label: pack-body.expanded ? "收起其他版本" : "显示其他版本";
+                        clicked => { pack-body.expanded = !pack-body.expanded; }
+                    }
                 }
                 Text { text: "简介"; color: Theme.ink; font-size: 18px; font-weight: 600; }
                 Text { text: root.pack.intro != "" ? root.pack.intro : "无"; color: Theme.ink; wrap: word-wrap; font-size: 14px; }
