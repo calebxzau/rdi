@@ -16,8 +16,8 @@ pub fn title(target: &Target) -> String {
     }
 }
 
-/// The text the player sends to the AI software after it is connected; English like the
-/// connection text (`mcp::prompt`), with the agent told to answer in Mandarin.
+/// The text the player sends to the AI software after it is connected; written in
+/// English, with the agent told to answer in Mandarin.
 pub fn request(target: &Target) -> String {
     let (goal, location) = match target {
         Target::NewPack => ("upload a modpack to the RDI modpack plaza (整合广场)".to_owned(), "the modpack"),

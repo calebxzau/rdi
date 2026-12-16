@@ -64,8 +64,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
-# Launcher MCP token: 32 bytes from the OS random source; already in the lock file.
-getrandom = "=0.3.4"
 
 # Shared rdi_media C ABI.
 libloading = "=0.8.9"

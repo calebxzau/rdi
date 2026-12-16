@@ -102,7 +102,7 @@ impl Seen {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// An authorized request arrived.
+    /// A request passed the HTTP checks.
     pub fn request(&self, user_agent: Option<&str>) {
         self.request_at(user_agent, Instant::now());
     }

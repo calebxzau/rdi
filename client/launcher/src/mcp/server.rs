@@ -1,6 +1,6 @@
 //! The launcher MCP's HTTP server: `POST /mcp` on 127.0.0.1 with the checks of
-//! `LAUNCHER-MCP-PLAN.md` section 5 (token, `Origin`, `Host`, content type, body size).
-//! Bodies and the token are never logged.
+//! `LAUNCHER-MCP-PLAN.md` section 5 (`Origin`, `Host`, content type, body size).
+//! Request bodies are never logged.
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -35,15 +35,14 @@ impl Drop for Running {
 
 struct Checks {
     port: u16,
-    token: String,
-    /// Who sends the authorized requests, for the title bar.
+    /// Who sends the accepted requests, for the title bar.
     seen: super::agent::Seen,
 }
 
 /// Serves `listener` until stopped. Must be called inside the tokio runtime.
-pub fn spawn(listener: tokio::net::TcpListener, port: u16, token: String, seen: super::agent::Seen, handler: Handler) -> Running {
+pub fn spawn(listener: tokio::net::TcpListener, port: u16, seen: super::agent::Seen, handler: Handler) -> Running {
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let checks = Arc::new(Checks { port, token, seen });
+    let checks = Arc::new(Checks { port, seen });
     tokio::spawn(async move {
         let mut accept_stop = stopped.clone();
         loop {
@@ -83,10 +82,10 @@ pub fn spawn(listener: tokio::net::TcpListener, port: u16, token: String, seen: 
 async fn respond(request: Request<Incoming>, checks: &Checks, handler: &Handler) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
     if let Some(status) = refuse(&parts.method, parts.uri.path(), &parts.headers, checks) {
-        if status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED {
+        if status != StatusCode::FORBIDDEN {
             tracing::info!(status = status.as_u16(), method = %parts.method, "AI助手拒绝了请求");
         } else {
-            tracing::warn!(status = status.as_u16(), "AI助手拒绝了未授权的请求");
+            tracing::warn!(status = status.as_u16(), "AI助手拒绝了来源不符的请求");
         }
         return plain(status);
     }
@@ -115,7 +114,7 @@ async fn respond(request: Request<Incoming>, checks: &Checks, handler: &Handler)
     }
 }
 
-/// Every check before the body is read, in order: `Host`, `Origin`, token, path, method,
+/// Every check before the body is read, in order: `Host`, `Origin`, path, method,
 /// content type and declared length.
 fn refuse(method: &Method, path: &str, headers: &HeaderMap, checks: &Checks) -> Option<StatusCode> {
     let text = |name: header::HeaderName| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
@@ -127,13 +126,6 @@ fn refuse(method: &Method, path: &str, headers: &HeaderMap, checks: &Checks) -> 
         && !allowed_origin(origin, checks.port)
     {
         return Some(StatusCode::FORBIDDEN);
-    }
-    let token = text(header::AUTHORIZATION).and_then(|value| {
-        let (scheme, token) = value.trim().split_once(' ')?;
-        scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
-    });
-    if !token.is_some_and(|token| same_secret(token.as_bytes(), checks.token.as_bytes())) {
-        return Some(StatusCode::UNAUTHORIZED);
     }
     if path != PATH {
         return Some(StatusCode::NOT_FOUND);
@@ -167,24 +159,12 @@ pub fn allowed_origin(origin: &str, port: u16) -> bool {
     origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
 }
 
-/// Compares without stopping at the first difference.
-pub fn same_secret(given: &[u8], expected: &[u8]) -> bool {
-    let mut difference = given.len() ^ expected.len();
-    for (index, byte) in expected.iter().enumerate() {
-        difference |= usize::from(byte ^ given.get(index).copied().unwrap_or(0));
-    }
-    difference == 0
-}
-
 fn plain(status: StatusCode) -> Response<Full<Bytes>> {
     let message = status.canonical_reason().unwrap_or("error");
     let body = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": {"code": super::protocol::INVALID_REQUEST, "message": message}});
     let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
     *response.status_mut() = status;
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
-    if status == StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    }
     if status == StatusCode::METHOD_NOT_ALLOWED {
         response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("POST"));
     }

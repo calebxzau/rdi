@@ -45,16 +45,17 @@ export component McpMenu inherits Rectangle {
                     Text { text: "①"; font-size: 13px; color: Theme.ink; vertical-alignment: center; }
                     CopyLink { clicked => {root.copy-prompt();} }
                 }
-                Text { text: "② 打开电脑上装好的AI软件"; font-size: 13px; color: Theme.ink; }
+                Text { text: "② 打开支持本地MCP的AI软件"; font-size: 13px; color: Theme.ink; }
                 HorizontalLayout { padding-left: 18px; spacing: 6px; alignment: start;
                     for icon in root.brand-icons: Rectangle { width: 22px; height: 22px; border-radius: 11px; clip: true; background: white;
                         border-width: 1px; border-color: #0000001f;
                         Image { width: 20px; height: 20px; source: icon; image-fit: cover; }
                     }
                 }
-                Text { text: "③ 在对话框里粘贴并发送"; font-size: 13px; color: Theme.ink; }
+                Text { text: "③ 粘贴发送，按AI指导完成配置"; font-size: 13px; color: Theme.ink; }
+                Text { text: "④ 必要时重启AI软件"; font-size: 13px; color: Theme.ink; }
                 // Lines are broken by hand: a wrapped text does not grow the menu.
-                if root.hint: Text { text: "还没连上？网页版AI聊天连不上，\n要用电脑上装好的AI软件。"; font-size: 12px; color: #c0392b; }
+                if root.hint: Text { text: "还没连上？请检查AI软件中的\nRDI配置是否已启用。"; font-size: 12px; color: #c0392b; }
             }
             if root.running && root.connected: AccountMenuItem { glyph: "\u{f0c5}"; label: "复制给AI（换一个AI时用）"; clicked => {root.copy-prompt();} }
         }

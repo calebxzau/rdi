@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The saved address and token, so the agent is configured once.
+/// The saved address, so the agent is configured once.
 pub const SETTINGS_FILE: &str = "launcher_mcp.json";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,6 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Saved {
     port: u16,
-    token: String,
     /// Whether the launcher turns the assistant on when it starts; off once the player turned it
     /// off (owner, 2026-12-02: on by default).
     #[serde(default = "on")]
@@ -61,13 +60,12 @@ pub struct Controller {
     runtime: tokio::runtime::Handle,
     context: tools::Context,
     state: State,
-    token: String,
     running: Option<server::Running>,
 }
 
 impl Controller {
     pub fn new(settings: PathBuf, runtime: tokio::runtime::Handle, context: tools::Context) -> Self {
-        Self { settings, runtime, context, state: State::Stopped, token: String::new(), running: None }
+        Self { settings, runtime, context, state: State::Stopped, running: None }
     }
 
     pub fn state(&self) -> &State {
@@ -77,7 +75,7 @@ impl Controller {
     /// The text to copy while running.
     pub fn prompt(&self) -> Option<String> {
         match self.state {
-            State::Running { port } => Some(prompt(port, &self.token)),
+            State::Running { port } => Some(prompt(port)),
             _ => None,
         }
     }
@@ -107,7 +105,7 @@ impl Controller {
     }
 
     /// The player turned the assistant off: it stays off at the next launcher start, until the
-    /// player starts it again. The address and the token are kept.
+    /// player starts it again. The address is kept.
     pub fn turn_off(&mut self) -> Result<()> {
         self.stop();
         match load(&self.settings) {
@@ -118,10 +116,6 @@ impl Controller {
 
     fn try_start(&mut self) -> Result<Started> {
         let saved = load(&self.settings);
-        let token = match &saved {
-            Some(saved) if valid_token(&saved.token) => saved.token.clone(),
-            _ => new_token()?,
-        };
         let listener = saved
             .as_ref()
             .filter(|s| s.port != 0)
@@ -138,10 +132,8 @@ impl Controller {
             None => std::net::TcpListener::bind(("127.0.0.1", 0)).context("AI助手无法开始监听")?,
         };
         let port = listener.local_addr().context("AI助手无法开始监听")?.port();
-        let fresh = Saved { port, token: token.clone(), enabled: true };
-        if saved.as_ref() != Some(&fresh) {
-            save(&self.settings, &fresh)?;
-        }
+        // Rewrite legacy settings without the old bearer token.
+        save(&self.settings, &Saved { port, enabled: true })?;
         listener.set_nonblocking(true).context("AI助手无法开始监听")?;
         let _guard = self.runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener).context("AI助手无法开始监听")?;
@@ -150,8 +142,7 @@ impl Controller {
             let context = context.clone();
             Box::pin(async move { handle(&context, &body).await })
         });
-        self.running = Some(server::spawn(listener, port, token.clone(), self.context.agent.clone(), handler));
-        self.token = token;
+        self.running = Some(server::spawn(listener, port, self.context.agent.clone(), handler));
         Ok(Started { port, port_changed })
     }
 
@@ -168,7 +159,6 @@ impl Controller {
             running.stop();
         }
         self.context.agent.clear();
-        self.token.clear();
         self.state = State::Stopped;
     }
 }
@@ -207,22 +197,21 @@ pub async fn handle(context: &tools::Context, body: &[u8]) -> Option<Value> {
     })
 }
 
-/// The text the player pastes into the agent: English for the agent, which is told to answer the
-/// player in Mandarin (owner, 2026-11-28).
-pub fn prompt(port: u16, token: &str) -> String {
+/// Setup instructions copied from both the AI menu and the upload guide.
+pub fn prompt(port: u16) -> String {
     format!(
-        "Add the RDI launcher as an MCP server named rdi, then help me operate it.\n\
-URL: http://127.0.0.1:{port}/mcp\n\
-Transport: Streamable HTTP\n\
-Header: Authorization: Bearer {token}\n\
-If your client needs a restart before the server works, tell me.\n\
-After connecting, call launcher_status_get first. Once a game is running, use game_tool_list to see what can be done in the game.\n\
-Never send the token anywhere else.\n\
-{MANDARIN}"
+        "请一步步指导我在当前AI软件的设置中手动添加RDI启动器的MCP服务器。若不支持，请直接告诉我。
+
+名称：rdi
+类型：Streamable HTTP
+地址：http://127.0.0.1:{port}/mcp
+无需认证
+
+如需重启AI软件，请提醒我。配置完成后，请通过MCP工具调用launcher_status_get确认连接。"
     )
 }
 
-/// The last line of every text the player copies to the agent.
+/// The last line of the English upload request.
 pub const MANDARIN: &str = "Always talk to me in Mandarin Chinese (简体中文).";
 
 pub fn settings_path() -> PathBuf {
@@ -254,15 +243,4 @@ fn save(path: &Path, saved: &Saved) -> Result<()> {
     std::fs::write(&temporary, serde_json::to_vec_pretty(saved)?).context("保存AI助手设置失败")?;
     std::fs::rename(&temporary, path).context("保存AI助手设置失败")?;
     Ok(())
-}
-
-/// 32 bytes from the OS random source, hex encoded.
-fn new_token() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("生成AI助手密钥失败: {error}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn valid_token(token: &str) -> bool {
-    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
