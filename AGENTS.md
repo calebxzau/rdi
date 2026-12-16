@@ -17,6 +17,8 @@ In English (identifiers, docs, chat), 房间 is **host**, not "room". Do not ren
 
 ## 1. Agent Workflow
 
+Write all Git commit messages in English, including the subject and body.
+
 Before making code changes, explain the proposed changes and provide a concrete implementation plan.
 
 Execute and validate within the approved scope; revisit the plan only when new evidence requires a material change.
