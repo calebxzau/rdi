@@ -242,6 +242,7 @@ impl PackUi {
                 self.native_play = None;
                 self.session_id = id;
                 self.render_console();
+                ui.set_game_menu(true);
             }
             Ok(crate::play::Admitted::Duplicate) => {
                 ui.set_local_play(false);
@@ -266,6 +267,7 @@ impl PackUi {
             Ok(crate::play::Admitted::Started(id)) => {
                 self.session_id = id;
                 self.render_console();
+                ui.set_game_menu(true);
             }
             Ok(crate::play::Admitted::Duplicate) => {
                 // The duplicate dialog's 继续 comes back as `play.duplicate` for this pack.
