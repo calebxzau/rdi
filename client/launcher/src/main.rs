@@ -282,7 +282,7 @@ fn run() -> anyhow::Result<()> {
     let mut scene_epoch = 0;
     let shell = shell::Shell::new(&ui, config.gallery, runtime.handle().clone());
     let app = app::App::new(&ui, config, runtime.handle().clone(), paused.clone())?;
-    let _update_ui = update_ui::wire(&ui, update_status, app.borrow().tasks(), restart.clone());
+    let _update_ui = update_ui::wire(&ui, update_status.clone(), app.borrow().tasks(), restart.clone());
     let closing = closing::Closing::new(data.clone());
     {
         let (weak, state, restart) = (ui.as_weak(), Rc::downgrade(&app), restart.clone());
@@ -298,6 +298,7 @@ fn run() -> anyhow::Result<()> {
     log_stage("app-created");
     let confirm_install = install.clone();
     let confirm_exe_sha1 = running_exe_sha1.clone();
+    let confirm_status = update_status.clone();
     // Set at the first frame; a guarded start that fails before it falls back.
     let drawn = Rc::new(std::cell::Cell::new(false));
     let render_drawn = drawn.clone();
@@ -538,7 +539,7 @@ fn run() -> anyhow::Result<()> {
                     first = false;
                     // J6c/N3c: this launcher opened its window, so the update that brought it stays.
                     if let Some(install) = &confirm_install {
-                        update::first_frame(install, confirm_exe_sha1.as_deref());
+                        update::first_frame(install, confirm_exe_sha1.as_deref(), &confirm_status);
                     }
                     render_drawn.set(true);
                     if render_guarded {
@@ -570,7 +571,7 @@ fn run() -> anyhow::Result<()> {
                 slint::Timer::single_shot(Duration::from_secs(1), move || {
                     tracing::info!(elapsed_ms = started.elapsed().as_millis(), "First frame (software renderer, assumed)");
                     if let Some(install) = &install {
-                        update::first_frame(install, running_exe_sha1.as_deref());
+                        update::first_frame(install, running_exe_sha1.as_deref(), &update_status);
                     }
                 });
                 Ok(())

@@ -10,6 +10,7 @@
 //!   new launcher against the combined new+old runtime view → apply.
 //! - Once the window of the actually running pending new launcher shows: [`pending::confirm`].
 mod apply;
+mod compose_cleanup;
 mod fetch;
 pub mod local;
 pub mod pending;
@@ -68,7 +69,7 @@ pub enum State {
 }
 
 #[derive(Clone, Default)]
-pub struct Status(Arc<Mutex<State>>);
+pub struct Status(Arc<Mutex<State>>, Option<std::sync::mpsc::Sender<()>>);
 
 impl Status {
     pub fn get(&self) -> State {
@@ -81,7 +82,7 @@ impl Status {
 
     /// For builds that never update (dev builds, unsupported platforms): settled from the start.
     pub fn disabled() -> Self {
-        Self(Arc::new(Mutex::new(State::UpToDate)))
+        Self(Arc::new(Mutex::new(State::UpToDate)), None)
     }
 
     /// The check has ended, one way or another.
@@ -257,7 +258,8 @@ fn verify_game_runtime_manifest(
 /// launcher runs in 兼容模式显示, and so will the staged one.
 pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::Client, software: bool) -> Status {
     let Some(platform) = PLATFORM else { return Status::disabled() };
-    let status = Status::default();
+    let (frame, shown) = std::sync::mpsc::channel();
+    let status = Status(Default::default(), Some(frame));
     let shared = status.clone();
     let spawned = std::thread::Builder::new().name("launcher-update".into()).spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -274,6 +276,14 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
             shared.set(State::Failed(format!("{error:#}")));
         }
         tracing::info!(state = ?shared.get(), elapsed_ms = started.elapsed().as_millis(), "启动器更新检查结束");
+        drop(runtime);
+        // Either the check or the first frame can finish first. Only the worker waits.
+        if matches!(shared.get(), State::UpToDate | State::Updated { restart: false, .. })
+            && shown.recv_timeout(Duration::from_secs(60)).is_ok()
+            && let Err(error) = compose_cleanup::run(&install, compose_cleanup::recycle)
+        {
+            tracing::warn!(error = %format!("{error:#}"), "旧版启动器清理未完成，下次启动时重试");
+        }
     });
     if let Err(error) = spawned {
         tracing::error!(error = %error, "启动器更新线程无法启动");
@@ -419,10 +429,14 @@ fn self_check(install: &Install, exe: &Path, plan: &plan::Plan, software: bool) 
 }
 
 /// Shared by the GPU and software renderers, including launches without a pending update.
-pub fn first_frame(install: &Install, running_exe_sha1: Option<&str>) {
+pub fn first_frame(install: &Install, running_exe_sha1: Option<&str>, status: &Status) {
     pending::confirm(install, running_exe_sha1);
     #[cfg(unix)]
     if let Err(error) = unix_scripts::replace_once(&install.root) {
         tracing::warn!(%error, "启动脚本替换失败，下次启动时重试");
+        return;
+    }
+    if let Some(frame) = &status.1 {
+        let _ = frame.send(());
     }
 }
