@@ -4575,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "rdi-launcher"
-version = "6.8.6"
+version = "6.9.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
