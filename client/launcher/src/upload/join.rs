@@ -23,7 +23,7 @@ const CLIENT_LIMIT: Duration = Duration::from_secs(15 * 60);
 const ENTER_LIMIT: Duration = Duration::from_secs(3 * 60);
 pub const STAY: Duration = Duration::from_secs(30);
 const CODE_EVERY: Duration = Duration::from_secs(5);
-const CODE_LIMIT: Duration = Duration::from_secs(15);
+const CODE_LIMIT: Duration = Duration::from_secs(120);
 /// After a failure the processes keep running this long: a crash report is written, and a
 /// disconnect that was caused by a crash is reported as the crash.
 const FAILURE_GRACE: Duration = Duration::from_secs(3);

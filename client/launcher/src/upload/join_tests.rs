@@ -100,7 +100,7 @@ fn the_last_code_must_come_back_too() {
         run.client(&chat(&back));
     }
     let last = code(run.after(5));
-    assert_eq!(run.after(10), Action::Wait);
+    assert_eq!(run.after(119), Action::Wait);
     run.client(&chat(&last));
     assert_eq!(run.after(0), Action::Passed);
 }
@@ -108,14 +108,13 @@ fn the_last_code_must_come_back_too() {
 #[test]
 fn a_hung_client_fails_though_it_stays_connected() {
     let mut run = Run::in_world();
-    code(run.after(5));
-    code(run.after(5));
-    code(run.after(5));
-    let Action::Failed(message) = run.after(0) else {
-        let Action::Failed(message) = run.after(5) else { panic!() };
-        return assert!(message.starts_with("进服20秒时客户端超过15秒没有回应"), "{message}");
-    };
-    panic!("too early: {message}");
+    for _ in 0..6 {
+        code(run.after(5));
+    }
+    // The oldest unanswered code was sent at 5s, the last at 30s.
+    assert_eq!(run.after(94), Action::Wait);
+    let Action::Failed(message) = run.after(1) else { panic!("expected timeout") };
+    assert!(message.starts_with("进服125秒时客户端超过120秒没有回应"), "{message}");
 }
 
 #[test]
