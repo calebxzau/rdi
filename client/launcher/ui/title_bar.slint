@@ -1,8 +1,15 @@
+import { GlassTabBar } from "glass_tab_bar.slint";
 import { GlassButton } from "components/glass_button.slint";
 import { HeadButton } from "components/shared.slint";
 import { Theme } from "theme.slint";
 import { WindowDotButton } from "window_dot_button.slint";
 export component TitleBar inherits Rectangle {
+    in property <bool> home;
+    in property <bool> tabs-enabled;
+    in property <length> window-radius;
+    in property <int> selected;
+    in property <float> tab-position;
+    callback select-tab(int);
     in property <string> player-name;
     in property <image> head;
     in property <bool> can-back;
@@ -97,5 +104,16 @@ export component TitleBar inherits Rectangle {
             WindowDotButton { dot-color: #28c840; glyph: "\u{eab9}"; label: "最大化"; clicked => {root.action(2);} }
             WindowDotButton { dot-color: #ff5f57; glyph: "\u{f00d}"; label: "关闭"; clicked => {root.action(3);} }
         }
+    }
+    if root.home: GlassTabBar {
+        private property <length> right-limit: root.mcp-x - root.absolute-position.x - 8px;
+        available-width: 2 * (self.right-limit - root.width / 2);
+        x: min((root.width - self.width) / 2, self.right-limit - self.width);
+        y: (root.height - self.height) / 2;
+        border-radius: root.window-radius;
+        enabled: root.tabs-enabled;
+        selected: root.selected;
+        tab-position: root.tab-position;
+        select(t) => { root.select-tab(t); }
     }
 }
