@@ -1,0 +1,130 @@
+#!/usr/bin/python3 -I
+"""Linux x64 receiver for the forced SSH command. Never extract client-supplied paths."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64")
+VERSION = r"[0-9]+(?:\.[0-9]+)*"
+ALLOWED = (r"client\.tar\.zst|prepared/(?:baseline\.txt|manifest\.json|"
+           r"blobs/[0-9a-f]{40}\.zst|patches/[0-9a-f]{40}-[0-9a-f]{40}\.zst)")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    require(not path.is_symlink() and path.is_file(), f"Missing file {path}")
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def receive(work, stream):
+    remaining = 512 * 1024 * 1024
+    for _ in range(1024):
+        header = stream.readline(256)
+        if header == b"\n":
+            require(stream.read(1) == b"", "Trailing data")
+            return
+        require(header.endswith(b"\n"), "Incomplete transfer")
+        name, size, expected = header.decode("ascii").strip().split(" ")
+        require(re.fullmatch(ALLOWED, name), "Unknown payload")
+        size = int(size)
+        require(0 < size <= remaining and re.fullmatch("[a-f0-9]{64}", expected), "Invalid size or digest")
+        remaining -= size
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as f:
+            while size:
+                part = stream.read(min(size, 1024 * 1024))
+                require(part, "Truncated file")
+                f.write(part)
+                size -= len(part)
+        require(sha(path) == expected, "Payload hash mismatch")
+    raise ValueError("Too many files")
+
+
+def pointer(folder):
+    latest = folder / "latest.txt"
+    if not latest.exists():
+        return "-"
+    v = latest.read_text(encoding="ascii").strip()
+    require(re.fullmatch(VERSION, v), "Invalid latest version")
+    return v + "-" + sha(folder / (v + ".json"))
+
+
+def run(libs, tool, args):
+    root = libs / "launcher"
+    updater = libs / "updaters"
+    require(root.resolve() == root and root.is_dir() and updater.resolve() == updater, "Invalid release paths")
+    for folder in (root, updater):
+        for here, dirs, names in os.walk(folder, onerror=raise_error):
+            for name in dirs + names:
+                mode = (Path(here) / name).lstat().st_mode
+                require(stat.S_ISDIR(mode) or stat.S_ISREG(mode), "Unexpected file type")
+    if args == ["launcher-status"]:
+        for platform in PLATFORMS:
+            print(platform, pointer(root / platform))
+        for name in ("updater.exe.zst", "updater.exe.sha1"):
+            if (updater / name).exists():
+                print(name, sha(updater / name))
+        return
+    action, mode, *rest = args
+    require(mode in ("--dry-run", "--confirm"), "Missing release mode")
+    common = ["--server", root, mode]
+    if action == "launcher-cleanup" and not rest:
+        subprocess.run([tool, "cleanup", *common], check=True)
+        return
+    platform, version, base, expected = rest
+    require(action in ("launcher-release", "launcher-rollback"), "Unknown command")
+    require(platform in PLATFORMS and len(version) <= 64 and re.fullmatch(VERSION, version), "Invalid platform/version")
+    require(re.fullmatch("[a-f0-9]{64}", expected), "Invalid manifest hash")
+    require(base == "-" or re.fullmatch(VERSION + "-[0-9a-f]{64}", base), "Invalid baseline")
+    current = pointer(root / platform)
+    target = version + "-" + expected
+    require(current in (base, target), "Server and publisher baselines differ")
+    with tempfile.TemporaryDirectory(prefix="rdi-release-") as tmp:
+        work = Path(tmp)
+        mirror = work / "mirror"
+        mirror.mkdir()
+        # A disposable mirror keeps the Rust lock/ledger and retention semantics.
+        # Only the production tree is switched. Never archive bootstrap packages.
+        for name in (*PLATFORMS, "blobs", "patches"):
+            if (root / name).exists():
+                shutil.copytree(root / name, mirror / name)
+        common.extend(["--mirror", mirror, "--platform", platform, "--version", version])
+        if platform == "windows-x64":
+            common.extend(["--updater", updater])
+        if action == "launcher-release":
+            receive(work, sys.stdin.buffer)
+            require(sha(work / "prepared/manifest.json") == expected, "Manifest mismatch")
+            command = ["receive", "--package", work / "client.tar.zst", "--prepared", work / "prepared"]
+        else:
+            require(sha(root / platform / (version + ".json")) == expected, "Rollback manifest mismatch")
+            command = ["rollback"]
+        subprocess.run([tool, *command, *common], check=True)
+        if mode == "--confirm":
+            require(pointer(root / platform) == target, "Pointer verification failed")
+        print("OK", action, mode, platform, target)
+
+
+def raise_error(error):
+    raise error
+
+
+if __name__ == "__main__":
+    try:
+        run(Path("/opt/rdi/master/client-libs"), "/usr/local/libexec/rdi-release", sys.argv[1:])
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"ERROR {error}")

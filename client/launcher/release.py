@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 
-from tools.release import build
+from tools.release import build, ssh
 from tools.release.artifact import Candidate
 from tools.release.config import Build, Paths, PLATFORMS, TOOL, WIN, require, run, version, win
 from tools.release.github import Workflow
@@ -114,8 +114,16 @@ def execute(args):
     paths = Paths.load(args.command, args.platforms)
     if args.command == "prepare":
         return prepare(paths, Build.current(), args)
-    require(TOOL.is_file(), f"缺少{TOOL}，请先构建rdi-release")
     mode = "--confirm" if args.confirm else "--dry-run"
+    if paths.server is None:
+        print(f"通过SSH调用rdi-deploy {mode}", flush=True)
+        if args.command == "cleanup":
+            ssh.remote("launcher-cleanup", mode)
+            return {"cleanup": True}
+        identity = Build.current() if args.command == "publish" else None
+        target = identity.version if identity else args.version
+        return {p: attempt(p, ssh.switch, paths, identity, p, target, mode) for p in args.platforms}
+    require(TOOL.is_file(), f"缺少{TOOL}，请先构建rdi-release")
     print(f"目标服务器 {paths.server} {mode}", flush=True)
     server = ["--server", win(paths.server)]
     if args.command == "cleanup":

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import release
-from tools.release import artifact, config, github
+from tools.release import artifact, config, github, ssh
 from tools.release.config import Build, Paths, INSTALLER, PACKAGE, WIN
 
 LINUX, MAC = config.PLATFORMS[1:]
@@ -43,6 +43,15 @@ class ReleaseTest(unittest.TestCase):
         self.ci.return_value.id = "10"
         self.ci.return_value.url = "https://example.invalid/10"
         self.ci.return_value.download.side_effect = self.download
+
+    def test_deploy_account(self):
+        with patch("subprocess.run") as command:
+            for host in ("admin@rdi6", "rdi6", "rdi-deploy@admin@rdi6"):
+                with patch.dict(os.environ, RDI_DEPLOY_HOST=host), self.assertRaises(ValueError):
+                    ssh.remote("launcher-status")
+            command.assert_not_called()
+            ssh.remote("launcher-status")
+            self.assertIn("rdi-deploy@rdi6", command.call_args.args[0])
 
     def item(self, platform=WIN):
         return artifact.Candidate(self.paths, IDENTITY, platform)
@@ -88,7 +97,7 @@ class ReleaseTest(unittest.TestCase):
         for values in [dict(ROOT="local"), dict(UPDATER="updater"), dict(SERVER=""),
                        dict(ROOT="local", SERVER="server"), dict(ROOT="local", UPDATER="updater"),
                        dict(ROOT="local", SERVER="LOCAL/server", UPDATER="other"),
-                       dict(ISOLATED_ROOT="test", SERVER=str(config.PRODUCTION / "launcher"))]:
+                       dict(ISOLATED_ROOT="test", SERVER=r"\\example\share\launcher")]:
             env = {"RDI_RELEASE_" + k: v for k, v in values.items()}
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 for command in ["publish", "rollback"]:

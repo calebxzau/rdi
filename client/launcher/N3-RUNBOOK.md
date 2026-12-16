@@ -1,6 +1,6 @@
 # N3跨平台自动更新发布与恢复手册
 
-在WSL中从`client/launcher`使用统一入口`./release.sh`执行准备、发布、回滚和清理。该入口转发给`python3 release.py`。WSL需要Python 3.11或以上，仅使用标准库。`tools/release/`负责Git核对、GitHub Actions调度、Windows构建和本地安装器归档。Windows原生`target/ship/release/rdi-release.exe`负责校验、增量候选、服务器同步、回滚与清理。
+在WSL中从`client/launcher`使用统一入口`./release.sh`执行准备、发布、回滚和清理。该入口转发给`python3 release.py`。WSL需要Python 3.11或以上，仅使用标准库。`tools/release/`负责Git核对、GitHub Actions调度、Windows构建和本地安装器归档。Windows原生`target/ship/release/rdi-release.exe`校验安装器及标准包，远端Linux x64的`rdi-release`执行发布、回滚和清理。
 
 ## 1. 日常准备候选包
 
@@ -31,12 +31,12 @@ cd client/launcher
 
 ## 2. 发布、重试与退出码
 
-生产目标默认为`\\rdi6\rdi\master\client-libs\launcher`与Windows迁移目录`\\rdi6\rdi\master\client-libs\updaters`。**生产发布必须先获得owner本次明确授权**，并确认master已支持目标平台清单。`publish`、`rollback`、`cleanup`都必须且只能指定一个`--dry-run`或`--confirm`。
+生产发布通过SSH调用`rdi-deploy@rdi6`，默认密钥为`~/.ssh/rdi-deploy`，可设置`RDI_DEPLOY_HOST`和`RDI_DEPLOY_KEY`。接收端安装见`server/deploy/README.md`。目标为`/opt/rdi/master/client-libs`下的`launcher`与`updaters`。**生产发布必须先获得owner本次明确授权**，并确认master已支持目标平台清单。`publish`、`rollback`、`cleanup`都必须且只能指定一个`--dry-run`或`--confirm`。
 
 ```bash
 cd client/launcher
 
-# 先预演(只读，不修改服务器、迁移目录、本地镜像和安装器归档)
+# 先预演。SSH传输标准包及候选到临时目录，不切换正式文件、本地镜像或安装器归档。
 ./release.sh publish --dry-run
 ./release.sh publish macos-arm64 --dry-run
 

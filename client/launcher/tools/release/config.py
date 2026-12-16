@@ -15,7 +15,6 @@ WIN = "windows-x64"
 PLATFORMS = (WIN, "linux-x64", "macos-arm64")
 PACKAGE = "client.tar.zst"
 INSTALLER = "rdi-installer.exe"
-PRODUCTION = PureWindowsPath(r"\\rdi6\rdi\master\client-libs")
 INPUTS = """
 LICENSE .github/workflows/launcher-release.yml .github/scripts/package-launcher.py
 client/launcher/Cargo.toml client/launcher/Cargo.lock client/launcher/.cargo
@@ -82,7 +81,7 @@ class Paths:
                 docs = output("pwsh.exe", "-NoProfile", "-NonInteractive", "-Command",
                               "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Environment]::GetFolderPath('MyDocuments')")
                 root = local(docs) / "rdi-release"
-            return cls(root, PRODUCTION / "launcher", PRODUCTION / "updaters")
+            return cls(root, None, None)
 
         if base := overrides.pop("ISOLATED_ROOT", None):
             for key, name in zip(names[1:], ("local", "server", "updater")):

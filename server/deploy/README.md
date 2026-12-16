@@ -3,9 +3,9 @@
 rdi6上发布RDI jar的SSH入口，取代原来通过SMB（`\\rdi6\rdi\master\...`）直接覆盖线上文件的做法。
 
 - `rdi-deploy`用户的key只能运行`/usr/local/bin/rdi-deploy`（`authorized_keys`里的强制命令，加`restrict`）。
-- 脚本只接受下面几个命令和4个版本，不会把收到的命令交给shell执行。
-- 收到的jar先核对sha1、大小（64MB以内）和jar文件头，再在目标目录内原子替换：master和玩家只会读到旧文件或新文件，不会读到写了一半的文件。
-- 被替换的版本留在`/var/lib/rdi-deploy/archive/<类型>/<版本>/`，每个jar保留最近10个，可以回滚。
+- 脚本只接受白名单命令。Master、Launcher和Updater的命令见文末。
+- 客户端core和房间服务端mod先核对SHA-1、大小（64MiB以内）和JAR文件头，再在目标目录内原子替换。
+- core和房间服务端mod的旧版本留在`/var/lib/rdi-deploy/archive/<类型>/<版本>/`，每个JAR保留最近10个，可以回滚。
 - 每次操作（包括被拒绝的）写进`/var/lib/rdi-deploy/deploy.log`。
 
 ## 命令
@@ -65,7 +65,23 @@ chmod 600 /var/lib/rdi-deploy/.ssh/authorized_keys
 install -o root -g root -m 755 rdi-deploy /usr/local/bin/rdi-deploy
 ```
 
-`client-libs`和`game-libs`另外bind mount到`/srv/samba/rdi/master/`下给Samba用（`/etc/fstab`），是同一个目录。
+### RDI停止使用旧共享路径
+
+RDI通过`rdi-deploy`走SSH，Master使用`/opt/rdi/master`，DM使用`/opt/rdi/dm`。保留服务器的SMB服务、其他共享和原有数据。
+
+Master只使用`/opt/rdi/master/ihq.jar`普通文件。如果它仍指向旧共享目录，由管理员在服务器上运行以下命令，把当前版本复制回Master目录。核对内容后只替换链接，原文件留在旧目录。普通文件跳过此步骤。
+
+```bash
+cd /opt/rdi/master &&
+[ "$(readlink ihq.jar)" = /srv/samba/rdi/master/ihq.jar ] &&
+tmp=$(mktemp ./ihq.jar.XXXXXX) &&
+cp -pL ihq.jar "$tmp" &&
+cmp ihq.jar "$tmp" &&
+mv -Tf "$tmp" ihq.jar &&
+ls -l ihq.jar
+```
+
+旧部署可能将`/opt/rdi/master`下的`client-libs`和`game-libs`绑定挂载到共享侧。SSH发布无需这些挂载。如果要停止通过旧路径访问运行库，仅卸载目标为`/srv/samba/rdi/master/client-libs`和`/srv/samba/rdi/master/game-libs`的绑定挂载，并删除`/etc/fstab`中对应的两条记录。保留源目录。无需停止或卸载Samba，也无需删除共享目录。
 
 ## 测试
 
@@ -75,6 +91,38 @@ install -o root -g root -m 755 rdi-deploy /usr/local/bin/rdi-deploy
 bash server/deploy/rdi-deploy-test.sh
 ```
 
-## 还走SMB的发布
+## 升级已有接收端（Linux x64）
 
-master本体（`ihq.jar`）、Slint启动器和updater（`client/launcher/tools/release-sync-*.ps1`）、Compose启动器。以后逐个改成`rdi-deploy`的子命令，全部改完再关掉Samba写入。
+在发布机WSL仓库根目录执行`bash server/deploy/install.sh`。它用本地Cargo构建Linux x64工具，在当前目录生成`rdi-deploy-linux-x64.tar.gz`并打印SHA-256。脚本不连接服务器。旧接收端没有通用文件上传命令，首次升级由管理员自行准备安装包。Agent只能使用受限的`rdi-deploy`账号。
+
+服务器需要Python 3.9以上、ACL工具、runuser和兼容构建产物的glibc。管理员先核对整个安装包的SHA-256，再在服务器安装包所在目录以root执行一次。
+
+```bash
+set -e
+bundle="$PWD/rdi-deploy-linux-x64.tar.gz"
+cd "$(mktemp -d)"
+tar -xzf "$bundle"
+sha256sum -c SHA256SUMS
+bash ./install-linux.sh
+```
+
+安装脚本保留原有authorized_keys和Samba配置，不给部署账号sudo权限，不启停应用。它为Launcher和Updater配置专用目录ACL，为Master现有文件执行`setfacl -m u:rdi-deploy:rw- /opt/rdi/master/ihq.jar`。必要时补充父目录的穿越权限，不授予Master目录写权限。如果管理员手动替换了JAR并丢失ACL，需要重新执行这条setfacl命令。部署密钥能更改下次启动的程序，应按生产凭据保护。
+
+### Master
+
+在WSL使用以下命令查看当前SHA-256、暂存及历史。首次安装不会暂存Master。
+
+```bash
+ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 master-status
+```
+
+- `master-stage <sha256>` 从标准输入接收最多256MiB的Master JAR，校验后保存到`/var/lib/rdi-deploy/master/ihq.candidate.jar`。再次暂存会替换候选。
+- **发布和回滚前先停Master，确认成功后再启动。** `master-release <目标sha256> <当前sha256>`核对候选与现有文件，独立备份旧JAR至`/var/lib/rdi-deploy/master/archive/<当前sha256>.jar`，直接覆盖`/opt/rdi/master/ihq.jar`并回读校验。历史按内容去重，需自行管理磁盘占用。
+- `master-rollback <历史sha256> <当前sha256>`以同样方式恢复。写入报错会尝试恢复原文件。断电或进程被强制终止可能留下残缺JAR，此时用`master-status`读取最新的live哈希作为当前值，选择已知完好的历史版本回滚。以上操作不重启服务，不迁移数据库。
+- `server/master` 的 `出core` 任务会构建、暂存并立即发布。需要分阶段维护时单独使用上述命令。
+
+### Launcher及Updater
+
+从 `client/launcher` 使用 `./release.sh`，详见 `N3-RUNBOOK.md`。接收端提供 `launcher-status`、`launcher-release`、`launcher-rollback` 和 `launcher-cleanup`。发布端及接收端需要一起升级。禁止回退SMB。
+
+本地测试可运行 `python3 -B server/deploy/test_release.py` 和 `bash server/deploy/rdi-deploy-test.sh`。

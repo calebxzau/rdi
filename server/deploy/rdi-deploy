@@ -53,6 +53,10 @@ usage() {
   server-mod <版本> <sha1>        从stdin读入房间服务端mod jar并发布
   dm-release <四个sha1>            发布已上传的DM文件
   dm-stage <文件名> <sha1>         从stdin接收DM发布文件
+  master-status | master-stage <sha256>
+  master-release|master-rollback <目标sha256> <当前sha256>
+  launcher-status | launcher-cleanup <--dry-run|--confirm>
+  launcher-release|launcher-rollback <模式> <平台> <版本> <基准> <清单sha256>
   list                            线上的jar
   history <core|server-mod> <版本>
   rollback <core|server-mod> <版本> [sha1前缀]
@@ -261,6 +265,14 @@ else
 fi
 
 case "${ARGS[0]:-}" in
+    master-status|master-stage|master-release|master-rollback)
+        lock
+        /usr/local/libexec/rdi-master-release "${ARGS[@]}" || fail "Master操作失败"
+        log "OK $COMMAND_TEXT" ;;
+    launcher-status|launcher-release|launcher-rollback|launcher-cleanup)
+        lock
+        /usr/local/libexec/rdi-launcher-release "${ARGS[@]}" || fail "Launcher操作失败"
+        log "OK $COMMAND_TEXT" ;;
     dm-release) cmd_dm_release "${ARGS[@]:1}" ;;
     dm-stage) cmd_dm_stage "${ARGS[@]:1}" ;;
     core|server-mod) cmd_deploy "${ARGS[@]}" ;;

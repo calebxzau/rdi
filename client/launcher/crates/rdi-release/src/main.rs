@@ -22,12 +22,15 @@ const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-a
        rdi-release deploy --package <client.tar.zst> [--installer <exe>] --server <dir> --mirror <dir> --prepared <dir> --platform <id> --version <version> [--updater <dir>] (--dry-run | --confirm)
        rdi-release rollback --server <dir> --mirror <dir> --platform <id> --version <version> [--updater <dir>] (--dry-run | --confirm)
        rdi-release cleanup --server <dir> (--dry-run | --confirm)
-       rdi-release verify --package <client.tar.zst> [--platform <id>]
+       rdi-release verify --package <client.tar.zst> [--platform <id>] [--installer <exe>]
        rdi-release extract --package <client.tar.zst> --out <dir> [--platform <id>]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        // SSH receiver. The installer stays on the Windows publisher and is checked there.
+        #[cfg(target_os = "linux")]
+        Some("receive") => run_server("receive", args),
         Some(command @ ("deploy" | "rollback" | "cleanup")) => run_server(command, args),
         Some("pack") => run_pack(args),
         Some("prepare") => run_prepare(args),
@@ -50,12 +53,12 @@ fn run_server(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         options.finish()?;
         return publish::server::cleanup(&server, dry);
     }
-    let prepared = if command == "deploy" { Some(options.take("--prepared")?) } else { None };
+    let prepared = if command != "rollback" { Some(options.take("--prepared")?) } else { None };
     let (platform, version) = options.identity()?;
     let installed = if prepared.is_some() {
         let package = options.take("--package")?;
         let installed = pack::verify_complete(&package).context("标准包校验失败")?;
-        if platform.is_windows() {
+        if platform.is_windows() && command == "deploy" {
             installer::verify(&options.take("--installer")?, &package)?;
         }
         Some(installed)
@@ -202,6 +205,10 @@ fn run_verify(args: impl Iterator<Item = String>) -> Result<()> {
     let mut options = Options::parse(args)?;
     let package = options.take("--package")?;
     let expected = options.take_optional_str("--platform").map(|raw| Platform::parse(&raw)).transpose()?;
+    if let Some(path) = options.take_optional("--installer") {
+        ensure!(expected == Some(Platform::WindowsX64), "安装器校验必须指定windows-x64");
+        installer::verify(&path, &package)?;
+    }
     options.finish()?;
     let installed = pack::verify_complete(&package).context("安装包校验失败")?;
     if let Some(expected) = expected {

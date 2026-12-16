@@ -1,6 +1,8 @@
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.io.OutputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.HexFormat
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.testing.Test
@@ -325,24 +327,32 @@ tasks.register<Test>("accountMirrorTest") {
 //}
 
 tasks.register("出core") {
-    // Uses Project APIs in the action; mark as not CC-compatible to avoid serialization errors.
-    notCompatibleWithConfigurationCache("uses project file operations at execution time")
+    val masterJar = layout.buildDirectory.file("libs/ihq.jar")
     dependsOn(tasks.named("buildFatJar"))
 
     doLast {
-        val jarFile = layout.buildDirectory.file("libs/ihq.jar").get().asFile
+        val jarFile = masterJar.get().asFile
         if (!jarFile.exists()) {
             throw GradleException("未找到构建产物: $jarFile")
         }
-        val targetDir = file("\\\\rdi6\\rdi\\master")
-        targetDir.mkdirs()
-        val destFile = targetDir.resolve(jarFile.name)
-        Files.copy(
-            jarFile.toPath(),
-            destFile.toPath(),
-            StandardCopyOption.REPLACE_EXISTING
-        )
-        println("已复制 $jarFile 到 $destFile")
+        val key = System.getenv("RDI_DEPLOY_KEY") ?: File(System.getProperty("user.home"), ".ssh/rdi-deploy").path
+        val host = System.getenv("RDI_DEPLOY_HOST") ?: "rdi-deploy@rdi6"
+        require(host.matches(Regex("rdi-deploy@[A-Za-z0-9._:-]+"))) { "发布账号必须是rdi-deploy" }
+        val ssh = listOf("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-i", key, "--", host)
+        val hash = MessageDigest.getInstance("SHA-256")
+        jarFile.inputStream().use { input ->
+            DigestInputStream(input, hash).use { it.transferTo(OutputStream.nullOutputStream()) }
+        }
+        val target = HexFormat.of().formatHex(hash.digest())
+        val status = ProcessBuilder(ssh + "master-status").redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val lines = status.inputStream.bufferedReader().use { it.readLines() }
+        check(status.waitFor() == 0) { "读取Master版本失败" }
+        val current = lines.single { it.matches(Regex("live [0-9a-f]{64}")) }.substringAfter(" ")
+        val stage = ProcessBuilder(ssh + listOf("master-stage", target)).inheritIO().redirectInput(jarFile)
+        check(stage.start().waitFor() == 0) { "暂存Master失败" }
+        val publish = ProcessBuilder(ssh + listOf("master-release", target, current)).inheritIO()
+        check(publish.start().waitFor() == 0) { "发布Master失败" }
     }
 }
 tasks.test {

@@ -21,7 +21,9 @@ Before making code changes, explain the proposed changes and provide a concrete 
 
 Execute and validate within the approved scope; revisit the plan only when new evidence requires a material change.
 
-Production (the live master and `\\rdi6`) changes only on the owner's explicit word. Test operations that change data (modpacks, hosts, accounts) against a local master, never against production.
+Production changes on rdi6 require the owner's explicit approval. Test operations that change data (modpacks, hosts, accounts) against a local master, never against production.
+
+Use only the restricted `rdi-deploy` SSH account for release operations on rdi6, including transfer, staging, verification and rollback. Never use personal SSH accounts or SMB for releases, even as a fallback. Check legacy release tools for SMB defaults before running them.
 
 ---
 

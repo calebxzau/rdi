@@ -1,0 +1,132 @@
+#!/usr/bin/python3 -I
+"""Run as rdi-deploy. Stop Master before overwriting its JAR."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import zipfile
+
+
+def digest(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError(f"Expected regular file {path.name}")
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_jar(path):
+    with zipfile.ZipFile(path) as jar:
+        jar.getinfo("calebxzhou/rdi/master/RDIKt.class")
+        meta = jar.getinfo("META-INF/MANIFEST.MF")
+        if meta.file_size > 65536 or b"Main-Class: calebxzhou.rdi.master.RDIKt" not in jar.read(meta).splitlines():
+            raise ValueError("Invalid Master entry point")
+
+
+def save_copy(stream, dest, expected, *, candidate=False):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+        temp = Path(out.name)
+    try:
+        remaining = 256 * 1024 * 1024
+        with temp.open("wb") as out:
+            while chunk := stream.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Master exceeds 256 MiB")
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if digest(temp) != expected:
+            raise ValueError("SHA-256 mismatch")
+        if candidate:
+            check_jar(temp)
+        temp.replace(dest)
+        with_dir = os.open(dest.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(with_dir)
+        finally:
+            os.close(with_dir)
+        if digest(dest) != expected:
+            raise ValueError("Read-back failed")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def overwrite(live, src, expected):
+    with src.open("rb") as stream, os.fdopen(os.open(live, os.O_WRONLY | os.O_NOFOLLOW), "wb") as out:
+        info = os.fstat(out.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Expected unlinked regular Master file")
+        out.truncate(0)
+        shutil.copyfileobj(stream, out)
+        out.flush()
+        os.fsync(out.fileno())
+    if digest(live) != expected:
+        raise ValueError("Master read-back failed")
+
+
+def run(root, state, args):
+    live = root / "ihq.jar"
+    staged = state / "ihq.candidate.jar"
+    history = state / "archive"
+    if root.resolve() != root or state.resolve() != state or history.is_symlink():
+        raise ValueError("Invalid Master directory")
+    action, *hashes = args
+    count = {"master-status": 0, "master-stage": 1, "master-release": 2, "master-rollback": 2}
+    if count.get(action) != len(hashes) or any(not re.fullmatch("[a-f0-9]{64}", h) for h in hashes):
+        raise ValueError("Invalid Master command or SHA-256")
+    state.mkdir(mode=0o700, exist_ok=True)
+    with (state / "release.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = digest(live)
+        if action == "master-status":
+            print("live", current)
+            if staged.exists():
+                print("staged", digest(staged))
+            for jar in sorted(history.glob("*.jar")):
+                print("archive", digest(jar))
+            return
+        target = hashes[0]
+        if action == "master-stage":
+            save_copy(sys.stdin.buffer, staged, target, candidate=True)
+            print("OK staged", staged, target)
+            return
+        if current == target:
+            print("UNCHANGED", current)
+            return
+        if current != hashes[1]:
+            raise ValueError("Live Master changed")
+        src = staged if action == "master-release" else history / (target + ".jar")
+        if digest(src) != target:
+            raise ValueError("Wrong candidate or archive")
+        check_jar(src)
+        history.mkdir(mode=0o700, exist_ok=True)
+        old = history / (current + ".jar")
+        if not old.exists():
+            with live.open("rb") as stream:
+                save_copy(stream, old, current)
+        if digest(old) != current or digest(live) != current:
+            raise ValueError("Backup or baseline changed")
+        try:
+            overwrite(live, src, target)
+        except (OSError, ValueError) as error:
+            try:
+                overwrite(live, old, current)
+            except (OSError, ValueError) as recovery:
+                raise OSError(f"Write failed ({error}), restore failed ({recovery}), backup at {old}") from recovery
+            raise OSError(f"Write failed ({error}), restored {current}") from error
+        print("OK", action, current, "->", target)
+
+
+if __name__ == "__main__":
+    try:
+        run(Path("/opt/rdi/master"), Path("/var/lib/rdi-deploy/master"), sys.argv[1:])
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+        sys.exit(f"ERROR {error}")
