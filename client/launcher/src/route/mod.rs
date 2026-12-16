@@ -171,7 +171,7 @@ pub fn set_manual(game_backup: bool, force_main: bool) {
 }
 
 /// `refreshNodeSettings`: the public IPv4, then `server-entry` on the primary address. Updates
-/// the route state and, outside test mode, moves every server request to the address it names.
+/// the route state and, outside test mode, routes text API requests through the address it names.
 pub async fn refresh(server: &ServerApi, endpoint: &Endpoint) -> Result<ServerEntry> {
     tracing::info!("刷新节点入口");
     let result = async {
@@ -264,7 +264,7 @@ mod tests {
         let clone = api.clone();
         let lookup = api.at("https://primary.example:65331");
         clone.switch_base("https://b.example:443/");
-        assert_eq!(api.url("/x"), "https://b.example:443/x");
-        assert_eq!(lookup.url("/x"), "https://primary.example:65331/x", "a lookup copy keeps its own address");
+        assert_eq!(api.api_url("/x"), "https://b.example:443/x");
+        assert_eq!(lookup.api_url("/x"), "https://primary.example:65331/x", "a lookup copy keeps its own address");
     }
 }

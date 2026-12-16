@@ -307,7 +307,7 @@ impl PackUi {
             runtime: self.runtime.clone(),
             install: crate::mc_install::Deps {
                 downloader: crate::download::Downloader { http: api.http.clone() },
-                server_base: Some(server.url("")),
+                server_base: Some(server.file_url("")),
                 auth_headers: std::sync::Arc::new(move |url| {
                     headers_server.auth_headers(url).unwrap_or_else(|error| {
                         tracing::warn!(%error, "无法生成下载请求头");

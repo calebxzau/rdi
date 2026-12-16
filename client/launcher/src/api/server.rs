@@ -8,12 +8,13 @@ use std::{path::Path, time::Duration};
 #[derive(Clone)]
 pub struct ServerApi {
     pub http: Client,
+    primary: String,
     base: Base,
     jwt: Option<String>,
 }
 
 /// The server address, shared by every clone of one `ServerApi`, so a node entry that moves the
-/// player to the backup address (`RServer.now`) applies to all requests at once (J5b B3).
+/// player to the backup address (`RServer.now`) only changes the API and event stream URLs.
 #[derive(Clone)]
 struct Base(std::sync::Arc<std::sync::RwLock<String>>);
 impl From<String> for Base {
@@ -125,6 +126,7 @@ impl ServerApi {
         };
         Ok(Self {
             http: client(config.proxy.as_ref())?,
+            primary: base.trim_end_matches('/').to_owned(),
             base: base.into(),
             jwt: None,
         })
@@ -134,6 +136,7 @@ impl ServerApi {
     pub fn with_token(base: &str, jwt: &str) -> Self {
         Self {
             http: Client::new(),
+            primary: base.trim_end_matches('/').to_owned(),
             base: base.to_owned().into(),
             jwt: Some(jwt.into()),
         }
@@ -154,20 +157,41 @@ impl ServerApi {
     /// A copy at another address with its own, unshared address (the node lookup always asks
     /// the primary server, whatever address requests currently use).
     pub fn at(&self, base: &str) -> Self {
-        Self { http: self.http.clone(), base: base.to_owned().into(), jwt: self.jwt.clone() }
+        Self { base: base.to_owned().into(), ..self.clone() }
     }
     /// The login token; a room game uses it as its access token, as Kotlin's `loggedAccount.jwt`.
     pub fn jwt(&self) -> Option<&str> {
         self.jwt.as_deref()
     }
-    /// The full URL of a server path such as `/mod/download/x.jar`.
-    pub fn url(&self, path: &str) -> String {
+    /// JSON requests and SSE follow the current API route.
+    pub fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
-    /// `RServer.authHeadersFor`: the login token only for URLs on this server.
+    /// RDI file transfers always use the configured primary, including local test servers.
+    pub fn file_url(&self, path: &str) -> String {
+        format!("{}{path}", self.primary)
+    }
+
+    pub fn api_request(&self, method: reqwest::Method, path: &str, json: Option<String>) -> reqwest::RequestBuilder {
+        let request = self.http.request(method, self.api_url(path));
+        match json {
+            Some(body) => request.header(reqwest::header::CONTENT_TYPE, "application/json").body(body),
+            None => request,
+        }
+    }
+
+    pub fn file_part(&self, path: &str, bytes: Vec<u8>, sha1: String) -> reqwest::RequestBuilder {
+        self.http.put(self.file_url(path))
+            .header("X-Part-SHA1", sha1)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .timeout(Duration::from_secs(600))
+    }
+
+    /// Download sources also include third-party mirrors. Only the primary gets the token.
     pub fn auth_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
         let mut headers = reqwest::header::HeaderMap::new();
-        if url.starts_with(&format!("{}/", self.base))
+        if url.starts_with(&format!("{}/", self.primary))
             && let Some(jwt) = self.jwt.as_deref().filter(|j| !j.trim().is_empty())
         {
             let mut value: reqwest::header::HeaderValue = format!("Bearer {jwt}").parse()?;
@@ -193,7 +217,7 @@ impl ServerApi {
         }
         let response = self
             .http
-            .post(format!("{}/player/login", self.base))
+            .post(self.api_url("/player/login"))
             .json(&body)
             .send()
             .await
@@ -238,7 +262,7 @@ impl ServerApi {
         let envelope = self
             .send(
                 self.http
-                    .get(format!("{}{path}", self.base))
+                    .get(self.api_url(path))
                     .query(query)
                     .bearer_auth(jwt),
                 path,
@@ -290,7 +314,7 @@ impl ServerApi {
         body: Option<&Value>,
         authenticated: bool,
     ) -> Result<T> {
-        let mut request = self.http.request(method, format!("{}{path}", self.base));
+        let mut request = self.http.request(method, self.api_url(path));
         if authenticated {
             request = request.bearer_auth(self.jwt.as_deref().context("请先登录")?);
         }
@@ -410,12 +434,91 @@ pub(crate) mod tests {
         (
             ServerApi {
                 http: client(None).unwrap(),
+                primary: base.trim_end_matches('/').to_owned(),
                 base: base.into(),
                 jwt: Some("fake-token".into()),
             },
             task,
         )
     }
+    #[tokio::test]
+    async fn binary_parts_use_primary_while_session_actions_follow_api() -> Result<()> {
+        use crate::base_world::api::{HttpWorldApi, WorldApi};
+        use crate::save_import::api::{HttpImportApi, ImportApi};
+        use crate::upload::publish::{HttpPublishApi, PublishApi};
+
+        for (index, path) in ["/baseworld/w/upload/u", "/host/h/world-import/u", "/modpack/upload-sessions/u"].iter().enumerate() {
+            let (api, primary) = mock("200 OK", Some("application/json"), r#"{"code":0}"#, None).await;
+            let (backup, text) = mock("200 OK", Some("application/json"), r#"{"code":0}"#, None).await;
+            api.switch_base(&backup.base());
+            let bytes = b"part".to_vec();
+            match index {
+                0 => {
+                    let world = HttpWorldApi::new(api);
+                    world.upload_part("w", "u", 1, bytes, "hash".into()).await?;
+                    world.delete("w").await?;
+                }
+                1 => {
+                    let save = HttpImportApi::new(api);
+                    save.upload_part("h", "u", 1, bytes, "hash".into()).await?;
+                    save.cancel("h", "u").await?;
+                }
+                _ => {
+                    let pack = HttpPublishApi::new(api);
+                    pack.upload_part("u", 1, bytes, "hash".into()).await?;
+                    pack.cancel("u").await?;
+                }
+            }
+            let request = primary.await?.to_lowercase();
+            assert!(request.starts_with(&format!("put {path}/parts/1 ")));
+            assert!(request.contains("authorization: bearer fake-token"));
+            assert!(request.contains("x-part-sha1: hash") && request.ends_with("part"));
+            let control = text.await?.to_lowercase();
+            assert!(control.starts_with("delete ") && control.contains("authorization: bearer fake-token"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn core_hash_uses_backup_and_authenticated_download_uses_primary() -> Result<()> {
+        use crate::{content_store::Store, download::Downloader, play::core, test_dir::TestDir};
+        let root = TestDir::new("core-routes");
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", primary.local_addr()?);
+        let api = ServerApi::with_token(&base, "fake-token");
+        let hash = rdi_update_format::sha1_hex(b"core");
+        let (backup, text) = mock("200 OK", Some("application/json"), &json!({"code":0,"data":hash}).to_string(), None).await;
+        api.clone().switch_base(&backup.base());
+        assert!(api.auth_headers(&backup.file_url("/x"))?.is_empty());
+        assert!(api.auth_headers(&format!("{base}.example/x"))?.is_empty());
+        let files = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = primary.accept().await.unwrap();
+                let request = read_request(&mut socket).await.to_lowercase();
+                assert!(request.contains(" /update/mc/test "));
+                assert!(request.contains("authorization: bearer fake-token"));
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await.unwrap();
+                if request.starts_with("get ") {
+                    socket.write_all(b"core").await.unwrap();
+                    if !request.contains("range:") {
+                        break;
+                    }
+                }
+            }
+        });
+        let store = Store { root: root.join("cache"), downloader: Downloader { http: api.http.clone() } };
+        let mods = root.join("mods");
+        core::prepare(&api, &store, &mods, "test", &Default::default(), &|_| {}, &|_| {}).await?;
+        assert!(text.await?.starts_with("GET /update/mc/test/hash "));
+        files.await?;
+        assert_eq!(std::fs::read(mods.join(core::file_name("test")))?, b"core");
+        let (events, stream) = mock("200 OK", Some("text/event-stream"), "data: done\n\n", None).await;
+        api.switch_base(&events.base());
+        assert!(api.sse("/events", Duration::from_secs(2), |_| false).await?);
+        assert!(stream.await?.starts_with("GET /events "));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn http_table_and_authorization() {
         for (status, ct, body, path, expected) in [
@@ -505,6 +608,7 @@ pub(crate) mod tests {
         drop(listener);
         let api = ServerApi {
             http: client(None).unwrap(),
+            primary: format!("http://{addr}"),
             base: format!("http://{addr}").into(),
             jwt: Some("fake".into()),
         };
@@ -605,6 +709,7 @@ pub(crate) mod tests {
                 .timeout(Duration::from_millis(30))
                 .build()
                 .unwrap(),
+            primary: base.trim_end_matches('/').to_owned(),
             base: base.into(),
             jwt: Some("fake".into()),
         };

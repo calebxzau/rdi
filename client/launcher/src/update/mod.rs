@@ -256,7 +256,7 @@ fn verify_game_runtime_manifest(
 
 /// Checks and installs on its own thread; the returned status is for the UI. `software`: this
 /// launcher runs in 兼容模式显示, and so will the staged one.
-pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::Client, software: bool) -> Status {
+pub fn start(install: Install, api: crate::api::server::ServerApi, software: bool) -> Status {
     let Some(platform) = PLATFORM else { return Status::disabled() };
     let (frame, shown) = std::sync::mpsc::channel();
     let status = Status(Default::default(), Some(frame));
@@ -271,7 +271,7 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
             }
         };
         let started = std::time::Instant::now();
-        if let Err(error) = runtime.block_on(check(&install, platform.id(), &endpoint, http, &shared, software)) {
+        if let Err(error) = runtime.block_on(check(&install, platform.id(), api, &shared, software)) {
             tracing::error!(error = %format!("{error:#}"), "启动器更新失败");
             shared.set(State::Failed(format!("{error:#}")));
         }
@@ -292,9 +292,9 @@ pub fn start(install: Install, endpoint: crate::route::Endpoint, http: reqwest::
     status
 }
 
-async fn check(install: &Install, platform: &str, endpoint: &crate::route::Endpoint, http: reqwest::Client, status: &Status, software: bool) -> Result<()> {
+async fn check(install: &Install, platform: &str, api: crate::api::server::ServerApi, status: &Status, software: bool) -> Result<()> {
     status.set(State::Checking);
-    let server = fetch::Server::discover(http, endpoint).await;
+    let server = fetch::Server { api };
     install_latest(install, platform, &server, status, &|exe, plan| self_check(install, exe, plan, software)).await
 }
 

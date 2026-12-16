@@ -300,7 +300,7 @@ impl mods::SourceHeaders for Headers<'_> {
     fn rdi_mod_url(&self, file_name: &str) -> String {
         self.0
             .server
-            .url(&format!("/mod/download/{}", encode_segment(file_name)))
+            .file_url(&format!("/mod/download/{}", encode_segment(file_name)))
     }
     fn rdi_headers(&self, url: &str) -> Result<HeaderMap> {
         self.0.server.auth_headers(url)
@@ -573,7 +573,7 @@ fn fetch_client_pack(deps: &Deps, plan: &Plan, ctx: &Context, version_id: &str) 
         deps.server.get::<String>(&format!("{path}/hash")),
     ))
     .context("客户端包hash为空")?;
-    let url = deps.server.url(&path);
+    let url = deps.server.file_url(&path);
     let pack = Request {
         id: format!("modpack-client:{}:{}", plan.modpack_id, plan.version),
         relative_path: format!("{version_id}.client-pack"),

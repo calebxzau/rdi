@@ -109,7 +109,7 @@ struct Headers<'a> {
 }
 impl SourceHeaders for Headers<'_> {
     fn rdi_mod_url(&self, file_name: &str) -> String {
-        self.server.url(&format!("/mod/download/{}", crate::pack_install::encode_segment(file_name)))
+        self.server.file_url(&format!("/mod/download/{}", crate::pack_install::encode_segment(file_name)))
     }
     fn rdi_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
         self.server.auth_headers(url)

@@ -25,9 +25,6 @@ use std::time::{Duration, Instant};
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// `CANCEL_TIMEOUT_MILLIS`.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Kotlin parts have no total limit, only a 60s idle limit; reqwest has no idle limit for
-/// bodies, so a part (at most 4MiB) gets a generous total limit, as the save import does.
-const PART_TIMEOUT: Duration = Duration::from_secs(600);
 pub const UNCONFIRMED: &str = "发布结果尚未确认，请刷新整合包列表查看，勿重复提交";
 
 /// `ModpackUploadSessionVo`.
@@ -312,20 +309,18 @@ impl HttpPublishApi {
         Self { server }
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, json: Option<String>, configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder) -> Result<Option<T>> {
+    async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
         let jwt = self.server.jwt().filter(|j| !j.trim().is_empty()).context("必须登录后才能上传整合包")?;
-        let put = method == reqwest::Method::PUT;
-        let mut request = self.server.http.request(method, self.server.url(path)).bearer_auth(jwt.trim());
-        if let Some(json) = json {
-            request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(json);
-        }
+        let request = request.bearer_auth(jwt.trim()).build()?;
+        let put = request.method() == reqwest::Method::PUT;
+        let path = request.url().path().to_owned();
         let unreachable = |error: reqwest::Error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow::Error::new(Transport("无法连接服务器 请检查网络连接".into()))
         };
-        let response = configure(request).send().await.map_err(unreachable)?;
+        let response = self.server.http.execute(request).await.map_err(unreachable)?;
         let status = response.status();
-        tracing::info!(path = path.split('?').next().unwrap_or(path), status = status.as_u16(), "服务器请求");
+        tracing::info!(%path, status = status.as_u16(), "服务器请求");
         let bytes = response.bytes().await.map_err(unreachable)?;
         if put && status.as_u16() >= 500 {
             bail!("服务器暂时无法处理整合包分片上传:HTTP{}", status.as_u16());
@@ -334,7 +329,7 @@ impl HttpPublishApi {
     }
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, json: Option<String>) -> Result<T> {
-        self.call(method, path, json, |r| r).await?.context("服务器响应缺少整合包上传数据")
+        self.call(self.server.api_request(method, path, json)).await?.context("服务器响应缺少整合包上传数据")
     }
 }
 
@@ -358,26 +353,22 @@ impl PublishApi for HttpPublishApi {
     }
     async fn upload_part(&self, upload_id: &str, index: u64, bytes: Vec<u8>, sha1: String) -> Result<()> {
         let path = format!("/modpack/upload-sessions/{}/parts/{index}", segment(upload_id));
-        self.call::<Value>(reqwest::Method::PUT, &path, None, |r| {
-            r.header("X-Part-SHA1", sha1).header(reqwest::header::CONTENT_TYPE, "application/octet-stream").body(bytes).timeout(PART_TIMEOUT)
-        })
-        .await
-        .map(drop)
+        self.call::<Value>(self.server.file_part(&path, bytes, sha1)).await.map(drop)
     }
     async fn complete(&self, upload_id: &str) -> Result<SessionVo> {
         let path = format!("/modpack/upload-sessions/{}/complete", segment(upload_id));
-        self.call(reqwest::Method::POST, &path, None, |r| r.timeout(PUBLISH_TIMEOUT)).await?.context("服务器响应缺少整合包上传数据")
+        self.call(self.server.api_request(reqwest::Method::POST, &path, None).timeout(PUBLISH_TIMEOUT)).await?.context("服务器响应缺少整合包上传数据")
     }
     async fn cancel(&self, upload_id: &str) -> Result<()> {
         let path = format!("/modpack/upload-sessions/{}", segment(upload_id));
-        self.call::<Value>(reqwest::Method::DELETE, &path, None, |r| r.timeout(CANCEL_TIMEOUT)).await.map(drop)
+        self.call::<Value>(self.server.api_request(reqwest::Method::DELETE, &path, None).timeout(CANCEL_TIMEOUT)).await.map(drop)
     }
     async fn publish(&self, target: &Target, body: &Value) -> Result<()> {
         let path = match target {
             Target::New => "/modpack/from-upload".to_owned(),
             Target::Version { modpack_id, version } => format!("/modpack/{}/version/{}/from-upload", segment(modpack_id), segment(version)),
         };
-        self.call::<Value>(reqwest::Method::POST, &path, Some(body.to_string()), |r| r.timeout(PUBLISH_TIMEOUT)).await.map(drop)
+        self.call::<Value>(self.server.api_request(reqwest::Method::POST, &path, Some(body.to_string())).timeout(PUBLISH_TIMEOUT)).await.map(drop)
     }
     async fn list_my(&self) -> Result<Vec<MyPack>> {
         self.data(reqwest::Method::GET, "/modpack/my", None).await

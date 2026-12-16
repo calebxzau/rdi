@@ -5,6 +5,7 @@ use super::local::{Hashes, Install};
 use super::pending::{self, OnStart, PENDING, Pending, Swap};
 use super::plan::{self, Source};
 use super::stage::{self, Progress};
+use crate::api::server::ServerApi;
 use crate::test_dir::TestDir;
 use rdi_update_format::{
     INSTALLED_PATH, Manifest, ManifestFile, PLATFORM_WINDOWS_X64, Patch, Platform, encode_blob, encode_patch, sha1_hex,
@@ -63,7 +64,7 @@ impl Mock {
     }
 
     fn server(&self) -> Server {
-        Server { http: reqwest::Client::new(), bases: vec![self.base.clone()] }
+        Server { api: ServerApi::with_token(&self.base, "test") }
     }
 
     fn reply(&self, path: &str, reply: Reply) {
@@ -323,19 +324,19 @@ async fn no_release_or_no_server_leaves_the_install_alone() {
     let mock = Mock::start().await;
     mock.reply("/update2/windows-x64/latest", Reply::Body(r#"{"code":-1,"msg":"该平台暂无启动器版本"}"#.as_bytes().to_vec()));
     assert!(matches!(mock.server().latest(PLATFORM_WINDOWS_X64).await.unwrap(), Latest::None(m) if m.contains("暂无")));
-    // A closed port, then the mock: the second address answers.
+    // The updater never retries through the active backup API.
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
-    let server = Server { http: reqwest::Client::new(), bases: vec![dead.clone(), mock.base.clone()] };
-    assert!(matches!(server.latest(PLATFORM_WINDOWS_X64).await.unwrap(), Latest::None(_)));
-    let only_dead = Server { http: reqwest::Client::new(), bases: vec![dead] };
-    assert!(only_dead.latest(PLATFORM_WINDOWS_X64).await.is_err());
-    // An address that answers something else (an old master, a proxy page) is skipped too.
+    let offline = Server { api: ServerApi::with_token(&dead, "test") };
+    offline.api.switch_base(&mock.base);
+    assert!(offline.latest(PLATFORM_WINDOWS_X64).await.is_err());
     let other = Mock::start().await;
-    let server = Server { http: reqwest::Client::new(), bases: vec![other.base.clone(), mock.base.clone()] };
-    assert!(matches!(server.latest(PLATFORM_WINDOWS_X64).await.unwrap(), Latest::None(_)));
+    let server = other.server();
+    server.api.switch_base(&mock.base);
+    assert!(server.latest(PLATFORM_WINDOWS_X64).await.is_err());
     assert_eq!(other.requests(), ["/update2/windows-x64/latest"]);
+    assert_eq!(mock.requests(), ["/update2/windows-x64/latest"]);
 }
 
 #[tokio::test]
@@ -793,10 +794,23 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
 }
 
 #[tokio::test]
-async fn loopback_server_never_uses_backup_node() {
-    let endpoint = crate::route::Endpoint { primary: "http://127.0.0.1:18080".into(), debug: false };
-    let server = Server::discover(reqwest::Client::new(), &endpoint).await;
-    assert_eq!(server.bases, ["http://127.0.0.1:18080"]);
+async fn updates_always_use_primary_even_with_a_working_backup() {
+    let dir = TestDir::new("primary-update");
+    let primary = Mock::start().await;
+    let backup = Mock::start().await;
+    let server = primary.server();
+    server.api.switch_base(&backup.base);
+    let path = "/update2/blob/example";
+    let dest = dir.join("blob");
+    primary.publish("6.8.0", &release(1), &[]);
+    assert!(matches!(server.latest(PLATFORM_WINDOWS_X64).await.unwrap(), Latest::Release(_)));
+    backup.reply(path, Reply::Body(b"backup".to_vec()));
+    assert!(server.download(path, &dest, 6, &mut |_| {}).await.is_err());
+    primary.reply(path, Reply::Body(b"master".to_vec()));
+    server.download(path, &dest, 6, &mut |_| {}).await.unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), b"master");
+    assert_eq!(primary.requests(), ["/update2/windows-x64/latest", path, path]);
+    assert!(backup.requests().is_empty());
 }
 
 #[tokio::test]
@@ -836,7 +850,7 @@ async fn corrupt_blob_wrong_platform_and_offline_keep_original_install_intact() 
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
-    let offline = Server { http: reqwest::Client::new(), bases: vec![dead] };
+    let offline = Server { api: ServerApi::with_token(&dead, "test") };
     assert!(super::install_latest(&install, "linux-x64", &offline, &super::Status::default(), &passing).await.is_err());
     assert_eq!(read(&install, "start"), build(11, 1));
     assert_eq!(read(&install, "config.toml"), b"player=safe");

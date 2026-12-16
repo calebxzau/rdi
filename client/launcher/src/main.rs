@@ -174,7 +174,7 @@ fn run() -> anyhow::Result<()> {
     let mut guarded = render.guarded;
     let update_status = match &install {
         Some(install) => match api::server::ServerApi::from_dir(config.server.clone(), &data) {
-            Ok(api) => update::start(install.clone(), route::Endpoint::new(&config.server), api.http, render.software()),
+            Ok(api) => update::start(install.clone(), api, render.software()),
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "Launcher update not started");
                 update::Status::disabled()

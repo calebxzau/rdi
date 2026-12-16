@@ -6,7 +6,6 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashSet;
 use std::future::Future;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// `HostWorldImportPrecheckDto`.
@@ -130,9 +129,6 @@ pub trait ImportApi: Send + Sync + 'static {
     fn mojang_name(&self, uuid: Uuid) -> impl Future<Output = Result<String>> + Send;
 }
 
-/// A part request has no total limit in Kotlin, only a 60s idle limit. reqwest has no idle limit
-/// for request bodies, so a part (at most 4MiB) gets a generous total limit instead.
-const PART_TIMEOUT: Duration = Duration::from_secs(600);
 const MOJANG_PROFILE: &str = "https://sessionserver.mojang.com/session/minecraft/profile/";
 
 pub struct HttpImportApi {
@@ -145,18 +141,16 @@ impl HttpImportApi {
         Self { server, mojang_base: MOJANG_PROFILE.into() }
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, json: Option<String>, configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder) -> Result<Option<T>> {
+    async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
         let jwt = self.server.jwt().filter(|j| !j.trim().is_empty()).context("必须登录后才能导入存档")?;
-        let mut request = self.server.http.request(method, self.server.url(path)).bearer_auth(jwt.trim());
-        if let Some(json) = json {
-            request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(json);
-        }
-        let response = configure(request).send().await.map_err(|error| {
+        let request = request.bearer_auth(jwt.trim()).build()?;
+        let path = request.url().path().to_owned();
+        let response = self.server.http.execute(request).await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow!("无法连接服务器 请检查网络连接")
         })?;
         let status = response.status();
-        tracing::info!(path = path.split('?').next().unwrap_or(path), status = status.as_u16(), "服务器请求");
+        tracing::info!(%path, status = status.as_u16(), "服务器请求");
         let bytes = response.bytes().await.map_err(|_| anyhow!("无法连接服务器 请检查网络连接"))?;
         if status.as_u16() >= 500 {
             anyhow::bail!("服务器暂时无法处理存档导入:HTTP{}", status.as_u16());
@@ -165,7 +159,7 @@ impl HttpImportApi {
     }
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, json: Option<String>) -> Result<T> {
-        self.call(method, path, json, |r| r).await?.context("服务器响应缺少数据")
+        self.call(self.server.api_request(method, path, json)).await?.context("服务器响应缺少数据")
     }
 }
 
@@ -217,18 +211,14 @@ impl ImportApi for HttpImportApi {
     }
     async fn upload_part(&self, host: &str, import_id: &str, index: u64, bytes: Vec<u8>, sha1: String) -> Result<()> {
         let path = format!("/host/{}/world-import/{}/parts/{index}", segment(host), segment(import_id));
-        self.call::<serde_json::Value>(reqwest::Method::PUT, &path, None, |r| {
-            r.header("X-Part-SHA1", sha1).header(reqwest::header::CONTENT_TYPE, "application/octet-stream").body(bytes).timeout(PART_TIMEOUT)
-        })
-        .await
-        .map(|_| ())
+        self.call::<serde_json::Value>(self.server.file_part(&path, bytes, sha1)).await.map(drop)
     }
     async fn complete(&self, host: &str, import_id: &str) -> Result<SessionVo> {
         self.data(reqwest::Method::POST, &format!("/host/{}/world-import/{}/complete", segment(host), segment(import_id)), None).await
     }
     async fn cancel(&self, host: &str, import_id: &str) -> Result<()> {
         let path = format!("/host/{}/world-import/{}", segment(host), segment(import_id));
-        self.call::<serde_json::Value>(reqwest::Method::DELETE, &path, None, |r| r).await.map(|_| ())
+        self.call::<serde_json::Value>(self.server.api_request(reqwest::Method::DELETE, &path, None)).await.map(|_| ())
     }
     async fn find_by_qq(&self, qq: &str) -> Result<AccountDto> {
         self.data(reqwest::Method::GET, &format!("/player/by-qq/{}", segment(qq)), None).await
@@ -246,7 +236,7 @@ impl ImportApi for HttpImportApi {
         }
         let joined = ids.join("\n");
         let infos: Vec<AccountDto> = self
-            .call(reqwest::Method::GET, "/player/infos", None, |r| r.query(&[("ids", joined)]))
+            .call(self.server.api_request(reqwest::Method::GET, "/player/infos", None).query(&[("ids", joined)]))
             .await?
             .context("服务器响应缺少数据")?;
         let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();

@@ -62,7 +62,7 @@ pub async fn prepare(
     if is_current(&target, &expected) {
         return Ok(false);
     }
-    let url = server.url(&format!("/update/mc/{slug}"));
+    let url = server.file_url(&format!("/update/mc/{slug}"));
     let request = Request {
         id: format!("rdi-mc-core:{slug}"),
         relative_path: name.clone(),

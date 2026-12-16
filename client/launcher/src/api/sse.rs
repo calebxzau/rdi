@@ -72,7 +72,7 @@ impl ServerApi {
         let jwt = self.jwt().context("请先登录")?.to_owned();
         let response = self
             .http
-            .get(self.url(path))
+            .get(self.api_url(path))
             .bearer_auth(jwt)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             // The client's 60s limit covers whole requests; a stream lives as long as its page.

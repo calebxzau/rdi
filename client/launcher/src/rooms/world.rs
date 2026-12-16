@@ -292,7 +292,7 @@ pub fn run_download(
     std::fs::create_dir_all(saves)?;
     let archive = archive_path(saves, &ready.build_id);
     let result = (|| {
-        let url = api.url(&format!("/host/{}/world-download/{}/file", segment(host)?, segment(&ready.build_id)?));
+        let url = api.file_url(&format!("/host/{}/world-download/{}/file", segment(host)?, segment(&ready.build_id)?));
         let source = Source { headers: api.auth_headers(&url)?, url };
         let known = u64::try_from(ready.bytes).ok().filter(|b| *b > 0);
         let validate = |file: &Path| check_sha1(file, &ready.sha1, cancel);

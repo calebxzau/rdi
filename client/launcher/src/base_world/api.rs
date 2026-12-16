@@ -7,7 +7,6 @@ use crate::save_import::api::decode_envelope;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::future::Future;
-use std::time::Duration;
 
 /// `BaseWorld.CreateDto`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -55,8 +54,6 @@ pub trait WorldApi: Send + Sync + 'static {
     fn delete(&self, world: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// A part request has no total limit in Kotlin, only an idle limit; see `save_import::api`.
-const PART_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One URL path segment; UUIDs pass unchanged.
 pub fn segment(value: &str) -> String {
@@ -81,24 +78,16 @@ impl HttpWorldApi {
         Self { server }
     }
 
-    async fn call<T: DeserializeOwned>(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        json: Option<String>,
-        configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-    ) -> Result<Option<T>> {
+    async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
         let jwt = self.server.jwt().filter(|j| !j.trim().is_empty()).context("必须登录后才能上传地图模板")?;
-        let mut request = self.server.http.request(method, self.server.url(path)).bearer_auth(jwt.trim());
-        if let Some(json) = json {
-            request = request.header(reqwest::header::CONTENT_TYPE, "application/json").body(json);
-        }
-        let response = configure(request).send().await.map_err(|error| {
+        let request = request.bearer_auth(jwt.trim()).build()?;
+        let path = request.url().path().to_owned();
+        let response = self.server.http.execute(request).await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow!("无法连接服务器 请检查网络连接")
         })?;
         let status = response.status();
-        tracing::info!(path = path.split('?').next().unwrap_or(path), status = status.as_u16(), "服务器请求");
+        tracing::info!(%path, status = status.as_u16(), "服务器请求");
         let bytes = response.bytes().await.map_err(|_| anyhow!("无法连接服务器 请检查网络连接"))?;
         if status.as_u16() >= 500 {
             anyhow::bail!("服务器暂时无法处理地图模板上传:HTTP{}", status.as_u16());
@@ -107,7 +96,7 @@ impl HttpWorldApi {
     }
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, json: Option<String>) -> Result<T> {
-        self.call(method, path, json, |r| r).await?.context("服务器响应缺少地图模板数据")
+        self.call(self.server.api_request(method, path, json)).await?.context("服务器响应缺少地图模板数据")
     }
 
     /// `list`: the player's own templates (`myOnly=true`).
@@ -136,17 +125,13 @@ impl WorldApi for HttpWorldApi {
     }
     async fn upload_part(&self, world: &str, upload: &str, index: u64, bytes: Vec<u8>, sha1: String) -> Result<()> {
         let path = format!("/baseworld/{}/upload/{}/parts/{index}", segment(world), segment(upload));
-        self.call::<serde_json::Value>(reqwest::Method::PUT, &path, None, |r| {
-            r.header("X-Part-SHA1", sha1).header(reqwest::header::CONTENT_TYPE, "application/octet-stream").body(bytes).timeout(PART_TIMEOUT)
-        })
-        .await
-        .map(|_| ())
+        self.call::<serde_json::Value>(self.server.file_part(&path, bytes, sha1)).await.map(drop)
     }
     async fn complete(&self, world: &str, upload: &str) -> Result<SessionVo> {
         self.data(reqwest::Method::POST, &format!("/baseworld/{}/upload/{}/complete", segment(world), segment(upload)), None).await
     }
     async fn delete(&self, world: &str) -> Result<()> {
-        self.call::<serde_json::Value>(reqwest::Method::DELETE, &format!("/baseworld/{}", segment(world)), None, |r| r).await.map(|_| ())
+        self.call::<serde_json::Value>(self.server.api_request(reqwest::Method::DELETE, &format!("/baseworld/{}", segment(world)), None)).await.map(|_| ())
     }
 }
 
