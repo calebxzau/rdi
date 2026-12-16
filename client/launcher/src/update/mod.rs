@@ -15,6 +15,8 @@ pub mod local;
 pub mod pending;
 mod plan;
 mod stage;
+#[cfg(unix)]
+mod unix_scripts;
 #[cfg(test)]
 mod tests;
 
@@ -414,4 +416,13 @@ fn self_check(install: &Install, exe: &Path, plan: &plan::Plan, software: bool) 
     })();
     local::remove_own(&plan_file);
     result
+}
+
+/// Shared by the GPU and software renderers, including launches without a pending update.
+pub fn first_frame(install: &Install, running_exe_sha1: Option<&str>) {
+    pending::confirm(install, running_exe_sha1);
+    #[cfg(unix)]
+    if let Err(error) = unix_scripts::replace_once(&install.root) {
+        tracing::warn!(%error, "启动脚本替换失败，下次启动时重试");
+    }
 }

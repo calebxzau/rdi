@@ -114,9 +114,13 @@ class ReleaseTest(unittest.TestCase):
             icon = Path(repo) / "client/ui/assets/src/main/resources/assets/icon.ico"
             icon.parent.mkdir(parents=True)
             icon.write_bytes(b"dirty")
+            script = Path(repo) / "client/launcher/nix/rdi.sh"
+            script.parent.mkdir(parents=True)
+            script.write_bytes(b"dirty")
             dirty = subprocess.check_output(["git", "-C", repo, "status", "--porcelain",
                                              "--untracked-files=all", "--", *config.INPUTS], text=True)
             self.assertIn("icon.ico", dirty)
+            self.assertIn("nix/rdi.sh", dirty)
             with patch.object(config, "git", side_effect=[IDENTITY.sha, dirty]), self.assertRaises(ValueError):
                 self.cli("prepare windows-x64")
             self.tool.assert_not_called()

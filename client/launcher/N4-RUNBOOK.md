@@ -9,7 +9,7 @@
 ```bash
 python3 -B tools/prepare_n4.py /mnt/c/Users/calebxzhou/Documents/rdi-release/staging/6.8.5/4a7ac00b10f3bf8bf885d270b3e11f7ce0b308a0 target/n4-bootstrap
 python3 -B -m unittest discover -s tools/tests
-python3 -B tools/ci/migrate_e2e.py ../ui/build/nix-ship/rdi-linux-x64.tar.gz target/n4-bootstrap
+python3 -B tools/ci/migrate_e2e.py /path/to/old/rdi-linux-x64.tar.gz target/n4-bootstrap
 ```
 
 最后一条需要本机图形会话和旧安装包。macOS换成rdi-macos-arm64.tar.gz。测试使用临时目录与本地HTTP服务。CI使用旧版脚本、占位旧JAR、真实新版包及独立进服测试程序。CI下载依赖6.8.5的两次Actions产物，过期后需从归档恢复或更换并验证来源。
@@ -26,6 +26,8 @@ python3 -B tools/ci/migrate_e2e.py ../ui/build/nix-ship/rdi-linux-x64.tar.gz tar
 
 ## 本机恢复
 
-关闭游戏和启动器后执行。下载或自检失败时继续用旧版。首次运行时若未出现首帧且进程已退出，保留旧版入口。若进程仍在或有兼容渲染重启迹象，超时后先检查logs/launcher.log并关闭残留进程。使用sh rdi.sh --retry-migration重新尝试首次启动，使用sh rdi.sh --legacy临时启动Compose。不要同时运行两个版本。
+新版入口位于`client/launcher/nix/`。Slint发行版首次打开窗口后，用内嵌脚本覆盖安装目录中已有的`rdi.sh`和`RDI.command`，包括自定义脚本。成功后写入`runtime/.n4f3-scripts`，失败时下次启动重试。恢复服务器脚本不会撤销本地替换。
 
-迁移保留lib、原配置、存档与账号文件。已有同名start或runtime且不属于迁移时停止安装，避免覆盖。旧版的--select-java、--jvmArg及--no-update继续走Compose。新版读取脚本传入的JAVA_HOME，直接执行start时使用新版自身的JDK发现逻辑。
+下载、校验或自检失败时，检查网络和安装目录后重新运行脚本。首次启动失败或超时，检查`logs/launcher.log`，关闭残留进程后运行`sh rdi.sh --retry-migration`。升级不再回退Compose，保留lib、原配置、存档与账号文件。已有同名start或runtime且不属于安装时停止，避免覆盖。
+
+脚本保留`--debug`、`--app-logs`、`--solid-window`和迁移重试参数。旧快捷方式中的`--legacy`、`--no-update`、`--select-java`和`--jvmArg=...`会被忽略。脚本优先继承RDI_JAVA_HOME，其次读取.rdi-java。直接运行start时使用启动器自身的JDK发现逻辑。

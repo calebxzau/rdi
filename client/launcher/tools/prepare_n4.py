@@ -13,7 +13,7 @@ from release.config import APP, Build, Paths, require
 def prepare(source, output):
     build = Build(source.parent.name, source.name, "")
     require(re.fullmatch("[0-9a-f]{40}", build.sha), "需要staging/<版本>/<完整提交SHA>目录")
-    script = APP.parent / "ui/nix/rdi.sh"
+    script = APP / "nix/rdi.sh"
     script_text = script.read_text(encoding="utf-8")
     require(not output.exists(), "输出目录已存在")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:

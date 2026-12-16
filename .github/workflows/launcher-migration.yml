@@ -42,14 +42,14 @@ jobs:
           gh run download 49457691890 -n "rdi-$PLATFORM-$BASE" -D "$RUNNER_TEMP/pkg"
           gh run download 49457686605 -n "launcher-$PLATFORM" -D target/ci-bin
           sha=$(shasum -a 256 "$RUNNER_TEMP/pkg/rdi-6.8.5-$PLATFORM.tar.gz" | cut -d' ' -f1)
-          grep -F "$PLATFORM) BOOTSTRAP_SHA=$sha " ../ui/nix/rdi.sh
+          grep -F "$PLATFORM) BOOTSTRAP_SHA=$sha " nix/rdi.sh
           mkdir -p "$RUNNER_TEMP/bootstrap/launcher/bootstrap/$PLATFORM" "$RUNNER_TEMP/bootstrap/scripts"
-          cp ../ui/nix/rdi.sh "$RUNNER_TEMP/bootstrap/scripts/"
+          cp nix/rdi.sh "$RUNNER_TEMP/bootstrap/scripts/"
           cp "$RUNNER_TEMP/pkg/rdi-6.8.5-$PLATFORM.tar.gz" "$RUNNER_TEMP/bootstrap/launcher/bootstrap/$PLATFORM/$sha.tar.gz"
           # The old launcher must never start on success. A sentinel detects accidental changes.
           mkdir -p "$RUNNER_TEMP/rdi/lib"
           gh api "repos/$GITHUB_REPOSITORY/contents/client/ui/nix/rdi.sh?ref=$BASE" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/rdi/rdi.sh"
-          cp ../ui/nix/RDI.command "$RUNNER_TEMP/rdi/"
+          cp nix/RDI.command "$RUNNER_TEMP/rdi/"
           echo legacy > "$RUNNER_TEMP/rdi/lib/rdi-ui.jar"
           tar czf "$RUNNER_TEMP/old.tar.gz" -C "$RUNNER_TEMP" rdi
       - name: Linux display

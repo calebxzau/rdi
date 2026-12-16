@@ -18,7 +18,7 @@ INSTALLER = "rdi-installer.exe"
 INPUTS = """
 LICENSE .github/workflows/launcher-release.yml .github/scripts/package-launcher.py
 client/launcher/Cargo.toml client/launcher/Cargo.lock client/launcher/.cargo
-client/launcher/build.rs client/launcher/src client/launcher/ui client/launcher/assets
+client/launcher/build.rs client/launcher/src client/launcher/ui client/launcher/assets client/launcher/nix
 client/launcher/crates client/launcher/third_party client/launcher/tools/release
 client/launcher/release.py client/launcher/release.sh client/installer client/local-proxy-rs
 common/media-rs .github/actions/build-media common/session-resume-rs common/anvilrw-rs common/misc common/model common/net common/archive

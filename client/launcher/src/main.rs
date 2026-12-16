@@ -538,7 +538,7 @@ fn run() -> anyhow::Result<()> {
                     first = false;
                     // J6c/N3c: this launcher opened its window, so the update that brought it stays.
                     if let Some(install) = &confirm_install {
-                        update::pending::confirm(install, confirm_exe_sha1.as_deref());
+                        update::first_frame(install, confirm_exe_sha1.as_deref());
                     }
                     render_drawn.set(true);
                     if render_guarded {
@@ -570,7 +570,7 @@ fn run() -> anyhow::Result<()> {
                 slint::Timer::single_shot(Duration::from_secs(1), move || {
                     tracing::info!(elapsed_ms = started.elapsed().as_millis(), "First frame (software renderer, assumed)");
                     if let Some(install) = &install {
-                        update::pending::confirm(install, running_exe_sha1.as_deref());
+                        update::first_frame(install, running_exe_sha1.as_deref());
                     }
                 });
                 Ok(())
