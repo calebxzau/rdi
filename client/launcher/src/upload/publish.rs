@@ -178,6 +178,7 @@ pub struct Run<'a> {
     pub runtime: &'a tokio::runtime::Handle,
     pub cancel: &'a Cancellation,
     pub options: upload::Options,
+    pub task: Option<&'a crate::tasks::Context>,
     /// The task row: message and fraction.
     pub progress: &'a (dyn Fn(String, Option<f32>) + Sync),
     /// The pack name or `版本 {version}`, as Kotlin labels the progress.
@@ -203,11 +204,13 @@ pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target
             ensure!(session.max_parallel_parts > 0, "服务器返回的分片并发数无效");
             parts(run, api, file, &session, total)?;
             run.cancel.check()?;
+            if let Some(ctx) = run.task { ctx.event("All parts arrived. Waiting for the server to confirm the archive."); }
             let completed = run.runtime.block_on(cancellable(run.cancel, with_timeout(PUBLISH_TIMEOUT, api.complete(&session.id))))?;
             ensure!(completed.ready, "服务器未确认整合包上传完成");
             completed
         };
         run.cancel.check()?;
+        if let Some(ctx) = run.task { ctx.event("The archive is ready. Publishing the modpack."); }
         publishing = true;
         let body = body(&completed.id);
         match run.runtime.block_on(cancellable(run.cancel, with_timeout(PUBLISH_TIMEOUT, api.publish(target, &body)))) {
@@ -248,13 +251,16 @@ fn parts<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, session: &SessionV
     // The uploader's callback must be 'static, so it reports through a channel read next to it.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let (part_api, id) = (api.clone(), session.id.clone());
+    if let Some(ctx) = run.task { ctx.upload_start(acknowledged, total); }
+    let retry = run.task.cloned();
     let report = |done: u64| {
+        if let Some(ctx) = run.task { ctx.upload_progress(done); }
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let (message, fraction) = progress_message(&run.label, done, total, done.saturating_sub(acknowledged) as f64 / elapsed);
         (run.progress)(message, Some(fraction));
     };
     run.runtime.block_on(cancellable(run.cancel, async {
-        let uploading = upload::upload(
+        let uploading = upload::upload_with_retries(
             file,
             &descriptor,
             &options,
@@ -265,6 +271,7 @@ fn parts<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, session: &SessionV
             move |done, _| {
                 let _ = tx.send(done);
             },
+            move || { if let Some(ctx) = &retry { ctx.upload_retry(); } },
         );
         tokio::pin!(uploading);
         loop {

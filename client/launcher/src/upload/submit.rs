@@ -147,7 +147,7 @@ fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft
     };
     ctx.progress(starting, None);
     let progress = |message: String, fraction: Option<f32>| ctx.progress(message, fraction);
-    let send = Run { runtime: &deps.runtime, cancel: &ctx.cancel, options: Default::default(), progress: &progress, label };
+    let send = Run { task: Some(ctx), runtime: &deps.runtime, cancel: &ctx.cancel, options: Default::default(), progress: &progress, label };
     let publisher = Arc::new(HttpPublishApi::new(api.server().clone()));
     let extras = &pack.loaded.extras;
     let summary = publish::send(&send, &publisher, &file, &target, |upload_id| match &draft.update {

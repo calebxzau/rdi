@@ -370,7 +370,7 @@ fn status_reports_player_games_and_active_tasks() {
     assert!(!text.contains("jwt"), "the login token never reaches the agent");
     let (error, text) = call_text(&context, &runtime, "launcher_status_get", json!({}));
     assert!(!error && text.starts_with("Signed in as 玩家甲. Launcher 9.9.9.\nGames:"), "{text}");
-    assert!(text.contains(&format!("task_id={task} \"完整下载整合包 甲\"")), "{text}");
+    assert!(text.contains(&format!("task_id={task} \"Download 甲\"")), "{text}");
     assert!(!text.contains("jwt"));
     context.tasks.shutdown(Duration::from_secs(2));
 }
@@ -651,6 +651,23 @@ fn game_log_and_stop_pick_the_right_game() {
     assert_eq!((error, message), (true, json!("找不到这个游戏：nope")));
     let (error, message) = call(&context, &runtime, "game_restart", json!({"session": second}));
     assert_eq!((error, message), (true, json!("这个游戏不能重新启动")), "started without a way to repeat it");
+}
+
+#[test]
+fn task_wait_accepts_only_bounded_times_and_known_events() {
+    let runtime = runtime();
+    let (context, _) = context_with_ui();
+    let task = context.tasks.begin("test".into(), "wait".into()).unwrap();
+    let id = context.tasks.active("wait").unwrap();
+    for args in [json!({"id":id,"wait_seconds":121}), json!({"id":id,"wait_seconds":-1}), json!({"id":id,"after_event":1})] {
+        assert!(call_text(&context, &runtime, "task_get", args).0);
+    }
+    let (_, summary) = call_text(&context, &runtime, "task_get", json!({"id":id,"wait_seconds":0}));
+    assert!(summary.contains("after_event=0"));
+    task.event("The client stopped responding.");
+    let (_, summary) = call_text(&context, &runtime, "task_get", json!({"id":id,"after_event":0}));
+    assert!(summary.contains("after_event=1") && summary.contains("stopped responding"));
+    task.complete(Ok(()));
 }
 
 #[test]

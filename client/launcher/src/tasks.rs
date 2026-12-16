@@ -1,4 +1,5 @@
 //! Launcher-lifetime task history. Blocking workers publish state; the UI samples it at 34ms.
+mod events;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::sync::{
@@ -33,6 +34,7 @@ pub struct Row {
     pub done: bool,
 }
 struct Entry {
+    events: events::Events,
     id: String,
     title: String,
     dedupe: String,
@@ -100,6 +102,7 @@ impl Context {
             for row in &mut e.rows[1..=index] {
                 row.done = true;
             }
+            e.events.step(index);
             e.current = index + 1;
             // The step is running before its first progress report.
             e.message = "进行中".into();
@@ -119,6 +122,7 @@ impl Context {
     pub fn complete(&self, result: Result<()>) {
         let mut entries = self.manager.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(e) = entries.iter_mut().find(|e| e.id == self.id) else { return };
+        e.events.record("The task ended.".into());
         match result {
             Ok(()) => {
                 e.status = 2;
@@ -195,6 +199,7 @@ impl Manager {
         let id = uuid::Uuid::now_v7().to_string();
         let cancel = Cancellation::default();
         entries.push(Entry {
+            events: Default::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -314,6 +319,7 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("../protocol/fixtures/j4a.json")).unwrap();
         let entry = Entry {
+            events: Default::default(),
             id: "run".into(),
             title: "安装".into(),
             dedupe: String::new(),

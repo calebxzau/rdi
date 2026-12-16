@@ -1,6 +1,6 @@
 //! The launcher's MCP tools. Each tool builds a structured value (`run`), which `render` turns
 //! into short English text (2026-11-28, `MCP-RESPONSE-PLAN.md`); failures are tool results with
-//! `isError` and a Chinese message the agent can show the player. No tool returns the login token, the
+//! `isError` and an English explanation. No tool returns the login token, the
 //! MCP token, passwords or Microsoft tokens, and there is no generic HTTP or file tool.
 use super::bridge::Bridge;
 use super::protocol::{self, RpcError};
@@ -52,6 +52,12 @@ fn play_host_schema() -> Value {
 fn task_id_schema() -> Value {
     json!({"type": "object", "properties": {"id": {"type": "string", "description": "The task id."}},
         "required": ["id"], "additionalProperties": false})
+}
+fn task_get_schema() -> Value {
+    let mut schema = task_id_schema();
+    schema["properties"]["wait_seconds"] = json!({"type":"integer","minimum":0,"maximum":120,"default":25,"description":"Wait at most this many seconds. Use 0 for an immediate snapshot."});
+    schema["properties"]["after_event"] = json!({"type":"integer","minimum":0,"description":"The last event number returned for this task, initially 0."});
+    schema
 }
 fn game_log_schema() -> Value {
     json!({"type": "object", "properties": {
@@ -145,6 +151,13 @@ fn upload_draft_schema() -> Value {
             "description": "Also list these mods, one row each: all, one side (client, server, both, unknown) or missing_jar. Leave it out to see the draft only, as when polling a test."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
+fn diagnose_schema() -> Value {
+    let mut schema = draft_id_schema();
+    schema["properties"]["target"] = json!({"type":"string","enum":["client","server","join_server"],"description":"The join client (default), the standalone server, or the server of the join test."});
+    schema["properties"]["thread_dump"] = json!({"type":"boolean","description":"Take a fresh JVM thread sample if running. Defaults to false."});
+    schema["properties"]["log_lines"] = json!({"type":"integer","minimum":0,"maximum":100,"default":20});
+    schema
+}
 fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
@@ -222,8 +235,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "task_get",
-        description: "One launcher task (任务) with its steps and progress.",
-        schema: task_id_schema,
+        description: "Wait up to 25 seconds for a task update. Returns early on stage changes, warnings or completion. While it runs, repeat with the returned after_event number. Use wait_seconds=0 to inspect immediately.",
+        schema: task_get_schema,
     },
     Tool {
         name: "task_cancel",
@@ -295,8 +308,13 @@ const TOOLS: &[Tool] = &[
         schema: draft_id_schema,
     },
     Tool {
+        name: "modpack_upload_test_diagnose",
+        description: "Inspect one draft test process. Returns recent output, CPU time, reports, Windows window titles and JVM thread evidence when available. A possible stall alone is not a failure.",
+        schema: diagnose_schema,
+    },
+    Tool {
         name: "modpack_upload_draft_test",
-        description: "Start a test of an upload draft as a launcher task; every mod jar must be downloaded first. join (进服测试, the default, needed for the upload): starts the test server with the server mods and, once it is up, the game with the client mods, which joins that server by itself; it passes when the game entered the world and kept responding for 30 seconds without a disconnect or a crash. It needs no player, but opens a game window that nobody should close; tell the player first. server (服务端测试): only starts the server, a quicker check while the mod sides are still being sorted out. The first test installs the local test server (a large download). Poll modpack_upload_draft_get (without mods) until the test is passed or failed; task_cancel stops one. Start it without inspecting the jars first. A failed test names the stage, the cause and the log files on this computer: read them, find the mod, fix its side with modpack_upload_draft_edit and test again. Usual fixes: the server fails on a client class (net/minecraft/client, class_437 and the like, invalid dist DEDICATED_SERVER): that mod becomes client; a missing mandatory dependency: the missing mod becomes both; a disconnect over registry entries or channels: the mod they belong to becomes both. When the same failure survives two fixes, tell the player instead of trying on. A failure by timeout may be a screen of a mod that waits for a click: ask the player to look at the game window in the next run. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
+        description: "Start a test of an upload draft as a launcher task; every mod jar must be downloaded first. join (进服测试, the default, needed for the upload): starts the test server with the server mods and, once it is up, the game with the client mods, which joins that server by itself; it passes when the game entered the world and kept responding for 30 seconds without a disconnect or a crash. It needs no player, but opens a game window that nobody should close; tell the player first. server (服务端测试): only starts the server, a quicker check while the mod sides are still being sorted out. The first test installs the local test server (a large download). Follow task_get with after_event until the test ends. Inspect warnings with modpack_upload_test_diagnose and check modpack_upload_draft_get for results; task_cancel stops one. Start it without inspecting the jars first. A failed test names the stage, the cause and the log files on this computer: read them, find the mod, fix its side with modpack_upload_draft_edit and test again. Usual fixes: the server fails on a client class (net/minecraft/client, class_437 and the like, invalid dist DEDICATED_SERVER): that mod becomes client; a missing mandatory dependency: the missing mod becomes both; a disconnect over registry entries or channels: the mod they belong to becomes both. When the same failure survives two fixes, tell the player instead of trying on. A failure by timeout may be a screen of a mod that waits for a click: ask the player to look at the game window in the next run. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
         schema: upload_test_schema,
     },
     Tool {
@@ -353,11 +371,11 @@ pub fn list() -> Value {
 /// The `tools/call` result. An unknown tool is a protocol error, as in the game's RMCP.
 pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Value, RpcError> {
     check_call(name, arguments)?;
-    // The game's own result goes back as it is, images and `isError` included.
+    // Preserve images and the error flag while describing structured game data.
     if name == "game_tool_call" {
         tracing::info!(tool = name, "AI助手调用工具");
         return match game_call(context, arguments).await {
-            Ok(result) => Ok(result),
+            Ok(result) => Ok(super::render::game_response(result)),
             Err(error) => Ok(failed(name, &error)),
         };
     }
@@ -379,7 +397,7 @@ fn check_call(name: &str, arguments: &Value) -> Result<(), RpcError> {
 
 fn failed(name: &str, error: &anyhow::Error) -> Value {
     tracing::info!(tool = name, error = %format!("{error:#}"), "AI助手工具返回错误");
-    protocol::text_result(format!("{error:#}"), true)
+    protocol::text_result(super::render::failure(name, &format!("{error:#}")), true)
 }
 
 /// A tool's structured result before `render` (the tests check these).
@@ -394,7 +412,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "host_modpack_install" => install_host_modpack(context, arguments).await,
         "modpack_installed_list" => list_modpacks(context).await,
         "task_list" => Ok(json!({"tasks": context.tasks.list().iter().map(task_summary).collect::<Vec<_>>()})),
-        "task_get" => get_task(context, arguments),
+        "task_get" => get_task(context, arguments).await,
         "task_cancel" => cancel_task(context, arguments),
         "game_log_get" => get_game_log(context, arguments),
         "game_stop" => stop_game(context, arguments),
@@ -402,6 +420,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "modpack_uploadable_list" => list_my_modpacks(context).await,
         "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,
         "modpack_upload_draft_get" => get_upload_draft(context, arguments).await,
+        "modpack_upload_test_diagnose" => diagnose(context, arguments).await,
         "modpack_upload_draft_exec" => draft_exec(context, arguments).await,
         "modpack_upload_draft_edit" => upload_modpack_edit(context, arguments).await,
         "modpack_upload_draft_mod_download" => upload_modpack_download_mods(context, arguments).await,
@@ -636,8 +655,15 @@ fn task_snapshot(context: &Context, arguments: &Value) -> Result<(String, Value)
     Ok((id.to_owned(), task))
 }
 
-fn get_task(context: &Context, arguments: &Value) -> Result<Value> {
-    let (_, task) = task_snapshot(context, arguments)?;
+async fn get_task(context: &Context, arguments: &Value) -> Result<Value> {
+    let id = string_arg(arguments, "id")?;
+    let number = |key: &str, default| match arguments.get(key) {
+        None => Ok(default),
+        Some(value) => value.as_u64().with_context(|| format!("{key} must be a nonnegative integer.")),
+    };
+    let wait = number("wait_seconds", 25)?;
+    anyhow::ensure!(wait <= 120, "Wait at most 120 seconds.");
+    let task = context.tasks.wait_snapshot(id, number("after_event", 0)?, std::time::Duration::from_secs(wait)).await?;
     let mut summary = task_summary(&task);
     let steps: Vec<Value> = task["rows"]
         .as_array()
@@ -658,6 +684,9 @@ fn get_task(context: &Context, arguments: &Value) -> Result<Value> {
         })
         .unwrap_or_default();
     summary["steps"] = json!(steps);
+    for key in ["events", "event_id", "transfer"] {
+        summary[key] = task[key].clone();
+    }
     Ok(summary)
 }
 
@@ -846,6 +875,27 @@ fn draft_id(arguments: &Value) -> Result<&str> {
 async fn draft_view(context: &Context, id: &str) -> Result<Value> {
     let (drafts, id) = (context.drafts.clone(), id.to_owned());
     tokio::task::spawn_blocking(move || drafts.with(&id, |draft| Ok(draft.view()))).await.context("读取上传草稿失败")?
+}
+
+async fn diagnose(context: &Context, arguments: &Value) -> Result<Value> {
+    use crate::upload::testrun::Target;
+    let (target, server) = match optional_string(arguments, "target")?.as_deref().unwrap_or("client") {
+        "client" => (Target::Join, false),
+        "server" => (Target::Server, true),
+        "join_server" => (Target::Join, true),
+        _ => bail!("Choose client, server or join_server."),
+    };
+    let tail = match arguments.get("log_lines") {
+        Some(n) => n.as_u64().filter(|n| *n <= 100).context("Choose 0 to 100 log lines.")?,
+        None => 20,
+    };
+    let dump = bool_arg(arguments, "thread_dump")?;
+    let id = draft_id(arguments)?.to_owned();
+    let drafts = context.drafts.clone();
+    tokio::task::spawn_blocking(move || {
+        let tests = drafts.with(&id, |draft| Ok(draft.tests.clone()))?;
+        tests.diagnose(target, server, tail as usize, dump).map(Value::String)
+    }).await.context("Could not run test diagnostics.")?
 }
 
 async fn draft_exec(context: &Context, arguments: &Value) -> Result<Value> {

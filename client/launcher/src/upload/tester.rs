@@ -8,6 +8,7 @@
 //! core, the room link or the window title; the server is the local test server of
 //! `mc_install::server`, installed first when it is missing (Kotlin's separate 下载测试服务端 task,
 //! inline here). The join test runs both and lets the client join the server (`upload::join`).
+use super::diagnostics::Monitor;
 use super::join::{self, Action, Join, Peer};
 use super::testrun::{self, Line, State, Status, Target};
 use crate::mc_install::server::{self as test_server, ServerRuntime};
@@ -42,6 +43,10 @@ impl Proc {
     pub(super) fn new(mut child: std::process::Child, graceful: bool) -> Self {
         let stdin = child.stdin.take();
         Self { child: Mutex::new(child), stdin: Mutex::new(stdin), graceful }
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner).id()
     }
 
     /// Writes a line to the server's console.
@@ -118,6 +123,7 @@ impl Proc {
 #[derive(Default)]
 struct Slot {
     state: State,
+    monitors: Vec<Monitor>,
     /// The number of the current run; output and results of older runs are ignored.
     run: u64,
     active: bool,
@@ -143,6 +149,9 @@ impl Slot {
         let mut view = self.state.view();
         if self.state.status == Status::Passed && self.running() {
             view["status"] = json!(Status::Running.name());
+        }
+        if self.state.status != Status::NotRun && let Some(monitor) = self.monitors.last() {
+            view["diagnostic"] = json!(monitor.describe(3, None));
         }
         view
     }
@@ -219,6 +228,7 @@ impl Tests {
         for target in [Target::Join, Target::Server] {
             let slot = inner.slot(target);
             let task = slot.state.task.take();
+            slot.monitors.clear();
             slot.state = State::default();
             slot.state.task = task;
         }
@@ -272,6 +282,7 @@ impl Tests {
         slot.started = Some(Instant::now());
         slot.signature = signature;
         slot.processes.clear();
+        slot.monitors.clear();
         slot.cancel = None;
         slot.state = State::default();
         slot.state.status = Status::Running;
@@ -319,6 +330,17 @@ impl Tests {
         if closed || slot.stop_requested {
             cancel.cancel();
         }
+    }
+
+    pub fn diagnose(&self, target: Target, server: bool, tail: usize, dump: bool) -> Result<String> {
+        let (monitor, process) = {
+            let mut inner = self.lock();
+            let slot = inner.slot(target);
+            let index = usize::from(!server);
+            let monitor = slot.monitors.get(index).ok_or_else(|| anyhow!("This test process has not started yet."))?;
+            (monitor.clone(), slot.processes.get(index).filter(|_| slot.active && dump).cloned())
+        };
+        Ok(monitor.describe(tail, process.as_ref()))
     }
 
     /// The target's folders of the run before go.
@@ -464,6 +486,7 @@ impl Tests {
             return slot.state.clone();
         }
         // A process that could not be stopped still counts as running.
+        slot.monitors.iter().for_each(Monitor::finish);
         slot.processes.retain(|p| p.alive());
         slot.cancel = None;
         slot.active = false;
@@ -651,9 +674,13 @@ fn execute_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
     ctx.progress("测试服务器启动中", None);
 
     let hint = format!("{}-{}缺少测试服务端文件，请重新开始服务端测试", input.mc_version, input.loader);
+    let monitor = Monitor::new(&dir, &command[0], "server");
+    tests.lock().slot(target).monitors.push(monitor.clone());
+    let output = monitor.clone();
     let (lines, id) = (tests.clone(), run);
     let on_line = move |line: String| {
         if !line.is_empty() {
+            output.line(&line);
             lines.line(target, id, &line, &hint);
         }
     };
@@ -667,6 +694,10 @@ fn execute_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
     loop {
         if let Some(code) = process.exited() {
             return Ok(End::Exited(code));
+        }
+        if !stopping && let Some(reason) = monitor.tick(&process, ctx) {
+            process.stop()?;
+            return Ok(End::Failed(reason));
         }
         if cancel.cancelled() && !stopping {
             stopping = true;
@@ -713,9 +744,12 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
             Peer::Client => (&client_command, &client_dir),
         };
         log_command(command);
+        let monitor = Monitor::new(dir, &command[0], if side == Peer::Server { "server" } else { "client" });
+        tests.lock().slot(target).monitors.push(monitor.clone());
         let (lines, machine) = (tests.clone(), machine.clone());
         let on_line = move |line: String| {
             if !line.is_empty() {
+                monitor.line(&line);
                 lines.log(target, run, &format!("{} {line}", side.tag()));
                 machine.lock().unwrap_or_else(PoisonError::into_inner).line(side, &line, Instant::now());
             }
@@ -791,13 +825,22 @@ pub(super) fn run_join(
                 join::Stage::Enter => (3, "已进服，等待客户端加载世界"),
                 join::Stage::Stay => (4, "已进入世界，检查客户端是否正常"),
             };
+            if let Some(monitor) = tests.lock().slot(target).monitors.last() { monitor.stage(); }
             ctx.step(step);
             tests.say(target, run, ctx, message.into());
+            ctx.event(format!("The join test reached {}.", stage.name()));
         }
         for (side, process) in [(Peer::Server, &processes.server), (Peer::Client, &processes.client)] {
             if let Some(code) = process.as_ref().and_then(|p| p.exited()) {
                 lock().exited(side, code, Instant::now());
             }
+        }
+        let index = usize::from(processes.client.is_some());
+        let monitor = tests.lock().slot(target).monitors.get(index).cloned();
+        if let (Some(monitor), Some(process)) = (monitor, processes.client.as_ref().or(processes.server.as_ref()))
+            && let Some(reason) = monitor.tick(process, ctx)
+        {
+            return Ok(End::Failed(reason));
         }
         let action = lock().tick(Instant::now());
         match action {

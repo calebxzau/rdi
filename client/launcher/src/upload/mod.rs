@@ -12,6 +12,7 @@
 pub mod api;
 pub mod draft;
 pub mod drafts;
+mod diagnostics;
 pub mod files;
 pub mod archive;
 pub mod jar_meta;

@@ -85,6 +85,21 @@ where
     F: Fn(u64, Vec<u8>, String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    upload_with_retries(file, descriptor, options, upload_part, on_progress, || {}).await
+}
+
+pub async fn upload_with_retries<F, Fut>(
+    file: &Path,
+    descriptor: &Descriptor,
+    options: &Options,
+    upload_part: F,
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    on_retry: impl Fn() + Send + Sync + 'static,
+) -> Result<()>
+where
+    F: Fn(u64, Vec<u8>, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
     ensure!((1..=8).contains(&options.parallelism), "分片并发数必须在1到8之间");
     validate(file, descriptor)?;
     let acknowledged: std::collections::BTreeSet<u64> = descriptor.uploaded_parts.iter().copied().collect();
@@ -104,6 +119,7 @@ where
         upload_part: F,
         on_progress: P,
     }
+    let on_retry = Arc::new(on_retry);
     let shared = Arc::new(Shared {
         file: file.to_owned(),
         descriptor: descriptor.clone(),
@@ -116,6 +132,7 @@ where
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..shared.options.parallelism.min(shared.missing.len()) {
         let (shared, done_bytes, done_parts) = (shared.clone(), done_bytes.clone(), done_parts.clone());
+        let on_retry = on_retry.clone();
         workers.spawn(async move {
             loop {
                 let position = shared.next.fetch_add(1, Ordering::AcqRel);
@@ -133,6 +150,7 @@ where
                         Ok(()) => break,
                         Err(error) if is_retryable(&error) && retries < shared.options.retries => {
                             tracing::warn!(index, retries, error = %format!("{error:#}"), "上传分片失败，稍后重试");
+                            on_retry();
                             retries += 1;
                             tokio::time::sleep(delay).await;
                             delay = if delay > shared.options.max_retry_delay / 2 { shared.options.max_retry_delay } else { delay * 2 };

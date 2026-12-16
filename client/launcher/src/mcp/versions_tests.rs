@@ -59,14 +59,14 @@ fn the_list_names_mods_by_slug_or_id_and_says_who_may_change_them() {
         format!(
             "Version 1.0 of 甲包 (modpack_id={PACK}): status OK, 3 mods; the player can change it.\n\
              Mods: both 1, client 1, server 1, unknown 0\n\
-             3 mods (mod | side | platform project_id file_id):\n  \
-             jei | both | cf 238222 2382220\n  \
-             cf:111:1110 | client | cf 111 1110\n  \
-             mr:AbC:xyz | server | mr AbC xyz"
+             3 mods:\n  \
+             jei runs on both (cf project_id=238222, file_id=2382220).\n  \
+             cf:111:1110 runs on client (cf project_id=111, file_id=1110).\n  \
+             mr:AbC:xyz runs on server (mr project_id=AbC, file_id=xyz)."
         )
     );
     let (_, client) = call_text(&context, &runtime, "modpack_version_mod_list", args(json!({"side": "client"})));
-    assert!(client.ends_with("\n1 mod with side client (mod | side | platform project_id file_id):\n  cf:111:1110 | client | cf 111 1110"), "{client}");
+    assert!(client.ends_with("\n1 mod with side client:\n  cf:111:1110 runs on client (cf project_id=111, file_id=1110)."), "{client}");
     let (_, none) = call_text(&context, &runtime, "modpack_version_mod_list", args(json!({"query": "create"})));
     assert!(none.ends_with("\nNo mods matching \"create\"."), "{none}");
     let (error, missing) = call(&context, &runtime, "modpack_version_mod_list", json!({"modpack_id": PACK, "version": "2.0"}));

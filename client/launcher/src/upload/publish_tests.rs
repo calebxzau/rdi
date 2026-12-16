@@ -99,7 +99,7 @@ impl Setup {
 
     fn send(&self, api: &Arc<Fake>, cancel: &Cancellation) -> Result<String> {
         let progress = |message: String, fraction: Option<f32>| self.messages.lock().unwrap().push((message, fraction));
-        let run = Run { runtime: self.runtime.handle(), cancel, options: options(), progress: &progress, label: "测试包".into() };
+        let run = Run { task: None, runtime: self.runtime.handle(), cancel, options: options(), progress: &progress, label: "测试包".into() };
         publish::send(&run, api, &self.dir.join("pack_1.tar.zst"), &Target::New, |id| json!({"uploadId": id}))
     }
 }

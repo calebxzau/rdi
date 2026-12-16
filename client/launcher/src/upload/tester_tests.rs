@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A process that runs for half a minute unless stopped.
-fn sleeper() -> std::process::Child {
+pub(super) fn sleeper() -> std::process::Child {
     let mut command = if cfg!(windows) {
         let mut c = Command::new("ping");
         c.args(["-n", "30", "127.0.0.1"]);

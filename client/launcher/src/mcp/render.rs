@@ -1,8 +1,8 @@
 //! 2026-11-28 (`MCP-RESPONSE-PLAN.md`): tool results as short English text instead of JSON. The
 //! tools build structured values (`tools::run`, which the tests check); this module turns each into
 //! a few lines: a one-line outcome first, ids the agent passes back as `key=value`, the words that
-//! match tool arguments (`client`, `running`, `passed`…) exactly as in the schemas, lists as
-//! ` | ` rows under a header naming the columns, at most two levels, and a `Next:` line when there
+//! match tool arguments (`client`, `running`, `passed`…) exactly as in the schemas, short English lists
+//! with exact identifiers, at most two levels, and a `Next:` line when there
 //! is a next step. Empty values are left out. Data from the server or the pack (names, problems,
 //! log lines) stays as it is, often Chinese.
 use serde_json::Value;
@@ -70,7 +70,8 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_uploadable_list" => my_modpacks(value),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
-        "modpack_upload_draft_exec" => return value.to_string(),
+        "modpack_upload_draft_exec" => return command_output(value),
+        "modpack_upload_test_diagnose" => s(value).to_owned(),
         "modpack_upload_draft_edit" => edited(value),
         "modpack_upload_draft_mod_download" => downloads(value),
         "modpack_upload_draft_test" => test_started(value),
@@ -88,7 +89,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
             "Rebuilding {}; its mods cannot change until the build is done.\nNext: poll modpack_version_mod_list until the status is OK (FAIL means the build failed).",
             version_label(value)
         ),
-        _ => serde_json::to_string(value).unwrap_or_default(),
+        _ => format!("No result description is registered for {tool}."),
     };
     text.trim_end().to_owned()
 }
@@ -119,14 +120,14 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// `task_id=t42 "服务端测试" running 60%: 正在启动服务器`, or the error of a failed task.
+/// The latest task state, including the cause of failure.
 fn task_line(t: &Value) -> String {
-    let mut line = format!("task_id={} \"{}\" {}", s(&t["id"]), s(&t["title"]), s(&t["status"]));
+    let mut line = format!("task_id={} \"{}\" {}", s(&t["id"]), english(s(&t["title"])), s(&t["status"]));
     if let Some(percent) = t["progress_percent"].as_u64().filter(|_| t["status"] == "running") {
         let _ = write!(line, " {percent}%");
     }
-    if let Some(detail) = present(&t["error"]).or_else(|| present(&t["message"])) {
-        let _ = write!(line, ": {detail}");
+    if t["transfer"].is_null() && let Some(detail) = present(&t["error"]).or_else(|| present(&t["message"])) {
+        let _ = write!(line, ": {}", english(&detail));
     }
     line
 }
@@ -161,10 +162,10 @@ fn hosts(v: &Value) -> String {
     if hosts.is_empty() {
         return "No hosts.".into();
     }
-    let mut out = format!("{} (host_id | name | modpack version | status | players online):", plural(hosts.len(), "host", "hosts"));
+    let mut out = format!("{}:", plural(hosts.len(), "host", "hosts"));
     for h in hosts {
         let state = if h["can_play"] == true { s(&h["status"]).to_owned() } else { format!("{}, cannot be played", s(&h["status"])) };
-        let _ = write!(out, "\n  {} | {} | {} {} | {} | {}", s(&h["host_id"]), s(&h["name"]), s(&h["modpack"]), s(&h["modpack_version"]), state, h["online_players"]);
+        let _ = write!(out, "\n  Host {} is {} running {} {}. It is {} with {} online.", s(&h["host_id"]), s(&h["name"]), s(&h["modpack"]), s(&h["modpack_version"]), state, h["online_players"]);
     }
     out
 }
@@ -207,7 +208,7 @@ fn entered(v: &Value) -> String {
         }
         "installing" => format!("The modpack is downloading, task_id={}.\nNext: call host_play once the task is done.", s(&v["task_id"])),
         "java_missing" => "Java 25 (a full 64-bit JDK) is missing. Ask the player to enter the host in the launcher, which offers to download and install it.".into(),
-        _ => serde_json::to_string(v).unwrap_or_default(),
+        _ => "The launcher returned an unknown play outcome. Check launcher_status_get.".into(),
     }
 }
 
@@ -227,13 +228,13 @@ fn modpacks(v: &Value) -> String {
     let mut out = if packs.is_empty() {
         "No modpacks on this computer.".to_owned()
     } else {
-        format!("{} on this computer (id | name | version | source):", plural(packs.len(), "modpack", "modpacks"))
+        format!("{} on this computer:", plural(packs.len(), "modpack", "modpacks"))
     };
     for p in packs {
-        let _ = write!(out, "\n  {} | {} | {} | {}", s(&p["id"]), s(&p["name"]), s(&p["version"]), s(&p["kind"]));
+        let _ = write!(out, "\n  Modpack {} is {} {}, from {}.", s(&p["id"]), s(&p["name"]), s(&p["version"]), s(&p["kind"]));
     }
     if let Some(error) = present(&v["error"]) {
-        let _ = write!(out, "\nSome modpacks could not be read: {error}");
+        let _ = write!(out, "\nSome modpacks could not be read: {}", english(&error));
     }
     out
 }
@@ -251,10 +252,26 @@ fn tasks(v: &Value) -> String {
 fn task(v: &Value) -> String {
     let mut out = task_line(v);
     for step in list(&v["steps"]) {
-        let _ = write!(out, "\n  {} {}", s(&step["status"]), s(&step["title"]));
+        let _ = write!(out, "\n  {} {}", s(&step["status"]), english(s(&step["title"])));
         if let Some(detail) = present(&step["detail"]) {
-            let _ = write!(out, ": {detail}");
+            let _ = write!(out, ": {}", english(&detail));
         }
+    }
+    for event in list(&v["events"]) {
+        let _ = write!(out, "\n{}", s(event));
+    }
+    if v["transfer"].is_object() {
+        let t = &v["transfer"];
+        let _ = write!(out, "\nThe server has received {} of {}. The recent rate is {}, averaging {} this run. Last confirmation {}s ago. Retries so far {}.",
+            size(t["completed"].as_u64().unwrap_or_default()), size(t["total"].as_u64().unwrap_or_default()),
+            crate::upload::publish::human_speed(t["speed"].as_f64().unwrap_or_default()),
+            crate::upload::publish::human_speed(t["average"].as_f64().unwrap_or_default()), t["idle"], t["retries"]);
+        if let Some(seconds) = t["eta"].as_u64().filter(|n| *n>0) {
+            let _ = write!(out, " About {seconds}s remaining.");
+        }
+    }
+    if let Some(cursor) = v["event_id"].as_u64() && matches!(s(&v["status"]), "queued" | "running") {
+        let _ = write!(out, "\nCall task_get again with id={} and after_event={cursor}.", s(&v["id"]));
     }
     out
 }
@@ -293,7 +310,7 @@ fn game_tools(v: &Value) -> String {
         let description = s(&tool["description"]).trim().replace('\n', "\n  ");
         let _ = write!(out, "\n- {}: {description}", s(&tool["name"]));
         if let Some(schema) = tool.get("inputSchema").filter(|schema| !schema.is_null()) {
-            let _ = write!(out, "\n  arguments: {}", serde_json::to_string(schema).unwrap_or_default());
+            describe_arguments(&mut out, schema);
         }
     }
     out.push_str("\nNext: call one with game_tool_call, tool = its name, arguments as given.");
@@ -348,9 +365,9 @@ fn version_mods(v: &Value) -> String {
         let _ = write!(out, "\nNo mods{which}.");
         return out;
     }
-    let _ = write!(out, "\n{}{which} (mod | side | platform project_id file_id):", plural(rows.len(), "mod", "mods"));
+    let _ = write!(out, "\n{}{which}:", plural(rows.len(), "mod", "mods"));
     for m in rows {
-        let _ = write!(out, "\n  {} | {} | {} {} {}", s(&m["name"]), s(&m["side"]), s(&m["platform"]), s(&m["project_id"]), s(&m["file_id"]));
+        let _ = write!(out, "\n  {} runs on {} ({} project_id={}, file_id={}).", s(&m["name"]), s(&m["side"]), s(&m["platform"]), s(&m["project_id"]), s(&m["file_id"]));
     }
     out
 }
@@ -446,7 +463,7 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
                     let _ = write!(out, " at stage {stage}");
                 }
                 if let Some(error) = present(&t["error"]) {
-                    let _ = write!(out, ": {error}");
+                    let _ = write!(out, ": {}", english(&error));
                 }
                 list(&t["files"]).iter().for_each(|file| { let _ = write!(out, "\n    log: {}", s(file)); });
                 if console && !list(&t["last_lines"]).is_empty() {
@@ -454,6 +471,9 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
                 }
             }
             _ => {}
+        }
+        if let Some(text) = present(&t["diagnostic"]) {
+            let _ = write!(out, "\n    {text}");
         }
         if key == "server" && status == "not_run" {
             out.push_str(" (optional, the join test covers it)");
@@ -552,7 +572,7 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
     if let Some(folder) = folder {
         let _ = write!(out, "; the jars are in {}", folder.display());
     }
-    out.push_str(" (mod | side | mod_id version | jar):");
+    out.push_str(":");
     for (m, name) in rows {
         let mut side = s(&m["side"]).to_owned();
         if m["side_locked"] == true {
@@ -570,7 +590,7 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
             Some(jar) if folder.is_some() => std::path::Path::new(jar).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| jar.to_owned()),
             Some(jar) => jar.to_owned(),
         };
-        let _ = write!(out, "\n  {name} | {side} | {id} | {jar}");
+        let _ = write!(out, "\n  {name} runs on {side} ({id}). Jar: {jar}");
     }
 }
 
@@ -638,7 +658,7 @@ fn test_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
     if v["target"] == "join" {
         format!(
-            "Join test started, task_id={task}. It starts the test server, then a game window that joins it by itself; nobody has to play, and nobody should close the window.\nNext: poll modpack_upload_draft_get (without mods) until the join test is passed or failed."
+            "Join test started, task_id={task}. It starts the test server, then a game window that joins it by itself; nobody has to play, and nobody should close the window.\nNext: follow task_get until the test ends. Inspect warnings with modpack_upload_test_diagnose. Then check modpack_upload_draft_get."
         )
     } else {
         format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with task_get or modpack_upload_draft_get.")
@@ -654,3 +674,8 @@ fn upload_started(v: &Value) -> String {
         s(&v["task_id"])
     )
 }
+
+#[path = "prose.rs"]
+mod prose;
+use prose::*;
+pub(super) use prose::{failure,game_response};
