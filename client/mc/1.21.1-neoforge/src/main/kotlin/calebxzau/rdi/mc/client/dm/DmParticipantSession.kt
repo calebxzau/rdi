@@ -22,7 +22,13 @@ object DmParticipantSession {
 
     data class Participant(val hostId: UUID, val config: DmConfig, val candidateId: UUID)
 
-    private data class Expected(val hostId: UUID, val config: DmConfig, val address: String, var joinTicket: String?)
+    private data class Expected(
+        val hostId: UUID,
+        val config: DmConfig,
+        val address: String,
+        var joinTicket: String?,
+        val downloadBps: Long?,
+    )
 
     private var expected: Expected? = null
     private var active: Participant? = null
@@ -31,8 +37,8 @@ object DmParticipantSession {
     @Volatile private var startupMillis: Long? = null
 
     /** Called on the client thread right before connecting to a DM room at [address]. */
-    fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String) {
-        expected = Expected(hostId, config, address, joinTicket)
+    fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String, downloadBps: Long?) {
+        expected = Expected(hostId, config, address, joinTicket, downloadBps)
     }
 
     /**
@@ -79,7 +85,7 @@ object DmParticipantSession {
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
         active = participant
-        reporter = executor.submit { reportLoop(participant) }
+        reporter = executor.submit { reportLoop(participant, joining.downloadBps) }
     }
 
     fun onLoggingOut(minecraft: Minecraft) {
@@ -105,12 +111,8 @@ object DmParticipantSession {
         reporter = null
     }
 
-    private fun reportLoop(participant: Participant) {
+    private fun reportLoop(participant: Participant, downloadBps: Long?) {
         val client = DmHttpClient(participant.config)
-        val downloadBps = client.measureDownloadBps().getOrElse { error ->
-            logger.warn("DM download speed test failed", error)
-            null
-        }
         val uploadBps = client.measureUploadBps().getOrElse { error ->
             logger.warn("DM upload speed test failed", error)
             null

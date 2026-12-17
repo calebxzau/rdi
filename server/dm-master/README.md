@@ -52,6 +52,12 @@ Each guest login verifies membership through
 `GET /hosts/{hostId}/session/members/{accountId}` with the current
 `X-DM-Session`. The response contains a boolean.
 
+Takeover candidates may report `downloadBps` in bytes per second from a
+successful checkpoint or initial world download during this join. A cache hit
+omits the field and the master estimates 1,000,000 bytes per second. There is
+no dedicated download probe. The client still measures latency via `GET /info`
+and upload throughput via the authenticated `POST /speedtest/upload`.
+
 The active DM session uses `X-DM-Session: UUID` for roster and snapshot reads.
 `PUT` and `DELETE /hosts/{hostId}/sync-chunks` accept:
 

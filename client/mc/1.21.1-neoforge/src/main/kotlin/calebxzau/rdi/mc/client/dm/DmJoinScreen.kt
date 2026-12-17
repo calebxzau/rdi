@@ -86,10 +86,10 @@ class DmJoinScreen(
                     }
                 }
                 val cache = DmWorldCache(Minecraft.getInstance().gameDirectory.toPath(), id)
-                if (forceDownload || !cache.isPrepared) {
+                val downloadBps = if (forceDownload || !cache.isPrepared) {
                     update(token, "正在下载世界资料…")
-                    cache.downloadAndReplace(client) { generation.get() != token }.getOrThrow()
-                }
+                    cache.downloadAndReplace(client) { generation.get() != token }.getOrThrow().downloadBps
+                } else null
                 val host = client.getHost(id).getOrThrow()
                 if (host.gamePort == null || host.gamePort !in 1..65535) {
                     if (DmTakeoverService.canStartManually(host)) {
@@ -109,7 +109,10 @@ class DmJoinScreen(
                 val latestInfo = client.info().getOrThrow()
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
                 val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
-                JoinTarget(id, config, endpoint.host, endpoint.port, host.gamePort, host.name, endpoint.gameAddress(host.gamePort), joinTicket)
+                JoinTarget(
+                    id, config, endpoint.host, endpoint.port, host.gamePort, host.name,
+                    endpoint.gameAddress(host.gamePort), joinTicket, downloadBps,
+                )
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
                     if (generation.get() != token) return@execute
@@ -118,7 +121,7 @@ class DmJoinScreen(
                         redownloadButton?.active = true
                         return@execute
                     }
-                    DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket)
+                    DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
                     ConnectScreen.startConnecting(
                         parent,
                         Minecraft.getInstance(),
@@ -223,6 +226,7 @@ class DmJoinScreen(
         val name: String,
         val address: String,
         val joinTicket: String,
+        val downloadBps: Long?,
     )
 
     companion object {

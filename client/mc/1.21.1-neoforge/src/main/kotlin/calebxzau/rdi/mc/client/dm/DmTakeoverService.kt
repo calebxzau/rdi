@@ -269,7 +269,7 @@ object DmTakeoverService {
                 throw error
             }
             DmWorldCache.removeLevelPlayer(cache.world).getOrThrow()
-            DmWorldAssociationStore.write(cache.world, DmWorldAssociation(hostId, DmCheckpointMark(download?.cycleId))).getOrThrow()
+            DmWorldAssociationStore.write(cache.world, DmWorldAssociation(hostId, DmCheckpointMark(download.checkpoint?.cycleId))).getOrThrow()
             if (!isCurrent(current)) return false
             status = "正在打开世界…"
             onClient(current) {

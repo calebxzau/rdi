@@ -230,7 +230,6 @@ pub fn router(state: AppState) -> Router {
             "/hosts/{host_id}/takeover/{claim_id}",
             put(renew_takeover).delete(release_takeover),
         )
-        .route("/speedtest/download", get(speed_test_download))
         .route("/speedtest/upload", post(speed_test_upload))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1146,36 +1145,7 @@ async fn release_takeover(
     json(Response::<()>::empty())
 }
 
-const SPEED_TEST_BYTES: usize = 2 * 1024 * 1024;
 const SPEED_TEST_MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
-
-/// Incompressible bytes, so a compressing proxy cannot inflate the measured speed.
-fn speed_test_payload() -> &'static [u8] {
-    static PAYLOAD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    PAYLOAD.get_or_init(|| {
-        let mut value = 0x9e37_79b9_7f4a_7c15_u64;
-        (0..SPEED_TEST_BYTES)
-            .map(|_| {
-                value ^= value << 13;
-                value ^= value >> 7;
-                value ^= value << 17;
-                (value >> 24) as u8
-            })
-            .collect()
-    })
-}
-
-async fn speed_test_download() -> HttpResponse {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from(speed_test_payload()),
-    )
-        .into_response()
-}
 
 async fn speed_test_upload(request: Request) -> HttpResponse {
     match to_bytes(request.into_body(), SPEED_TEST_MAX_UPLOAD_BYTES).await {
@@ -2408,7 +2378,6 @@ mod tests {
             ("POST", format!("/hosts/{room}/takeover")),
             ("PUT", format!("/hosts/{room}/takeover/{claim}")),
             ("DELETE", format!("/hosts/{room}/takeover/{claim}")),
-            ("GET", "/speedtest/download".to_owned()),
             ("POST", "/speedtest/upload".to_owned()),
         ] {
             for bad in [
@@ -2492,7 +2461,7 @@ mod tests {
         let app = router(unit_state(config));
         let ticket = valid_ticket(tickets::AUDIENCE_API, TEST_PLAYER, None);
         assert_eq!(
-            status_with(&app, "GET", "/speedtest/download", Some(&ticket)).await,
+            status_with(&app, "POST", "/speedtest/upload", Some(&ticket)).await,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
@@ -3504,7 +3473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speed_test_routes_serve_and_accept_bounded_payloads() {
+    async fn speed_test_only_accepts_bounded_uploads() {
         let dir = tempdir().unwrap();
         let config = Config {
             data_dir: dir.path().to_path_buf(),
@@ -3521,9 +3490,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(bytes.len(), SPEED_TEST_BYTES);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["msg"], "route not found");
         let response = app
             .clone()
             .oneshot(

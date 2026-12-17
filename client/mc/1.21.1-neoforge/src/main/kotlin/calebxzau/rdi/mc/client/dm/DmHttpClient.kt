@@ -40,6 +40,7 @@ data class DmHostInfo(
     val checkpointSequence: Long = 0,
 )
 data class DmCheckpointDownload(val sequence: Long, val cycleId: UUID?)
+data class DmWorldDownload(val checkpoint: DmCheckpointDownload?, val downloadBps: Long?)
 data class DmCandidateMetrics(
     val startupMs: Long?,
     val maxMemoryBytes: Long,
@@ -268,25 +269,30 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         hostInfo(parseResponse(response.body(), response.statusCode()))
     }
 
-    fun downloadWorldInit(id: UUID, destination: Path): Result<Unit> = runCatching {
-        val response = client.send(
-            playerRequest("hosts/$id/world-init").GET().build(),
-            HttpResponse.BodyHandlers.ofInputStream(),
-        )
+    /** Measure just the successful ZIP request and copy, before extraction or world replacement. */
+    fun downloadWorld(id: UUID, destination: Path, initial: Boolean): Result<DmWorldDownload> = runCatching {
+        val path = if (initial) "world-init" else "world-checkpoint/download"
+        val request = playerRequest("hosts/$id/$path").GET().build()
+        destination.parent?.let(Files::createDirectories)
+        val started = System.nanoTime()
+        val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
         val contentType = response.headers().firstValue("Content-Type").orElse("")
         if (!contentType.lowercase().startsWith("application/zip")) {
             val body = response.body().use { it.readBytes().toString(Charsets.UTF_8) }
-            parseResponse(body, response.statusCode())
-            error("DM服务器没有返回初始化ZIP")
+            if (initial) parseResponse(body, response.statusCode()) else parseCheckpointResponse(body, response.statusCode())
+            error("DM服务器没有返回世界ZIP")
         }
-        destination.parent?.let(Files::createDirectories)
-        response.body().use { input ->
-            BufferedInputStream(input).use { source ->
-                Files.newOutputStream(destination).use { output ->
-                    BufferedOutputStream(output).use { target -> source.copyTo(target) }
-                }
-            }
+        val bytes = response.body().use { input ->
+            require(response.statusCode() == 200) { "DM服务器返回HTTP${response.statusCode()}" }
+            Files.newOutputStream(destination).buffered().use { output -> input.copyTo(output) }
         }
+        val elapsed = System.nanoTime() - started
+        val headers = response.headers()
+        val checkpoint = if (initial) null else DmCheckpointDownload(
+            headers.firstValue("X-DM-Checkpoint-Sequence").orElseThrow { IllegalStateException("世界checkpoint响应缺少序号") }.toLong(),
+            headers.firstValue("X-DM-Checkpoint-Cycle").map(UUID::fromString).orElse(null),
+        )
+        DmWorldDownload(checkpoint, if (bytes > 0 && elapsed > 0) bytesPerSecond(bytes, elapsed) else null)
     }
 
     fun isSessionMember(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
@@ -371,14 +377,6 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         )
     }
 
-    fun downloadWorldCheckpoint(id: UUID, destination: Path): Result<DmCheckpointDownload> =
-        downloadZip("hosts/$id/world-checkpoint/download", destination).mapCatching { headers ->
-            DmCheckpointDownload(
-                headers.firstValue("X-DM-Checkpoint-Sequence").orElseThrow { IllegalStateException("世界checkpoint响应缺少序号") }.toLong(),
-                headers.firstValue("X-DM-Checkpoint-Cycle").map(UUID::fromString).orElse(null),
-            )
-        }
-
     fun reportCandidate(hostId: UUID, candidateId: UUID, metrics: DmCandidateMetrics): Result<Unit> = runCatching {
         val body = JsonObject().apply {
             metrics.startupMs?.let { addProperty("startupMs", it) }
@@ -442,18 +440,6 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         }
     }
 
-    fun measureDownloadBps(): Result<Long> = runCatching {
-        val started = System.nanoTime()
-        val response = client.send(
-            playerRequest("speedtest/download").timeout(Duration.ofSeconds(60)).GET().build(),
-            HttpResponse.BodyHandlers.ofInputStream(),
-        )
-        checkAuthenticated(response.statusCode())
-        require(response.statusCode() == 200) { "测速下载返回HTTP${response.statusCode()}" }
-        val bytes = response.body().use { input -> input.transferTo(java.io.OutputStream.nullOutputStream()) }
-        bytesPerSecond(bytes, System.nanoTime() - started)
-    }
-
     fun measureUploadBps(bytes: Int = SPEED_TEST_UPLOAD_BYTES): Result<Long> = runCatching {
         val payload = ByteArray(bytes).also { java.util.Random().nextBytes(it) }
         val started = System.nanoTime()
@@ -471,7 +457,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
 
     private fun bytesPerSecond(bytes: Long, elapsedNanos: Long): Long {
         require(bytes > 0) { "测速没有传输数据" }
-        return maxOf(1L, bytes * 1_000_000_000L / maxOf(1L, elapsedNanos))
+        return maxOf(1L, (bytes * 1_000_000_000.0 / maxOf(1L, elapsedNanos)).toLong())
     }
 
     private fun sendCheckpointJson(builder: HttpRequest.Builder): JsonObject {
@@ -825,19 +811,6 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         json.get("maxPathBytes").asInt,
         json.get("maxPathDepth").asInt,
     )
-
-    private fun downloadZip(path: String, destination: Path): Result<java.net.http.HttpHeaders> = runCatching {
-        val response = client.send(playerRequest(path).GET().build(), HttpResponse.BodyHandlers.ofInputStream())
-        val contentType = response.headers().firstValue("Content-Type").orElse("")
-        if (!contentType.lowercase().startsWith("application/zip")) {
-            val body = response.body().use { it.readBytes().toString(Charsets.UTF_8) }
-            parseCheckpointResponse(body, response.statusCode())
-            error("DM服务器没有返回checkpointZIP")
-        }
-        destination.parent?.let(Files::createDirectories)
-        response.body().use { input -> Files.newOutputStream(destination).use { output -> input.copyTo(output) } }
-        response.headers()
-    }
 
     private fun parseResponse(body: String, status: Int): JsonObject {
         checkAuthenticated(status)

@@ -437,6 +437,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_join_without_download_speed_still_qualifies() {
+        let metrics: CandidateMetrics = serde_json::from_value(serde_json::json!({
+            "startupMs": 30000,
+            "maxMemoryBytes": 8_u64 << 30,
+            "cpuCores": 8,
+            "rttMs": 40,
+            "uploadBps": 1000000
+        }))
+        .unwrap();
+        metrics.validate().unwrap();
+        assert!(metrics.qualified());
+        assert_eq!(metrics.download_bps, None);
+        assert_eq!(metrics.estimate_ms(10 * FALLBACK_DOWNLOAD_BPS), 40_000);
+    }
+
+    #[test]
     fn collects_claims_for_the_window_then_grants_the_fastest() {
         let takeovers = Takeovers::default();
         let host = Uuid::now_v7();

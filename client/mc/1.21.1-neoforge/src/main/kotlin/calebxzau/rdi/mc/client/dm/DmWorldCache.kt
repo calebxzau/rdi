@@ -25,20 +25,19 @@ class DmWorldCache(private val gameDirectory: Path, val hostId: UUID) {
 
     /**
      * Replaces the cached world with the latest checkpoint, falling back to the room's initial
-     * world only when the master says no checkpoint exists yet (then the result is null). Any other
+     * world only when the master says no checkpoint exists yet (then checkpoint is null). Any other
      * failure must not fall back: hosting the initial world would throw away the room's progress.
      */
-    fun downloadAndReplace(client: DmHttpClient, cancelled: () -> Boolean): Result<DmCheckpointDownload?> = runCatching {
+    fun downloadAndReplace(client: DmHttpClient, cancelled: () -> Boolean): Result<DmWorldDownload> = runCatching {
         Files.createDirectories(directory)
         val parentDirectory = directory.parent ?: error("DM缓存目录没有父目录")
         val zip = Files.createTempFile(parentDirectory, "world-init-", ".zip")
         val staging = Files.createTempDirectory(parentDirectory, "world-staging-")
         var published = false
         try {
-            val download = client.downloadWorldCheckpoint(hostId, zip).getOrElse { error ->
+            val download = client.downloadWorld(hostId, zip, initial = false).getOrElse { error ->
                 if (!isNoCheckpoint(error)) throw IOException("房间的世界暂时无法下载，请稍后再试", error)
-                client.downloadWorldInit(hostId, zip).getOrThrow()
-                null
+                client.downloadWorld(hostId, zip, initial = true).getOrThrow()
             }
             DmWorldInitArchive.extract(zip, staging).getOrThrow()
             if (cancelled()) throw CancellationException("下载已取消")
