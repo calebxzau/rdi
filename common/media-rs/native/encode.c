@@ -152,7 +152,7 @@ static int flac(Audio *a) {
     return a->status ? a->status : (ok ? OK : BAD_INPUT);
 }
 
-int encode_sound(const float *pcm, unsigned frames, unsigned rate, Sink sink, void *ctx) {
+int encode_sound(const float *pcm, unsigned frames, unsigned rate, int32_t serial, Sink sink, void *ctx) {
     if (!frames) return BAD_INPUT;
     int status = ENCODER_FAILED, err;
     unsigned wanted = (unsigned)(((uint64_t)frames * 24000 + rate - 1) / rate);
@@ -174,7 +174,9 @@ int encode_sound(const float *pcm, unsigned frames, unsigned rate, Sink sink, vo
         if (err || produced + tail != wanted) goto done;
     }
     enc = ope_encoder_create_pull(comments, 24000, 2, 0, &err);
-    if (!enc || ope_encoder_ctl(enc, OPUS_SET_BITRATE(48000)) ||
+    // Set the stream serial before libopusenc writes headers or generates a random one.
+    if (!enc || ope_encoder_ctl(enc, OPE_SET_SERIALNO(serial)) ||
+        ope_encoder_ctl(enc, OPUS_SET_BITRATE(48000)) ||
         ope_encoder_ctl(enc, OPE_SET_COMMENT_PADDING(0)) ||
         ope_encoder_write_float(enc, out, wanted) || ope_encoder_drain(enc)) goto done;
     unsigned char *page;
@@ -191,10 +193,10 @@ done:
     return status;
 }
 
-int convert_sound(const uint8_t *data, size_t len, int is_flac, Sink sink, void *ctx) {
+int convert_sound(const uint8_t *data, size_t len, int is_flac, int32_t serial, Sink sink, void *ctx) {
     Audio a = {data, len};
     int status = is_flac ? flac(&a) : vorbis(&a);
-    if (!status) status = encode_sound(a.pcm, a.frames, a.rate, sink, ctx);
+    if (!status) status = encode_sound(a.pcm, a.frames, a.rate, serial, sink, ctx);
     free(a.pcm);
     return status;
 }

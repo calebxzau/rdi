@@ -1,4 +1,5 @@
 use crate::{audio::Decoder, avif, guard};
+use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::io::Read;
 
@@ -17,8 +18,22 @@ unsafe extern "C" {
         sink: Sink,
         ctx: *mut c_void,
     ) -> i32;
-    fn encode_sound(pcm: *const f32, frames: u32, rate: u32, sink: Sink, ctx: *mut c_void) -> i32;
-    fn convert_sound(input: *const u8, n: usize, flac: i32, sink: Sink, ctx: *mut c_void) -> i32;
+    fn encode_sound(
+        pcm: *const f32,
+        frames: u32,
+        rate: u32,
+        serial: i32,
+        sink: Sink,
+        ctx: *mut c_void,
+    ) -> i32;
+    fn convert_sound(
+        input: *const u8,
+        n: usize,
+        flac: i32,
+        serial: i32,
+        sink: Sink,
+        ctx: *mut c_void,
+    ) -> i32;
 }
 
 // The adapters synchronously supply one AVIF or a sequence of Ogg pages.
@@ -160,15 +175,26 @@ pub unsafe extern "C" fn rdi_ogg_transcode(input: *const u8, n: usize, out: *mut
                 return BAD_INPUT;
             };
             let ctx = std::ptr::from_mut(v).cast();
+            // The Ogg page stores this field little-endian. Keep the first four
+            // digest bytes unchanged, independently of path, thread and host order.
+            let serial = || {
+                let hash = Sha256::digest(bytes);
+                i32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])
+            };
             if header.starts_with(b"OpusHead") {
                 match opus_pcm(bytes) {
-                    Ok(pcm) => {
-                        encode_sound(pcm.as_ptr(), (pcm.len() / 2) as u32, 48000, append, ctx)
-                    }
+                    Ok(pcm) => encode_sound(
+                        pcm.as_ptr(),
+                        (pcm.len() / 2) as u32,
+                        48000,
+                        serial(),
+                        append,
+                        ctx,
+                    ),
                     Err(code) => code,
                 }
             } else if header.starts_with(b"\x01vorbis") || header.starts_with(b"\x7fFLAC") {
-                convert_sound(input, n, i32::from(header[0] == 127), append, ctx)
+                convert_sound(input, n, i32::from(header[0] == 127), serial(), append, ctx)
             } else {
                 BAD_INPUT
             }

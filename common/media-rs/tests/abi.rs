@@ -153,6 +153,36 @@ fn rejects_long_and_invalid_sounds() {
 }
 
 #[test]
+fn ogg_bytes_are_stable_across_repeated_and_concurrent_uploads() {
+    use sha2::{Digest, Sha256};
+    for name in [
+        "dual-tone",
+        "mono-tone",
+        "surround-tone",
+        "vorbis-tone",
+        "flac-tone",
+    ] {
+        let input = sample(&format!("{name}.ogg"));
+        let expected = transcode(&input).unwrap();
+        assert_eq!(&expected[14..18], &Sha256::digest(&input)[..4], "{name}");
+        assert!(
+            transcode(&input).unwrap() == expected,
+            "{name}: repeated encoding differs"
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(
+                        transcode(&input).unwrap() == expected,
+                        "{name}: concurrent encoding differs"
+                    );
+                });
+            }
+        });
+    }
+}
+
+#[test]
 fn transcode_matches_legacy_sound() {
     use base64::Engine;
     for name in [
