@@ -1,6 +1,6 @@
 # DM存档同步与锚点差量预下载实施计划 v3
 
-2026-12-20 · **二轮评审定案版架构与协议详规（尚未实施）** · 首批支持Minecraft 1.21.1 NeoForge · 演进自[v2](dm-world-prefetch-and-delta-sync-v2.md)与[原方案](dm-world-prefetch-and-delta-sync.md)
+2026-12-20 · **三轮评审闭环定案版架构与协议详规（尚未实施）** · 首批支持Minecraft 1.21.1 NeoForge · 演进自[v2](dm-world-prefetch-and-delta-sync-v2.md)与[原方案](dm-world-prefetch-and-delta-sync.md)
 
 ## 1. 目标、原则与v2→v3核心调整
 
@@ -18,8 +18,8 @@
 | **MCA落盘压缩格式** | DM区块拟用ID 8，考虑单人兼容 | **方案4B**：RDI存档仅限RDI内打开，不需兼容外部工具；DM世界与`dm-master`统一沿用压缩ID 8（Zstd L7，`RegionZstdStreams`），兼容读旧zlib并验证首开前注册时序 | 复用RDI已有成熟代码，自带帧校验和，全链路透传免重压缩 |
 | **传输与封装格式** | 旧版ZIP外层（格式v6） | **流方案B**：全链路彻底告别ZIP与tar，统一**极简顺序二进制条目流**；上传、journal、`PATCH`、`/entries`直接透传ID 8独立帧；仅首次`03 WORLD`下发「压缩完整`manifest.bin` + 原始条目顺序流套外层Zstd流」 | 消除ZIP尾目录无法续传和tar 512B头安全面；首次冷拉取吃跨区块压缩率（待实测），同时支持断流逐条续传 |
 | **两端同构存储引擎** | 服务端`world/`原地改写`.mca`（`anvil.rs`）+ 全局`gate`锁；客户端`rdi/dm/<hostId>/world` + `DEL/` | **方案6.8-B + P0-3**：客户端只读缓存与`dm-master`服务端统一通过`ObjectStore`抽象采用**房间内条目级不可变对象池`objects/<0..f>/` + 不可变`manifests/` + 写槽串行GC**；客户端仅在托管/接管时零重压缩物化`.mca`到独立可写`hosting/`；**移除服务端`anvil.rs`与客户端`DEL/`归档** | 服务端读写天然无锁并发、2A上一锚点`E_{k-1}`零拷贝、消除GC写入与ABA竞态；客户端无位图零损坏窗口续传，105切106零搬运复用，避开Windows目录重命名锁 |
-| **建房、直开、采集与上传** | 就地往`saves/`写`rdi/host.json`；`initial-world`与`checkpoint`双管线；`saveEverything`+`mDmRegionFile`；每轮查`/files` `/regions` `/region` | **P0-1 + P0-2 + P0-6/7/9**：建房上传初始共享范围`DMIN`（带`createRequestId`幂等）直落**`sequence = 1`**（服务端分配`hostId`），原`saves/`永不改动，同时完整拷贝原世界到`hosting/`保留远处老建筑；消灭`NoCheckpoint`双管线；三路开房合三为一；采用同tick内存压平+**0脏追踪Hook全采已加载列+房主后台`semanticHash`去重**+`SavedData`/离线玩家档写入时间戳追踪+`DmFinalSaveMonitor`退出保存完整性判定；房主每轮0次前置扫盘查询 | 杜绝单人档污染/分叉、老世界远处建筑丢失与误回退初始世界；彻底消除脏位追踪漏采（熔炉/机器/可变附件/计划刻清空）、`SavedData`/离线玩家档跨tick混装、静态区块因`LastUpdate`重复上传以及异常退出残盘覆盖健康存档 |
-| **退出恢复与选举排序** | 预设30秒起步；选举用`download_ms + startup_ms` | **方案5A+5B + P0-5/8 + P1-3**：保留`PresenceState::Leaving`保护、补最终注册实际基准校验与`FinalSaveResult`门禁；未确认退出严格区分完整`DMUP`包（成员票据离线核对`GET /hosts/{hostId}` + 新会话重封装上传）与可能断电撕裂的`hosting/`（崩溃/保存失败默认推荐服务端已验证存档，残留进`rescue/`）；选举改为**基于锚点与补丁链的6档剩余量估算 + ≤5秒热接管分桶 + `rtt_ms + upload_penalty_ms`加权排序**；P0b-1停顿实测决定起步周期 | 避免开机整合包加载时间与保守整包估算打废Tier 0热接管分桶；防止选出高延迟/窄上行房主；消除跨会话`DMUP`恢复协议矛盾；防止把断电撕裂或保存失败的本地世界当作默认推荐传播给全房间 |
+| **建房、直开、采集与上传** | 就地往`saves/`写`rdi/host.json`；`initial-world`与`checkpoint`双管线；`saveEverything`+`mDmRegionFile`；每轮查`/files` `/regions` `/region` | **P0-1/2/6/7/9/10～13**：建房上传初始共享范围`DMIN`（带`createRequestId`幂等）直落**`sequence = 1`**（服务端分配`hostId`），原`saves/`永不改动，同时完整拷贝原世界到`hosting/`保留远处老建筑；消灭`NoCheckpoint`双管线；三路开房合三为一；`preflight`拦截鼠标光标与临时菜单持物；主线程压平+**0脏追踪Hook全采已加载列+房主后台`semanticHash`去重**+全会话`DmSaveHealthTracker`（单调`writeGeneration`与`safeReplace`结果监控）+卸载/退出`keepSet`强制`setUnsaved(true)`落盘；房主每轮0次前置扫盘查询 | 杜绝单人档污染/分叉、老世界远处建筑丢失与误回退初始世界；彻底消除光标/合成栏丢物、脏位追踪漏采与退出/卸载未置脏回档、同tick/跨tick`SavedData`与玩家档混装、退出前玩家保存静默失败以及静态区块因`LastUpdate`重复上传 |
+| **退出恢复与选举排序** | 预设30秒起步；选举用`download_ms + startup_ms` | **方案5A+5B + P0-5/8 + P1-3/4**：保留`PresenceState::Leaving`保护、补最终注册实际基准校验与全会话`FinalSaveResult`门禁；未确认退出严格区分完整`DMUP`包（成员票据离线核对`GET /hosts/{hostId}` + 新会话重封装上传）与可能断电撕裂的`hosting/`（崩溃/保存失败默认推荐服务端已验证存档，残留进`rescue/`）；选举采用**基于锚点与补丁链的6档剩余量估算（与接管两段追齐`PATCH(A)→MANIFEST(L)`精确对齐） + ≤5秒热接管分桶 + `rtt_ms + upload_penalty_ms`加权排序**；P0b-1停顿实测决定起步周期 | 避免开机整合包加载时间与保守整包估算打废Tier 0热接管分桶，且选举估算与实际接管下载路径完全一致；防止选出高延迟/窄上行房主；消除跨会话`DMUP`恢复协议矛盾；防止把断电撕裂或保存失败的本地世界当作默认推荐传播给全房间 |
 
 ### 核心参数与状态
 
@@ -64,7 +64,7 @@
    - 坐标推导：`chunkX = regionX * 32 + (slot & 31)`，`chunkZ = regionZ * 32 + (slot >> 5)`
 3. **非区块文件与目录段**：`fileEntryCount(VarInt)`，按规范化相对路径UTF-8无符号字节序严格升序，公共字节前缀压缩：
    - `prefixBytes(VarInt)`（首条必须为0，后续`<= prevPath.len`）+ `suffixBytes(VarInt)` + `suffix` + `kind:u8(0=RAW, 1=NBT, 2=DIR)`
-   - 仅文件（`kind 0/1`）追加：`rawHash(8B)` + `rawSize(VarInt)`（`RAW`允许0字节空文件，`NBT`必须`>= 1`；目录到`kind`为止）
+   - 仅文件（`kind 0/1`）追加：`rawHash(8B)` + `rawSize(VarInt)`（`RAW`允许0字节空文件，`NBT`必须`>= 1`；**0字节`RAW`固定校验`rawHash == rapidhash_v3(b"")`并按内联空字节处理，双端均不写入`objects/`也不经`/entries`拉取**，确保`objects/`内任何合法文件恒满足`rawSize >= 1`且磁盘大小`>= 1`；目录到`kind`为止）
    - 严格校验UTF-8、无重复路径、无文件/目录同名、无路径以文件作父目录
 
 **两项确定性派生（零额外字段）**：
@@ -95,7 +95,7 @@
 | 流类型与魔数 | 头部字段 | 载荷序列（按编号严格升序） | 校验与说明 |
 |---|---|---|---|
 | **建房初始流 `DMIN`**<br>`POST /hosts` | `"DMIN"(4B)` + `ver:u8(1)` + `metaJson(len+UTF8)`（含**`createRequestId: UUIDv7`**、name/modpackId/packVer/modFingerprint/hostPlayerId/capturedAtMs）+ `manifestZst(len+bytes)`（`seq=1`, `hostId=全0`） | 全部`entryIndex(0..N-1)`：`entryIndex(VarInt)` + `codec:u8(0 RAW / 1 ZSTD_L7)` + `payloadLen(VarInt)` + `payload` | 尾`streamSha1(20B)`；服务端按`(creator_id, createRequestId)`去重实现建房幂等（重试且`streamSha1`相同直接返回已创建的`hostId + VersionId(1)`，不同返`409`）；首次创建生成`hostId = Uuid::now_v7()`，重写带`hostId`的正式`manifest.bin`并重算`manifestSha1`，提交为`sequence = 1`并返回 |
-| **房主权威上传 & Journal `DMUP`**<br>`POST .../upload` | `"DMUP"(4B)` + `ver:u8(1)` + `hostId(16B)` + `sessionId(16B)` + `hostPlayerId(16B)` + `capturedAtMs(u64 LE)` + `modFpJson(len+UTF8)`（0表示未变）+ `deltaZst(len+bytes)` + `changesSha1(20B)` | 全部`payloadIndex(0..M-1)`：`payloadIndex(VarInt)` + `codec:u8(0 RAW / 1 ZSTD_L7 / 2 REUSE_BASE)` + `payloadLen(VarInt)` + `payload` | 全流SHA-1即`uploadSha1`（核对HTTP头`X-DM-Upload-Sha1`）；`sessionId`强绑定当前活托管会话，服务端拒绝旧会话原始包直传（跨会话恢复见6.4重封装流程）；`REUSE_BASE`正文0B，仅限`(kind, rawHash, rawSize)`已存在于基准对象池；验证通过后原样作`journal/<seq>.bin` |
+| **房主权威上传 & Journal `DMUP`**<br>`POST .../upload` | `"DMUP"(4B)` + `ver:u8(1)` + `hostId(16B)` + `sessionId(16B)` + `hostPlayerId(16B)` + `capturedAtMs(u64 LE)` + `modFpJson(len+UTF8)`（0表示未变）+ `deltaZst(len+bytes)` + `changesSha1(20B)` | 全部`payloadIndex(0..M-1)`：`payloadIndex(VarInt)` + `codec:u8(0 RAW / 1 ZSTD_L7 / 2 REUSE_BASE)` + `payloadLen(VarInt)` + `payload` | 全流SHA-1即`uploadSha1`（核对HTTP头`X-DM-Upload-Sha1`）；`sessionId`强绑定当前活托管会话，服务端拒绝旧会话原始包直传（跨会话恢复见6.4重封装流程）；`REUSE_BASE`正文0B，**仅限`(kind, rawHash, rawSize)`被`baseManifest`实际引用**（禁止依赖服务端尚未GC的历史孤立对象）；全部合法性与冲突预检通过后原样作`journal/<seq>.bin` |
 | **锚点共享补丁 `DMPT`**<br>`history/*.patch` & `01 PATCH`段体 | `"DMPT"(4B)` + `ver:u8(1)` + `deltaZst(len+bytes)` + `changesSha1(20B)`（不含房主私有字段） | 全部`payloadIndex(0..M-1)`：`payloadIndex(VarInt)` + `codec:u8(0 RAW / 1 ZSTD_L7 / 2 REUSE_BASE / 3 ZSTD_L3_DELTA)` + `payloadLen(VarInt)` + `payload` | `ZSTD_L3_DELTA`隐式使用`E_{k-1}`中**同一逻辑键**原始NBT作字典，省去每条11B字典标识；仅含索引严格小于Full时采用Delta |
 | **首次整包流 `DMWD`**<br>`03 WORLD`体 | 明文头：`"DMWD"(4B)` + `ver:u8(1)` + `manifestZst(len+bytes)` | 紧跟**单帧外层流式Zstd(L3, 带checksum)**；解压内按`entryIndex(0..N-1)`顺序写：`entryIndex(VarInt)` + `rawBytes[manifest[i].rawSize]` | 边解压边核对`rawHash`并转ID 8 Zstd L7入`objects/`；断流前已解完条目全保留，重连切`/entries`补余量；跨区块压缩节省率及服务端重压CPU待P0e实测（离线区块参考复测：44条基地省3.54%，8,426条旧大世界省93.61%） |
 
@@ -124,10 +124,13 @@
         - `TAKEOVER`：`base == L` → `0x00 CURRENT`；`base.seq == L.seq`但三元组不匹配 → `0x02 MANIFEST(L)`；`base.seq < L.seq`进入步骤5。
         - `PREFETCH`：
           - `base.seq == L.seq`：若`base == L` → `0x00 CURRENT`；若摘要或`cycleId`不匹配 → **临时将目标提升为`T = L`并返回`0x02 MANIFEST(L)`修复**（严禁退回`MANIFEST(A)`降级）；
-          - `A.seq < base.seq < L.seq`（例如接管失败后本地停在115、锚点110、权威117）：核对`dm-master`内存保存的`A..L`权威提交头链，若`base`命中真实历史提交 → 返回**`0x00 CURRENT`**（绝不降级，等待下一锚点`>= base.seq`）；若三元组不匹配 → **临时将目标提升为`T = L`并返回`0x02 MANIFEST(L)`修复**；
+          - `A.seq < base.seq < L.seq`（例如接管失败后本地停在115、锚点110、权威117）：核对`dm-master`内存保存的`A..L`权威提交头链，若`base`命中真实历史提交 → 返回**`0x00 CURRENT`**（绝不降级，等待下一锚点`>= base.seq`）；若三元组不匹配或服务端重启后该内存链缺失 → **临时将目标提升为`T = L`并返回`0x02 MANIFEST(L)`核验修复**；
           - `base.seq == A.seq`：若`base == A` → `0x00 CURRENT`；若不匹配 → `0x02 MANIFEST(A)`；
           - `base.seq < A.seq`：进入步骤5。
-     5. **下发路径**：`EMPTY`→`0x03 WORLD(T)`；`REPAIR`→`0x02 MANIFEST(T)`；`base.seq < T.seq`时若`history/`存在`base→T`的连续锚点链（≤64段）且总字节优于补缺/整包估算→`0x01 PATCH(T)`，否则→`0x02 MANIFEST(T)`（统一方案A）。
+     5. **下发路径（含P1-4接管两段追齐）**：
+        - `EMPTY`→`0x03 WORLD(T)`；`REPAIR`→`0x02 MANIFEST(T)`；
+        - **`TAKEOVER`且`base.seq < A.seq < L.seq`**：若`history/`存在`base→A`连续锚点链（≤64段）且`patchChainBytes(base→A) + anchorToLatestFullBytes(A→L)`严格优于直补Full估算 → **先返回`0x01 PATCH(A)`**；客户端应用推进到本地`A`后立即再调`/sync(TAKEOVER)`拉`0x02 MANIFEST(L)`+`/entries`直至收到`0x00 CURRENT`才允许开服（零新消息类型，与6.5选举估算完全一致）；
+        - 其余`base.seq < T.seq`：若`history/`存在`base→T`连续锚点链（≤64段）且总字节优于补缺/整包估算→`0x01 PATCH(T)`，否则→`0x02 MANIFEST(T)`（统一方案A）。
    - 成功响应（200，`application/octet-stream`）：`ver:u8(1)` + `result:u8` + `nextPollSec:u16 LE` +
      - `0x00 CURRENT`：结束（总长**4B**）
      - `0x01 PATCH`：`target: VersionId` + `segmentCount(VarInt 1..=64)` + `N × (patchLen:VarInt, DMPT)`
@@ -144,7 +147,7 @@
 
 ---
 
-## 3. P0b-1　房主同tick采集与退出保存一致性方案（P0-1/P0-6/P0-7/P0-9已定案，首个前置验证门槛）
+## 3. P0b-1　房主同tick采集与退出保存一致性方案（P0-1/6/7/9/10～13已定案，首个前置验证门槛）
 
 ### 3.1 架构替换与源码级关键修复
 **彻底放弃现行`saveEverything(true, false, false)` + [mDmRegionFile.java](../client/mc/1.21.1-neoforge/src/main/java/calebxzau/rdi/mc/client/mixin/mDmRegionFile.java) + [DmRegionChangeLog.kt](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmRegionChangeLog.kt)**；以仓库内已有[DmSnapshotMemoryCapture.kt](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmSnapshotMemoryCapture.kt)为底座，将在线玩家档、`level.dat`、`DimensionDataStorage`和`keepSet`三类区块全部冻结在同一`ServerTickEvent.Post`边界。对照本地NeoForge 21.1.250源码，必须落实以下5项硬修正：
@@ -162,38 +165,48 @@
    - 守卫激活期间任意一处触发报错 → 立即作废整轮采集（或标定最终保存失败）、记录完整Mod/坐标/异常栈并退避重试，**绝不提交缺机器或缺附件的残缺存档**。
 3. **`level.dat`完整构造与显式去`Player`**：
    - 对照`LevelStorageSource.saveDataTag`与`PrimaryLevelData.createTag`源码：更新`worldBorder`/`customBossEvents`/`dragonFight` → 调`worldData.createTag(registryAccess, null)` → **显式`dataTag.remove("Player")`**（堵住传`null`回退`this.loadedPlayerTag`的漏洞）→ 包装`root.put("Data", dataTag)` → **调用`CommonHooks.writeAdditionalLevelSaveData(worldData, root)`**（保住NeoForge根级注册表与WorldData附加数据）→ 主线程`NbtIo.write(root)`压平为不可变`byte[]`。
-4. **放弃“完备脏位追踪”前提：一期默认0脏Hook全采已加载列 + 后台`semanticHash`去重（P0-6）**：
+4. **放弃“完备脏位追踪”前提：一期默认0脏Hook全采已加载列 + 后台`semanticHash`去重 + 卸载强制落盘（P0-6 + P0-12）**：
    - 源码核查证实仅凭`chunk.isUnsaved()`+脏Hook**无法保证完备**（4个源码反例：①`ServerChunkCache.java:368`/`ChunkAccess.java:380` `incrementInhabitedTime`不置`unsaved`；②`AbstractFurnaceBlockEntity.java:282,317`每tick修改`litTime`/`cookingProgress`及第三方科技Mod机器不调`setChanged()`；③`LevelChunkTicks.poll()`清空最后一个计划刻不置`unsaved`，且`TickAccess`仅有`count()`无`isEmpty()`；④`ChunkAccess.getData()`允许Mod原地修改可变Attachment而不置`unsaved`）。
    - 同时全库源码证实：`ChunkSerializer.write`写入的`LastUpdate`在MC 1.21.1/NeoForge 21.1.250中**只写不读**；`InhabitedTime`在原版`ChunkMap.save`里本身也不会单独触发保存（且局部难度需3,600,000 ticks即50小时拉满）。
    - **一期默认策略（零脏追踪Mixin）**：
      - 主线程对`keepSet`中**所有当前已加载地形列**直接调用`ChunkSerializer.write` + `ChunkDataEvent.Save` + `NbtIo.write`压平，100%覆盖熔炉、科技Mod机器、可变附件、计划刻清空与自定义保存事件监听。
-     - 未加载列若已存在于`lastConfirmed`且自上次确认后未触发`ChunkEvent.Unload`，直接复用旧条目跳过`IOWorker.read()`。
+     - **卸载防回档（P0-12）**：源码`ChunkMap.java:541-544`先发`ChunkEvent.Unload`再调`this.save(chunkaccess)`（且`!isUnsaved()`会跳过写盘）。在DM托管期间于`ChunkMap.scheduleUnload`调`this.save`前，对属于`keepSet`的`LevelChunk`强制`chunk.setUnsaved(true)`，并在`this.save()`提交写盘后记录该列的`writeGeneration`（**取代`ChunkEvent.Unload`作为未加载列重读依据**），确保卸载后的磁盘绝不落后于内存中已确认状态；未加载列若已存在于`lastConfirmed`且自上次确认后无新的成功卸载写入，直接复用旧条目跳过`IOWorker.read()`。
      - **房主后台本地`semanticHash`去重（不改动任何线格式）**：后台线程用零分配顶层NBT字节扫描器跳过根级`"LastUpdate"`（8B）与`"InhabitedTime"`（8B）计算`semanticHash`；若与上次确认一致（可选在`InhabitedTime`累计差`>= 12000` ticks即10分钟时顺带刷一次，或对齐原版随真实变更与退出同步），**直接沿用上次确认的`(rawHash, rawSize, timestamp)`，实现0字节上传、0对象池写入**；一旦有任何真实变化则上传**原封不动的真实`rawBytes`**。
    - **P0b-1实测备选（仅当重型基地256已加载列全采确实超出主线程停顿预算时启用）**：降级为纯CPU优化的“保守静态跳过”——仅跳过同时满足`!chunk.isUnsaved() && !dmDirtySinceLastConfirmed && inLastConfirmed && chunk.blockEntitiesPos.isEmpty() && !chunk.hasAttachments() && chunk.blockTicks.count() == 0 && chunk.fluidTicks.count() == 0 && !hadScheduledTicksInLastConfirmed`的纯静态空白列；若启用，脏集使用**单调代号`dirtyGen: Long`**（确认时仅清理`<= capturedGen`，严禁全局`.clear()`以免误删采集后新增变化），被采集的方块实体/附件列仍走后台`semanticHash`去重。
-5. **`SavedData`与离线`playerdata`跨tick一致性（P0-9）**：
-   - 修复“tick T时`SavedData`或离线玩家档为clean未拦截 → tick T+1修改或上线操作 → tick T+2原版自动保存落盘 → tick T+3后台扫盘读到T+2内容并与T时刻区块/背包混装”的刷物/吞物竞态。
-   - 在主线程Hook `SavedData.save`、`PlayerDataStorage.save`、`ServerStatsCounter.save`、`PlayerAdvancements.save`，维护规范相对路径到写入tick的单调映射**`lastWriteTick: Map<RelPath, Long>`**（只记录最近写入的`server.tickCount`，绝不全局`.clear()`）。
-   - tick T完成内存采集并记录`captureTick = server.tickCount`后：
+5. **全会话`DmSaveHealthTracker`与单调`writeGeneration`（统一解决P0-9/P0-11/P0-13）**：
+   - 源码证实两大隐蔽漏洞：①`MinecraftServer.java:718,929,958`在`ServerTickEvent.Post`后、下一次`tickCount++`前仍会执行其他监听器与队列任务，故`server.tickCount`粒度不足以区分同tick先后写入；②`SavedData.java:45-53`在异步写入完成前即清除`dirty`并吞掉`IOException`，且`Util.safeReplaceFile()`（`Util.java:682-700`）丢弃`safeReplaceOrMoveFile()`的`false`返回值；③集成服务器退出时玩家保存在`ServerGamePacketListenerImpl.onDisconnect`→`PlayerList.remove`→`IntegratedServer.halt`阶段执行，**早于`ServerStoppingEvent`**。
+   - 建立**覆盖整个DM托管会话（开服到`ServerStoppedEvent`）**的`DmSaveHealthTracker`：维护全局单调`AtomicLong writeGeneration`与按规范相对路径记录的`WriteState(generation: Long, completed: Boolean, succeeded: Boolean)`，永不全局`.clear()`：
+     - 每次写入开始前在主线程分配`gen = writeGeneration.incrementAndGet()`并登记`completed = false`；写入及底层替换完成后更新`completed = true, succeeded`；
+     - 全面覆盖：`Util.safeReplaceOrMoveFile`返回值（返回`false`立即标`succeeded = false`）、`SavedData.save`（在`IOUtilities`异步worker `finally`更新结果）、`PlayerDataStorage.save`/`ServerStatsCounter.save`/`PlayerAdvancements.save`、`LevelStorageSource.saveLevelData`、`MinecraftServer.reportChunkSaveFailure`（覆盖地形/实体/POI三类存储）、`ServerLevel.close`与`MinecraftServer.stopServer`。
+   - **定期采集时**：主线程冻结完所有内存快照后立即记录`captureGen = writeGeneration.get()`：
      - 本轮内存压平的脏`SavedData`、在线玩家档与`level.dat`直接覆盖对应路径；
-     - 其余由MC托管的clean `SavedData`和离线`playerdata`/`stats`/`advancements`：若存在于`lastConfirmed`且`lastWriteTick <= lastConfirmedCaptureTick` → **不读磁盘直接复用`lastConfirmed`**（完全免疫T+2落盘覆盖）；否则后台读盘后必须二次校验`lastWriteTick <= captureTick`（并配合`before == after`），若`lastWriteTick > captureTick`说明已被后续tick写脏，**立即作废并推迟本轮采集**。
+     - 其余由MC托管的clean `SavedData`和离线`playerdata`/`stats`/`advancements`：若存在于`lastConfirmed`且最新`WriteState`满足`generation <= lastConfirmedCaptureGen && completed && succeeded` → **不读磁盘直接复用`lastConfirmed`**（100%免疫后续同tick/跨tick落盘覆盖）；否则后台读盘前后均须校验`generation <= captureGen && completed && succeeded`（配合`before == after`），若出现更大代号、未完成或失败 → **立即作废并推迟本轮采集**。
 
-### 3.2 主线程同一`ServerTickEvent.Post`步骤、后台收尾与退出保存完整性判定（P0-7）
-1. **冻结范围与预检**：冻结手动名单+玩家位置构成`keepSet`，跑`DmSnapshotMemoryCapture.preflight`；任一列处于地形/实体过渡态即`Deferred`延迟2秒重试。
+### 3.2 主线程同一`ServerTickEvent.Post`步骤、后台收尾与退出保存完整性判定（P0-7/P0-10/P0-11/P0-12）
+1. **冻结范围与`preflight`（含P0-10临时槽位/光标持物检查）**：
+   - 冻结手动名单+玩家位置构成`keepSet`，跑`DmSnapshotMemoryCapture.preflight`：任一列处于地形/实体过渡态即`Deferred`延迟2秒重试；
+   - **在线玩家未归属临时物品检查（P0-10）**：遍历`server.playerList.players`，若任一玩家满足以下条件则推迟2秒重试（允许普通箱子/Mod机器界面保持打开）：
+     - `player.containerMenu.getCarried()`非空（覆盖原版与全部Mod菜单鼠标光标持物）；
+     - `player.inventoryMenu.getCraftSlots()`非空（2×2合成栏）；
+     - 当前打开原版已知临时输入菜单且输入槽非空（`CraftingMenu`、`ItemCombinerMenu`[铁砧/锻造台]、`EnchantmentMenu`、`GrindstoneMenu`、`LoomMenu`、`CartographyTableMenu`、`StonecutterMenu`、`BeaconMenu`、`MerchantMenu`输入槽0/1）或非`SlotItemHandler`的`TransientCraftingContainer`（**严禁泛判`SimpleContainer`**，因为NeoForge `SlotItemHandler`底层挂载哑`SimpleContainer(0)`）。
+     - 连续推迟超过30秒时在房主状态提示“等待玩家关闭临时槽位以完成存档同步”，避免静默长期不同步且不强行丢物。
 2. **开启`DmStrictCaptureGuard`，主线程冻结全部核心数据**：
-   - 记录`captureTick = server.tickCount`与`capturedAtMs`（MCA秒级取`/1000`）；
+   - 记录`capturedAtMs`（MCA秒级取`/1000`）；
    - 按3.1.3构造并压平`level.dat`；
    - 遍历`server.playerList.players`，调`player.saveWithoutId(CompoundTag())`压平为`byte[]`（同步保存`stats/`、`advancements/`并触发`EventHooks.firePlayerSavingEvent`）；
-   - 调用各维度`dataStorage.save()`，在`SavedData.save`中拦截已深拷贝的`copied`并压平为`byte[]`（更新`lastWriteTick`），触发`LevelEvent.Save(level)`后捕获`saveTasks = AccessorIOUtilities.rdi$getSaveDataTasks()`；
+   - 调用各维度`dataStorage.save()`，在`SavedData.save`中拦截已深拷贝的`copied`并压平为`byte[]`，触发`LevelEvent.Save(level)`后捕获`saveTasks = AccessorIOUtilities.rdi$getSaveDataTasks()`；
    - 对`keepSet`三类区块：地形按3.1.4策略（默认所有已加载列调`ChunkSerializer.write`+`ChunkDataEvent.Save`后直接`NbtIo.write`压平，需读的未加载列投递FIFO `chunkMap.read(pos)`）；实体已加载列调`serializeEntities`压平，未加载列投递FIFO `entityStorage.simpleRegionStorage.read(pos)`；POI提取内存覆盖层并按需投递FIFO `poiStorage.read(pos)`；
-   - 关闭守卫并把脱离的批次交后台虚拟线程。
-3. **后台线程**：等`saveTasks`与FIFO读完成（限时30秒，任一必需列失败整轮推迟）→ 合并混合态POI并压平 → 地形列先按3.1.4算本地`semanticHash`滤除纯`LastUpdate`/`InhabitedTime`变动 → `DmWorldDataCapture`扫描非MC托管的其余世界文件与空目录（与原版自动保存撞车时`before != after`自动重试），**按3.1.5用tick T内存压平数据覆盖并校验/复用MC托管的`SavedData`与离线玩家档** → 算RapidHash v3比对已确认`manifest.bin`（未变条目沿用原`timestamp`、0字节上传；变化条目用Zstd L7打包进`DMUP`；离范围项显式`DELETE`）。
-4. **正常退出（`runFinal`）与`DmFinalSaveMonitor`完整性判定（P0-7）**：
-   - 源码证实`MinecraftServer.runServer`的`finally`即使`stopServer()`抛异常或tick循环崩溃也会触发`ServerStoppedEvent`，且`PlayerDataStorage`/`LevelStorageSource`/`SavedData`/`ChunkMap`/`EntityStorage`/`SectionStorage`均存在静默吞异常路径。
-   - 引入**`DmFinalSaveMonitor`**与明确结果枚举**`FinalSaveResult = Success | ServerLoopCrashed | ServerStopFailed | PlayerSaveFailed | ChunkSaveFailed | WorldDataSaveFailed | SerializationError | IoTimeout`**：
-     - 仅在`ServerStoppingEvent`（且`DmHostService.isLeaving(server)`为真）开启监控与`DmStrictCaptureGuard`（tick循环崩溃会跳过`ServerStoppingEvent`，自动判为`ServerLoopCrashed`）；
-     - 监控`MinecraftServer.reportChunkSaveFailure`（覆盖地形/实体/POI三类存储）、`PlayerDataStorage`/`ServerStatsCounter`/`PlayerAdvancements`保存异常、`LevelStorageSource.saveLevelData`/`SavedData.save`/`ServerLevel.close`异常、`stopServer()`异常、`DmStrictCaptureGuard`序列化异常与`IOUtilities`刷盘超时。
-   - **仅当`FinalSaveResult == Success`时**，`runFinal`才读取静止的`hosting/<hostId>/world`（显式清理`stopServer()`写回`level.dat`的`Data.Player`），原子落盘`pending-upload/upload.dmup`并在20秒预算内上传；**任一失败结果严禁上传、不生成`upload.dmup`**，写`session-meta.json`状态为`FinalSaveFailed(reason)`，保留服务端上一健康存档并提示玩家。
-5. **Mod边界声明**：对原版+NeoForge全部区块/方块实体/附件、实体、在线与离线玩家档、`level.dat`与`SavedData`保证同一tick一致且异常即中止；对独立线程自写外部文件/SQLite的第三方Mod，沿用前后两次目录扫描防半写冲突。
+   - 冻结本轮截止代号`captureGen = writeGeneration.get()`，关闭守卫并把脱离的批次交后台虚拟线程。
+3. **后台线程**：等`saveTasks`与FIFO读完成（限时30秒，任一必需列失败整轮推迟）→ 合并混合态POI并压平 → 地形列先按3.1.4算本地`semanticHash`滤除纯`LastUpdate`/`InhabitedTime`变动 → `DmWorldDataCapture`扫描非MC托管的其余世界文件与空目录（与原版自动保存撞车时`before != after`自动重试），**按3.1.5用tick T内存压平数据覆盖并按`captureGen`校验/复用MC托管的`SavedData`与离线玩家档** → 算RapidHash v3比对已确认`manifest.bin`（未变条目沿用原`timestamp`、0字节上传；变化条目用Zstd L7打包进`DMUP`；离范围项显式`DELETE`）。
+4. **正常退出（`runFinal`）全会话保存健康判定与强制落盘（P0-7/P0-11/P0-12）**：
+   - 源码证实退出流程中玩家保存早于`ServerStoppingEvent`、`stopServer()`异常或tick崩溃仍会触发`ServerStoppedEvent`，且原版`ChunkMap.save`（`!isUnsaved()`）与`saveAllChunks(true)`（`wasAccessibleSinceLastSave`）会跳过未置脏但内存中已推进的熔炉/Mod机器/可变附件区块，导致最终读盘回档。
+   - **退出强制完整落盘（P0-12）**：在`ServerStoppingEvent`（且`DmHostService.isLeaving(server)`为真）记录`serverStoppingFired = true`并开启`DmStrictCaptureGuard`；在`stopServer()`执行`playerList.removeAll()`（确保所有玩家光标与临时槽物品已归还/掉落）后的`scheduleUnload`与`ChunkMap.saveAllChunks(true)`阶段，对全部`keepSet` `LevelChunk`强制`chunk.setUnsaved(true)`并取消`saveAllChunks(true)`的`wasAccessibleSinceLastSave`过滤，确保内存最新状态真实写入`hosting/<hostId>/world`（使落盘世界与最终`upload.dmup` 100%逐字节一致）。
+   - **基于全会话`DmSaveHealthTracker`的`FinalSaveResult`门禁（P0-11）**：`FinalSaveResult = Success | ServerLoopCrashed | ServerStopFailed | PlayerSaveFailed | ChunkSaveFailed | WorldDataSaveFailed | SerializationError | IoTimeout`。`ServerStoppedEvent`触发后：
+     - 核对`serverStoppingFired == true`（否则`ServerLoopCrashed`）且`!stopServerThrew`且`DmStrictCaptureGuard`零报错；
+     - 等待全会话全部在途写（`!completed`）与`IOUtilities`刷盘完成（超时判`IoTimeout`）；
+     - 核对整个会话（包括`ServerStoppingEvent`之前已执行的玩家退出保存及`Util.safeReplaceOrMoveFile`底层结果）不存在任何未解决的`!succeeded`路径。
+   - **仅当`FinalSaveResult == Success`时**，`runFinal`才读取静止的`hosting/<hostId>/world`（显式清理`stopServer()`写回`level.dat`的`Data.Player`，并同样应用`semanticHash`去重避免静态强制落盘浪费20秒预算），原子落盘`pending-upload/upload.dmup`并在20秒预算内上传；**任一失败结果严禁上传、不生成`upload.dmup`**，写`session-meta.json`状态为`FinalSaveFailed(reason)`，保留服务端上一健康存档并提示玩家。
+5. **Mod边界声明**：对原版+NeoForge全部区块/方块实体/附件、实体、在线与离线玩家档（含光标与已知原版临时槽）、`level.dat`与`SavedData`保证同一tick一致且异常即中止；对未知自定义Mod非持久化临时界面槽位及独立线程自写外部文件/SQLite的第三方Mod，沿用原版保存语义与前后两次目录扫描防半写冲突。
 
 ---
 
@@ -213,9 +226,10 @@
 
 ```text
 <masterData>/hosts/<hostId>/
-├── objects/<0..f>/<kind>_<rawHash16>_<rawSize>.obj     // 不可变对象（按rawHash高4位分16桶；区块直存ID 8 Zstd L7帧）
+├── anchor.bin                                          // 持久化的distributionAnchor指针（VersionId + CRC32，原子fsync）
+├── objects/<0..f>/<kind>_<rawHash16>_<rawSize>.obj     // 不可变对象（仅rawSize >= 1；按rawHash高4位分16桶；区块直存ID 8 Zstd L7帧；0B RAW内联不落盘）
 ├── manifests/<seq>_<cycleId>.bin                       // 不可变完整清单（另缓存单帧Zstd L3压缩版）
-├── journal/<seq>.bin                                   // 已验证的DMUP原始上传流（DB提交后清理）
+├── journal/<seq>.bin                                   // 已通过全部合法性与冲突预检的DMUP原始上传流（DB提交后清理）
 └── history/<fromSeq>_<toSeq>_<cycleId>.patch           // 不可变DMPT锚点补丁（每房间≤32MiB）
 ```
 
@@ -231,15 +245,16 @@ LiveRoots =
 ```
 1. **先Pin后写**：提交/建房/journal恢复在向`objects/`写入任何对象前，先在房间短锁内向`pendingCommits`登记本轮对象键集合。
 2. **先Pin后读**：任何`/sync`、`/entries`或后台`DMPT`构建前，先在房间短锁内登记`activeReaderPins`/`activePatchBuilderPins`（RAII `Drop`自动移除），释放锁后无锁并发流式读取。
-3. **提交流程与同键冲突硬拒**：鉴权验`uploadSha1` → 房间`write_slot`内串行恢复未完journal → 先识别同流重试再验基准 → 全局锁外逐条验证Full（零重压缩保留ID 8帧）与目标`manifest.bin` → 短临界区复核房间/会话/基准并持久化`journal/<seq>.bin`（`fsync`）→ 幂等落盘新对象与清单（**`ObjectStore.put`命中已有键`(kind, rawHash, rawSize)`时必须读取并解压已有对象做逐字节比对：完全相等则幂等跳过，内容不等则硬拒提交并告警，严禁静默复用或覆盖**；新增文件`fsync`）→ 事务提交PostgreSQL（`sequence`/`cycle_id`/`manifest_sha1`/`world_bytes`/`mod_fingerprint`）→ 更新房间内存态（`anchorToLatestFullBytes`与`A..L`短权威提交头链）、对外发布、返回回执并清理journal。
-4. **写槽串行GC（无ABA竞态）**：GC复用并持有房间`write_slot`在提交清理完journal后执行（与新提交互斥、**绝不阻塞并发读与补丁构建**），在房间短锁内快照完整`LiveRoots`后删除未引用孤立对象。启动恢复先串行重放全部journal对齐DB后再跑单房间GC；单房间故障隔离。
+3. **提交流程与前置冲突硬拒（P1-5，杜绝毒journal）**：鉴权验`uploadSha1` → 房间`write_slot`内串行恢复未完journal → 先识别同流重试再验基准 → 全局锁外逐条验证Full（零重压缩保留ID 8帧；`REUSE_BASE`严格核对键存在于`baseManifest`；0B `RAW`内联核对`rapidhash_v3(b"")`） → **冲突预检前置（在写journal之前完成）**：在`write_slot`内检查本批内同键`(kind, rawHash, rawSize)`是否内容一致，并对已存在于`ObjectStore`的同键读取解压做逐字节比对（内容不等立即硬拒提交并告警，**绝不落盘毒journal**） → 验证目标`manifest.bin` → 短临界区复核房间/会话/基准并持久化`journal/<seq>.bin`（`fsync`） → 幂等落盘新对象与清单（`fsync`，`ObjectStore.put`保留内部防御性校验） → 事务提交PostgreSQL（`sequence`/`cycle_id`/`manifest_sha1`/`world_bytes`/`mod_fingerprint`） → 更新房间内存态（`anchorToLatestFullBytes`与`A..L`短权威提交头链）、对外发布、返回回执并清理journal。
+4. **写槽串行GC（无ABA竞态）**：GC复用并持有房间`write_slot`在提交清理完journal后执行（与新提交互斥、**绝不阻塞并发读与补丁构建**），在房间短锁内快照完整`LiveRoots`后删除未引用孤立对象。启动恢复先串行重放全部journal对齐DB、恢复锚点（见第5节）后再跑单房间GC；单房间故障隔离。
 
 ---
 
-## 5. P0c　分发锚点与无锁并发读（已定案）
+## 5. P0c　分发锚点与无锁并发读（P1-4已定案）
 
-1. **锚点发布、零拷贝上一锚点与后台失败回退**：权威提交发布成功后，若距上一锚点满3～5分钟且`latestSeq > anchorSeq`（建房`seq=1`自动作为初始锚点），将最新权威版标为新锚点`E_k`。保留上一锚点`E_{k-1}`无需复制世界目录，只需把`previousAnchorDuringBuild`留在`LiveRoots`中；后台线程登记`activePatchBuilderPins(E_{k-1}, E_k)`后生成唯一不可变`DMPT`写入`history/`（每房间上限32MiB，淘汰最旧），完成后推进锚点指针、重置`anchorToLatestFullBytes`并释放pin。
-   - **补丁生成失败处理**：先核验`E_k`自身对象池完整性（若发现对象缺失/损坏则告警且**不推进**锚点）；若`E_k`健康而仅补丁构建失败（如临时磁盘不足/Zstd超时），延迟10～30秒重试1次，仍失败则**直接推进`distributionAnchor = E_k`（不写该段`history/`）并立即释放`previousAnchorDuringBuild`与pin**，旧锚点客户端通过`/sync`自动优雅回退到`0x02 MANIFEST(E_k) + /entries`补缺，既不阻塞锚点演进也不永久钉死旧对象。
+1. **锚点发布、零拷贝上一锚点、失败回退与重启恢复**：权威提交发布成功后，若距上一锚点满3～5分钟且`latestSeq > anchorSeq`（建房`seq=1`自动作为初始锚点并落盘`anchor.bin`），将最新权威版标为新锚点`E_k`。保留上一锚点`E_{k-1}`无需复制世界目录，只需把`previousAnchorDuringBuild`留在`LiveRoots`中；后台线程登记`activePatchBuilderPins(E_{k-1}, E_k)`后生成唯一不可变`DMPT`写入`history/`（每房间上限32MiB，淘汰最旧），完成后原子更新`anchor.bin`与内存锚点指针、**按`E_k → 当前最新L`重新计算`anchorToLatestFullBytes`（构建期间若`L`继续推进绝不可直接清零）并裁剪`A..L`提交头链为`> E_k.seq`**，最后释放pin。
+   - **补丁生成失败处理**：先核验`E_k`自身对象池完整性（若发现对象缺失/损坏则告警且**不推进**锚点）；若`E_k`健康而仅补丁构建失败（如临时磁盘不足/Zstd超时），延迟10～30秒重试1次，仍失败则**直接推进`distributionAnchor = E_k`（更新`anchor.bin`、重算`anchorToLatestFullBytes`、不写该段`history/`）并立即释放`previousAnchorDuringBuild`与pin**，旧锚点客户端通过`/sync`自动优雅回退到`0x02 MANIFEST(E_k) + /entries`补缺，既不阻塞锚点演进也不永久钉死旧对象。
+   - **`dm-master`重启恢复**：重放完`journal/`后读取`anchor.bin`；若存在有效`A`（`A.seq <= L.seq`且`manifests/A`及全部引用对象完好），直接恢复`A`并懒重算`anchorToLatestFullBytes(A → L)`（跨重启保持锚点连续性）；否则初始化`A = L`、`anchorToLatestFullBytes = 0`并清理不指向`A`的孤立`history/*.patch`。重启后`A..L`内存中间头链为空时，`PREFETCH`遇`A < base < L`安全提升至`MANIFEST(L)`核验，选举按`world_bytes`保守估值。
 2. **天然无锁并发读**：已发布的`objects/`、`manifests/`、`history/`全部不可变；读取者通过`activeReaderPins`保护后无锁并发流式发送，房主提交与多访客慢速下载互不阻塞；多个冷访客同时请求同一目标的`DMWD`流时可短期合并复用临时流文件（复用收益与服务端CPU待P0e实测）。
 3. **下载中版本推进**：`PREFETCH`固定当前锚点目标，材料仍可用则先完成再追新锚点；已淘汰返`410 TargetExpired`，保留已完成旧版与已落盘对象重新协商。`TAKEOVER`始终追最新权威提交`L`。
 
@@ -268,7 +283,7 @@ LiveRoots =
     └── <0..f>/<kind>_<rawHash16>_<rawSize>.obj     // 16桶，与服务端同构；区块存ID 8 Zstd L7帧
 ```
 
-- **物化可写世界**：接管或离线重开时按目标`manifest.bin`将`objects/`中ID 8帧**零重压缩**顺序拼成全新无碎片`.mca`写入`hosting/<hostId>/world`（实际物化耗时、小文件4KiB簇占用及Defender扫描影响待P0e在Windows实测；大样本8,426条小对象实算4KiB簇放大约7.8倍，故通过`ObjectStore`抽象预留合卷替换能力）。
+- **物化可写世界（含超限区块`.mcc`支持）**：接管或离线重开时按目标`manifest.bin`将`objects/`中ID 8帧**零重压缩**顺序拼成全新无碎片`.mca`写入`hosting/<hostId>/world`；**单区块（5B头+压缩帧）达到`>= 256`个4KiB扇区时，按原版`RegionFile.java:318`规则写出外置`c.<chunkX>.<chunkZ>.mcc`并在`.mca`写`(8 | 128) = 136`桩**，同时清理无用旧`.mcc`；0字节`RAW`文件直接创建空文件不查`objects/`（实际物化耗时、小文件4KiB簇占用及Defender扫描影响待P0e在Windows实测；大样本8,426条小对象实算4KiB簇放大约7.8倍，故通过`ObjectStore`抽象预留合卷替换能力）。
 - **软/硬配额（解决512MiB vs 8192MiB死锁）**：
   - **后台预下载软上限**：单房间**512MiB**、跨房间总额**2GiB**、分区剩余**512MiB**；触发时仅暂停后台自动预下载，优先按最久未活跃清理非当前且未持`lock`的房间只读缓存。
   - **接管与主动开房允许突破软上限**：仅校验实际分区剩余空间满足`待补字节 + 物化预留 + 256MiB`（必要时清理其他非活跃房间只读缓存），确保服务端允许保存的任何合法世界（上限8192MiB）均可完整接管。
@@ -282,7 +297,7 @@ LiveRoots =
 - **重启续传与悬空指针自愈（无位图）**：
   - 拿`lock`→清`objects/.tmp/`；
   - 若存在`staging/target.manifest.bin`：逐条重扫`objects/`解压复核`rawSize+rawHash`（真实重验耗时待P0e实测），自动删除NTFS断电可能产生的0字节/截断脏文件放回缺口，完好对象跳过重下；缺口为0B直接补完步骤3～4；若`staging`目标等于`current.bin`直接清理并GC。
-  - **指针完整性核对（防`current.bin`指向缺失/损坏对象）**：启动及物化前核对`current.bin`的CRC32、对应`manifests/<seq>_<cycle>.bin`存在，以及该清单引用的全部对象文件在`objects/`中存在且长度非零（启动快速`stat`，物化时全量解压验`rawHash`）。一旦发现`current.bin`损坏、清单缺失或任一引用对象缺失/验哈失败，**保留所有完好对象不删池，仅删除损坏对象与失效`current.bin`并降级为`REPAIR`**，下次`/sync`只经`/entries`重补缺失条目。
+  - **指针完整性核对（防`current.bin`指向缺失/损坏对象，并与0字节`RAW`解耦）**：因0字节`RAW`按内联处理不入`objects/`，**`objects/`中每个合法对象文件恒满足磁盘大小`>= 1`**（任意0字节文件必为NTFS断电残留可直接删除）。启动及物化前核对`current.bin`的CRC32、对应`manifests/<seq>_<cycle>.bin`存在，以及该清单引用的全部非空对象文件在`objects/`中存在且长度非零（启动快速`stat`，物化时全量解压验`rawHash`）。一旦发现`current.bin`损坏、清单缺失或任一引用对象缺失/验哈失败，**保留所有完好对象不删池，仅删除损坏对象与失效`current.bin`并降级为`REPAIR`**，下次`/sync`只经`/entries`重补缺失条目。
 - **双层单写者交接**：跨进程`FileLock`防双开；进程内`HostCacheCoordinator`维护递增`activeGen`，每房间至多一个活跃写任务，所有落盘/切换/GC核对`job.gen == activeGen && !cancelled`。当选（`Granted`）统一“停旧启新+零搬运复用`objects/`”（`syncMode = TAKEOVER`追最新权威`L`，物化期间pin目标清单）；落选（`Claimed`）立即停`PREFETCH`；撤销/删除立即取消并删`staging`。
 
 ### 6.4 未确认退出的分层安全抢救与跨会话`DMUP`恢复规范（P0-5 + P0-8已定案）
@@ -301,14 +316,14 @@ LiveRoots =
 4. **队友已推进版本（`server.seq > lastConfirmed.seq`且不匹配`pendingUpload`）**：绝不覆盖队友进度，也不静默永久销毁——将旧`hosting/`移入`rdi/dm/rescue/<hostId>/`（仅保留最近1份），温和提示已改用房间最新存档（若房间在线且仍在`lastConfirmed`，直接作访客进服暂不动`hosting/`）。
 5. **`lastConfirmed.seq > server.seq`**：触发`ClientAhead`，保留现场暂停自动同步并提示核实。未完成新提交确认前，残留改动**绝不写入只读`objects/`或`current.bin`**。
 
-### 6.5 选举排序与最终注册（5A + P1-2 + P1-3已定案）
+### 6.5 选举排序与最终注册（5A + P1-2/3/4已定案）
 - 沿用3秒选举窗口、30秒租约、Mod指纹校验与合格门槛（内存≥4GiB、上传≥250KB/s、RTT≤250ms）；`download_bps`用真实下载样本更新（缺失用缺省`1,000,000 B/s`）。
-- **基于分发锚点与补丁链的6档`effective_remaining_bytes`估算口径**（对照服务端最新权威版本`L`、最新分发锚点`A`、`anchorToLatestFullBytes`、`A..L`短权威提交头链、`history/`补丁链与`world_bytes`，零额外客户端上报与RTT）：
+- **基于分发锚点与补丁链的6档`effective_remaining_bytes`估算口径**（对照服务端最新权威版本`L`、最新分发锚点`A`、`anchorToLatestFullBytes`、`A..L`短权威提交头链、`history/`补丁链与`world_bytes`，与2.5 `TAKEOVER`两段追齐路径严格一致，零额外客户端上报与RTT）：
   1. `completed == L`（三元组全等）→ **`0B`**（`download_ms = 0`）；
   2. 未完成`L`，但上报`staging`且`staging.VersionId == L`且`remainingBytes <= world_bytes` → 取**`staging.remainingBytes`**；
   3. `completed == A`（正常预下载已追平最新锚点）→ 取**`min(anchorToLatestFullBytes, world_bytes)`**；
   4. `completed`命中`dm-master`内存`A..L`真实提交链（如接管失败后停在`A < completed < L`）→ 取**`min(sumAddedBytes(completed..L), anchorToLatestFullBytes, world_bytes)`**；
-  5. `completed`命中`history/`中存在完整连续补丁链`E_i → ... → A`的历史锚点`E_i` → 取**`min(patchChainBytes(E_i → A) + anchorToLatestFullBytes, world_bytes)`**；
+  5. `completed`命中`history/`中存在完整连续补丁链`E_i → ... → A`的历史锚点`E_i`（接管时先走`0x01 PATCH(A)`再补`A → L` Full）→ 取**`min(patchChainBytes(E_i → A) + anchorToLatestFullBytes, world_bytes)`**；
   6. 其余一切情况（无缓存、断档超出`history/`、未知或处于`DMWD`流中省略字段）→ 保守按**`world_bytes`**估算。
 - **4档+带宽延迟加权排序（纯`u64`整数，低者胜出）**：
   - `download_ms = effective_remaining_bytes.saturating_mul(1000) / download_bps`
@@ -327,9 +342,9 @@ LiveRoots =
 | 对照组 | 配置 | 验证目标 |
 |---|---|---|
 | A | 现有60秒格式6同步 + 按需整包下载 | 记录现状上行、下行、停顿与接管耗时基线 |
-| B | P0b-1同tick采集与退出保存（对比主线程`NbtIo.write`压平 vs `CompoundTag.copy()`；测64/128/256已加载列0脏Hook全采+后台`semanticHash`去重与60秒/30秒周期；必要时对照保守静态跳过） | 实测重型Mod基地主线程停顿、GC压力、静态与空闲方块实体区块0重复上传、燃烧熔炉/计划刻清空零漏采、10秒冷却内物品一致性、`SavedData`/离线玩家档跨tick写入拦截、人工注入方块实体/附件异常及`stopServer()`保存失败中止提交，确定房主起步周期 |
+| B | P0b-1同tick采集与退出保存（对比主线程`NbtIo.write`压平 vs `CompoundTag.copy()`；测64/128/256已加载列0脏Hook全采+后台`semanticHash`去重与60秒/30秒周期；必要时对照保守静态跳过） | 实测重型Mod基地主线程停顿、GC压力、静态与空闲方块实体区块0重复上传、鼠标光标与2×2/工作台/铁砧等临时槽持物自动推迟（且打开Mod `SlotItemHandler`箱子不误推迟）、燃烧熔炉/计划刻清空及正常退出/区块卸载未置脏零回档、10秒冷却内物品一致性、同tick与跨tick `SavedData`/离线玩家档`writeGeneration`拦截、人工注入`ServerStoppingEvent`前玩家保存失败/`Util.safeReplaceOrMoveFile`返回`false`/方块实体与附件异常及`stopServer()`失败必中止提交，确定房主起步周期 |
 | C | 方案B（3～5分钟锚点）对比「仅补Full」与「`dm-master`生成锚点共享Delta」；另测首次`DMWD`外层Zstd节省率、服务端CPU、冷流复用及Windows下独立文件物化/重验/Defender耗时 | 产出真实每房间每小时服务端出站、CPU、4KiB簇磁盘放大、32MiB实际覆盖时长与热/冷缓存接管耗时账本 |
-| D | 故障注入与并发：journal各点断电、服务端GC与提交/读/补丁并发压测、`ObjectStore.put`同键异内容硬拒、建房`createRequestId`响应丢失重试幂等、锚点`DMPT`生成失败优雅回退`MANIFEST`、访客4步发布各点断电（含NTFS 0字节与`current.bin`悬空对象降级`REPAIR`）、双开`lock`冲突、115 vs 110锚点与`base.seq == L.seq`摘要不符不降级边界、105切106、老单人世界建房保第二基地、>512MiB世界接管突破软上限、双房间并发、房主与首选同时离线、基于锚点6档剩余量选举排序、当选者掉线、正常退出20秒与`FinalSaveFailed`/跨会话`S1→S2`重封装`DMUP`恢复（及拒绝旧`S1`直传）/崩溃残留抢救、隔夜断档、成员撤销、旧版注册拒收 | 验证零数据损坏、无物品复制或丢失、所有路径还原出逐字节一致原始NBT与相同`manifestSha1` |
+| D | 故障注入与并发：journal各点断电、冲突预检前置（拒绝同键异内容且绝不留毒journal）、`REUSE_BASE`越界拒收、0字节`RAW`空文件重启不误触发`REPAIR`、≥256扇区超限区块`.mcc`物化读写、服务端GC与提交/读/补丁并发压测、建房`createRequestId`响应丢失重试幂等、锚点后台生成期间权威版本继续推进时`anchorToLatestFullBytes`重算、锚点`DMPT`生成失败回退`MANIFEST`、`dm-master`重启恢复`anchor.bin`、接管`105→110(PATCH)→111(MANIFEST)`两段追齐与选举估值一致性、访客4步发布各点断电（含NTFS 0字节与`current.bin`悬空对象降级`REPAIR`）、双开`lock`冲突、115 vs 110锚点与`base.seq == L.seq`摘要不符不降级边界、105切106、老单人世界建房保第二基地、>512MiB世界接管突破软上限、双房间并发、房主与首选同时离线、当选者掉线、正常退出20秒与`FinalSaveFailed`/跨会话`S1→S2`重封装`DMUP`恢复（及拒绝旧`S1`直传）/崩溃残留抢救、隔夜断档、成员撤销、旧版注册拒收 | 验证零数据损坏、无物品复制或丢失、所有路径还原出逐字节一致原始NBT与相同`manifestSha1` |
 
 **二期优化仅以一期实机出站账本为准**：
 - 若**多人重复拉取同一锚点补丁**占出站大头 → 优先接入[P2P分发](dm-p2p-world-distribution.md)（v3 `DMPT`天然逐字节一致，可直接转发）。
@@ -343,8 +358,8 @@ LiveRoots =
 | 阶段 | 涉及模块与改造清单 | 移除/替换的旧组件 | 阶段通过门槛 |
 |---|---|---|---|
 | **1. P0a 双端编解码与互操作向量** | `client/mc/1.21.1-neoforge`（Kotlin）与`server/dm-master`（Rust）：实现ULEB128/ZigZag、RapidHash v3校验、`DMMF`/`DMDL`、`DMIN`（含`createRequestId`）/`DMUP`/`DMPT`/`DMWD`编解码、`syncMode`请求体、限额检查与`manifestSha1`/`changesSha1`逐字节定义 | — | Kotlin↔Rust交叉编解码固定测试向量全绿，覆盖全部边界与恶意截断/超限/碰撞拒绝用例 |
-| **2. P0b-1 同tick采集与退出保存验证（前置门槛）** | `client/mc/1.21.1-neoforge`：升级`DmSnapshotMemoryCapture`（去`prepareTerrain`剥离、主线程`NbtIo.write`压平对比`copy()`、0脏Hook全采已加载列+后台`semanticHash`去重）；加`DmStrictCaptureGuard`拦截4处NeoForge静默异常；修正`level.dat`（显式去`Player`+`CommonHooks.writeAdditionalLevelSaveData`）；加`SavedData`/离线玩家档`lastWriteTick`追踪与复用；加`DmFinalSaveMonitor`+`FinalSaveResult`监控`stopServer()` | 移除`mDmRegionFile.java`、`DmRegionChangeLog.kt`与定时`saveEverything`触发路径 | 10秒冷却内箱子↔背包/漏斗/跨维度压测零复制丢物；熔炉燃烧/计划刻清空零漏采；注入附件/方块实体异常及`SavedData`/离线玩家档跨tick写入与`stopServer()`保存失败必中止提交；验证静态/空闲方块实体区块0重复上传并拍板起步周期（必要时评估保守静态跳过） |
-| **3. P0b-2 建房、上传与服务端对象池** | `server/dm-master`：实现`ObjectStore`（16桶不可变对象池+`put`同键逐字节冲突硬拒）、`manifests/`、`DMUP` journal恢复、建房`DMIN`按`createRequestId`幂等分配`hostId`直落`seq=1`、`GET /hosts/{hostId}`返回完整`VersionId`与6大`LiveRoots`+`write_slot`无ABA竞态GC；`client/mc`：建房发`DMIN`+完整拷贝原世界到`hosting/`（绝不碰`saves/`），房主0前置查询上传`DMUP` | 移除服务端`anvil.rs`、`initial-world`双管线、`NoCheckpoint`分支、`/files` `/regions` `/region`轮询接口与客户端`DmWorldInitArchive` ZIP逻辑 | 服务端journal各点断电恢复、建房与上传同流重试幂等、`ObjectStore.put`碰撞拒绝与GC并发压测全绿；老世界建房保留第二基地；验证ID 8首开前注册 |
-| **4. P0c 分发锚点与成员协商** | `server/dm-master`：实现3～5分钟锚点标记、零拷贝`previousAnchorDuringBuild`、后台`DMPT`生成（含失败回退`MANIFEST`释放pin）与32MiB历史淘汰、`A..L`短权威链与`anchorToLatestFullBytes`维护、`activeReaderPins`无锁并发读、`POST /sync`（含`syncMode`、禁止降级修复与`nextPollSec`）与`POST /entries`（`entryIndexDelta`） | 移除旧全局`gate`锁与内存构建整包ZIP下载路径 | 覆盖115 vs 110锚点与`base.seq == L.seq`摘要不符不降级修复、锚点补丁失败回退、32MiB淘汰、双房间并发慢下载不阻塞提交、锚点Delta与纯Full还原同一`manifestSha1` |
-| **5. P0d 本地对象池、续传、分层抢救与选举** | `client/mc`：实现`ObjectStore`（16桶+冲突硬拒）、软/硬配额解死锁、4步持久化（含OS支持时父目录`fsync`）、无位图重启重验续传与`current.bin`悬空对象自愈`REPAIR`、`HostCacheCoordinator`+`FileLock`、零重压缩物化`hosting/`、跨会话2步`DMUP`重封装恢复与`FinalSaveFailed`/崩溃`hosting/`分层抢救+`rescue/`目录、进度方案B与进服跳过整包；`dm-gateway`+`dm-master`：升级握手携带实际`VersionId`校验，替换`takeover.rs`为4档+带宽延迟加权排序与锚点6档剩余字节估值 | 移除旧`DmWorldCache`目录替换与`DEL/rdi/dm/`归档、旧`DmAutoOpenService` `saves/`扫描、`startup_ms` 1:1估值 | 覆盖4步断电/NTFS 0字节/悬空指针自愈、105切106、>512MiB突破软上限、双开锁、跨会话`S1→S2`恢复与旧`S1`拒收、`FinalSaveFailed`/崩溃抢救、锚点6档选举单测与旧版注册拒收 |
+| **2. P0b-1 同tick采集与退出保存验证（前置门槛）** | `client/mc/1.21.1-neoforge`：升级`DmSnapshotMemoryCapture`（去`prepareTerrain`剥离、主线程`NbtIo.write`压平对比`copy()`、0脏Hook全采已加载列+后台`semanticHash`去重、`preflight`拦截鼠标光标与原版已知临时槽且不误判`SlotItemHandler`）；加`DmStrictCaptureGuard`拦截4处NeoForge静默异常；修正`level.dat`（显式去`Player`+`CommonHooks.writeAdditionalLevelSaveData`）；建全会话`DmSaveHealthTracker`（单调`writeGeneration`、`WriteState`、`Util.safeReplaceOrMoveFile`返回值与`FinalSaveResult`）；加卸载与`stopServer()` `keepSet`强制`setUnsaved(true)`（及退出绕过`wasAccessibleSinceLastSave`） | 移除`mDmRegionFile.java`、`DmRegionChangeLog.kt`与定时`saveEverything`触发路径 | 10秒冷却内箱子↔背包/漏斗/跨维度压测零复制丢物；光标/合成栏持物自动推迟且打开Mod箱子不误推迟；熔炉燃烧/计划刻清空及卸载/正常退出未置脏零回档；注入`ServerStoppingEvent`前玩家保存失败/`safeReplace`返回`false`/附件与方块实体异常/同tick `SavedData`写入必中止提交；验证静态/空闲方块实体区块0重复上传并拍板起步周期 |
+| **3. P0b-2 建房、上传与服务端对象池** | `server/dm-master`：实现`ObjectStore`（16桶不可变对象池、0B `RAW`内联不落盘）、`manifests/`、`anchor.bin`、`DMUP` journal恢复（冲突预检前置到journal落盘前、`REUSE_BASE`限`baseManifest`）、建房`DMIN`按`createRequestId`幂等分配`hostId`直落`seq=1`、`GET /hosts/{hostId}`返回完整`VersionId`与6大`LiveRoots`+`write_slot`无ABA竞态GC；`client/mc`：建房发`DMIN`+完整拷贝原世界到`hosting/`（绝不碰`saves/`），房主0前置查询上传`DMUP` | 移除服务端`anvil.rs`、`initial-world`双管线、`NoCheckpoint`分支、`/files` `/regions` `/region`轮询接口与客户端`DmWorldInitArchive` ZIP逻辑 | 服务端journal各点断电恢复、冲突拒绝绝不留毒journal、`REUSE_BASE`越界拒收、0B `RAW`处理、建房与上传同流重试幂等与GC并发压测全绿；老世界建房保留第二基地；验证ID 8首开前注册 |
+| **4. P0c 分发锚点与成员协商** | `server/dm-master`：实现3～5分钟锚点标记与`anchor.bin`持久化/重启恢复、零拷贝`previousAnchorDuringBuild`、后台`DMPT`生成（含失败回退`MANIFEST`释放pin、发布时按`E_k→L`重算`anchorToLatestFullBytes`）与32MiB历史淘汰、`A..L`短权威链维护、`activeReaderPins`无锁并发读、`POST /sync`（含`syncMode`、禁止降级修复、`TAKEOVER`两段追齐`PATCH(A)→MANIFEST(L)`与`nextPollSec`）与`POST /entries`（`entryIndexDelta`） | 移除旧全局`gate`锁与内存构建整包ZIP下载路径 | 覆盖115 vs 110锚点与`base.seq == L.seq`摘要不符不降级修复、接管`105→110→111`两段追齐、构建期间`L`推进重算、锚点补丁失败回退、重启恢复`anchor.bin`、32MiB淘汰、双房间并发慢下载不阻塞提交、锚点Delta与纯Full还原同一`manifestSha1` |
+| **5. P0d 本地对象池、续传、分层抢救与选举** | `client/mc`：实现`ObjectStore`（16桶+冲突硬拒+0B `RAW`内联）、软/硬配额解死锁、4步持久化（含OS支持时父目录`fsync`）、无位图重启重验续传与`current.bin`悬空对象自愈`REPAIR`、`HostCacheCoordinator`+`FileLock`、零重压缩物化`hosting/`（含≥256扇区`.mcc`外置与清理）、跨会话2步`DMUP`重封装恢复与`FinalSaveFailed`/崩溃`hosting/`分层抢救+`rescue/`目录、进度方案B与进服跳过整包；`dm-gateway`+`dm-master`：升级握手携带实际`VersionId`校验，替换`takeover.rs`为4档+带宽延迟加权排序与锚点6档剩余字节估值 | 移除旧`DmWorldCache`目录替换与`DEL/rdi/dm/`归档、旧`DmAutoOpenService` `saves/`扫描、`startup_ms` 1:1估值 | 覆盖4步断电/NTFS 0字节/0B `RAW`/悬空指针自愈、≥256扇区`.mcc`物化、105切106、>512MiB突破软上限、双开锁、跨会话`S1→S2`恢复与旧`S1`拒收、`FinalSaveFailed`/崩溃抢救、锚点6档选举单测与旧版注册拒收 |
 | **6. P0e 本地多人实机验收** | 隔离本地master、`dm-master`、`dm-gateway`与2～3客户端实机跑完第7节A～D对照组 | — | 全部一致性、故障注入、并发与权限用例通过；输出真实出站/CPU/簇放大/停顿/接管耗时账本决定二期方向 |
