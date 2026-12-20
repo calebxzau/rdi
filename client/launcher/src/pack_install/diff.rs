@@ -128,7 +128,7 @@ fn base(deps: &Deps, root: &Path, id: &str, version: &str) -> Result<Base> {
         }
         local.official_client_files
     } else {
-        let old = match snapshot(deps, id, version).and_then(|s| remote_plan(s, true)) {
+        let old = match migration_snapshot(deps, id, version).and_then(|s| remote_plan(s, true)) {
             Ok(old) => old,
             Err(error) => {
                 tracing::warn!(%error,"旧版本快照不可用，仅迁移已知个人文件");

@@ -1591,7 +1591,18 @@ fn loopback_master_updates() {
         complete(&e, r);
         new
     };
-    let old = install(request("initial", false));
+    let retired_root = e.deps.versions.join(version_id(&pack, "retired"));
+    put(&retired_root, "config/old", &[42]);
+    put(&retired_root, "saves/Legacy/level.dat", b"legacy");
+    std::fs::create_dir_all(retired_root.join("mods")).unwrap();
+    assert!(snapshot(&e.deps, &pack, "retired").is_err());
+    let history = migration_snapshot(&e.deps, &pack, "retired").unwrap();
+    assert_eq!(history.manifest.files[0].path, "config/old");
+    let mods = e.deps.runtime.block_on(retired_solo_mods(&e.deps, &pack, "retired")).unwrap();
+    assert_eq!(mods[0].project_id, "ordsPcFz");
+    let old = install(upgrade("retired", "initial"));
+    assert_eq!(std::fs::read(old.join("saves/Legacy/level.dat")).unwrap(), b"legacy");
+    assert!(!old.join("config/old").exists());
     put(&old, "saves/My/level.dat", b"world");
     put(&old, "journeymap/mine", b"explored");
     put(&old, "shaderpacks/test.zip.txt", b"user");
@@ -1707,4 +1718,29 @@ fn recycle_is_explicit_and_unavailable_while_source_is_busy() {
         std::fs::read(e.deps.versions.join(version_id(PACK, "new")).join("saves/A/level.dat")).unwrap(),
         b"keep"
     );
+}
+
+#[test]
+fn retired_source_is_only_a_migration_hint_and_solo_prefers_verified_local_mods() {
+    let e = env("old");
+    complete(&e, request("old", false));
+    let base = format!("/modpack/{PACK}/version/old");
+    let route = e.server.routes.0.lock().unwrap().remove(&format!("{base}/install-snapshot")).unwrap();
+    let data: Value = serde_json::from_slice(&route.body).unwrap();
+    let path = format!("{base}/retired");
+    let solo = || e.deps.runtime.block_on(retired_solo_mods(&e.deps, PACK, "old"));
+    assert!(solo().is_err());
+    e.server.routes.json(&path, json!({"modpackId":PACK,"version":"old","snapshot":null}));
+    assert_eq!(solo().unwrap()[0].slug, "alpha");
+    let root = e.deps.versions.join(version_id(PACK, "old"));
+    std::fs::remove_file(root.join(diff::BASELINE)).unwrap();
+    assert!(solo().is_err());
+    e.server.routes.json(&path, json!({"modpackId":PACK,"version":"old","snapshot":data["data"]}));
+    assert_eq!(solo().unwrap()[0].slug, "alpha");
+    assert!(snapshot(&e.deps, PACK, "old").is_err());
+    assert!(migration_snapshot(&e.deps, PACK, "old").is_ok());
+    assert!(diff::exact(&root, PACK, "old").unwrap().is_none());
+    e.server.routes.json(&path, json!({"modpackId":PACK,"version":"other","snapshot":data["data"]}));
+    assert!(solo().is_err());
+    assert!(migration_snapshot(&e.deps, PACK, "old").is_err());
 }

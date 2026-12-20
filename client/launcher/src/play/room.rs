@@ -569,8 +569,15 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, dm_host: Option<(uuid
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
     ensure!(dm_host.is_none() || (mc_version, loader) == ("1.21.1", "neoforge"), "当前仅1.21.1 NeoForge整合包支持DM房间");
     let active = if kotlin_migration::supported(mc_version, loader) {
-        let version: Version = server.get(&format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name))).await.context("获取整合包版本信息失败")?;
-        version.mods
+        let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
+        match server.get::<Version>(&path).await {
+            Ok(version) => version.mods,
+            Err(error) if dm_host.is_none() => {
+                crate::pack_install::retired_solo_mods(&deps.install, &pack_id, &version_name)
+                    .await.with_context(|| format!("获取整合包版本信息失败，{error}"))?
+            }
+            Err(error) => return Err(error.context("获取房间整合包版本信息失败")),
+        }
     } else {
         Vec::new()
     };

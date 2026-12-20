@@ -248,6 +248,48 @@ fn snapshot(deps: &Deps, id: &str, version: &str) -> Result<InstallSnapshot> {
     Ok(snap)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetiredVersion {
+    modpack_id: String,
+    version: String,
+    snapshot: Option<InstallSnapshot>,
+    #[serde(default)]
+    fallback_mods: Vec<mods::Mod>,
+}
+
+async fn retired(deps: &Deps, id: &str, version: &str) -> Result<RetiredVersion> {
+    let path = format!("/modpack/{id}/version/{}/retired", encode_segment(version));
+    let record: RetiredVersion = deps.server.get(&path).await?;
+    ensure!(record.modpack_id == id && record.version == version, "历史版本信息不匹配");
+    Ok(record)
+}
+
+pub(crate) async fn retired_solo_mods(deps: &Deps, id: &str, version: &str) -> Result<Vec<mods::Mod>> {
+    let record = retired(deps, id, version).await?;
+    let root = deps.versions.join(version_id(id, version));
+    let (pack, name) = (id.to_owned(), version.to_owned());
+    let local = tokio::task::spawn_blocking(move || diff::exact(&root, &pack, &name)).await??;
+    if let Some(base) = local.filter(|b| !b.launch_mods.is_empty()) {
+        return Ok(base.launch_mods);
+    }
+    if let Some(snap) = record.snapshot {
+        snap.validate(id, version)?;
+        return Ok(snap.mods);
+    }
+    ensure!(!record.fallback_mods.is_empty(), "旧版启动记录缺失，请安装新版");
+    Ok(record.fallback_mods)
+}
+
+fn migration_snapshot(deps: &Deps, id: &str, version: &str) -> Result<InstallSnapshot> {
+    snapshot(deps, id, version).or_else(|_| {
+        let snap = deps.runtime.block_on(retired(deps, id, version))?.snapshot.context("缺少旧版文件清单")?;
+        ensure!(snap.status == "OK", "历史版本未构建完成");
+        snap.validate(id, version)?;
+        Ok(snap)
+    })
+}
+
 fn remote_plan(snap: InstallSnapshot, include_extras: bool) -> Result<Plan> {
     let mut mods = mods::client_installable(&snap.mods, snap.modloader.eq_ignore_ascii_case("fabric"));
     let mut seen = BTreeMap::new();
@@ -792,6 +834,7 @@ fn write_baseline(
         empty_client_pack: snap.manifest.empty_client_pack,
         official_client_files: snap.manifest.files.clone(),
         launcher_generated_files: generated,
+        launch_mods: snap.mods.clone(),
         official_mods: platform(mods, "mods/")?,
         official_extras: platform(extras, "")?,
         skipped_extra_paths: skipped,

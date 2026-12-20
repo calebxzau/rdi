@@ -66,6 +66,8 @@ pub struct InstalledManifest {
     pub include_extras: bool,
     pub official_client_files: Vec<FileEntry>,
     pub launcher_generated_files: Vec<FileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_mods: Vec<Mod>,
     pub official_mods: Vec<PlatformFile>,
     pub official_extras: Vec<PlatformFile>,
     pub skipped_extra_paths: Vec<String>,
