@@ -513,6 +513,7 @@ object ModpackVersionService {
                 throw RequestError("版本${freshVersion.name}正在构建中，暂时不能删除")
             }
             freshPack.requireNoHostForDeletion()
+            ModpackManifestService.preserveLocked(freshPack, freshVersion)
             val deleteResult = dbcl.updateOne(
                 and(
                     eq(Modpack::_id.name, freshPack._id),

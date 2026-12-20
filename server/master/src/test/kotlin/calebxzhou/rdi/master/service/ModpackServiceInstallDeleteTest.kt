@@ -9,6 +9,7 @@ import calebxzhou.rdi.master.service.host.HostQueryService
 import calebxzhou.rdi.master.service.host.HostControlService
 import calebxzhou.rdi.master.service.host.HostControlService.status
 import calebxzhou.rdi.master.service.host.dir
+import calebxzhou.rdi.master.service.modpack.ModpackManifestService
 import calebxzhou.rdi.master.service.ModpackService.deleteModpack
 import calebxzhou.rdi.master.service.ModpackService.deleteVersion
 import calebxzhou.rdi.master.service.ModpackService.installToHost
@@ -237,6 +238,36 @@ class ModpackServiceInstallDeleteTest {
             assertFalse(version.clientZstdPack.exists())
             assertFalse(buildDir.exists())
             coVerify(exactly = 1) { collection.updateOne(any<Bson>(), any<Bson>(), any<UpdateOptions>()) }
+        } finally {
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
+    }
+
+    @Test
+    fun `retired version keeps only migration data and cannot authorize downloads`() = runTest {
+        val owner = ModpackServiceTestFixtures.account()
+        val pack = ModpackServiceTestFixtures.modpack(owner._id)
+        val version = ModpackServiceTestFixtures.version(pack, "old")
+        version.mods += ModpackServiceTestFixtures.mod("example").copy(downloadUrls = listOf("https://example.invalid"))
+        pack.versions += version
+        stubPack(pack)
+        coEvery { HostQueryService.findByModpack(pack._id) } returns emptyList()
+        coEvery { collection.updateOne(any<Bson>(), any<Bson>(), any<UpdateOptions>()) } returns
+            UpdateResult.acknowledged(1L, 1L, null)
+        try {
+            version.storageDir.mkdirs()
+            TarZstArchiveWriter(version.clientZstdPack.outputStream()).use { it.addFile("config/a", byteArrayOf(1)) }
+            ModpackContext(owner, pack, version).deleteVersion()
+            assertFalse(version.clientZstdPack.exists())
+            assertFalse(version.clientManifestFile.exists())
+            assertFailsWith<Exception> { ModpackManifestService.retired(pack, version.name) }
+            pack.versions.clear()
+            val snapshot = requireNotNull(ModpackManifestService.retired(pack, version.name).snapshot)
+            assertTrue(snapshot.manifest.files.single().path == "config/a")
+            assertTrue(snapshot.mods.single().slug == "example")
+            assertTrue(snapshot.mods.single().downloadUrls.isEmpty())
+            assertFailsWith<Exception> { ModpackManifestService.snapshot(version) }
+            assertFailsWith<Exception> { ModpackManifestService.clientManifest(version) }
         } finally {
             pack.dir.deleteRecursivelyNoSymlink()
         }

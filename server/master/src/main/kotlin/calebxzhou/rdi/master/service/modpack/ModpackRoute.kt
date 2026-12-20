@@ -182,6 +182,9 @@ fun Route.modpackRoutes() {
                     )
                     ok()
                 }
+                get("/retired") {
+                    response(data = ModpackManifestService.retired(call.modpackGuardContext().modpack, pathParam("verName")))
+                }
                 get("/install-snapshot") {
                     response(data = ModpackManifestService.snapshot(call.modpackGuardContext().version))
                 }

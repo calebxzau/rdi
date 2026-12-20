@@ -165,9 +165,9 @@ fun main(args: Array<String>): Unit = runBlocking {
     ModpackBuildService.recoverUnfinishedVersionBuildsOnStartup()
     val blobReportJob = launch(Dispatchers.IO) {
         while (isActive) {
-            ModpackBlobGcService.report().fold(
-                onSuccess = { report -> lgr.info { "整合包文件容量统计 ${report ?: "构建中或清单不完整，已跳过"}" } },
-                onFailure = { error -> lgr.error(error) { "整合包文件容量统计失败" } }
+            ModpackBlobGcService.collect().fold(
+                onSuccess = { report -> lgr.info { "整合包文件回收 ${report ?: "构建中或清单不完整，已跳过"}" } },
+                onFailure = { error -> lgr.error(error) { "整合包文件回收失败" } }
             )
             delay(24.hours)
         }

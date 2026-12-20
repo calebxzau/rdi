@@ -23,7 +23,7 @@ import java.nio.file.attribute.FileTime
 import java.util.concurrent.atomic.AtomicInteger
 
 internal class ModpackClientBlobStore(
-    private val root: File,
+    internal val root: File,
     private val digest: (File) -> String = { it.sha1 },
 ) {
     companion object {
@@ -46,13 +46,25 @@ internal class ModpackClientBlobStore(
     }
 
     fun <T> writing(block: () -> T): T {
-        writers.incrementAndGet()
+        synchronized(writers) { writers.incrementAndGet() }
         try {
             return block()
         } finally {
             writes.incrementAndGet()
             writers.decrementAndGet()
         }
+    }
+
+    // A build cannot start publishing blobs between the last epoch check and unlink.
+    fun deleteOrphan(hash: String, epoch: Long, cutoff: Long): Long? = synchronized(writers) {
+        if (generation != epoch || activeWriters != 0) return null
+        val target = file(hash)
+        if (!Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            !Files.isDirectory(target.parentFile.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        val current = stamp(target) ?: return null
+        if (current.modified.toMillis() > cutoff) return null
+        Files.delete(target.toPath())
+        current.size
     }
 
     fun file(hash: String): File {

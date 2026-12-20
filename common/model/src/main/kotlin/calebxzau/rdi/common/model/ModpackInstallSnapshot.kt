@@ -24,6 +24,15 @@ data class ModpackInstallSnapshot(
     val clientExtras: List<Content>,
 )
 
+/** Historical hints only. Never authorize installation or blob access from this record. */
+@Serializable
+data class RetiredModpackVersion(
+    val modpackId: String,
+    val version: String,
+    val snapshot: ModpackInstallSnapshot?,
+    val fallbackMods: List<Mod> = emptyList(),
+)
+
 private fun String.revisionHash(): String =
     MessageDigest.getInstance("SHA-1").digest(encodeToByteArray()).toHexString()
 

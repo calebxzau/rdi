@@ -142,6 +142,13 @@ class ModpackServiceQueryTest {
                     }
                 }
             }
+            val retired = ModpackServiceTestFixtures.version(pack, "retired")
+            retired.mods += ModpackServiceTestFixtures.mod("kotlin-for-forge", projectId = "ordsPcFz")
+                .copy(hash = "a".repeat(40))
+            TarZstArchiveWriter(retired.clientZstdPack).use { it.addFile("config/old", byteArrayOf(42)) }
+            ModpackManifestService.preserveLocked(pack, retired)
+            ModpackManifestService.deleteManifests(retired)
+            check(retired.clientZstdPack.delete())
             server.start(wait = false)
             val port = server.engine.resolvedConnectors().single().port
             val test = ProcessBuilder(System.getenv("RDI_LAUNCHER_TEST_EXE"), "--exact",

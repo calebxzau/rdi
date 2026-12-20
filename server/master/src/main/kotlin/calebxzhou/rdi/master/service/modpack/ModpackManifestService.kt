@@ -16,6 +16,8 @@ import calebxzhou.rdi.master.service.fullManifestFile
 import calebxzhou.rdi.master.service.fullPackFile
 import kotlinx.coroutines.Dispatchers
 import calebxzau.rdi.common.model.ModpackInstallSnapshot
+import calebxzau.rdi.common.model.RetiredModpackVersion
+import calebxzhou.rdi.master.service.dir
 import calebxzau.rdi.common.model.contentRevision
 import calebxzau.rdi.common.model.installRevision
 import calebxzhou.rdi.common.util.sha1
@@ -94,10 +96,45 @@ object ModpackManifestService {
         ModpackVersionMutationLock.withLock(requested.modpackId, requested.name) {
             val pack = ModpackQueryService.getById(requested.modpackId) ?: throw RequestError("整合包不存在")
             val fresh = pack.versions.firstOrNull { it.name == requested.name } ?: throw RequestError("版本不存在")
-            val manifest = withContext(Dispatchers.IO) { clientIndexLocked(fresh).manifest }
-            ModpackInstallSnapshot(manifest.modpackId, fresh.name, fresh.status, pack.mcVer, pack.modloader,
-                installRevision(requireNotNull(manifest.revision), pack.modloader, fresh.mods, fresh.clientExtras),
-                manifest, fresh.mods, fresh.clientExtras)
+            withContext(Dispatchers.IO) { snapshotLocked(pack, fresh) }
+        }
+
+    private fun snapshotLocked(pack: Modpack, fresh: Modpack.Version): ModpackInstallSnapshot {
+        val manifest = clientIndexLocked(fresh).manifest
+        return ModpackInstallSnapshot(manifest.modpackId, fresh.name, fresh.status, pack.mcVer, pack.modloader,
+            installRevision(requireNotNull(manifest.revision), pack.modloader, fresh.mods, fresh.clientExtras),
+            manifest, fresh.mods, fresh.clientExtras)
+    }
+
+    private fun historyFile(pack: Modpack, name: String) =
+        pack.dir.resolve(".history").resolve(sha1dig().digest(name.encodeToByteArray()).toHexString() + ".json")
+
+    // Store before the conditional Mongo pull. A failed pull leaves the record hidden.
+    internal fun preserveLocked(pack: Modpack, version: Modpack.Version) {
+        val mods = version.mods.map { it.copy(downloadUrls = emptyList()) }
+        val snapshot = if (version.status != Modpack.Status.OK) null else try {
+            snapshotLocked(pack, version).copy(mods = mods,
+                clientExtras = version.clientExtras.map { it.copy(downloadUrls = emptyList()) })
+        } catch (error: Exception) {
+            // A damaged upload must still be removable. Never invent an empty file list.
+            lgr.warn(error) { "整合包${pack._id} 版本${version.name}清单不可用，仅保留Mod信息" }
+            null
+        }
+        val record = RetiredModpackVersion(pack._id.toHexString(), version.name, snapshot,
+            if (snapshot == null && version.status == Modpack.Status.OK) mods else emptyList())
+        writeJson(historyFile(pack, version.name), json.encodeToString(record))
+    }
+
+    internal suspend fun retired(pack: Modpack, name: String): RetiredModpackVersion =
+        ModpackVersionMutationLock.withLock(pack._id, name) {
+            val current = ModpackQueryService.getById(pack._id) ?: throw RequestError("整合包不存在")
+            if (current.versions.any { it.name == name }) throw RequestError("此版本未下架")
+            val file = historyFile(current, name)
+            val id = current._id.toHexString()
+            if (Files.notExists(file.toPath())) return@withLock RetiredModpackVersion(id, name, null)
+            val record = json.decodeFromString<RetiredModpackVersion>(file.readText())
+            if (record.modpackId != id || record.version != name) throw RequestError("历史版本信息不匹配")
+            record
         }
 
     /** Call under the version lock. The route guard can predate a rebuild or deletion. */
@@ -244,12 +281,14 @@ object ModpackManifestService {
         }
     }
 
-    private fun write(file: File, manifest: ModpackFileManifest) {
+    private fun write(file: File, manifest: ModpackFileManifest) = writeJson(file, json.encodeToString(manifest))
+
+    internal fun writeJson(file: File, contents: String) {
         val target = file.toPath()
         Files.createDirectories(target.parent)
         val tmp = Files.createTempFile(target.parent, ".${file.name}-", ".tmp")
         try {
-            Files.writeString(tmp, json.encodeToString(manifest))
+            Files.writeString(tmp, contents)
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             } catch (_: AtomicMoveNotSupportedException) {

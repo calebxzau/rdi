@@ -63,6 +63,58 @@ class ModpackIncrementalTest {
     }
 
     @Test
+    fun blobSweepRequiresSevenDaysWithoutAnyReferenceAcrossRestarts() = runBlocking {
+        val pack = ModpackServiceTestFixtures.modpack()
+        val versions = listOf("old", "new").map { ModpackServiceTestFixtures.version(pack, it) }
+        val root = pack.dir.resolve(".blobs")
+        val store = ModpackClientBlobStore(root)
+        val day = 86_400_000L
+        val now = System.currentTimeMillis()
+        try {
+            pack.dir.mkdirs()
+            val data = byteArrayOf(42)
+            for (version in versions) {
+                TarZstArchiveWriter(version.clientZstdPack.outputStream()).use { it.addFile("config/a", data) }
+                Manifests.clientManifest(version, refresh = false)
+            }
+            val blob = store.file(store.ingest(data.inputStream(), 1, ByteArray(32)))
+            assertTrue(blob.setLastModified(now - 90 * day))
+            val unrelated = blob.parentFile.resolve("keep").apply { writeText("keep") }
+            fun sweep(days: Int, live: List<calebxzhou.rdi.common.model.Modpack.Version>) =
+                assertNotNull(ModpackBlobGcService.sweep(ModpackClientBlobStore(root), live, now + days * day, 0))
+            assertEquals(1L, sweep(0, versions).active)
+            assertEquals(1L, sweep(1, versions.drop(1)).active)
+            assertEquals(0L, sweep(2, emptyList()).deleted)
+            assertEquals(0L, sweep(8, emptyList()).deleted)
+            assertEquals(1L, sweep(9, versions.take(1)).active)
+            assertEquals(0L, sweep(10, emptyList()).deleted)
+            assertEquals(0L, sweep(16, emptyList()).deleted)
+            val then = now + 17 * day
+            store.writing { assertNull(ModpackBlobGcService.sweep(store, emptyList(), then, 0)) }
+            assertNull(ModpackBlobGcService.sweep(store, emptyList(), then, 0))
+            versions.first().clientManifestFile.delete()
+            assertNull(ModpackBlobGcService.sweep(store, versions, then, store.generation))
+            assertTrue(blob.exists())
+            val report = sweep(17, emptyList())
+            assertEquals(1L, report.deleted)
+            assertEquals(1L, report.freedBytes)
+            assertFalse(blob.exists())
+            assertTrue(unrelated.exists())
+
+            // Recreated or accessed since the last survey, even if never observed live.
+            store.ingest(data.inputStream(), 1, ByteArray(32))
+            assertEquals(0L, sweep(18, emptyList()).deleted)
+            assertTrue(blob.setLastModified(now + 23 * day))
+            assertEquals(0L, sweep(25, emptyList()).deleted)
+            assertEquals(0L, sweep(31, emptyList()).deleted)
+            assertEquals(1L, sweep(32, emptyList()).deleted)
+        } finally {
+            versions.forEach(Manifests::invalidate)
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
+    }
+
+    @Test
     fun blobReportNeverMutatesObjectsOrBuildsMissingManifests() = runBlocking {
         val pack = ModpackServiceTestFixtures.modpack()
         val version = ModpackServiceTestFixtures.version(pack, "gc")
