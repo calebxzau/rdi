@@ -95,9 +95,9 @@ pub fn asset_index(id: &str) -> Result<&'static str> {
     })
 }
 
-pub const LAUNCHER_PROFILES: &[u8] = include_bytes!("../../../ui/assets/src/main/resources/launcher_profiles.json");
-pub const INSTALL_BOOTSTRAPPER: &[u8] = include_bytes!("../../../ui/assets/src/main/resources/forge-install-bootstrapper.jar");
-pub const EMPTY_SOUND: &[u8] = include_bytes!("../../../ui/assets/src/main/resources/assets/empty.ogg");
+pub const LAUNCHER_PROFILES: &[u8] = include_bytes!("../../assets/launcher_profiles.json");
+pub const INSTALL_BOOTSTRAPPER: &[u8] = include_bytes!("../../assets/forge-install-bootstrapper.jar");
+pub const EMPTY_SOUND: &[u8] = include_bytes!("../../assets/empty.ogg");
 
 #[cfg(test)]
 mod tests {

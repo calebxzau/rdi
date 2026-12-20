@@ -23,7 +23,7 @@ cd client/launcher
 ./release.sh prepare linux-x64 --run-id <run-id>
 ```
 
-- 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查真实构建输入（启动器、安装器、`client/ui/assets/`、发布编排代码、共享Rust依赖、`gameRuntime`导出、`mod_catalog.db`、相关Gradle配置、许可证、工作流与打包脚本）无未提交改动；无关的DM改动或笔记不会阻断。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
+- 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查真实构建输入（启动器、安装器、`client/launcher/assets/`、发布编排代码、共享Rust依赖、`gameRuntime`导出、`mod_catalog.db`、相关Gradle配置、许可证、工作流与打包脚本）无未提交改动；无关的DM改动或笔记不会阻断。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
 - 触发Unix CI前会核对远端`origin/<当前分支>`与本地`HEAD`一致；不一致时直接停止对应Unix任务，**不会自动推送**。
 - 新触发的CI只接受本次`request_id`匹配的run。旧工作流请显式指定`--run-id`，不会按创建时间猜测或二次触发。
 - Windows与Unix并行执行，单平台失败不会取消其他已完成平台。重试优先复用同版本、同SHA、同run且通过SHA-256和Rust校验的缓存；校验失败、不同run或中断残留不会冒充成功。若等待CI期间中断，终端会打印可复用的`--run-id`命令。

@@ -111,7 +111,7 @@ class ReleaseTest(unittest.TestCase):
     def test_asset_is_a_build_input(self):
         with patch.dict(os.environ, {"PATH": os.defpath}), tempfile.TemporaryDirectory() as repo:
             subprocess.run(["git", "init", "-q", repo], check=True)
-            icon = Path(repo) / "client/ui/assets/src/main/resources/assets/icon.ico"
+            icon = Path(repo) / "client/launcher/assets/icon.ico"
             icon.parent.mkdir(parents=True)
             icon.write_bytes(b"dirty")
             script = Path(repo) / "client/launcher/nix/rdi.sh"

@@ -1,4 +1,4 @@
-"""Package the host cdylib and its pinned third-party licenses for :ui-service:gameRuntime."""
+"""Package the host cdylib and its pinned third-party licenses for client/game-runtime."""
 from pathlib import Path
 import os
 import subprocess

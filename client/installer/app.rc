@@ -2,7 +2,7 @@
 #define RCDATA 10
 
 1 RT_MANIFEST "app.manifest"
-1 ICON "../ui/assets/src/main/resources/icon.ico"
+1 ICON "../launcher/assets/icon.ico"
 101 RCDATA "assets\\client.tar.zst"
 
 1 VERSIONINFO

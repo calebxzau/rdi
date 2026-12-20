@@ -458,7 +458,7 @@ fn real_catalog_smoke() {
 #[test]
 fn bundled_identity_database_queries_are_read_only() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../ui/mod-catalog/src/main/resources/mod_catalog.db");
+        .join("../mod-catalog/src/main/resources/mod_catalog.db");
     let before = std::fs::metadata(&root).unwrap();
     let c = catalog::Catalog::with_transport(
         Arc::new(Fake {

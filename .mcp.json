@@ -1,14 +1,5 @@
 {
   "mcpServers": {
-    "compose-hot-reload": {
-      "command": "pwsh.exe",
-      "args": [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Set-Location client/ui; ./gradlew.bat --no-daemon --quiet --console=plain :hotMcpServer"
-      ]
-    },
     "slint-ui": {
       "type": "http",
       "url": "http://127.0.0.1:5566/mcp"

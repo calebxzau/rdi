@@ -106,9 +106,9 @@ jobs:
       # rdimedia has no JVM in front of it, so it is called here the way the launcher calls it.
       - name: Test the launcher entry points
         shell: pwsh
-        run: python client/mediaproc/ffmpeg/test-shim.py "$env:NATIVES_JAR" ${{ matrix.platform }} client/ui/assets/src/main/resources/assets/empty.ogg
+        run: python client/mediaproc/ffmpeg/test-shim.py "$env:NATIVES_JAR" ${{ matrix.platform }} client/launcher/assets/empty.ogg
       - name: Run the tests
-        working-directory: client/ui
+        working-directory: client
         shell: pwsh
         # Quoted because PowerShell splits an unquoted argument at the dot in the property name.
         run: ${{ matrix.gradle }} :mediaproc:test :mediaproc:nativePreloadTest --continue "-Prdi.targetPlatform=${{ matrix.platform }}" "-Prdi.ffmpegNativesJar=$env:NATIVES_JAR"

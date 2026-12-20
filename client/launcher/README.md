@@ -25,7 +25,7 @@ prefill/auto-login settings. Rust reads saved passwords from the Compose-compati
 |---|---|
 | `RDI_PROTO_USR`, `RDI_PROTO_PWD` | Dev builds only: sign in with this account at once, before saved accounts. The release layout (`release-layout` feature) never reads them. Never commit them |
 | `RDI_PROTO_SERVER` | API base URL override, for a local test master; it also turns off node switching and public nodes |
-| `RDI_DATA_DIR` | Launcher data directory; defaults to the install folder in the release layout and to `client/ui/run` in dev builds |
+| `RDI_DATA_DIR` | Launcher data directory; defaults to the install folder in the release layout and to `client/launcher/run` in dev builds |
 | `WGPU_BACKEND` | Overrides the forced DX12 backend on Windows (`vulkan`, `gl`), for comparisons only |
 | `WGPU_DX12_COMPILER` | `fxc` or `dxc` overrides the default shader compiler (the `dxcompiler.dll` beside the exe, then FXC), for comparisons only |
 

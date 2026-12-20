@@ -20,7 +20,6 @@ def release_tool():
 
 def windows(out):
     triple = "x86_64-pc-windows-msvc"
-    ui = APP.parent / "ui"
     powershell(APP, "$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'; "
                f"cargo build --release --locked --features release-layout --bin start --target {triple} --target-dir target/ship")
     powershell(REPO / "common/media-rs",
@@ -31,7 +30,7 @@ def windows(out):
         "--dxcompiler", win(APP / "third_party/dxc/x64/dxcompiler.dll"),
         "--dxc-license", win(APP / "third_party/dxc/LICENSE-LLVM.txt"),
         "--license", win(REPO / "LICENSE"), "--game-runtime", win(APP.parent / "game-runtime/build/game-runtime"),
-        "--mod-catalog", win(ui / "mod-catalog/src/main/resources/mod_catalog.db"),
+        "--mod-catalog", win(APP.parent / "mod-catalog/src/main/resources/mod_catalog.db"),
         "--out", win(out / PACKAGE))
     powershell(APP.parent / "installer", f"$env:RDI_INSTALLER_PACKAGE={literal(out / PACKAGE)}; "
                f"cargo build --release --locked --target-dir {literal(SHIP / 'installer')}")

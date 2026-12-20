@@ -1,15 +1,13 @@
 use std::path::{Path, PathBuf};
 
-/// J6a: `RDI_INSTALLER_PACKAGE` names another package to embed (the Slint launcher's
-/// `client.tar.zst` from `client/launcher/tools/release-pack.ps1`), so building that installer
-/// leaves the Compose package in `assets/` alone. Unset, `app.rc` is compiled as it is.
+/// Release builds embed the package prepared by the launcher release tool.
 const PACKAGE_ENV: &str = "RDI_INSTALLER_PACKAGE";
 
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/client.tar.zst");
-    println!("cargo:rerun-if-changed=../ui/assets/src/main/resources/icon.ico");
+    println!("cargo:rerun-if-changed=../launcher/assets/icon.ico");
     println!("cargo:rerun-if-env-changed={PACKAGE_ENV}");
     let package = std::env::var_os(PACKAGE_ENV).map(PathBuf::from);
     if let Some(package) = &package {
@@ -34,8 +32,8 @@ fn rc_with_package(package: &Path) -> PathBuf {
     for (relative, path) in [
         ("\"app.manifest\"", Path::new("app.manifest")),
         (
-            "\"../ui/assets/src/main/resources/icon.ico\"",
-            Path::new("../ui/assets/src/main/resources/icon.ico"),
+            "\"../launcher/assets/icon.ico\"",
+            Path::new("../launcher/assets/icon.ico"),
         ),
         ("\"assets\\\\client.tar.zst\"", package),
     ] {

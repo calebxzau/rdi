@@ -37,6 +37,8 @@ mod tests {
     fn shared_fixture_preserves_other_accounts_and_unknown_fields() {
         let path = path();
         let fixture = include_str!("../protocol/fixtures/msa_sessions.json");
+        let original: Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(original["accounts"]["fake-account-a"]["fake-profile-a"], r#"{"fake":"session-a"}"#);
         fs::write(&path, fixture).unwrap();
         clear(&path, "fake-account-a").unwrap();
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

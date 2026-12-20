@@ -60,7 +60,7 @@ def package(platform: str) -> None:
             "--game-runtime",
             "../game-runtime/build/game-runtime",
             "--mod-catalog",
-            "../ui/mod-catalog/src/main/resources/mod_catalog.db",
+            "../mod-catalog/src/main/resources/mod_catalog.db",
             "--out",
             str(standard),
         ],

@@ -9,8 +9,6 @@ const ICON_FONT: &str = "assets/fonts/symbolsnerdfont.ttf";
 const ICON_FONT_IMPORT: &str = "symbols-icons.ttf";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Decision D8 (J6-PLAN.md): the launcher's own version in Cargo.toml, no longer the Compose
-    // version in client/ui/gradle/libs.versions.toml.
     let version = env::var("CARGO_PKG_VERSION")?;
     println!("cargo:rustc-env=RDI_APP_VERSION={version}");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
@@ -60,7 +58,7 @@ fn write_icon_font(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 /// J6a: the exe icon, which the installer's shortcuts show, and the version shown in Explorer.
 fn embed_windows_resources(version: &str) -> Result<(), Box<dyn std::error::Error>> {
-    const ICON: &str = "../ui/assets/src/main/resources/icon.ico";
+    const ICON: &str = "assets/icon.ico";
     println!("cargo:rerun-if-changed={ICON}");
     let icon = fs::canonicalize(ICON)?;
     // Windows paths from canonicalize carry a `\\?\` prefix, which rc.exe does not read.

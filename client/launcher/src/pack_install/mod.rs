@@ -57,10 +57,7 @@ pub const STEPS: [&str; 7] = [
     "补充资源包和光影包",
     "补充配置",
 ];
-const FANCYMENU_OPTIONS: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../ui/assets/src/main/resources/overrides/fancymenu-options.txt"
-));
+const FANCYMENU_OPTIONS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/overrides/fancymenu-options.txt"));
 static COMMIT: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]

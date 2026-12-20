@@ -334,7 +334,7 @@ dependencies {
     implementation(project(":rmcp-client"))
     additionalRuntimeClasspath(project(":rmcp-client"))
 
-    // RMCP运行库由RDI client/ui统一提供，这些配置只服务于Mod编译和本地Gradle运行。(future)
+    // 以下备用配置仅供Mod编译和本地Gradle运行。
 /*
     compileOnly "io.heapy.kotaml:kotaml-jvm:0.108.0"
     compileOnly "com.squareup.okio:okio-jvm:3.17.0"

@@ -334,6 +334,7 @@ mod tests {
         assert_eq!(info.name, "测试本地整合包");
         assert_eq!(info.icon_url.as_deref(), Some("https://example.com/icon.png"));
         assert_eq!(mc_version_name(&info.mc_version), Some("1.21.1"));
+        assert_eq!(info.mod_loader, "neoforge");
         assert_eq!(info.created_at, 1762732800000);
     }
 

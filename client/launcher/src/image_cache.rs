@@ -61,7 +61,7 @@ pub struct ImageCache {
 #[cfg(not(test))]
 static GLOBAL: LazyLock<Arc<ImageCache>> =
     LazyLock::new(|| Arc::new(ImageCache::new(dir(&crate::paths::data_dir()), CAPACITY)));
-// Unit tests that download images must not write into the real `client/ui/run`; one fixed temp
+// Unit tests that download images must not write into the real `client/launcher/run`; one fixed temp
 // folder, so repeated test runs do not pile up directories.
 #[cfg(test)]
 static GLOBAL: LazyLock<Arc<ImageCache>> =

@@ -29,7 +29,7 @@ pub fn data_dir() -> PathBuf {
         // `/` in the variable becomes the separator of the system, as these paths are shown.
         std::env::var_os("RDI_DATA_DIR").map(|dir| Path::new(&dir).components().collect()),
         install_dir().map(Path::to_path_buf),
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/run"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("run"),
     )
 }
 

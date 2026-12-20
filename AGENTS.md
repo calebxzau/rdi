@@ -33,25 +33,23 @@ Use only the restricted `rdi-deploy` SSH account for release operations on rdi6,
 
 There is no root `gradlew` for the entire repository. Run Gradle from the module's own directory (see section 9), and Cargo from the crate's own directory.
 
-Some modules have their own `AGENTS.md` (for example `client/ui/`, `client/bg-renderer/`, `server/mc/1.20.1-forge/`). Read it when working there.
+Some modules have their own `AGENTS.md` (for example `server/mc/1.20.1-forge/`). Read it when working there.
 
 ### `client/launcher/`
 
-The Rust + Slint launcher, crate `rdi-launcher`. Windows players run it as `start.exe` since 2026-12-09. New launcher features go here.
+The Rust + Slint launcher, crate `rdi-launcher`. Windows runs `start.exe`. Linux and macOS run `start`. New launcher features go here.
 Build and test with Cargo from this directory (Windows toolchain, through `pwsh.exe`).
 Releases use the WSL entry `client/launcher/release.sh` (forwards to Python 3.11+ `release.py`, `prepare`, `publish`, `rollback`, `cleanup`, backed by Windows native `rdi-release.exe`); follow `client/launcher/N3-RUNBOOK.md` (historical 2026-12-09 switch record lives in `client/launcher/J6-PLAN.md`). Production operations require explicit owner approval.
 
-### `client/ui/`
+Launcher assets and fonts live in `client/launcher/assets/`. The default development data directory is `client/launcher/run/`. Keep legacy data fixtures in `client/launcher/protocol/fixtures/` and retain the migration scripts in `client/launcher/nix/`.
 
-The Compose launcher. Windows players moved to `client/launcher/` on 2026-12-09; macOS and Linux players still run it. No new features. The owner decides what happens to the code: archive, never delete.
+### `client/game-runtime/`
 
-`:ui-service:gameRuntime` still builds the game runtime jars that the Slint launcher ships.
+Run the standalone `gameRuntime` Gradle task here to export the game runtime jars for the launcher.
 
-UI assets and icons are located under:
+### `client/` shared Kotlin libraries
 
-```text
-client/ui/assets/src/main/resources/assets
-```
+Use the wrapper in `client/` for the Kotlin libraries, media tests, database and Mod catalog tools. The shared version catalog is `client/gradle/libs.versions.toml`. The launcher packages `client/mod-catalog/src/main/resources/mod_catalog.db`. See `client/README.md` for tasks and archive recovery.
 
 ### `client/installer/`
 
@@ -113,12 +111,6 @@ Rust services for DM (Distributed Multiplayer): a player hosts from their own ga
 * Test the UI through the `slint-ui` MCP with `cargo preview-run` or `cargo preview-ship` (aliases in `client/launcher/.cargo/config.toml`), not with native mouse and keyboard scripts.
 * Launcher MCP tool names are `[namespace_]resource_action` in snake_case, verb last (`modpack_version_mod_add`).
 * Check macOS and Linux builds with `cargo-zigbuild` locally; anything it cannot build goes to GitHub Actions.
-
-### Compose launcher (`client/ui/`)
-
-* Always use Material 3. Do not introduce or use Material 2 components.
-* Prefer `CircleIconButton` for icon-based actions.
-* Names: screens `*Screen.kt`, reusable cards `*Card.kt`, reusable buttons `*Button.kt`; other reusable components follow the same descriptive style.
 
 ---
 

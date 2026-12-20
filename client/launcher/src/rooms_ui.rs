@@ -23,15 +23,15 @@ use tokio::runtime::Handle;
 
 /// Option icons, decoded once from the Compose launcher's AVIF files.
 const ICONS: [&[u8]; 9] = [
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/difficulty_peaceful.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/difficulty_easy.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/difficulty_normal.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/difficulty_hard.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/gamemode_survival.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/gamemode_creative.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/worldtype_normal.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/worldtype_flat.avif"),
-    include_bytes!("../../ui/assets/src/main/resources/assets/icons/worldtype_skyblock.avif"),
+    include_bytes!("../assets/icons/difficulty_peaceful.avif"),
+    include_bytes!("../assets/icons/difficulty_easy.avif"),
+    include_bytes!("../assets/icons/difficulty_normal.avif"),
+    include_bytes!("../assets/icons/difficulty_hard.avif"),
+    include_bytes!("../assets/icons/gamemode_survival.avif"),
+    include_bytes!("../assets/icons/gamemode_creative.avif"),
+    include_bytes!("../assets/icons/worldtype_normal.avif"),
+    include_bytes!("../assets/icons/worldtype_flat.avif"),
+    include_bytes!("../assets/icons/worldtype_skyblock.avif"),
 ];
 
 #[derive(Clone, Copy, Debug)]

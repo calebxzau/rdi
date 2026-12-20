@@ -9,7 +9,11 @@ on:
       - client/mediaproc/**
       - client/gradle/target-platform.gradle.kts
       - client/gradle/ffmpeg-natives.gradle.kts
-      - client/ui/gradle/libs.versions.toml
+      - client/gradle/libs.versions.toml
+      - client/launcher/assets/empty.ogg
+      - client/assets/build.gradle.kts
+      - client/settings.gradle.kts
+      - client/build.gradle.kts
       - .github/workflows/mediaproc-tests.yml
 
 permissions:
@@ -45,7 +49,7 @@ jobs:
         with:
           cache-read-only: false
       - name: Run the tests
-        working-directory: client/ui
+        working-directory: client
         shell: pwsh
         # Quoted because PowerShell splits an unquoted argument at the dot in the property name.
         run: ${{ matrix.gradle }} :mediaproc:test :mediaproc:nativePreloadTest --continue "-Prdi.targetPlatform=${{ matrix.platform }}"
