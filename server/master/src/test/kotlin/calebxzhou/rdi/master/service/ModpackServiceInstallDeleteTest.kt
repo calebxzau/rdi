@@ -59,7 +59,7 @@ class ModpackServiceInstallDeleteTest {
         pack.dir.mkdirs()
         pack.dir.resolve("marker.txt").writeText("test")
         coEvery { HostQueryService.findByModpack(pack._id) } returns emptyList()
-        coEvery { collection.deleteOne(any<Bson>(), any<DeleteOptions>()) } returns mockk(relaxed = true)
+        coEvery { collection.deleteOne(any<Bson>(), any<DeleteOptions>()) } returns com.mongodb.client.result.DeleteResult.acknowledged(1L)
 
         ModpackContext(owner, pack, null).deleteModpack()
 

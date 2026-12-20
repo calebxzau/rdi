@@ -11,6 +11,20 @@ internal object ModpackVersionMutationLock {
 
     private val locks = ConcurrentHashMap<Key, Mutex>()
 
+    suspend fun <T> withVersions(modpackId: ObjectId, names: List<String>, block: suspend () -> T): T {
+        val held = mutableListOf<Mutex>()
+        try {
+            for (name in names.distinct().sorted()) {
+                val lock = locks.computeIfAbsent(Key(modpackId, name)) { Mutex() }
+                lock.lock()
+                held.add(lock)
+            }
+            return block()
+        } finally {
+            held.asReversed().forEach { it.unlock() }
+        }
+    }
+
     suspend fun <T> withLock(
         modpackId: ObjectId,
         versionName: String,

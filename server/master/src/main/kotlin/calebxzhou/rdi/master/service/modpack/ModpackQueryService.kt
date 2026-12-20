@@ -262,7 +262,8 @@ object ModpackQueryService {
                 mcVer = pack.mcVer,
                 modloader = pack.modloader,
                 info = pack.info,
-                categories = pack.categories
+                categories = pack.categories,
+                latestVersion = pack.versions.lastOrNull { it.status == Modpack.Status.OK }?.name
             )
         }
     }
@@ -282,7 +283,8 @@ object ModpackQueryService {
             icon = iconUrl,
             modloader = modloader,
             info = info,
-            categories = categories
+            categories = categories,
+            latestVersion = versions.lastOrNull { it.status == Modpack.Status.OK }?.name
         )
     }
 

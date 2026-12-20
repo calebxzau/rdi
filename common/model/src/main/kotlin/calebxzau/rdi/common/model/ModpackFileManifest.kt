@@ -11,6 +11,10 @@ data class ModpackFileManifest(
     val modpackId: String,
     val version: String,
     val files: List<Entry>,
+    val revision: String? = null,
+    val emptyClientPack: Boolean = false,
+    val clientArchiveSize: Long? = null,
+    val clientArchiveSha1: String? = null,
 ) {
     @Serializable
     data class Entry(

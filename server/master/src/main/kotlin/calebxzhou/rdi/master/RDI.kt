@@ -12,6 +12,7 @@ import calebxzhou.rdi.common.util.exportFromJarResource
 import calebxzhou.rdi.master.exception.AuthError
 import calebxzhou.rdi.master.exception.ParamError
 import calebxzhou.rdi.master.net.response
+import io.ktor.server.response.header
 import calebxzhou.rdi.master.net.isClientDisconnect
 import calebxzhou.rdi.master.service.*
 import calebxzhou.rdi.master.service.PlayerService.accountCol
@@ -21,6 +22,8 @@ import calebxzhou.rdi.master.service.host.hostPlayRoutes
 import calebxzhou.rdi.master.service.host.hostRoutes
 import calebxzhou.rdi.master.service.modpack.ModpackUploadService
 import calebxzhou.rdi.master.service.modpack.ModpackBuildService
+import calebxzhou.rdi.master.service.modpack.ModpackClientBlobStore
+import calebxzhou.rdi.master.service.modpack.ModpackBlobGcService
 import calebxzau.rdi.server.infra.configurePostgresServices
 import calebxzau.rdi.server.infra.mongoClientSettings
 import calebxzau.rdi.server.service.baseworld.baseWorldRoutes
@@ -158,7 +161,17 @@ fun main(args: Array<String>): Unit = runBlocking {
     ModpackService.dbcl.createIndex(Indexes.descending(Modpack::playCount.name))
     DownloadQuotaService.ensureIndexes()
 
+    ModpackClientBlobStore.shared.cleanStartupTemps()
     ModpackBuildService.recoverUnfinishedVersionBuildsOnStartup()
+    val blobReportJob = launch(Dispatchers.IO) {
+        while (isActive) {
+            ModpackBlobGcService.report().fold(
+                onSuccess = { report -> lgr.info { "整合包文件容量统计 ${report ?: "构建中或清单不完整，已跳过"}" } },
+                onFailure = { error -> lgr.error(error) { "整合包文件容量统计失败" } }
+            )
+            delay(24.hours)
+        }
+    }
     launch(Dispatchers.IO) {
         UnusedModPurgeService.purgeOnStartup()
     }
@@ -192,6 +205,7 @@ fun main(args: Array<String>): Unit = runBlocking {
         startServer()
     } finally {
         gameStatusService.close()
+        blobReportJob.cancelAndJoin()
         uploadSessionCleanupJob.cancelAndJoin()
     }
 
@@ -322,6 +336,7 @@ private fun Application.configureServer() {
         }
         // Host2ClientPackUnavailable is archived with Host2.
         //逻辑错误
+        quotaErrors()
         exception<RequestError> { call, cause ->
             call.response<Unit>(
                 code = -1,
@@ -442,4 +457,12 @@ private fun Application.configureServer() {
         }
     }
 
+}
+
+internal fun StatusPagesConfig.quotaErrors() {
+    exception<DownloadQuotaExceededException> { call, cause ->
+        call.response.header("X-RDI-Error-Code", "DOWNLOAD_QUOTA_EXCEEDED")
+        call.response<Unit>(-1, cause.message ?: "今日下载额度不足", null, HttpStatusCode.Forbidden,
+            errorCode = "DOWNLOAD_QUOTA_EXCEEDED")
+    }
 }

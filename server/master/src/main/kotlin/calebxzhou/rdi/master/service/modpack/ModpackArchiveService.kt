@@ -152,7 +152,7 @@ object ModpackArchiveService {
         if (!sourceArchive.exists()) return
         val clientArchive = version.clientZstdPack
         clientArchive.parentFile?.mkdirs()
-        var entriesCopied = 0
+        var filesCopied = 0
         val retainedShaderConfigs = version.clientExtras
             .filter { it.type == ContentType.ShaderPack }
             .map { "${it.targetRelativePath}.txt".lowercase() }
@@ -208,9 +208,7 @@ object ModpackArchiveService {
                         return@forEachArchiveEntryStreaming
                     }
                     if (entry.isDirectory) {
-                        if (addDirectoryEntry(relative, output, addedDirs)) {
-                            entriesCopied++
-                        }
+                        addDirectoryEntry(relative, output, addedDirs)
                         return@forEachArchiveEntryStreaming
                     }
                     ensureArchiveParents(relative, output, addedDirs)
@@ -219,11 +217,11 @@ object ModpackArchiveService {
                     } else {
                         output.addFileStreaming(relative, input, entry.size, entry.time)
                     }
-                    entriesCopied++
+                    filesCopied++
                 }
             }
 
-            if (entriesCopied == 0) {
+            if (filesCopied == 0) {
                 Files.deleteIfExists(clientArchive.toPath())
             } else {
                 try {
@@ -233,6 +231,7 @@ object ModpackArchiveService {
                 }
             }
             Files.deleteIfExists(version.clientZip.toPath())
+            ModpackManifestService.invalidate(version)
         } finally {
             Files.deleteIfExists(tempClientArchive.toPath())
         }

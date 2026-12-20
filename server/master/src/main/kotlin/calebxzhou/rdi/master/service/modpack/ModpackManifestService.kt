@@ -15,16 +15,18 @@ import calebxzhou.rdi.master.service.clientPackFile
 import calebxzhou.rdi.master.service.fullManifestFile
 import calebxzhou.rdi.master.service.fullPackFile
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import calebxzau.rdi.common.model.ModpackInstallSnapshot
+import calebxzau.rdi.common.model.contentRevision
+import calebxzau.rdi.common.model.installRevision
+import calebxzhou.rdi.common.util.sha1
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * File manifests (path, size, SHA-1) of a built version, stored next to its archives:
@@ -37,73 +39,166 @@ object ModpackManifestService {
         ignoreUnknownKeys = true
         encodeDefaults = false
     }
-    private val generateLocks = ConcurrentHashMap<String, Mutex>()
+    internal data class ClientIndex(
+        val manifest: ModpackFileManifest,
+        val bySha1: Map<String, ModpackFileManifest.Entry>,
+        val manifestTime: Long,
+        val archiveTime: Long,
+        val archiveLength: Long,
+    )
+
+    private val indices = object : LinkedHashMap<File, ClientIndex>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<File, ClientIndex>) = size > 256
+    }
+
+    internal fun invalidate(version: Modpack.Version) {
+        synchronized(indices) { indices.remove(version.clientManifestFile) }
+    }
 
     private class HashedFile(val path: String, val size: Long, val sha1: String)
 
-    /** Rewrites both manifests from the version's current archives. */
-    internal fun generate(version: Modpack.Version): Result<Unit> = runCatching {
-        val fullPack = version.fullPackFile
-        if (!fullPack.exists()) throw RequestError("版本压缩文件不存在: ${fullPack.name}")
-        val clientFiles = version.clientPackFile.takeIf(File::exists)?.let(::hashFiles).orEmpty()
-        val fullEntryPaths = mutableListOf<String>()
-        val fullFiles = hashFiles(fullPack, fullEntryPaths)
-        val sides = resolveSides(fullFiles.map { it.path }, clientFiles.map { it.path }, fullEntryPaths)
-        write(
-            version.clientManifestFile,
-            manifest(version, clientFiles.map { ModpackFileManifest.Entry(it.path, it.size, it.sha1) }),
-        )
-        write(
-            version.fullManifestFile,
-            manifest(version, fullFiles.mapIndexed { index, file ->
-                ModpackFileManifest.Entry(file.path, file.size, file.sha1, sides[index])
-            }),
-        )
-        lgr.info { "整合包${version.modpackId} V${version.name}文件清单已生成：客户端${clientFiles.size}个，完整${fullFiles.size}个" }
+    private fun generateClient(version: Modpack.Version, store: ModpackClientBlobStore? = null): ModpackFileManifest {
+        val archive = version.clientPackFile
+        val files = when {
+            !archive.isFile -> emptyList()
+            store == null -> hashFiles(archive)
+            else -> store.writing { hashFiles(archive, store = store) }
+        }
+        val client = manifest(version, files.map { ModpackFileManifest.Entry(it.path, it.size, it.sha1) })
+            .copy(emptyClientPack = files.isEmpty(),
+                clientArchiveSize = if (files.isEmpty()) 0L else archive.length(),
+                clientArchiveSha1 = if (files.isEmpty()) null else archive.sha1)
+        return client.copy(revision = client.contentRevision()).also {
+            write(version.clientManifestFile, it)
+            invalidate(version)
+        }
     }
 
-    /** Returns the client manifest, generating it first when it is missing or older than the archives. */
-    internal suspend fun clientManifest(version: Modpack.Version): ModpackFileManifest =
-        read(version, version.clientManifestFile)
+    /** Called after buildClientPack has confirmed either a real archive or an empty client. */
+    internal fun generate(version: Modpack.Version, store: ModpackClientBlobStore? = ModpackClientBlobStore.shared): Result<Unit> = runCatching {
+        val fullPack = version.fullPackFile
+        if (!fullPack.isFile) throw RequestError("版本压缩文件不存在: ${fullPack.name}")
+        val client = generateClient(version, store)
+        val paths = mutableListOf<String>()
+        val files = hashFiles(fullPack, paths)
+        val sides = resolveSides(files.map { it.path }, client.files.map { it.path }, paths)
+        val full = manifest(version, files.mapIndexed { i, file ->
+            ModpackFileManifest.Entry(file.path, file.size, file.sha1, sides[i])
+        })
+        write(version.fullManifestFile, full.copy(revision = full.contentRevision()))
+        lgr.info { "整合包${version.modpackId} V${version.name}文件清单已生成：客户端${client.files.size}个，完整${files.size}个" }
+    }
 
-    /** Returns the full manifest, generating it first when it is missing or older than the archives. */
-    internal suspend fun fullManifest(version: Modpack.Version): ModpackFileManifest =
-        read(version, version.fullManifestFile)
+    /** Only the outermost entry acquires the non-reentrant version lock. */
+    internal suspend fun snapshot(requested: Modpack.Version): ModpackInstallSnapshot =
+        ModpackVersionMutationLock.withLock(requested.modpackId, requested.name) {
+            val pack = ModpackQueryService.getById(requested.modpackId) ?: throw RequestError("整合包不存在")
+            val fresh = pack.versions.firstOrNull { it.name == requested.name } ?: throw RequestError("版本不存在")
+            val manifest = withContext(Dispatchers.IO) { clientIndexLocked(fresh).manifest }
+            ModpackInstallSnapshot(manifest.modpackId, fresh.name, fresh.status, pack.mcVer, pack.modloader,
+                installRevision(requireNotNull(manifest.revision), pack.modloader, fresh.mods, fresh.clientExtras),
+                manifest, fresh.mods, fresh.clientExtras)
+        }
+
+    /** Call under the version lock. The route guard can predate a rebuild or deletion. */
+    internal suspend fun current(requested: Modpack.Version): Modpack.Version =
+        ModpackQueryService.getById(requested.modpackId)?.versions?.firstOrNull { it.name == requested.name }
+            ?: throw RequestError("版本不存在")
+
+    /** A rebuild during quota reservation must never send new bytes under the previous ETag. */
+    internal suspend fun openClientArchive(version: Modpack.Version, expected: ModpackFileManifest, refresh: Boolean = true): RandomAccessFile =
+        ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+            val fresh = if (refresh) current(version) else version
+            val current = clientIndexLocked(fresh).manifest
+            if (current.clientArchiveSha1 == null || current.revision != expected.revision)
+                throw RequestError("客户端整合包已变更，请重试")
+            RandomAccessFile(fresh.clientPackFile, "r")
+        }
+
+    internal suspend fun clientIndex(version: Modpack.Version, refresh: Boolean = true): ClientIndex =
+        ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+            withContext(Dispatchers.IO) { clientIndexLocked(if (refresh) current(version) else version) }
+        }
+
+    internal suspend fun clientManifest(version: Modpack.Version, refresh: Boolean = true) = clientIndex(version, refresh).manifest
+
+    internal suspend fun fullManifest(version: Modpack.Version, refresh: Boolean = true): ModpackFileManifest =
+        ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+            withContext(Dispatchers.IO) {
+                val version = if (refresh) current(version) else version
+                if (!version.fullPackFile.isFile) throw RequestError("版本压缩文件不存在")
+                clientIndexLocked(version)
+                val file = version.fullManifestFile
+                val full = readIfFresh(file, version)
+                if (full != null && full.revision == full.contentRevision()) full else {
+                    generate(version, store = null).getOrThrow()
+                    json.decodeFromString<ModpackFileManifest>(file.readText())
+                }
+            }
+        }
 
     internal fun deleteManifests(version: Modpack.Version) {
         version.clientManifestFile.delete()
         version.fullManifestFile.delete()
+        invalidate(version)
     }
 
-    private suspend fun read(version: Modpack.Version, file: File): ModpackFileManifest {
+    private fun readIfFresh(file: File, version: Modpack.Version): ModpackFileManifest? {
+        if (!file.isFile || file.lastModified() < version.clientPackFile.lastModified() ||
+            file.lastModified() < version.fullPackFile.lastModified()) return null
+        return json.decodeFromString<ModpackFileManifest>(file.readText()).also {
+            if (it.modpackId != version.modpackId.toHexString() || it.version != version.name)
+                throw RequestError("版本文件清单身份不一致")
+        }
+    }
+
+    internal fun clientIndexLocked(version: Modpack.Version): ClientIndex {
         if (version.status != Modpack.Status.OK) throw RequestError("此版本未准备好或构建失败")
-        return withContext(Dispatchers.IO) {
-            if (isStale(version)) {
-                generateLocks.computeIfAbsent("${version.modpackId}/${version.name}") { Mutex() }.withLock {
-                    if (isStale(version)) generate(version).getOrThrow()
-                }
+        val file = version.clientManifestFile
+        val archive = version.clientPackFile
+        synchronized(indices) { indices[file] }?.let {
+            if (file.isFile && it.manifestTime == file.lastModified() && it.archiveTime == archive.lastModified()
+                && it.archiveLength == archive.length() && it.manifestTime >= version.fullPackFile.lastModified()) return it
+        }
+        val existing = readIfFresh(file, version)
+        val valid = existing != null && existing.revision != null && existing.revision == existing.contentRevision() &&
+            if (existing.emptyClientPack) {
+                existing.files.isEmpty() && existing.clientArchiveSize == 0L && existing.clientArchiveSha1 == null &&
+                    (!archive.isFile || hashFiles(archive).isEmpty())
+            } else {
+                existing.files.isNotEmpty() && existing.clientArchiveSha1 != null &&
+                    archive.isFile && existing.clientArchiveSize == archive.length()
             }
-            json.decodeFromString<ModpackFileManifest>(file.readText())
+        val client = if (valid) requireNotNull(existing) else {
+            if (!archive.isFile) {
+                if (!version.fullPackFile.isFile) throw RequestError("客户端整合包缺失，请联系作者重建")
+                ModpackArchiveService.buildClientPack(version)
+            }
+            if (version.fullPackFile.isFile) {
+                generate(version, store = null).getOrThrow()
+                json.decodeFromString<ModpackFileManifest>(file.readText())
+            } else generateClient(version)
         }
-    }
-
-    private fun isStale(version: Modpack.Version): Boolean {
-        val archives = listOf(version.fullPackFile, version.clientPackFile).filter(File::exists)
-        return listOf(version.clientManifestFile, version.fullManifestFile).any { manifest ->
-            !manifest.exists() || archives.any { it.lastModified() > manifest.lastModified() }
-        }
+        val current = version.clientPackFile
+        return ClientIndex(client, client.files.associateBy { it.sha1 }, file.lastModified(),
+            current.lastModified(), current.length()).also { synchronized(indices) { indices[file] = it } }
     }
 
     private fun manifest(version: Modpack.Version, files: List<ModpackFileManifest.Entry>) =
         ModpackFileManifest(version.modpackId.toHexString(), version.name, files)
 
     /** Hashes the files of [archive]; [entryPaths] also receives the directories. */
-    private fun hashFiles(archive: File, entryPaths: MutableList<String>? = null): List<HashedFile> {
+    private fun hashFiles(archive: File, entryPaths: MutableList<String>? = null, store: ModpackClientBlobStore? = null): List<HashedFile> {
         val files = mutableListOf<HashedFile>()
         val buffer = ByteArray(128 * 1024)
         forEachArchiveEntryStreaming(archive, MODPACK_ARCHIVE_READ_LIMITS) { entry, input ->
             entryPaths?.add(normalizeSafeArchivePath(entry.path))
             if (entry.isDirectory) return@forEachArchiveEntryStreaming
+            if (store != null) {
+                val hash = store.ingest(input, entry.size, buffer)
+                files += HashedFile(normalizeSafeArchivePath(entry.path), entry.size, hash)
+                return@forEachArchiveEntryStreaming
+            }
             val digest = sha1dig()
             while (true) {
                 val count = input.read(buffer)

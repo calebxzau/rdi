@@ -136,6 +136,7 @@ tasks.register<Test>("modpackServiceTest") {
     include("**/calebxzhou/rdi/master/service/ModpackService*Test.class")
     include("**/calebxzhou/rdi/master/service/host/HostControlServiceTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackRoutesTest.class")
+    include("**/calebxzhou/rdi/master/service/ModpackIncrementalTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackParallelUploadServiceTest.class")
     include("**/calebxzhou/rdi/master/service/ModpackUploadTempStorageTest.class")
     systemProperty("net.bytebuddy.experimental", "true")

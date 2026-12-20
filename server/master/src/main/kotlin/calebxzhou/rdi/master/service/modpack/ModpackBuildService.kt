@@ -218,7 +218,9 @@ object ModpackBuildService {
                 val msg = "构建客户端版"
                 progress(msg)
                 ctx.emit(LoadProgress.Phase(msg))
-                ModpackArchiveService.buildClientPack(version)
+                ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+                    ModpackArchiveService.buildClientPack(version)
+                }
                 ctx.emit(LoadProgress.Percent("客户端版本构建完成", 1f))
             })
 
@@ -237,7 +239,9 @@ object ModpackBuildService {
                 val msg = "生成文件清单"
                 progress(msg)
                 ctx.emit(LoadProgress.Phase(msg))
-                ModpackManifestService.generate(version).getOrThrow()
+                ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+                    ModpackManifestService.generate(version).getOrThrow()
+                }
                 ctx.emit(LoadProgress.Percent("文件清单生成完成", 1f))
             })
 
@@ -404,14 +408,18 @@ object ModpackBuildService {
             })
             onProgress("所有mod下载完成 开始安装。。${serverMods.size}个mod")
             onProgress("构建客户端版。。")
-            ModpackArchiveService.buildClientPack(version)
+            ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+                ModpackArchiveService.buildClientPack(version)
+            }
             onProgress("客户端版本构建完成")
             if (!version.zstdPack.exists() && version.zip.exists()) {
                 onProgress("迁移整合包归档到tar.zst..")
                 ModpackArchiveService.upgradeFullPackArchive(version)
             }
             onProgress("生成文件清单..")
-            ModpackManifestService.generate(version).getOrThrow()
+            ModpackVersionMutationLock.withLock(version.modpackId, version.name) {
+                ModpackManifestService.generate(version).getOrThrow()
+            }
             onProgress("整合包构建完成！")
             version.setStatus(Modpack.Status.OK)
         } catch (e: Exception) {

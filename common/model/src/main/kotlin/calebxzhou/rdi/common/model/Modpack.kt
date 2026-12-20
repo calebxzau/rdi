@@ -126,6 +126,7 @@ class Modpack(
         val icon: String? = null,
         val info: String? = null,
         val categories: List<Category> = emptyList(),
+        val latestVersion: String? = null,
     )
 
     @Serializable

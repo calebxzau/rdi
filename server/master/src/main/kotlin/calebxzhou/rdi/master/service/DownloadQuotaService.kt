@@ -1,7 +1,6 @@
 package calebxzhou.rdi.master.service
 
 import calebxzhou.rdi.common.util.humanFileSize
-import calebxzhou.rdi.common.exception.RequestError
 import calebxzhou.rdi.common.model.DownloadQuota
 import calebxzhou.rdi.master.DB
 import calebxzhou.rdi.master.net.response
@@ -30,6 +29,8 @@ fun Route.downloadQuotaRoutes() = route("/download") {
     }
 }
 
+class DownloadQuotaExceededException(val remainingBytes: Long, message: String) : Exception(message)
+
 object DownloadQuotaService {
     private const val DAILY_LIMIT_BYTES = 4L * 1024 * 1024 * 1024
     private val zoneId = ZoneId.of("Asia/Shanghai")
@@ -48,7 +49,7 @@ object DownloadQuotaService {
     suspend fun reserve(uid: ObjectId, bytes: Long) {
         if (bytes <= 0) return
         if (bytes > DAILY_LIMIT_BYTES) {
-            throw RequestError("文件尺寸${bytes.humanFileSize}超过今日额度，还剩${DAILY_LIMIT_BYTES.humanFileSize}")
+            throw DownloadQuotaExceededException(0L, "文件尺寸${bytes.humanFileSize}超过每日下载上限")
         }
 
         val day = LocalDate.now(zoneId).toString()
@@ -84,7 +85,7 @@ object DownloadQuotaService {
             )
         ).firstOrNull()?.usedBytes ?: 0
         val remaining = (DAILY_LIMIT_BYTES - usedBytes).coerceAtLeast(0)
-        throw RequestError("今日下载额度不足，剩余${remaining.humanFileSize}")
+        throw DownloadQuotaExceededException(remaining, "今日下载额度不足，剩余${remaining.humanFileSize}")
     }
 
     suspend fun getQuota(uid: ObjectId): DownloadQuota.Vo {

@@ -9,7 +9,6 @@ import calebxzhou.rdi.master.service.ModpackContext
 import calebxzhou.rdi.master.service.DownloadQuotaService
 import calebxzhou.rdi.master.service.player
 import calebxzhou.rdi.master.service.CLIENT_ONLY_MARK_PREFIX
-import calebxzhou.rdi.master.service.clientPackFile
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.addVersionMod
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.addVersionMods
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.changeOptions
@@ -35,7 +34,8 @@ import calebxzhou.rdi.master.service.modpack.ModpackVersionService.updateVersion
 import calebxzhou.rdi.master.service.modpack.ModpackQueryService.toBriefVo
 import calebxzhou.rdi.master.service.modpack.ModpackQueryService.toDetailVo
 import calebxzhou.rdi.master.service.modpack.ModpackQueryService.validateVerName
-import calebxzhou.rdi.common.util.sha1
+import calebxzau.rdi.server.http.respondRangeFile
+import io.ktor.http.HttpStatusCode
 import calebxzau.rdi.server.service.baseworld.BaseWorldService
 import org.bson.types.ObjectId
 import io.ktor.http.HttpHeaders
@@ -182,14 +182,17 @@ fun Route.modpackRoutes() {
                     )
                     ok()
                 }
-                get("/client") {
-                    val ctx = call.modpackGuardContext()
-                    val file = ctx.version.clientPackFile
-                    DownloadQuotaService.reserve(ctx.player._id, file.length())
-                    call.respondFile(file)
+                get("/install-snapshot") {
+                    response(data = ModpackManifestService.snapshot(call.modpackGuardContext().version))
                 }
+                get("/client/blob/{sha1}") { call.sendClientBlob() }
+                head("/client/blob/{sha1}") { call.sendClientBlob() }
+                post("/client/delta") { call.sendClientDelta() }
+                get("/client") { call.sendClientArchive() }
+                head("/client") { call.sendClientArchive() }
                 get("/client/hash") {
-                    call.modpackGuardContext().version.clientPackFile.let { response(data = it.sha1) }
+                    val manifest = ModpackManifestService.clientManifest(call.modpackGuardContext().version)
+                    response(data = manifest.clientArchiveSha1 ?: throw RequestError("此版本没有客户端压缩包"))
                 }
                 route("/manifest") {
                     get("/client") {
@@ -279,4 +282,15 @@ fun Route.modpackRoutes() {
 
 
     }
+}
+
+private suspend fun ApplicationCall.sendClientArchive() {
+    val ctx = modpackGuardContext()
+    val manifest = ModpackManifestService.clientManifest(ctx.version)
+    val digest = manifest.clientArchiveSha1 ?: return respond(HttpStatusCode.NotFound)
+    respondRangeFile(
+        length = requireNotNull(manifest.clientArchiveSize),
+        open = { ModpackManifestService.openClientArchive(ctx.version, manifest) },
+        sha1 = digest,
+    ) { count -> DownloadQuotaService.reserve(ctx.player._id, count) }
 }

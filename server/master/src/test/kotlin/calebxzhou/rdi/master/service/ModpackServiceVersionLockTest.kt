@@ -24,7 +24,7 @@ class ModpackServiceVersionLockTest {
         inserted.await()
         var secondEntered = false
         val deletion = async {
-            ModpackVersionMutationLock.withLock(modpackId, "1.0") {
+            ModpackVersionMutationLock.withVersions(modpackId, listOf("2.0", "1.0", "1.0")) {
                 secondEntered = true
             }
         }

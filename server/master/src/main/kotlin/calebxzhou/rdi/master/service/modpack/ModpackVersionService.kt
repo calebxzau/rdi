@@ -547,9 +547,21 @@ object ModpackVersionService {
     }
 
     suspend fun ModpackContext.deleteModpack() {
-        modpack.requireNoHostForDeletion()
-        modpack.dir.deleteRecursivelyNoSymlink()
-        dbcl.deleteOne(eq("_id", modpack._id))
+        ModpackVersionMutationLock.withVersions(modpack._id, modpack.versions.map { it.name }) {
+            modpack.requireNoHostForDeletion()
+            if (modpack.versions.any { it.status == Modpack.Status.BUILDING || it.status == Modpack.Status.WAIT })
+                throw RequestError("整合包正在构建，请稍后再删除")
+            // Older documents may omit optional version fields. Compare the locked membership
+            // and status without relying on equality of entire serialized subdocuments.
+            val versions = Modpack::versions.name
+            val unchanged = modpack.versions.map {
+                elemMatch(versions, and(eq("name", it.name), eq("status", it.status)))
+            }
+            val result = dbcl.deleteOne(and(listOf(eq("_id", modpack._id), size(versions, modpack.versions.size)) + unchanged))
+            if (result.deletedCount != 1L) throw RequestError("整合包已变化，请刷新后再删除")
+            modpack.versions.forEach { ModpackManifestService.invalidate(it) }
+            modpack.dir.deleteRecursivelyNoSymlink()
+        }
     }
 
 

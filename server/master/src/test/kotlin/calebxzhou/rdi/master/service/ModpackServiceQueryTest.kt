@@ -1,6 +1,37 @@
 package calebxzhou.rdi.master.service
 
 import calebxzhou.rdi.common.model.Modpack
+import calebxzhou.rdi.common.archive.TarZstArchiveWriter
+import calebxzhou.rdi.common.util.deleteRecursivelyNoSymlink
+import calebxzhou.rdi.master.service.modpack.ModpackManifestService
+import calebxzhou.rdi.common.serdesJson
+import calebxzau.rdi.common.model.ModpackInstallSnapshot
+import com.auth0.jwt.JWT
+import com.auth0.jwt.algorithms.Algorithm
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.request.get
+import calebxzhou.rdi.common.util.sha1
+import io.ktor.client.request.head
+import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.install
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.serialization.kotlinx.json.json
+import calebxzhou.rdi.master.service.PlayerService.getPlayerNames
+import io.ktor.server.auth.Authentication
+import io.ktor.server.auth.authenticate
+import io.ktor.server.auth.jwt.JWTPrincipal
+import io.ktor.server.auth.jwt.jwt
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import calebxzhou.rdi.master.quotaErrors
 import com.mongodb.kotlin.client.coroutine.MongoCollection
 import com.mongodb.kotlin.client.coroutine.DistinctFlow
 import com.mongodb.kotlin.client.coroutine.FindFlow
@@ -48,6 +79,206 @@ class ModpackServiceQueryTest {
     fun cleanup() {
         unmockkObject(PlayerService)
         ModpackService.testDbcl = null
+    }
+
+    @Test
+    fun staleGuardCannotReadRebuildingOrRemovedVersion() = kotlinx.coroutines.runBlocking {
+        val pack = ModpackServiceTestFixtures.modpack()
+        val version = ModpackServiceTestFixtures.version(pack)
+        pack.versions.clear()
+        pack.versions.add(version.copy(status = Modpack.Status.WAIT))
+        stubFind(listOf(pack))
+        val store = calebxzhou.rdi.master.service.modpack.ModpackClientBlobStore(pack.dir.resolve("test-store"))
+        assertFailsWith<calebxzhou.rdi.common.exception.RequestError> { ModpackManifestService.clientManifest(version) }
+        assertFailsWith<calebxzhou.rdi.common.exception.RequestError> { store.resolveOrMaterialize(version, listOf("a".repeat(40))) }
+        pack.versions.clear()
+        assertFailsWith<calebxzhou.rdi.common.exception.RequestError> { ModpackManifestService.clientManifest(version) }
+        Unit
+    }
+
+    /** Run the Rust test binary against real HTTP routes with temporary catalog and account fixtures. */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "RDI_LAUNCHER_TEST_EXE", matches = ".+")
+    fun loopbackLauncherUpdates() = kotlinx.coroutines.runBlocking {
+        val player = ModpackServiceTestFixtures.account()
+        val pack = ModpackServiceTestFixtures.modpack(player._id)
+        stubFind(listOf(pack))
+        coEvery { PlayerService.getById(player._id) } returns player
+        coEvery { PlayerService.run { listOf(pack.authorId).getPlayerNames() } } returns mapOf(pack.authorId to "owner")
+        val algorithm = Algorithm.HMAC256("loopback-test-only")
+        val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+        val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+            install(ContentNegotiation) { json(serdesJson) }
+            install(StatusPages) { quotaErrors() }
+            install(Authentication) {
+                jwt("test") {
+                    verifier(JWT.require(algorithm).build())
+                    validate { JWTPrincipal(it.payload) }
+                }
+            }
+            routing { authenticate("test") { modpackRoutes() } }
+        }
+        mockkObject(DownloadQuotaService)
+        try {
+            coEvery { DownloadQuotaService.reserve(player._id, any()) } returns Unit
+            val staticJar = kotlin.random.Random(123).nextBytes(7 * 1024 * 1024)
+            pack.dir.mkdirs()
+            for (name in listOf("initial", "small", "complex", "empty")) {
+                val v = ModpackServiceTestFixtures.version(pack, name)
+                pack.versions.add(v)
+                if (name == "empty") {
+                    TarZstArchiveWriter(v.zstdPack).use { it.addDirectory("overrides/empty") }
+                    continue
+                }
+                TarZstArchiveWriter(v.clientZstdPack).use { tar ->
+                    tar.addFile("mods/static.jar", staticJar)
+                    tar.addFile("config/small", (if (name == "initial") "original" else "changed").encodeToByteArray())
+                    if (name == "complex") {
+                        tar.addFile("saves/My/level.dat", "preset".encodeToByteArray())
+                        tar.addFile("journeymap/mine", "default".encodeToByteArray())
+                        tar.addFile("journeymap/other", "default".encodeToByteArray())
+                        tar.addFile("shaderpacks/test.zip.txt", "preset".encodeToByteArray())
+                        tar.addFile("config/world-gen.json", ByteArray(11 * 1024 * 1024) { 32 })
+                    }
+                }
+            }
+            server.start(wait = false)
+            val port = server.engine.resolvedConnectors().single().port
+            val test = ProcessBuilder(System.getenv("RDI_LAUNCHER_TEST_EXE"), "--exact",
+                "pack_install::tests::loopback_master_updates", "--ignored", "--nocapture")
+            test.environment().apply {
+                put("RDI_MASTER_TEST_URL", "http://127.0.0.1:${port}")
+                put("RDI_MASTER_TEST_PACK", pack._id.toHexString())
+                put("RDI_MASTER_TEST_TOKEN", token)
+            }
+            val process = test.redirectErrorStream(true).start()
+            if (!process.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                error("本地启动器更新超时")
+            }
+            val output = process.inputStream.bufferedReader().readText()
+            assertEquals(0, process.exitValue(), output)
+            assertTrue(output.contains("1 passed"), output)
+        } finally {
+            server.stop(100, 1000)
+            unmockkObject(DownloadQuotaService)
+            pack.versions.forEach(ModpackManifestService::invalidate)
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
+    }
+
+    @Test
+    fun `authenticated snapshot and archive routes agree on bytes and quota errors`() = testApplication {
+        val player = ModpackServiceTestFixtures.account()
+        val pack = ModpackServiceTestFixtures.modpack(player._id)
+        val version = ModpackServiceTestFixtures.version(pack)
+        pack.versions.add(version)
+        stubFind(listOf(pack))
+        coEvery { PlayerService.getById(player._id) } returns player
+        val algorithm = Algorithm.HMAC256("modpack-route-fixture")
+        val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+        application {
+            install(StatusPages) { quotaErrors() }
+            install(Authentication) {
+                jwt("test") {
+                    verifier(JWT.require(algorithm).build())
+                    validate { JWTPrincipal(it.payload) }
+                }
+            }
+            routing { authenticate("test") { modpackRoutes() } }
+        }
+        mockkObject(DownloadQuotaService)
+        try {
+            coEvery { DownloadQuotaService.reserve(player._id, any()) } throws DownloadQuotaExceededException(0, "额度不足")
+            version.storageDir.mkdirs()
+            TarZstArchiveWriter(version.clientZstdPack).use {
+                it.addFile("config/a", byteArrayOf(42))
+                it.addFile("config/b", byteArrayOf(1, 2, 3))
+            }
+            val base = "/modpack/${pack._id}/version/${version.name}"
+            val snapshot = client.get("$base/install-snapshot") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.OK, snapshot.status)
+            val manifest = ModpackManifestService.clientManifest(version)
+            assertTrue(snapshot.bodyAsText().contains(requireNotNull(manifest.revision)))
+            val head = client.head("$base/client") { bearerAuth(token) }
+            assertEquals("\"${manifest.clientArchiveSha1}\"", head.headers["ETag"])
+            val probe = client.get("$base/client") {
+                bearerAuth(token)
+                header("Range", "bytes=0-0")
+            }
+            assertEquals(HttpStatusCode.PartialContent, probe.status)
+            assertEquals(version.clientZstdPack.readBytes()[0], probe.bodyAsBytes().single())
+            val denied = client.get("$base/client") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.Forbidden, denied.status)
+            assertEquals("DOWNLOAD_QUOTA_EXCEEDED", denied.headers["X-RDI-Error-Code"])
+            coVerify(exactly = 1) { DownloadQuotaService.reserve(player._id, version.clientZstdPack.length()) }
+            val hash = byteArrayOf(42).sha1
+            val blob = "$base/client/blob/$hash"
+            val delta = "$base/client/delta"
+            val deniedBlob = client.get("$base/client/blob/${byteArrayOf(1, 2, 3).sha1}") { bearerAuth(token) }
+            assertEquals(HttpStatusCode.Forbidden, deniedBlob.status)
+            assertEquals("DOWNLOAD_QUOTA_EXCEEDED", deniedBlob.headers["X-RDI-Error-Code"])
+            assertEquals(HttpStatusCode.NotFound, client.get("$base/client/blob/${"0".repeat(40)}") { bearerAuth(token) }.status)
+            assertEquals("1", client.head(blob) { bearerAuth(token) }.headers["Content-Length"])
+            val raw = client.get(blob) { bearerAuth(token) }
+            assertEquals("private, max-age=31536000, immutable", raw.headers["Cache-Control"])
+            assertEquals(42.toByte(), raw.bodyAsBytes().single())
+            val body = """{"sha1s":["$hash","$hash"]}"""
+            val rejected = client.post(delta) { bearerAuth(token); setBody(body) }
+            assertEquals(HttpStatusCode.Forbidden, rejected.status)
+            assertEquals("DOWNLOAD_QUOTA_EXCEEDED", rejected.headers["X-RDI-Error-Code"])
+            assertEquals(HttpStatusCode.PayloadTooLarge, client.post(delta) {
+                bearerAuth(token)
+                setBody(ByteArray(512 * 1024 + 1))
+            }.status)
+            coEvery { DownloadQuotaService.reserve(player._id, any()) } returns Unit
+            val packed = client.post(delta) { bearerAuth(token); setBody(body) }
+            assertEquals("1", packed.headers["X-Delta-Blob-Count"])
+            assertEquals("application/zstd", packed.headers["Content-Type"])
+            val data = packed.bodyAsBytes()
+            val count = data.size.toLong()
+            val tar = com.github.luben.zstd.ZstdInputStream(data.inputStream()).use { it.readBytes() }
+            assertEquals('0'.code.toByte(), tar[156], "Delta must start with a regular file, without PAX metadata")
+            assertEquals(hash, tar.decodeToString(0, 40))
+            if (System.getenv("RDI_CLIENT_ARCHIVES") != null) {
+                val out = java.io.File("build/historical-snapshots")
+                out.mkdirs()
+                out.resolve("master-delta.tar.zst").writeBytes(data)
+            }
+            assertEquals(count.toString(), packed.headers["Content-Length"])
+            coVerify(atLeast = 1) { DownloadQuotaService.reserve(player._id, count) }
+            ModpackManifestService.deleteManifests(version)
+            TarZstArchiveWriter(version.clientZstdPack).use { it.addDirectory("empty") }
+            assertEquals(HttpStatusCode.NotFound, client.head("$base/client") { bearerAuth(token) }.status)
+            assertEquals(HttpStatusCode.NotFound, client.get("$base/client") { bearerAuth(token) }.status)
+        } finally {
+            unmockkObject(DownloadQuotaService)
+            ModpackManifestService.invalidate(version)
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
+    }
+
+    @Test
+    fun `snapshot reads current mods even when upload time is unchanged`() = runTest {
+        val pack = ModpackServiceTestFixtures.modpack()
+        val version = ModpackServiceTestFixtures.version(pack)
+        pack.versions.add(version)
+        stubFind(listOf(pack))
+        try {
+            version.storageDir.mkdirs()
+            TarZstArchiveWriter(version.clientZstdPack).use { it.addFile("config/a", byteArrayOf(1)) }
+            val first = ModpackManifestService.snapshot(version)
+            val fresh = version.copy(mods = mutableListOf(ModpackServiceTestFixtures.mod("new")))
+            pack.versions[0] = fresh
+            val second = ModpackManifestService.snapshot(version)
+            assertEquals(first.manifest, second.manifest)
+            assertTrue(first.installRevision != second.installRevision)
+            assertEquals(fresh.mods, second.mods)
+            assertEquals(second, serdesJson.decodeFromString<ModpackInstallSnapshot>(serdesJson.encodeToString(second)))
+        } finally {
+            ModpackManifestService.invalidate(version)
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
     }
 
     @Test

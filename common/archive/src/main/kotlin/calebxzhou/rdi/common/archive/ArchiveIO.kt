@@ -250,17 +250,12 @@ fun extractArchiveToDir(
     }
 }
 
-class TarZstArchiveWriter(target: File) : Closeable {
+class TarZstArchiveWriter(stream: java.io.OutputStream, level: Int = 3) : Closeable {
+    // Preserve the existing compression level of stored archives.
+    constructor(target: File, level: Int = 9) : this(Files.newOutputStream(target.toPath()), level)
+
     private val output = TarArchiveOutputStream(
-        ZstdOutputStream(
-            Files.newOutputStream(
-                target.toPath(),
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE
-            ),
-            9
-        )
+        ZstdOutputStream(stream, level)
     ).apply {
         setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
         setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)

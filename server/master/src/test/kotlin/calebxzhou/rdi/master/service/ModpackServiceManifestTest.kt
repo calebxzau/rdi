@@ -45,7 +45,7 @@ class ModpackServiceManifestTest {
             forEachArchiveEntry(version.clientZstdPack) { entry ->
                 if (!entry.isDirectory) clientBytes[entry.path] = entry.bytes ?: byteArrayOf()
             }
-            val client = runBlocking { ModpackManifestService.clientManifest(version) }
+            val client = runBlocking { ModpackManifestService.clientManifest(version, refresh = false) }
             assertEquals(version.name, client.version)
             assertEquals(clientBytes.keys, client.files.map { it.path }.toSet())
             client.files.forEach { file ->
@@ -56,7 +56,7 @@ class ModpackServiceManifestTest {
             assertEquals("client".toByteArray().sha1, client.file("config/shared.json").sha1)
             assertNotEquals(withWorld.sha1, client.file("mods/with-world.jar").sha1)
 
-            val full = runBlocking { ModpackManifestService.fullManifest(version) }
+            val full = runBlocking { ModpackManifestService.fullManifest(version, refresh = false) }
             assertEquals(withWorld.sha1, full.file("overrides/mods/with-world.jar").sha1)
             assertEquals(Side.Neither, full.file("manifest.json").side)
             assertEquals(Side.Both, full.file("overrides/config/common.json").side)
@@ -100,7 +100,7 @@ class ModpackServiceManifestTest {
             ModpackService.buildClientPackForTest(version)
             assertFalse(version.clientManifestFile.exists())
 
-            val first = runBlocking { ModpackManifestService.clientManifest(version) }
+            val first = runBlocking { ModpackManifestService.clientManifest(version, refresh = false) }
             assertEquals("1".toByteArray().sha1, first.file("config/a.json").sha1)
             assertTrue(version.fullManifestFile.exists())
 
@@ -110,7 +110,7 @@ class ModpackServiceManifestTest {
             version.clientManifestFile.setLastModified(manifestTime)
             version.fullManifestFile.setLastModified(manifestTime)
 
-            val second = runBlocking { ModpackManifestService.clientManifest(version) }
+            val second = runBlocking { ModpackManifestService.clientManifest(version, refresh = false) }
             assertEquals("2".toByteArray().sha1, second.file("config/a.json").sha1)
         } finally {
             pack.dir.deleteRecursivelyNoSymlink()
@@ -122,7 +122,7 @@ class ModpackServiceManifestTest {
         val pack = ModpackServiceTestFixtures.modpack()
         val version = ModpackServiceTestFixtures.version(pack, "manifest-building", status = Modpack.Status.BUILDING)
         try {
-            assertFailsWith<RequestError> { runBlocking { ModpackManifestService.clientManifest(version) } }
+            assertFailsWith<RequestError> { runBlocking { ModpackManifestService.clientManifest(version, refresh = false) } }
             assertFalse(version.clientManifestFile.exists())
         } finally {
             pack.dir.deleteRecursivelyNoSymlink()
