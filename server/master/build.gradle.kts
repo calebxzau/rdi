@@ -145,12 +145,12 @@ tasks.register<Test>("modpackServiceTest") {
 
 tasks.register<Test>("launcherUpdateTest") {
     group = "verification"
-    description = "Runs the Slint launcher update store and /update2 route tests (J6b)."
+    description = "Runs launcher migration and update route tests."
     dependsOn(tasks.named("testClasses"))
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     include("**/calebxzhou/rdi/master/service/LauncherReleaseStoreTest.class")
-    include("**/calebxzhou/rdi/master/service/UiReleaseStoreTest.class")
+    include("**/calebxzhou/rdi/master/service/LauncherMigrationTest.class")
     useJUnitPlatform()
 }
 
@@ -245,16 +245,6 @@ tasks.register<Test>("gameStatusTest") {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     include("**/calebxzau/rdi/master/service/GameStatusServiceTest.class")
-    useJUnitPlatform()
-}
-
-tasks.register<Test>("uiReleaseTest") {
-    group = "verification"
-    description = "Runs focused UI library release storage tests."
-    dependsOn(tasks.named("testClasses"))
-    testClassesDirs = sourceSets["test"].output.classesDirs
-    classpath = sourceSets["test"].runtimeClasspath
-    include("**/calebxzhou/rdi/master/service/UiReleaseStoreTest.class")
     useJUnitPlatform()
 }
 
