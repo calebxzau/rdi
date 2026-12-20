@@ -41,6 +41,8 @@ pub struct MarkingRecord {
     pub identity_backup_path: Option<String>,
 }
 
+static RECORD_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn is_zero(value: &i32) -> bool {
     *value == 0
 }
@@ -183,7 +185,7 @@ impl MarkingService {
         let saves = normalize(saves_dir)?;
         ensure!(!saves.starts_with(&source_root), "整合包目录不能位于存档目录里");
         // Read before anything is copied: an unreadable records file stops the copy, not its record.
-        let mut records = self.records()?;
+        self.records()?;
         let lock = SaveSourceLock::acquire(&source_root).map_err(player_error)?;
         let snapshot = SaveSnapshot::take(&source_root).map_err(player_error)?;
         let roles = marking_players(&source_root).map_err(player_error)?;
@@ -235,6 +237,8 @@ impl MarkingService {
             selected_player_name: role.map(SaveMarkingPlayer::display_name),
             identity_backup_path: Some(backup.to_string_lossy().into_owned()),
         };
+        let _guard = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut records = self.records()?;
         records.retain(|r| r.copy_path != record.copy_path);
         records.push(record.clone());
         self.save_records(&records)?;
@@ -366,6 +370,7 @@ impl MarkingService {
             drop(SaveSourceLock::acquire(&copy).map_err(player_error)?);
             std::fs::remove_dir_all(&copy).with_context(|| format!("删除存档副本失败: {}", copy.display()))?;
         }
+        let _guard = RECORD_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut records = self.records()?;
         records.retain(|r| r.copy_path != record.copy_path);
         self.save_records(&records)

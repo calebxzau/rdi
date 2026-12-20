@@ -602,7 +602,11 @@ fn game_log_and_stop_pick_the_right_game() {
     assert!(error);
     let (error, stopped) = call(&context, &runtime, "game_stop", json!({"session": second, "force": true}));
     assert!(!error, "{stopped}");
-    assert_eq!(stopped["result"], "stopped");
+    assert_eq!(stopped["result"], "stopping");
+    assert!(context.sessions.stop_requested(&second));
+    assert!(context.sessions.reserve_pack_removal("local_b").is_err());
+    // Simulate the worker returning from its last outstanding operation.
+    context.sessions.mark_exited(&second, Some("已停止".into()));
     let (error, message) = call(&context, &runtime, "game_stop", json!({"session": second}));
     assert_eq!((error, message), (true, json!("这个游戏已经结束")));
     let (_, log) = call(&context, &runtime, "game_log_get", json!({}));

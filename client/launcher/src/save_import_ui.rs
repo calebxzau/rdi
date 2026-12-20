@@ -387,6 +387,7 @@ impl SaveImportUi {
         let window = self.window_size();
         let host = self.host.clone();
         let Some(flow) = self.flows.get_mut(&host) else { return };
+        let sessions = self.sessions.clone();
         let reused = flow.reuse_record(reuse);
         let Some(source) = flow.source.clone() else { return };
         let selected = flow.selected_player;
@@ -405,6 +406,7 @@ impl SaveImportUi {
                         let (progress_tx, progress_host) = (tx.clone(), host.clone());
                         let h = host.clone();
                         let record = tokio::task::spawn_blocking(move || {
+                            let _lease = sessions.reserve_saves(&saves, Some(&source), crate::play::MutationKind::SaveImport)?;
                             let mut last = u64::MAX;
                             marking().create_copy(&source, &h, &saves, rdi_uuid, selected, &|| Ok(()), &mut |done, total| {
                                 let percent = done * 100 / total.max(1);
@@ -487,8 +489,12 @@ impl SaveImportUi {
         };
         flow.begin("正在识别存档中的玩家");
         let tx = self.tx.clone();
+        let sessions = self.sessions.clone();
         self.runtime.spawn(async move {
-            let result = service::prepare(api.as_ref(), &marking(), &record).await;
+            let result = match service::reserve_copy(&sessions, &record) {
+                Ok(_lease) => service::prepare(api.as_ref(), &marking(), &record).await,
+                Err(error) => Err(error),
+            };
             let _ = tx.send(Reply::Prepared(host, result));
         });
     }
@@ -524,7 +530,7 @@ impl SaveImportUi {
         }
         let Some(plan) = flow.confirmation.as_ref().map(|c| c.plan.clone()) else { return };
         let data = crate::paths::data_dir();
-        let run = service::submit(&self.tasks, &self.runtime, api, MarkingService::new(&data), plan, ImportEnv::new(&data));
+        let run = service::submit(self.sessions.clone(), &self.tasks, &self.runtime, api, MarkingService::new(&data), plan, ImportEnv::new(&data));
         flow.submitted(run);
     }
 
@@ -536,8 +542,10 @@ impl SaveImportUi {
             return;
         }
         let tx = self.tx.clone();
+        let sessions = self.sessions.clone();
         self.runtime.spawn_blocking(move || {
-            let _ = tx.send(Reply::Cleaned(host, marking().delete(&record)));
+            let result = service::reserve_copy(&sessions, &record).and_then(|_lease| marking().delete(&record));
+            let _ = tx.send(Reply::Cleaned(host, result));
         });
     }
 

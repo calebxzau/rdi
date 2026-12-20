@@ -733,7 +733,7 @@ fn live_import_into_a_running_master() {
         confirmed_warnings: precheck.member_warnings,
     };
     let tasks = crate::tasks::Manager::default();
-    let run = submit(&tasks, runtime.handle(), api, marking.clone(), plan, ImportEnv::new(&work));
+    let run = submit(Default::default(), &tasks, runtime.handle(), api, marking.clone(), plan, ImportEnv::new(&work));
     let started = std::time::Instant::now();
     let mut last = String::new();
     let snapshot = loop {

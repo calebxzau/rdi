@@ -17,6 +17,15 @@ use tokio::sync::Semaphore;
 const PIECE: u64 = 1024 * 1024;
 static TRANSFERS: Semaphore = Semaphore::const_new(64);
 #[derive(Debug)]
+struct FatalError;
+impl std::fmt::Display for FatalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("下载额度不足，请稍后再试")
+    }
+}
+impl std::error::Error for FatalError {}
+
+#[derive(Debug)]
 struct RetryAfter(u64);
 impl std::fmt::Display for RetryAfter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,6 +200,11 @@ impl Downloader {
             download_policy::failure(&source.url, true, None);
             std::io::Error::other("下载连接失败")
         })?;
+        if response.status() == 403
+            && response.headers().get("X-RDI-Error-Code").is_some_and(|v| v == "DOWNLOAD_QUOTA_EXCEEDED")
+        {
+            return Err(FatalError.into());
+        }
         if response.status() == 429 {
             let delay = response
                 .headers()
@@ -232,6 +246,7 @@ impl Downloader {
                     id = identity(&r);
                 }
                 Ok(_) => {}
+                Err(error) if error.is::<FatalError>() => return Err(error),
                 Err(error) => tracing::debug!(%error,"下载大小探测失败"),
             }
         }
@@ -258,6 +273,7 @@ impl Downloader {
                     }
                 }
                 Ok(_) => {}
+                Err(error) if error.is::<FatalError>() => return Err(error),
                 Err(error) => tracing::debug!(%error,"下载分段探测失败"),
             }
         }
@@ -456,6 +472,7 @@ impl Downloader {
                                 success = true;
                                 break;
                             }
+                            Err(error) if error.is::<FatalError>() => return Err(error),
                             Err(error) => {
                                 cancel.check()?;
                                 scheduler.failure(
@@ -555,6 +572,7 @@ impl Downloader {
                     }
                     match self.probe(source, known, partial, timeout).await {
                         Ok(p) => probed.push(p),
+                        Err(error) if error.is::<FatalError>() => return Err(error),
                         Err(error) => tracing::debug!(%error,"跳过不可用下载源"),
                     }
                 }
@@ -573,6 +591,7 @@ impl Downloader {
                             .and_then(|()| validate(&temp.0))
                         {
                             Ok(()) => return Ok(()),
+                            Err(error) if error.is::<FatalError>() => return Err(error),
                             Err(error) => {
                                 cancel.check()?;
                                 tracing::warn!(%error,"分段下载失败，回退单连接");
@@ -619,6 +638,7 @@ impl Downloader {
                                 errors.push(e.to_string());
                             }
                         },
+                        Err(e) if e.is::<FatalError>() => return Err(e),
                         Err(e) => {
                             cancel.check()?;
                             if probed.len() > 1 || resume.identity.is_none() {
@@ -646,6 +666,7 @@ impl Downloader {
                     std::fs::rename(&temp.0, &absolute)?;
                     return Ok(());
                 }
+                Err(error) if error.is::<FatalError>() => return Err(error),
                 Err(error) => {
                     cancel.check()?;
                     if error.downcast_ref::<ValidationFailure>().is_some() {

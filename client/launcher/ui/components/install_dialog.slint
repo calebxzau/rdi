@@ -12,6 +12,19 @@ export component InstallPackDialog inherits GlassSurface {
     in property <string> detail;
     in-out property <int> step: 1;
     in-out property <bool> include-extras;
+    in property <string> source-version;
+    in property <string> estimate;
+    in property <bool> estimating;
+    in property <string> saves;
+    in property <string> recycle-reason;
+    in property <bool> repair;
+    callback reestimate();
+    in-out property <bool> migrate-data;
+    in-out property <bool> copy-worlds;
+    in-out property <bool> recycle-old;
+    changed migrate-data => { if !root.migrate-data {root.recycle-old = false;} }
+    private property <bool> upgrade: root.source-version != "";
+    private property <bool> direct: root.upgrade || root.repair;
     callback confirmed();
     callback imported();
     callback dismissed();
@@ -25,7 +38,7 @@ export component InstallPackDialog inherits GlassSurface {
         key-pressed(e) => {
             if e.text == Key.Escape {root.dismissed(); return accept;}
             if e.text == Key.Tab {
-                if main.focused {second.focus();} else if second.focused && root.step == 1 {third.focus();} else {main.focus();}
+                if main.focused {second.focus();} else if second.focused && root.step == 1 && !root.direct {third.focus();} else {main.focus();}
                 return accept;
             }
             return reject;
@@ -33,15 +46,27 @@ export component InstallPackDialog inherits GlassSurface {
         content := VerticalLayout { padding: 24px; padding-bottom: root.step == 1 ? 24px : 16px; spacing: 12px;
             HorizontalLayout { spacing: 8px;
                 Text {
-                    text: root.step == 0 ? "确认重新下载" : root.step == 2 ? "让朋友发我" : root.step == 3 ? "从群文件下载" : "选择下载方式";
+                    text: root.repair ? "修复整合包" : root.upgrade ? "更新整合包" : root.step == 0 ? "确认重新下载" : root.step == 2 ? "让朋友发我" : root.step == 3 ? "从群文件下载" : "选择下载方式";
                     font-size: 22px; font-weight: 600; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1;
                 }
                 close := CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭"; clicked => {root.dismissed();} }
             }
             if root.step == 0: Text { text: "整合包版本" + root.title-or-pack + "已存在，是否重新下载？"; color: Theme.ink; font-size: 15px; wrap: word-wrap; }
-            if root.step == 1: Text { text: "请选择" + root.title-or-pack + "下载方式"; color: Theme.ink; font-size: 16px; wrap: word-wrap; }
+            if root.step == 1: Text { text: root.direct ? root.pack-title : "请选择" + root.title-or-pack + "下载方式"; color: Theme.ink; font-size: 16px; wrap: word-wrap; }
             if root.step == 1 && root.detail != "": Text { text: root.detail; color: #526050; font-size: 14px; wrap: word-wrap; }
-            if root.step == 1: CheckBox { text: "下载此包材质光影"; checked <=> root.include-extras; }
+            if root.step == 1 && root.estimate != "": Text { text: root.estimate; font-size: 14px; color: Theme.ink; wrap: word-wrap; }
+            if root.repair: Text { text: "重新检查官方文件，保留个人设置和单人存档。"; font-size: 14px; color: Theme.ink; }
+            if root.upgrade: CheckBox { text: "保留版本" + root.source-version + "的个人数据与设置"; checked <=> root.migrate-data; toggled => {root.reestimate();} }
+            if root.upgrade: CheckBox { text: "更新后将旧版本移入回收站"; checked <=> root.recycle-old;
+                enabled: root.migrate-data && root.recycle-reason == ""; }
+            if root.upgrade && root.recycle-old: Text {text: "所有单人存档将随设置一起迁入新版"; color: Theme.ink; font-size: 13px;}
+            if root.upgrade && root.recycle-reason != "": Text { text: root.recycle-reason; color: #695b31; font-size: 13px; wrap: word-wrap; }
+            if root.upgrade && root.migrate-data && !root.recycle-old && root.saves != "": CheckBox { text: root.saves; checked <=> root.copy-worlds; toggled => {root.reestimate();} }
+            if root.step == 1: CheckBox {
+                text: root.repair ? "保留并修复此包材质光影" : "下载此包材质光影";
+                enabled: !root.repair || !root.estimating;
+                checked <=> root.include-extras;
+            }
             if root.step == 2: VerticalLayout { spacing: 6px;
                 Text { text: "1.让他打开整合包页面"; color: Theme.ink; font-size: 15px; wrap: word-wrap; }
                 Text { text: "2.点" + (root.title-or-pack != "" ? root.title-or-pack : "这个整合包"); color: Theme.ink; font-size: 15px; wrap: word-wrap; }
@@ -57,23 +82,23 @@ export component InstallPackDialog inherits GlassSurface {
             // keep working when the step changes inside the dialog.
             VerticalLayout { spacing: 8px; padding-top: 4px;
                 main := GlassButton {
-                    height: 42px; filled: root.step != 1;
-                    label: root.step == 0 ? "重新下载" : root.step == 1 ? "1.让朋友分享我(非常快)" : root.step == 2 ? "5.导入朋友发来的整合包" : "4.点此导入";
+                    height: 42px; filled: root.direct || root.step != 1; enabled: !root.direct || !root.estimating;
+                    label: root.repair ? "开始修复" : root.upgrade ? "开始更新" : root.step == 0 ? "重新下载" : root.step == 1 ? "1.让朋友分享我(非常快)" : root.step == 2 ? "5.导入朋友发来的整合包" : "4.点此导入";
                     clicked => {
-                        if root.step == 0 {root.step = 1;}
+                        if root.direct {root.confirmed();} else if root.step == 0 {root.step = 1;}
                         else if root.step == 1 {root.step = 2;}
                         else {root.imported();}
                     }
                 }
                 second := GlassButton {
                     height: 42px;
-                    label: root.step == 1 ? "2.直接下载(很慢)" : "取消";
-                    clicked => { if root.step == 1 {root.confirmed();} else {root.dismissed();} }
+                    label: root.step == 1 && !root.direct ? "2.直接下载" : "取消";
+                    clicked => { if root.step == 1 && !root.direct {root.confirmed();} else {root.dismissed();} }
                 }
                 // Hidden elements still take layout space, so it collapses to 0px; the bottom
                 // padding below takes back the spacing it leaves.
                 third := GlassButton {
-                    visible: root.step == 1; height: root.step == 1 ? 42px : 0px; label: "3.从群文件下载(非常快)";
+                    visible: root.step == 1 && !root.direct; height: self.visible ? 42px : 0px; label: "3.从群文件下载(非常快)";
                     clicked => { root.step = 3; }
                 }
             }

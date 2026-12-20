@@ -16,6 +16,7 @@ const MAX_META: u64 = 1024 * 1024;
 pub struct JarMeta {
     /// Lower case, as `primaryModId`.
     pub mod_id: Option<String>,
+    pub mod_ids: Vec<String>,
     pub version: Option<String>,
     /// Only Fabric declares one (`environment`).
     pub side: Option<Side>,
@@ -47,6 +48,7 @@ fn from_mods_toml(raw: &str) -> Option<JarMeta> {
     let mods = table.get("mods")?.as_array()?;
     let primary = mods.iter().find(|m| m.get("modId").and_then(toml::Value::as_str).is_some_and(|id| !id.trim().is_empty()))?;
     Some(JarMeta {
+        mod_ids: mods.iter().filter_map(|m| non_blank(m.get("modId").and_then(|v| v.as_str()))).map(|id| id.to_lowercase()).collect(),
         mod_id: non_blank(primary.get("modId").and_then(toml::Value::as_str)).map(|id| id.to_lowercase()),
         version: non_blank(primary.get("version").and_then(toml::Value::as_str)),
         side: None,
@@ -62,7 +64,7 @@ fn from_fabric(raw: &str) -> Option<JarMeta> {
         Some("server") => Some(Side::Server),
         _ => None,
     };
-    Some(JarMeta { mod_id: Some(id), version: non_blank(root.get("version").and_then(Value::as_str)), side })
+    Some(JarMeta { mod_ids: vec![id.clone()], mod_id: Some(id), version: non_blank(root.get("version").and_then(Value::as_str)), side })
 }
 
 /// `readLegacyForgeModMeta`: `mcmod.info` as an array, or an object with `modList`.
@@ -75,6 +77,7 @@ fn from_legacy(raw: &str) -> Option<JarMeta> {
     };
     let primary = entries.iter().find(|e| e.get("modid").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty()))?;
     Some(JarMeta {
+        mod_ids: entries.iter().filter_map(|m| non_blank(m.get("modid").and_then(|v| v.as_str()))).map(|id| id.to_lowercase()).collect(),
         mod_id: non_blank(primary.get("modid").and_then(Value::as_str)).map(|id| id.to_lowercase()),
         version: non_blank(primary.get("version").and_then(Value::as_str)),
         side: None,

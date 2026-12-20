@@ -127,12 +127,13 @@ pub struct SessionView {
 #[derive(Default)]
 struct Inner {
     list: Vec<Session>,
-    deleting_packs: std::collections::HashSet<String>,
+    packs: PackLocks,
     revision: u64,
     /// Called once no room game is alive any more (`stopLocalMcProxy`).
     rooms_idle: Option<Arc<dyn Fn() + Send + Sync>>,
     /// `running_games.json`; `None` keeps nothing (tests).
     journal: Option<PathBuf>,
+    journal_write: Arc<Mutex<()>>,
     /// Restarted games: the old id to the new one, so a console showing the old game follows.
     moved: std::collections::HashMap<String, String>,
 }
@@ -141,14 +142,56 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct Sessions(Arc<Mutex<Inner>>);
 
-pub struct PackRemoval {
-    sessions: Sessions,
-    version_id: String,
+#[derive(Clone, Copy)]
+pub enum MutationKind {
+    Upgrade,
+    Repair,
+    Install,
+    Remove,
+    Content,
+    World,
+    SaveImport,
+    Archive,
+    Options,
 }
 
-impl Drop for PackRemoval {
+#[derive(Default)]
+struct PackLocks {
+    mutating: std::collections::HashMap<String, MutationKind>,
+    blocked: std::collections::HashMap<String, (String, String)>,
+    frozen: bool,
+    versions: Option<PathBuf>,
+}
+
+impl PackLocks {
+    fn check(&self, id: &str, recovery: Option<&str>) -> Result<()> {
+        ensure!(!self.frozen, "游戏记录异常，已暂停整合包操作");
+        if recovery.is_none()
+            && let Some(root) = &self.versions
+        {
+            ensure!(!root.join(id).join(".rdi/retired.json").try_exists()?, "此版本已停用");
+        }
+        let key = id.to_lowercase();
+        ensure!(!self.mutating.contains_key(&key), "整合包正在处理中，请稍后再试");
+        if let Some((tx, reason)) = self.blocked.get(&key) {
+            ensure!(Some(tx.as_str()) == recovery, "整合包需要恢复，{reason}");
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+pub struct PackMutationLease {
+    sessions: Sessions,
+    keys: std::collections::HashSet<String>,
+}
+
+impl Drop for PackMutationLease {
     fn drop(&mut self) {
-        self.sessions.0.lock().unwrap().deleting_packs.remove(&self.version_id);
+        let mut inner = self.sessions.0.lock().unwrap();
+        for key in &self.keys {
+            inner.packs.mutating.remove(key);
+        }
     }
 }
 
@@ -177,7 +220,11 @@ impl Sessions {
 
     fn admit_kind(&self, title: &str, version_id: &str, allow_duplicate: bool, room: bool) -> Result<Option<String>> {
         self.with(|inner| {
-            ensure!(!inner.deleting_packs.contains(version_id), "整合包正在移入回收站");
+            inner.packs.check(version_id, None)?;
+            ensure!(
+                !inner.list.iter().any(|s| s.version_id.eq_ignore_ascii_case(version_id) && s.preparing && s.stop_requested),
+                "正在停止游戏，请稍后再启动"
+            );
             let alive = inner.list.iter().filter(|s| s.version_id == version_id && s.alive()).count();
             if !allow_duplicate && alive > 0 {
                 return Ok(None);
@@ -204,14 +251,78 @@ impl Sessions {
         })
     }
 
-    pub fn reserve_pack_removal(&self, version_id: &str) -> Result<PackRemoval> {
+    pub fn reserve_pack_removal(&self, version_id: &str) -> Result<PackMutationLease> {
+        self.reserve_pack_mutation(&[version_id], MutationKind::Remove)
+    }
+
+    pub fn reserve_pack_mutation(&self, ids: &[&str], kind: MutationKind) -> Result<PackMutationLease> {
+        self.reserve(ids, kind, None)
+    }
+
+    pub fn reserve_saves(&self, saves: &Path, source: Option<&Path>, kind: MutationKind) -> Result<PackMutationLease> {
+        let version = saves.parent().context("存档目录无效")?;
+        let mut ids = vec![version.file_name().and_then(|v| v.to_str()).context("整合包目录无效")?];
+        if let Some(root) = version.parent()
+            && let Some(src) = source.and_then(|s| s.strip_prefix(root).ok())
+            && let Some(name) = src.iter().next().and_then(|v| v.to_str())
+        {
+            ids.push(name);
+        }
+        self.reserve_pack_mutation(&ids, kind)
+    }
+
+    // A failed operation can retain its block after dropping its temporary lease.
+    #[allow(dead_code)]
+    pub(crate) fn block_versions(&self, ids: &[&str], tx: &str, reason: &str) -> Result<()> {
         let mut inner = self.0.lock().unwrap();
-        ensure!(
-            !inner.list.iter().any(|s| s.version_id == version_id && (s.alive() || s.restarting)),
-            "整合包正在运行，结束游戏后才能删除"
-        );
-        ensure!(inner.deleting_packs.insert(version_id.into()), "整合包正在移入回收站");
-        Ok(PackRemoval { sessions: self.clone(), version_id: version_id.into() })
+        ensure!(!tx.is_empty() && !ids.is_empty(), "缺少恢复记录");
+        for id in ids {
+            ensure!(
+                inner.packs.blocked.get(&id.to_lowercase()).is_none_or(|(owner, _)| owner == tx),
+                "整合包已有其他恢复任务"
+            );
+        }
+        for id in ids {
+            inner.packs.blocked.insert(id.to_lowercase(), (tx.to_owned(), reason.to_owned()));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_blocks(&self, tx: &str) {
+        self.0.lock().unwrap().packs.blocked.retain(|_, (owner, _)| owner != tx);
+    }
+
+    // Recovery may enter only its own blocked versions. The WAL supplies the transaction id.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_recovery(&self, ids: &[&str], tx: &str) -> Result<PackMutationLease> {
+        self.reserve(ids, MutationKind::Install, Some(tx))
+    }
+
+    fn reserve(&self, ids: &[&str], kind: MutationKind, recovery: Option<&str>) -> Result<PackMutationLease> {
+        ensure!(!ids.is_empty() && ids.iter().all(|id| !id.is_empty()), "整合包版本无效");
+        let keys: std::collections::HashSet<_> = ids.iter().map(|id| id.to_lowercase()).collect();
+        let mut inner = self.0.lock().unwrap();
+        ensure!(!inner.packs.frozen, "游戏运行记录异常，已暂停整合包操作");
+        for id in ids {
+            inner.packs.check(id, recovery)?;
+        }
+        if inner
+            .list
+            .iter()
+            .any(|s| keys.contains(&s.version_id.to_lowercase()) && (s.alive() || s.restarting))
+        {
+            anyhow::bail!(if matches!(kind, MutationKind::Install) {
+                "整合包正在运行，不能安装"
+            } else {
+                "请先结束正在运行的游戏"
+            });
+        }
+        inner.packs.mutating.extend(keys.iter().map(|key| (key.clone(), kind)));
+        Ok(PackMutationLease {
+            sessions: self.clone(),
+            keys,
+        })
     }
 
     pub fn append(&self, id: &str, line: impl Into<String>) {
@@ -283,29 +394,57 @@ impl Sessions {
         self.0.lock().unwrap().list.iter().find(|s| s.id == id).map(|s| s.cancel.clone())
     }
 
+    pub(crate) fn session_alive(&self, id: &str) -> bool {
+        self.0.lock().unwrap().list.iter().any(|s| s.id == id && s.alive())
+    }
+
     pub fn stop_requested(&self, id: &str) -> bool {
         self.0.lock().unwrap().list.iter().find(|s| s.id == id).is_none_or(|s| s.stop_requested)
     }
 
-    /// `McGameSession.attachProcess`: a session stopped meanwhile kills the new process instead.
-    /// The process is recorded for recovery; `room_port` is the room connection it uses.
+    // A pid of zero is a durable launch intent. Strict recovery blocks on it
+    // because a crash may have happened just after the OS created the child.
+    fn begin_spawn(&self, id: &str) -> Result<()> {
+        self.with(|inner| {
+            ensure!(!inner.packs.frozen, "游戏记录异常");
+            let s = inner
+                .list
+                .iter_mut()
+                .find(|s| s.id == id && s.preparing && !s.stop_requested)
+                .context("启动已取消")?;
+            s.record = Some(recovery::Entry {
+                session_id: id.into(),
+                title: s.title.clone(),
+                version_id: s.version_id.clone(),
+                pid: 0,
+                started_at: 0,
+                room: s.room,
+                room_port: None,
+            });
+            Ok::<_, anyhow::Error>(())
+        })?;
+        self.persist();
+        ensure!(!self.frozen(), "无法保存启动记录，已取消启动");
+        Ok(())
+    }
+
     fn attach(&self, id: &str, child: std::process::Child, room_port: Option<u16>) -> Option<Arc<Mutex<std::process::Child>>> {
         let pid = child.id();
         let child = Arc::new(Mutex::new(child));
         let identity = recovery::identity(pid);
         if identity.is_none() {
-            tracing::warn!(pid, "读取游戏进程身份失败，启动器崩溃后无法找回此游戏");
+            tracing::warn!(pid, "读取游戏进程身份失败，取消启动");
         }
         let attached = self.with(|inner| match inner.list.iter_mut().find(|s| s.id == id) {
-            Some(s) if !s.stop_requested => {
+            Some(s) if !s.stop_requested && identity.as_ref().is_some_and(|(start, name)| *start != 0 && !name.is_empty()) => {
                 s.child = Some(Proc::Child(child.clone()));
                 s.preparing = false;
-                s.record = identity.map(|(started_at, _)| recovery::Entry {
+                s.record = Some(recovery::Entry {
                     session_id: s.id.clone(),
                     title: s.title.clone(),
                     version_id: s.version_id.clone(),
                     pid,
-                    started_at,
+                    started_at: identity.map_or(0, |(t, _)| t),
                     room: s.room,
                     room_port: room_port.filter(|_| s.room),
                 });
@@ -315,28 +454,67 @@ impl Sessions {
         });
         if attached {
             self.persist();
-            Some(child)
-        } else {
-            kill(&child, true);
-            None
+            if !self.frozen() {
+                return Some(child);
+            }
         }
+        kill(&child, true);
+        if restart::wait_exit(&child, std::time::Duration::from_secs(5)) {
+            self.mark_exited(id, Some("游戏启动已取消".into()));
+        } else {
+            self.freeze();
+            tracing::error!(pid, "无法确认游戏退出，保持冻结");
+        }
+        None
     }
 
+    pub(crate) fn blocked_reason(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .packs
+            .blocked
+            .values()
+            .next()
+            .map(|(_, reason)| reason.clone())
+    }
+    pub(crate) fn freeze(&self) {
+        self.0.lock().unwrap().packs.frozen = true;
+    }
+    pub(crate) fn frozen(&self) -> bool {
+        self.0.lock().unwrap().packs.frozen
+    }
     /// Uses `path` for `running_games.json` from now on.
     pub fn set_journal(&self, path: PathBuf) {
-        self.0.lock().unwrap().journal = Some(path);
+        let mut inner = self.0.lock().unwrap();
+        inner.packs.versions = path.parent().map(|dir| dir.join("mc/versions"));
+        inner.journal = Some(path);
     }
 
-    /// Rewrites `running_games.json` with every live process. A failure only costs recovery.
+    /// Serialize writes so that a stale snapshot cannot overwrite a newer game record.
     fn persist(&self) {
+        let writer = self.0.lock().unwrap().journal_write.clone();
+        let _guard = writer.lock().unwrap();
         let (path, games) = {
             let inner = self.0.lock().unwrap();
+            if inner.packs.frozen {
+                return;
+            }
             let Some(path) = inner.journal.clone() else {
                 return;
             };
-            (path, inner.list.iter().filter(|s| s.child.is_some()).filter_map(|s| s.record.clone()).collect::<Vec<_>>())
+            (
+                path,
+                inner
+                    .list
+                    .iter()
+                    .filter(|s| s.alive())
+                    .filter_map(|s| s.record.clone())
+                    .collect::<Vec<_>>(),
+            )
         };
         if let Err(error) = recovery::write(&path, &games) {
+            self.0.lock().unwrap().packs.frozen = true;
             tracing::warn!(error = %format!("{error:#}"), "保存运行中的游戏记录失败");
         }
     }
@@ -344,17 +522,28 @@ impl Sessions {
     /// Takes the games in `running_games.json` that still run back into the list, then rewrites
     /// the file with only those. Each one is watched until it exits. Returns how many came back.
     pub fn recover(&self) -> usize {
-        self.recover_matching(recovery::matches)
+        self.recover_matching(|entry| match recovery::running(entry) {
+            Ok(alive) => alive,
+            Err(error) => {
+                self.freeze();
+                tracing::error!(%error,"无法确认游戏身份，保留运行记录");
+                false
+            }
+        })
     }
 
     fn recover_matching(&self, matches: impl Fn(&recovery::Entry) -> bool) -> usize {
         let Some(path) = self.0.lock().unwrap().journal.clone() else {
             return 0;
         };
-        let entries = recovery::read(&path).unwrap_or_else(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "读取运行中的游戏记录失败，跳过找回游戏");
-            vec![]
-        });
+        let entries = match recovery::read_strict(&path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.0.lock().unwrap().packs.frozen = true;
+                tracing::warn!(error = %format!("{error:#}"), "读取运行中的游戏记录失败，跳过找回游戏");
+                return 0;
+            }
+        };
         let mut recovered = vec![];
         for entry in entries {
             if self.contains(&entry.session_id) || !matches(&entry) {
@@ -405,15 +594,19 @@ impl Sessions {
     fn watch_recovered(&self, id: String, pid: u32, started_at: u64) {
         let sessions = self.clone();
         let spawned = std::thread::Builder::new().name("mc-recovered-watch".into()).spawn(move || {
-            while sessions.contains(&id) && recovery::identity(pid).is_some_and(|(started, _)| started == started_at) {
+            while sessions.contains(&id) {
+                match recovery::strict_identity(pid) {
+                    Ok(None) => break,
+                    Ok(Some((started, _))) if started != 0 && started != started_at => break,
+                    Err(error) => tracing::warn!(%error, "无法确认游戏是否退出"),
+                    _ => {}
+                }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
             // No exit code is known; Kotlin's recovered process reports 0.
             let line = mc_launch::exit_line(Some(0));
             sessions.append(&id, line.clone());
-            if !sessions.stop_requested(&id) {
-                sessions.mark_exited(&id, Some(line));
-            }
+            sessions.mark_exited(&id, Some(line));
         });
         if let Err(error) = spawned {
             tracing::warn!(%error, "启动找回游戏的状态监视失败");
@@ -424,15 +617,30 @@ impl Sessions {
     pub fn mark_exited(&self, id: &str, message: Option<String>) {
         let had_process = self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id)?;
+            if !s.alive() {
+                return None;
+            }
             s.preparing = false;
             s.exit_message = message;
             s.ai = GameAi::Unsupported;
-            Some(s.child.take().is_some())
+            s.child.take();
+            Some(s.record.take().is_some())
         });
         if had_process == Some(true) {
             self.persist();
         }
         self.check_rooms_idle();
+    }
+
+    // Never clear a launch intent here. Once spawning starts, only spawn failure
+    // or a confirmed process exit can release ownership of the version.
+    fn finish_cancelled_preparation(&self, id: &str) {
+        let cancelled = self.0.lock().unwrap().list.iter().any(|s| {
+            s.id == id && s.preparing && s.stop_requested && s.record.is_none()
+        });
+        if cancelled {
+            self.mark_exited(id, Some("已停止".into()));
+        }
     }
 
     /// `McGameSession.requestStop`.
@@ -447,6 +655,38 @@ impl Sessions {
             Some(Proc::Child(child)) => kill(child, force),
             Some(Proc::Recovered { pid, started_at }) => recovery::kill(*pid, *started_at, force),
             None => {}
+        }
+        let exited = match child {
+            // Only the preparation worker knows when its last directory write has finished.
+            None => return Ok(()),
+            Some(Proc::Child(child)) => restart::wait_exit(
+                &child,
+                std::time::Duration::from_millis(if force || cfg!(windows) { 500 } else { 0 }),
+            ),
+            Some(Proc::Recovered { pid, started_at }) => {
+                let mut gone = false;
+                for _ in 0..25 {
+                    match recovery::strict_identity(pid)? {
+                        None => {
+                            gone = true;
+                            break;
+                        }
+                        Some((start, _)) if start != 0 && start != started_at => {
+                            gone = true;
+                            break;
+                        }
+                        _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+                gone
+            }
+        };
+        if !exited {
+            ensure!(
+                !force || !self.0.lock().unwrap().list.iter().any(|s| s.id == id && s.child.is_some()),
+                "无法确认游戏退出，仍保留版本占用"
+            );
+            return Ok(());
         }
         self.mark_exited(id, Some(if force { "已强制结束" } else { "已停止" }.into()));
         Ok(())
@@ -500,7 +740,7 @@ impl Sessions {
     fn begin_restart(&self, id: &str) -> Result<(Relaunch, bool)> {
         self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id).context("找不到这个游戏")?;
-            ensure!(!inner.deleting_packs.contains(&s.version_id), "整合包正在移入回收站");
+            inner.packs.check(&s.version_id, None)?;
             ensure!(!s.restarting, "这个游戏正在重新启动");
             let relaunch = s.relaunch.clone().context("这个游戏不能重新启动")?;
             s.restarting = true;
@@ -760,6 +1000,7 @@ pub fn start_local(deps: &Deps, mut request: LocalStart) -> Result<Admitted> {
                 sessions.mark_exited(&session, Some(message));
             }
         }
+        sessions.finish_cancelled_preparation(&session);
     });
     Ok(Admitted::Started(id))
 }
@@ -873,16 +1114,19 @@ fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], versi
         sessions.expect_game_tools(session);
     }
     let (lines, id) = (sessions.clone(), session.to_owned());
+    sessions.begin_spawn(session)?;
     let started = mc_launch::spawn(command, version_dir, move |line| {
         if !line.is_empty() {
             lines.game_line(&id, line);
         }
-    })?;
+    })
+    .inspect_err(|_| sessions.mark_exited(session, Some("游戏启动失败".into())))?;
     let pid = started.child.id();
     let Some(child) = sessions.attach(session, started.child, room_port) else {
-        return Ok(());
+        anyhow::bail!("无法安全登记游戏进程，启动已取消");
     };
     tracing::info!(pid, version = %version_id, "游戏已启动");
+    let guard = sessions.clone();
     let (sessions, id) = (sessions.clone(), session.to_owned());
     std::thread::Builder::new()
         .name("mc-exit-watch".into())
@@ -893,18 +1137,21 @@ fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], versi
                     Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "读取游戏进程状态失败");
-                        break None;
+                        sessions.freeze();
+                        return;
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             };
             let line = mc_launch::exit_line(status.and_then(|s| s.code()));
             sessions.append(&id, line.clone());
-            if !sessions.stop_requested(&id) {
-                sessions.mark_exited(&id, Some(line));
-            }
+            sessions.mark_exited(&id, Some(line));
         })
-        .context("启动游戏状态监视失败")?;
+        .map(|_| ())
+        .unwrap_or_else(|error| {
+            guard.freeze();
+            tracing::error!(%error,"启动游戏状态监视失败，保持游戏占用");
+        });
     Ok(())
 }
 

@@ -990,8 +990,8 @@ impl ContentUi {
                 backup: format!("mod-{}-{}.backup", m.platform, install::safe_segment(&m.project_id)),
                 label: "Mod",
             };
-            let running = sessions.alive_count(&version_id) > 0;
-            let outcome = install::place(&dir, &placement, running, |staging| {
+            let _lease = sessions.reserve_pack_mutation(&[&version_id], crate::play::MutationKind::Content)?;
+            let outcome = install::place(&dir, &placement, false, |staging| {
                 runtime.block_on(cancellable(
                     &ctx.cancel,
                     store.materialize(std::slice::from_ref(&request), staging, &ctx.cancel, &|p| {
@@ -1002,7 +1002,6 @@ impl ContentUi {
             })?;
             ctx.finish(match outcome {
                 Placed::AlreadyThere => "所有Mod均已安装".to_owned(),
-                Placed::Installed if running => "已安装1个Mod，重启游戏后生效".to_owned(),
                 Placed::Installed => format!("已安装1个Mod到{name}"),
             });
             Ok(())
@@ -1145,8 +1144,7 @@ impl ContentUi {
                 sources: vec![Source { url: file.url.clone(), headers: Default::default() }],
             };
             let store = content_store::Store { root: crate::paths::data_dir().join("dlc"), downloader: Downloader { http } };
-            let existing = records::find(&records::read(&dir)?, kind.record_type(), "modrinth", &project_id).is_some();
-            let running = sessions.alive_count(&pack_version) > 0;
+            let _lease = sessions.reserve_pack_mutation(&[&pack_version], crate::play::MutationKind::Content)?;
             let placement = Placement {
                 kind: kind.record_type(),
                 source: "modrinth".into(),
@@ -1159,7 +1157,7 @@ impl ContentUi {
                 backup: format!("{}.backup", install::safe_segment(&project_id)),
                 label: kind.label(),
             };
-            let outcome = install::place(&dir, &placement, running, |staging| {
+            let outcome = install::place(&dir, &placement, false, |staging| {
                 runtime.block_on(cancellable(
                     &ctx.cancel,
                     store.materialize(std::slice::from_ref(&request), staging, &ctx.cancel, &|p| {
@@ -1170,7 +1168,6 @@ impl ContentUi {
             })?;
             ctx.finish(match outcome {
                 Placed::AlreadyThere => format!("{}已存在: {file_name}", kind.label()),
-                Placed::Installed if !existing && running => "已安装，重启游戏后生效".to_owned(),
                 Placed::Installed => format!("已下载到{name}的{}目录", kind.dir()),
             });
             Ok(())

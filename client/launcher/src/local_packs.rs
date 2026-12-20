@@ -24,6 +24,7 @@ pub struct InstalledPack {
     /// Remote packs: the directory suffix. Local packs: the Minecraft version, as Kotlin shows it.
     pub version: String,
     pub local: bool,
+    pub latest: Option<String>,
     pub directory: PathBuf,
     /// The game version as `McVersion.mcVer` (`1.20.1`) and the loader as `ModLoader.name`
     /// (`forge`, `neoforge`, `Fabric`), as Kotlin `ModpackLocalDir.mcVersion`/`modLoader`.
@@ -67,6 +68,8 @@ fn default_loader() -> String {
 /// The fields of Kotlin `Modpack.BriefVo` this list needs.
 #[derive(Deserialize)]
 struct Brief {
+    #[serde(default, rename = "latestVersion")]
+    latest: Option<String>,
     id: String,
     name: String,
     icon: Option<String>,
@@ -153,6 +156,11 @@ fn merge(scan: Scan, briefs: Result<Vec<Brief>>) -> PackList {
             HashMap::new()
         }
     };
+    let installed: std::collections::HashSet<_> = scan
+        .remote
+        .iter()
+        .map(|r| r.version_id.to_lowercase())
+        .collect();
     let mut packs: Vec<InstalledPack> = scan
         .remote
         .into_iter()
@@ -169,6 +177,10 @@ fn merge(scan: Scan, briefs: Result<Vec<Brief>>) -> PackList {
                 icon: brief.icon.clone(),
                 version: r.ver_name,
                 local: false,
+                latest: brief.latest.clone().filter(|v| {
+                    crate::pack_install::check_ids(&r.modpack_id, v).is_ok()
+                        && !installed.contains(&crate::pack_install::version_id(&r.modpack_id, v).to_lowercase())
+                }),
                 directory: r.directory,
                 minecraft: mc_version_name(&brief.mc_ver).unwrap_or(&brief.mc_ver).to_owned(),
                 loader: brief.modloader.clone(),
@@ -180,6 +192,10 @@ fn merge(scan: Scan, briefs: Result<Vec<Brief>>) -> PackList {
     // Stable, newest first, as Kotlin `sortedByDescending(ModpackLocalDir::createTime)`.
     packs.sort_by_key(|p| std::cmp::Reverse(p.created_at));
     PackList { packs, error }
+}
+
+pub(crate) fn installed_version(path: &Path) -> bool {
+    path.join("mods").is_dir() && !path.join(".rdi/retired.json").exists()
 }
 
 fn scan(root: &Path) -> Result<Scan> {
@@ -199,7 +215,14 @@ fn scan(root: &Path) -> Result<Scan> {
             continue;
         };
         let path = entry.path();
+        if path.join(".rdi/retired.json").try_exists()? {
+            continue;
+        }
         if let Some((modpack_id, ver_name)) = remote_name(&name) {
+            if !installed_version(&path) {
+                tracing::warn!(dir = %name, "整合包目录不完整，已保留原文件");
+                continue;
+            }
             scan.remote.push(RemoteRef {
                 created_at: created_at(&path),
                 modpack_id,
@@ -222,6 +245,7 @@ fn scan(root: &Path) -> Result<Scan> {
                     icon: info.icon_url,
                     version: version.into(),
                     local: true,
+                    latest: None,
                     directory: path,
                     minecraft: version.into(),
                     loader: info.mod_loader,
@@ -318,7 +342,7 @@ mod tests {
         let root = temp();
         let fixture = include_str!("../protocol/fixtures/rdi-local-pack.json");
         for dir in [
-            format!("{ID}_1.0"),
+            format!("{ID}_1.0/mods"),
             "local_good".into(),
             "local_good.installing".into(),
             "local_broken".into(),
@@ -372,12 +396,41 @@ mod tests {
                 icon: None,
                 version: "1.20.1".into(),
                 local: true,
+                latest: None,
                 directory: PathBuf::from("local_a"),
                 minecraft: "1.20.1".into(),
                 loader: "forge".into(),
                 created_at: 20,
             }],
         }
+    }
+
+    #[test]
+    fn empty_version_directory_does_not_hide_update() {
+        let root = crate::test_dir::TestDir::new("latest-pack");
+        let v = root.join(format!("{ID}_2.0"));
+        std::fs::create_dir_all(v.join("saves")).unwrap();
+        std::fs::create_dir_all(root.join(format!("{ID}_1.0/mods"))).unwrap();
+        assert_eq!(scan(&root).unwrap().remote.len(), 1);
+        let latest = || {
+            merge(
+                scan(&root).unwrap(),
+                Ok(vec![
+                    serde_json::from_value(json!({"id":ID,"name":"包","latestVersion":"2.0"})).unwrap(),
+                ]),
+            )
+            .packs
+            .into_iter()
+            .find(|p| p.version == "1.0")
+            .unwrap()
+            .latest
+        };
+        assert_eq!(latest().as_deref(), Some("2.0"));
+        std::fs::create_dir_all(v.join("mods")).unwrap();
+        assert_eq!(latest(), None);
+        std::fs::create_dir_all(v.join(".rdi")).unwrap();
+        std::fs::write(v.join(".rdi/retired.json"), "retired").unwrap();
+        assert_eq!(latest().as_deref(), Some("2.0"));
     }
 
     #[test]

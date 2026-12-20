@@ -135,6 +135,7 @@ impl Rdipack2Ui {
                     let title = format!("导入整合包 {}", identity.version_name);
                     let dedupe = format!("rdipack2-import:{}:{}", identity.modpack_id, identity.version_name);
                     let id = self.tasks.submit(&self.runtime, title, dedupe, move |ctx| {
+                        let _lease = play.reserve_pack_mutation(&[&identity.version_id()], crate::play::MutationKind::Archive)?;
                         let matches = |i: &Identity| server_matches(&runtime, &api, i);
                         let running = |v: &str| play.alive_count(v) > 0;
                         let checks = Checks { server_matches: &matches, running: &running };
@@ -146,14 +147,18 @@ impl Rdipack2Ui {
                     self.open_task(&ui, id, true);
                 }
                 Reply::Export(Ok(Some(output)), version_id) => {
+                    let play = self.play.clone();
                     let pack = crate::local_packs::versions_dir().join(&version_id);
                     let version = version_id.split_once('_').map(|(_, v)| v.to_owned()).unwrap_or_default();
                     let dedupe = format!("rdipack2-export:{version_id}:{}", output.display());
-                    let id = self.tasks.submit(&self.runtime, format!("导出整合包 {version}"), dedupe, move |ctx| {
-                        rdipack2::export(&ctx, &pack, &version_id, &output)?;
-                        ctx.finish(format!("已导出到{}", output.display()));
-                        Ok(())
-                    });
+                    let id = self
+                        .tasks
+                        .submit(&self.runtime, format!("导出整合包 {version}"), dedupe, move |ctx| {
+                            let _lease = play.reserve_pack_mutation(&[&version_id], crate::play::MutationKind::Archive)?;
+                            rdipack2::export(&ctx, &pack, &version_id, &output)?;
+                            ctx.finish(format!("已导出到{}", output.display()));
+                            Ok(())
+                        });
                     self.open_task(&ui, id, false);
                 }
                 Reply::Import(Ok(None)) | Reply::Export(Ok(None), _) => {}

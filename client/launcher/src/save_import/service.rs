@@ -143,8 +143,14 @@ pub fn task_key(host_id: &str) -> String {
     format!("host-save-import:{host_id}")
 }
 
+pub fn reserve_copy(sessions: &crate::play::Sessions, record: &MarkingRecord) -> Result<crate::play::PackMutationLease> {
+    let copy = record.copy();
+    sessions.reserve_saves(copy.parent().context("存档目录无效")?, None, crate::play::MutationKind::SaveImport)
+}
+
 /// Starts the import as a background launcher task; returns its run id.
 pub fn submit<A: ImportApi>(
+    sessions: crate::play::Sessions,
     tasks: &crate::tasks::Manager,
     runtime: &tokio::runtime::Handle,
     api: Arc<A>,
@@ -154,6 +160,7 @@ pub fn submit<A: ImportApi>(
 ) -> String {
     let handle = runtime.clone();
     tasks.submit(runtime, task_title(&plan.host_name), task_key(&plan.host_id), move |context| {
+        let _lease = reserve_copy(&sessions, &plan.record)?;
         run_import(api, &marking, &plan, &env, &handle, &context)
     })
 }

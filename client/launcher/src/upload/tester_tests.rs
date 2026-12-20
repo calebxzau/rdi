@@ -418,7 +418,7 @@ fn a_draft_with_a_running_test_neither_expires_nor_uploads() {
 #[test]
 #[ignore = "opens the game with a real modpack named by RDI_UPLOAD_SAMPLE"]
 fn real_join_test() {
-    use crate::pack_install::{Deps, Running};
+    use crate::pack_install::Deps;
     let sample = std::path::PathBuf::from(std::env::var("RDI_UPLOAD_SAMPLE").expect("RDI_UPLOAD_SAMPLE"));
     let dir = TestDir::new("rdi-join-live");
     let prefer_mirror = std::env::var("RDI_PREFER_MIRROR").map_or(true, |value| value != "0");
@@ -436,7 +436,7 @@ fn real_join_test() {
         runtime: runtime.handle().clone(),
         versions: dir.join("versions"),
         prefer_mirror,
-        running: Running::default(),
+        sessions: Default::default(),
     };
     let wait = |task: &str| loop {
         let view = tasks.snapshot(task).unwrap();

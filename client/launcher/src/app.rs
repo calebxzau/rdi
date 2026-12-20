@@ -80,7 +80,7 @@ enum Event {
     DmHosts(u64, u64, Result<DmHosts>),
     Started(Result<serde_json::Value>),
     /// J4c: a room's pack is not ready; `Ok(run)` is a running install, `Err(prompt)` the dialog data.
-    NeedPack(Result<String, serde_json::Value>),
+    NeedPack(u64, u64, String, bool, Result<String, serde_json::Value>),
     Appearance(u64, Result<Appearance>),
     CrowdSkin(u64, String, Option<Skin>),
     OnlineSkinsFinished(u64),
@@ -118,6 +118,7 @@ impl Interaction {
     }
 }
 struct Entry {
+    latest: String,
     name: String,
     detail: String,
     version: String,
@@ -236,6 +237,7 @@ impl Entry {
         let (icon, has_icon, owner, heads) =
             (slint::Image::default(), false, fallback.clone(), ModelRc::default());
         TileData {
+            latest: self.latest.clone().into(),
             id: self.art.id.clone().into(),
             name: self.name.clone().into(),
             initial: self.initial.clone(),
@@ -283,7 +285,48 @@ pub(crate) fn name_placeholder(name: &str) -> NameInitial {
     }
 }
 
+struct PendingRoomEnter {
+    run_id: Option<String>,
+    prompt_id: u64,
+    account_session_epoch: u64,
+    host_id: String,
+    modpack_id: String,
+    version: String,
+    allow_duplicate: bool,
+}
+impl PendingRoomEnter {
+    /// None waits for the exact submitted task, Some(false) discards the intent.
+    fn ready(&mut self, epoch: u64, prompt: u64, submitted: Option<&(u64, String)>, tasks: &crate::tasks::Manager) -> Option<bool> {
+        if self.account_session_epoch != epoch || self.prompt_id != prompt {
+            return Some(false);
+        }
+        if self.run_id.is_none() {
+            let (seq, run) = submitted?;
+            if *seq != prompt {
+                return Some(false);
+            }
+            self.run_id = Some(run.clone());
+        }
+        let run = self.run_id.as_deref()?;
+        if tasks
+            .install_identity(run)
+            .is_none_or(|(id, v)| !id.eq_ignore_ascii_case(&self.modpack_id) || v != self.version)
+            || tasks.cancellation(run).is_none_or(|c| c.cancelled())
+        {
+            return Some(false);
+        }
+        match tasks.snapshot(run).and_then(|v| v["status"].as_u64()) {
+            Some(0 | 1) => None,
+            Some(2) => Some(true),
+            _ => Some(false),
+        }
+    }
+}
+
 pub struct App {
+    enter_seq: std::cell::Cell<u64>,
+    enter_cancel: RefCell<crate::tasks::Cancellation>,
+    pending_enter: RefCell<Option<PendingRoomEnter>>,
     ui: slint::Weak<AppWindow>,
     runtime: tokio::runtime::Handle,
     tx: mpsc::Sender<Event>,
@@ -367,6 +410,8 @@ impl App {
             play.set_rooms_idle(std::sync::Arc::new(move || {
                 idle.spawn(crate::route::link::stop());
             }));
+            let report = crate::pack_install::tx::recover(&crate::local_packs::versions_dir(), &play, None);
+            pack_ui.borrow_mut().report(ui, report);
             play.recover();
         }
         // J5 D5: look for Java 25 once, in the background, as the updater does.
@@ -374,7 +419,8 @@ impl App {
         let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let login_ui = crate::login::LoginUi::wire(ui, runtime.clone(), config.server.clone());
         let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
-        let room_pages = crate::room_pages_ui::RoomPagesUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
+        let room_pages =
+            crate::room_pages_ui::RoomPagesUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone());
         let save_import = crate::save_import_ui::SaveImportUi::wire(ui, runtime.clone(), pack_ui.clone(), config.server.clone());
         let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone(), config.renderer == "femtovg-wgpu");
         let mail_ui = crate::mail_ui::MailUi::wire(ui, runtime.clone());
@@ -430,6 +476,9 @@ impl App {
             crowd_skins: Vec::new(),
             online_crowd: OnlineCrowd::default(),
             epoch: 0,
+            enter_seq: Default::default(),
+            enter_cancel: Default::default(),
+            pending_enter: Default::default(),
             paused,
             refresh_pending: false,
             fallback,
@@ -520,6 +569,8 @@ impl App {
                 } else if tab == 0 && !right {
                     a.borrow().play_host(id);
                 } else if tab == 0 && let Some(ui) = a.borrow().ui.upgrade() {
+                    a.borrow().enter_cancel.borrow().cancel();
+                    a.borrow().pending_enter.borrow_mut().take();
                     ui.global::<crate::Rooms>().invoke_action("open".into(), id.as_str().into());
                 } else if let Some(ui) = a.borrow().ui.upgrade() {
                     ui.invoke_stub(if tab == 0 { "房间详情".into() } else { "整合包详情".into() });
@@ -750,6 +801,8 @@ impl App {
         self.login_ui.borrow_mut().sign_out(session);
     }
     fn stop_jobs(&mut self) {
+        self.enter_cancel.borrow().cancel();
+        self.pending_enter.borrow_mut().take();
         self.epoch += 1;
         self.next_online_poll = None;
         self.mine_refresh = hosts::MineRefresh::default();
@@ -853,6 +906,7 @@ impl App {
         self.dm_hosts.iter().map(|(host, pack)| {
             let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
             Entry {
+                latest: String::new(),
                 name: format!("{}.dm", host.name),
                 detail: format!("{pack_name} · {}", host.state.label()),
                 version: host.pack_ver.clone(),
@@ -871,11 +925,9 @@ impl App {
 
     fn entries(&self, tab: usize) -> Vec<Entry> {
         if tab == 0 {
-            self.dm_entries().chain(self.hosts
-                .shown(false)
-                .into_iter()
-                .cloned()
-                .map(|h| Entry {
+            self.dm_entries()
+                .chain(self.hosts.shown(false).into_iter().cloned().map(|h| Entry {
+                    latest: String::new(),
                     initial: host_placeholder(&h.name, &h.modpack_name),
                     name: h.name,
                     detail: h.modpack_name,
@@ -900,6 +952,7 @@ impl App {
                 .iter()
                 .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
                 .map(|m| Entry {
+                    latest: m.latest.clone().unwrap_or_default(),
                     name: m.name.clone(),
                     initial: name_placeholder(&m.name),
                     detail: match (m.local, m.install_time()) {
@@ -933,6 +986,13 @@ impl App {
     }
     /// J5b/J5c: every room starts in Rust (Forge 1.20.1, NeoForge 1.21.1, Fabric 1.20.1, GTNH).
     fn start_room(&self, ui: &crate::AppWindow, id: &str, allow_duplicate: bool) {
+        self.start_checked(ui, id, allow_duplicate, None);
+    }
+    fn start_checked(&self, ui: &crate::AppWindow, id: &str, allow_duplicate: bool, pending: Option<PendingRoomEnter>) {
+        self.enter_cancel.replace(Default::default()).cancel();
+        self.pending_enter.borrow_mut().take();
+        let (epoch, seq) = (self.epoch, self.enter_seq.get() + 1);
+        self.enter_seq.set(seq);
         let Some(api) = self.api.clone() else {
             return;
         };
@@ -956,6 +1016,12 @@ impl App {
         ui.global::<crate::Rooms>().set_entering(true);
         let size = ui.window().size();
         let request = crate::play::room::RoomStart {
+            expected: pending.map(|p| crate::play::room::ExpectedPack {
+                id: p.modpack_id,
+                version: p.version,
+                run: p.run_id.unwrap_or_default(),
+                cancel: self.enter_cancel.borrow().clone(),
+            }),
             host_id: id.to_owned(),
             window: (size.width, size.height),
             allow_duplicate,
@@ -975,9 +1041,15 @@ impl App {
                 Ok(Entered::Started(_)) => Event::Started(Ok(serde_json::json!({"accepted": true}))),
                 Ok(Entered::Duplicate) => Event::Started(Ok(serde_json::json!({"duplicateVersion": true, "hostId": id}))),
                 // J4c 4.3: the room's pack must be installed first.
-                Ok(Entered::Installing(run)) => Event::NeedPack(Ok(run)),
-                Ok(Entered::NeedInstall(pack)) => Event::NeedPack(Err(serde_json::json!({"modpackId": pack.modpack_id,
-                    "version": pack.version, "name": pack.name, "size": pack.size}))),
+                Ok(Entered::Installing(run)) => Event::NeedPack(epoch, seq, id, allow_duplicate, Ok(run)),
+                Ok(Entered::NeedInstall(pack)) => Event::NeedPack(
+                    epoch,
+                    seq,
+                    id,
+                    allow_duplicate,
+                    Err(serde_json::json!({"modpackId": pack.modpack_id,
+                    "version": pack.version, "name": pack.name, "size": pack.size})),
+                ),
                 Ok(Entered::JavaMissing) => Event::Started(Err(anyhow::anyhow!(crate::java_runtime::MISSING_MESSAGE))),
                 Err(error) => Event::Started(Err(error)),
             };
@@ -1046,21 +1118,28 @@ impl App {
                 ui.get_host_list_first_room() as usize..ui.get_host_list_end_room() as usize;
             // What each room showed, kept while its new art loads.
             let shown: HashMap<_, _> = self.host_list_rows.iter().map(|row| (row.id.clone(), row)).collect();
-            let entries: Vec<_> = self.dm_entries().chain(self.hosts.shown(true).into_iter().map(|host| Entry {
-                name: host.name.clone(),
-                detail: host.modpack_name.clone(),
-                version: host.pack_ver.clone().unwrap_or_default(),
-                initial: host_placeholder(&host.name, &host.modpack_name),
-                playable: host.playable,
-                status: 0,
-                art: ArtSource {
-                    id: host.id.clone(),
-                    url: host.icon_url.clone(),
-                    owner: None,
-                    heads: host.online_player_ids.iter().take(5).cloned().collect(),
-                },
-            })).collect();
-            let rows = entries.into_iter().enumerate().map(|(index, entry)| {
+            let entries: Vec<_> = self
+                .dm_entries()
+                .chain(self.hosts.shown(true).into_iter().map(|host| Entry {
+                    latest: String::new(),
+                    name: host.name.clone(),
+                    detail: host.modpack_name.clone(),
+                    version: host.pack_ver.clone().unwrap_or_default(),
+                    initial: host_placeholder(&host.name, &host.modpack_name),
+                    playable: host.playable,
+                    status: 0,
+                    art: ArtSource {
+                        id: host.id.clone(),
+                        url: host.icon_url.clone(),
+                        owner: None,
+                        heads: host.online_player_ids.iter().take(5).cloned().collect(),
+                    },
+                }))
+                .collect();
+            let rows = entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, entry)| {
                     let mut row = HostListRow {
                         id: entry.art.id.as_str().into(),
                         name: entry.name.into(),
@@ -1276,8 +1355,6 @@ impl App {
         } else {
             1
         });
-        let versions = alive.iter().map(|s| s.version_id.clone()).collect();
-        self.pack_ui.borrow().running.update(versions);
         sync_rows(&self.games, rust.iter().map(game_row).collect());
     }
     /// 重新启动 in the 游戏 menu; the result comes back as `Event::Restarted`.
@@ -1332,6 +1409,20 @@ impl App {
         if let Some(id) = play {
             self.start_room(&ui, &id, false);
         }
+        let pending = self.pending_enter.borrow_mut().take();
+        if let Some(mut pending) = pending {
+            let ready = {
+                let packs = self.pack_ui.borrow();
+                pending.ready(self.epoch, packs.prompt_id, packs.submitted.as_ref(), &packs.tasks())
+            };
+            match ready {
+                Some(true) if self.api.is_some() => {
+                    self.start_checked(&ui, &pending.host_id.clone(), pending.allow_duplicate, Some(pending))
+                }
+                None => *self.pending_enter.borrow_mut() = Some(pending),
+                _ => (),
+            }
+        }
         if self.rooms.borrow_mut().take_hosts_changed() {
             self.fetch_mine(true);
         }
@@ -1355,19 +1446,35 @@ impl App {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::NeedPack(need) => {
+                Event::NeedPack(epoch, seq, host_id, allow_duplicate, need) => {
+                    if epoch != self.epoch || seq != self.enter_seq.get() {
+                        continue;
+                    }
                     ui.set_loading(false);
                     ui.global::<crate::Rooms>().set_entering(false);
-                    match need {
+                    let mut packs = self.pack_ui.borrow_mut();
+                    let (run_id, modpack_id, version) = match need {
                         Ok(run) => {
-                            ui.invoke_notify("整合包正在下载，请等待下载完成后再启动".into());
-                            self.pack_ui.borrow_mut().open_task(&run);
+                            packs.open_task(&run);
+                            continue;
                         }
-                        Err(prompt) => self
-                            .pack_ui
-                            .borrow_mut()
-                            .action("install.prompt", &prompt.to_string()),
-                    }
+                        Err(prompt) => {
+                            packs.action("install.prompt", &prompt.to_string());
+                            let id = prompt["modpackId"].as_str().unwrap_or_default().to_owned();
+                            let v = prompt["version"].as_str().unwrap_or_default().to_owned();
+                            (None, id, v)
+                        }
+                    };
+                    *self.pending_enter.borrow_mut() =
+                        (crate::pack_install::AUTO_ENTER_ENABLED && uuid::Uuid::parse_str(&host_id).is_err()).then_some(PendingRoomEnter {
+                            run_id,
+                            prompt_id: packs.prompt_id,
+                            account_session_epoch: epoch,
+                            host_id,
+                            modpack_id,
+                            version,
+                            allow_duplicate,
+                        });
                 }
                 Event::Started(result) => {
                     ui.set_loading(false);
@@ -1831,5 +1938,43 @@ async fn reconnect_recovered_room(play: &crate::play::Sessions, endpoint: &crate
             tracing::warn!(error = %format!("{error:#}"), "游戏已找回，但房间连接恢复失败");
             play.append_alive("[RDI] 房间连接恢复失败，请结束游戏后重新进入房间");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_enter_follows_only_its_install_account_and_dialog() {
+    for mode in ["success", "account", "dismiss", "cancel", "other", "failure"] {
+        let tasks = crate::tasks::Manager::default();
+        let key = crate::pack_install::task_key("id", "v");
+        let ctx = tasks.begin("install".into(), key.clone()).unwrap();
+        let id = tasks.active(&key).unwrap();
+        let mut pending = PendingRoomEnter {
+            run_id: None,
+            prompt_id: 5,
+            account_session_epoch: 42,
+            host_id: "h".into(),
+            modpack_id: "id".into(),
+            version: if mode == "other" { "other" } else { "v" }.into(),
+            allow_duplicate: true,
+        };
+        assert_eq!(pending.ready(42, 5, None, &tasks), None);
+        if mode == "cancel" {
+            tasks.cancel(&id);
+        }
+        ctx.complete(if mode == "failure" {
+            Err(anyhow::anyhow!("failed"))
+        } else {
+            Ok(())
+        });
+        assert_eq!(
+            pending.ready(
+                if mode == "account" { 43 } else { 42 },
+                if mode == "dismiss" { 6 } else { 5 },
+                Some(&(5, id)),
+                &tasks
+            ),
+            Some(mode == "success")
+        );
     }
 }

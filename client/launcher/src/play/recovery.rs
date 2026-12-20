@@ -37,6 +37,14 @@ pub fn path() -> PathBuf {
 
 /// A missing file is an empty list; a file of another schema is ignored.
 pub fn read(path: &Path) -> Result<Vec<Entry>> {
+    read_with_schema(path, false)
+}
+
+pub fn read_strict(path: &Path) -> Result<Vec<Entry>> {
+    read_with_schema(path, true)
+}
+
+fn read_with_schema(path: &Path, strict: bool) -> Result<Vec<Entry>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -44,21 +52,44 @@ pub fn read(path: &Path) -> Result<Vec<Entry>> {
     };
     let journal: Journal = serde_json::from_str(&text).with_context(|| format!("运行中的游戏记录格式无效: {}", path.display()))?;
     if journal.schema != SCHEMA {
+        anyhow::ensure!(!strict, "无法识别运行记录版本");
         tracing::warn!(schema = journal.schema, "运行中的游戏记录版本不同，已忽略");
         return Ok(vec![]);
+    }
+    if strict {
+        let mut ids = std::collections::HashSet::new();
+        anyhow::ensure!(
+            journal
+                .games
+                .iter()
+                .all(|e| e.pid > 0 && !e.version_id.trim().is_empty() && !e.session_id.trim().is_empty() && ids.insert(&e.session_id)),
+            "运行中的游戏记录不完整"
+        );
     }
     Ok(journal.games)
 }
 
 /// Writes through a temporary file and a rename, so a crash never leaves half a file.
 pub fn write(path: &Path, games: &[Entry]) -> Result<()> {
-    let text = serde_json::to_string_pretty(&Journal { schema: SCHEMA, games: games.to_vec() })?;
+    let text = serde_json::to_string_pretty(&Journal {
+        schema: SCHEMA,
+        games: games.to_vec(),
+    })?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, path).with_context(|| format!("写入运行中的游戏记录失败: {}", path.display()))
+    use std::io::Write;
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path).with_context(|| format!("写入运行中的游戏记录失败: {}", path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// `java`, `java.exe` or `javaw.exe`, as Kotlin checks it.
@@ -68,17 +99,75 @@ pub fn is_java(image: &str) -> bool {
 
 /// The process's start time and image name, or `None` when it is gone.
 pub fn identity(pid: u32) -> Option<(u64, String)> {
-    let mut system = match sysinfo::System::new() {
-        Ok(system) => system,
-        Err(error) => {
-            tracing::warn!(%error, "读取进程信息失败");
-            return None;
-        }
+    strict_identity(pid).unwrap_or_else(|error| {
+        tracing::warn!(%error,"读取进程信息失败");
+        None
+    })
+}
+pub(crate) fn running(entry: &Entry) -> Result<bool> {
+    let Some((started, image)) = strict_identity(entry.pid)? else {
+        return Ok(false);
     };
+    anyhow::ensure!(started != 0 && entry.started_at != 0 && !image.is_empty(), "无法确认游戏进程身份");
+    if started != entry.started_at {
+        return Ok(false);
+    }
+    anyhow::ensure!(is_java(&image), "无法确认游戏进程名称");
+    Ok(true)
+}
+pub(super) fn strict_identity(pid: u32) -> Result<Option<(u64, String)>> {
+    let mut system = sysinfo::System::new().map_err(|e| anyhow::anyhow!("读取游戏进程失败 {e}"))?;
+    let raw = pid;
     let pid = sysinfo::Pid::from_u32(pid);
-    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, sysinfo::ProcessRefreshKind::nothing());
-    let process = system.process(pid)?;
-    Some((process.start_time(), process.name().to_string_lossy().into_owned()))
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    if let Some(process) = system.process(pid) {
+        let start = process.start_time();
+        let image = process.name().to_string_lossy().into_owned();
+        anyhow::ensure!(start != 0 && !image.is_empty(), "无法确认进程身份");
+        return Ok(Some((start, image)));
+    }
+    // A missing sysinfo entry can mean access was denied. Ask the OS before releasing the lease.
+    confirm_absent(raw)?;
+    Ok(None)
+}
+#[cfg(windows)]
+fn confirm_absent(pid: u32) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    anyhow::ensure!(status == WAIT_OBJECT_0, "游戏仍在运行或无法确认进程状态");
+    Ok(())
+}
+#[cfg(unix)]
+fn confirm_absent(pid: u32) -> Result<()> {
+    unsafe extern "C" {
+        #[link_name = "kill"]
+        fn probe(pid: i32, signal: i32) -> i32;
+    }
+    let pid = i32::try_from(pid)?;
+    anyhow::ensure!(pid > 0, "进程编号无效");
+    // Signal 0 only queries existence. ESRCH is 3 on Linux and macOS.
+    if unsafe { probe(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3) {
+        return Ok(());
+    }
+    anyhow::bail!("游戏仍在运行或无法确认进程状态")
 }
 
 /// The same process as when it was recorded: alive, same start time, a Java image.
@@ -93,7 +182,11 @@ pub fn kill(pid: u32, started_at: u64, force: bool) {
         return;
     };
     let id = sysinfo::Pid::from_u32(pid);
-    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[id]), true, sysinfo::ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[id]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     let Some(process) = system.process(id).filter(|p| p.start_time() == started_at) else {
         return;
     };

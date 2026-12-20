@@ -4585,6 +4585,7 @@ dependencies = [
  "chrono",
  "embed-resource",
  "encoding_rs",
+ "filetime",
  "fontique",
  "glam",
  "half",

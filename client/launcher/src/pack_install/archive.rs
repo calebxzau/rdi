@@ -448,7 +448,16 @@ pub fn extract(
     cancel: &Cancellation,
     progress: &dyn Fn(usize, usize, &str),
 ) -> Result<()> {
-    extract_with(archive, target, cancel, progress, &|path| Ok(Some((normalize_safe_path(path)?, 0))))
+    extract_with(archive, target, cancel, progress, &|path| {
+        let path = normalize_safe_path(path)?;
+        Ok((!managed_path(&path)).then_some((path, 0)))
+    })
+}
+
+fn managed_path(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .next()
+        .is_some_and(|s| s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".rdi"))
 }
 
 /// `extractClientPackArchiveToDir` with `layered = true`, for an upload archive installed on the
@@ -461,7 +470,9 @@ pub fn extract_layered(
     progress: &dyn Fn(usize, usize, &str),
 ) -> Result<()> {
     extract_with(archive, target, cancel, progress, &|path| {
-        Ok(crate::upload::mods::client_entry_path(path, false).map(|e| (e.relative, e.priority)))
+        Ok(crate::upload::mods::client_entry_path(path, false)
+            .filter(|e| !managed_path(&e.relative))
+            .map(|e| (e.relative, e.priority)))
     })
 }
 

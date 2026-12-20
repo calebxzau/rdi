@@ -425,7 +425,8 @@ fn spawn_with(
             }
             on_line(String::new());
         })
-        .context("启动游戏输出读取失败")?;
+        .map(|_| ())
+        .unwrap_or_else(|error| tracing::warn!(%error, "启动游戏输出读取失败，继续跟踪进程"));
     Ok(Started { child })
 }
 

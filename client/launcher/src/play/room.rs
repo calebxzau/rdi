@@ -80,7 +80,32 @@ pub struct RoomDeps {
     pub uid: String,
 }
 
+pub struct ExpectedPack {
+    pub id: String,
+    pub version: String,
+    pub run: String,
+    pub cancel: crate::tasks::Cancellation,
+}
+impl ExpectedPack {
+    fn check(&self, tasks: &crate::tasks::Manager, pack: &str, version: &str) -> Result<()> {
+        self.cancel.check()?;
+        ensure!(
+            pack.eq_ignore_ascii_case(&self.id) && version == self.version,
+            "房间整合包已变化，请重新进入"
+        );
+        ensure!(
+            tasks
+                .install_identity(&self.run)
+                .is_some_and(|(id, v)| id.eq_ignore_ascii_case(pack) && v == version)
+                && tasks.snapshot(&self.run).is_some_and(|s| s["status"] == 2)
+                && tasks.cancellation(&self.run).is_some_and(|c| !c.cancelled()),
+            "原安装任务已变化，请重新进入"
+        );
+        Ok(())
+    }
+}
 pub struct RoomStart {
+    pub expected: Option<ExpectedPack>,
     pub host_id: String,
     pub window: (u32, u32),
     pub allow_duplicate: bool,
@@ -176,7 +201,7 @@ pub struct HostPack {
     pub version_id: String,
     pub version_dir: PathBuf,
     pub state: crate::pack_install::State,
-    active: Vec<Mod>,
+    pub(crate) active: Vec<Mod>,
 }
 
 /// `startPlay` up to the install check: node refresh, host detail and status, pack version.
@@ -264,29 +289,79 @@ pub fn ensure_installed(state: &crate::pack_install::State) -> Result<()> {
     }
 }
 
-/// `startPlay` up to the session: node refresh, room and version, install check, room start,
-/// play count. Then admits the session and prepares it in the background.
+/// Check the refreshed host and reserve the game locally before sending any start request.
 pub async fn start(deps: &RoomDeps, request: RoomStart) -> Result<RoomOutcome> {
+    let pack = host_pack(deps, &request.host_id).await?;
+    start_checked(deps, request, pack).await
+}
+
+pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: HostPack) -> Result<RoomOutcome> {
     let server = deps.install.server.clone();
     let host = &request.host_id;
-    let HostPack { detail, mc_version, loader, version_name, version_id, version_dir, state, active } = host_pack(deps, host).await?;
+    let HostPack {
+        detail,
+        mc_version,
+        loader,
+        version_name,
+        version_id,
+        version_dir,
+        state,
+        active,
+    } = pack;
     match state {
         crate::pack_install::State::Installed => {}
         crate::pack_install::State::Installing(_) => bail!("整合包正在安装，请稍候"),
         crate::pack_install::State::Missing => bail!("请先安装整合包"),
     }
     let pack_id = detail.modpack.id.clone();
-    let _: serde_json::Value = server.post_empty(&format!("/host/{host}/start")).await.map_err(|e| anyhow::anyhow!("启动房间失败: {e}"))?;
     let uuid = uuid_of(&deps.uid)?;
-    let play_arg = play_arg(&server.base(), "127.0.0.1:55667", &detail.name, detail.port, &uuid, &deps.account_name);
-    tracing::info!(room = %detail.name, "play arg prepared");
-    if let Err(error) = server.post_empty::<serde_json::Value>(&format!("/modpack/{pack_id}/play")).await {
-        tracing::warn!(error = %format!("{error:#}"), "记录游玩次数失败");
+    if let Some(expected) = &request.expected {
+        ensure!(
+            detail.id.eq_ignore_ascii_case(host) && detail.pack_ver == version_name,
+            "房间版本已变化，请重新进入"
+        );
+        expected.check(&deps.install.tasks, &pack_id, &version_name)?;
     }
     let title = format!("游玩 {}", detail.name);
     let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate)? else {
         return Ok(RoomOutcome::Admitted(Admitted::Duplicate));
     };
+    let check_start = || -> Result<()> {
+        ensure!(!deps.play.sessions.stop_requested(&session), "启动已取消");
+        if let Some(expected) = &request.expected {
+            expected.cancel.check()?;
+        }
+        Ok(())
+    };
+    let start = async {
+        check_start()?;
+        server
+            .post_empty::<serde_json::Value>(&format!("/host/{host}/start"))
+            .await
+            .map_err(|e| anyhow::anyhow!("启动房间失败: {e}"))
+    }
+    .await;
+    if let Err(error) = start.and_then(|_| check_start()) {
+        deps.play.sessions.mark_exited(&session, Some(error.to_string()));
+        return Err(error);
+    }
+    let play_arg = play_arg(
+        &server.base(),
+        "127.0.0.1:55667",
+        &detail.name,
+        detail.port,
+        &uuid,
+        &deps.account_name,
+    );
+    tracing::info!(room = %detail.name, "play arg prepared");
+    if let Err(error) = server.post_empty::<serde_json::Value>(&format!("/modpack/{pack_id}/play")).await {
+        tracing::warn!(error = %format!("{error:#}"), "记录游玩次数失败");
+    }
+
+    if let Err(error) = check_start() {
+        deps.play.sessions.mark_exited(&session, Some(error.to_string()));
+        return Err(error);
+    }
     deps.play.sessions.set_relaunch(&session, super::Relaunch::Room { host_id: host.clone() });
     let prepared = Prepared {
         version_dir,
@@ -329,6 +404,7 @@ fn spawn_run(deps: &RoomDeps, session: &str, title: String, prepared: Prepared, 
                 sessions.mark_exited(&id, Some(message));
             }
         }
+        sessions.finish_cancelled_preparation(&id);
     });
 }
 
@@ -409,12 +485,16 @@ pub async fn enter(
     if java == crate::java_runtime::State::Missing {
         return Ok(Entered::JavaMissing);
     }
-    match pack_check(api, &request.host_id, tasks, versions).await? {
-        PackCheck::Installed => {}
-        PackCheck::Installing(run) => return Ok(Entered::Installing(run)),
-        PackCheck::Missing(pack) => return Ok(Entered::NeedInstall(pack)),
+    if request.expected.is_none() {
+        match pack_check(api, &request.host_id, tasks, versions).await? {
+            PackCheck::Installed => {}
+            PackCheck::Installing(run) => return Ok(Entered::Installing(run)),
+            PackCheck::Missing(pack) => return Ok(Entered::NeedInstall(pack)),
+        }
     }
-    let deps = tokio::task::spawn_blocking(deps).await.map_err(|error| anyhow::anyhow!("准备游玩失败: {error}"))?;
+    let deps = tokio::task::spawn_blocking(deps)
+        .await
+        .map_err(|error| anyhow::anyhow!("准备游玩失败: {error}"))?;
     Ok(match start(&deps, request).await? {
         RoomOutcome::Admitted(Admitted::Started(id)) => Entered::Started(id),
         RoomOutcome::Admitted(Admitted::Duplicate) => Entered::Duplicate,
@@ -559,11 +639,13 @@ async fn sync_mods(deps: &RoomDeps, id: &str, mods_dir: &Path, list: Vec<Mod>, e
 // in a staging directory before replacing any installed file.
 async fn restore_mods(deps: &RoomDeps, id: &str, dir: &Path, mods: Vec<Mod>, extra: bool) -> Result<()> {
     if mods.is_empty() { return Ok(()); }
+    ensure!(!deps.play.sessions.stop_requested(id), "启动已取消");
     let stage = dir.join(format!(".rdi-restore-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&stage)?;
     let result = async {
         sync_mods(deps, id, &stage, mods.clone(), extra, "恢复游戏依赖").await?;
         for m in mods {
+            ensure!(!deps.play.sessions.stop_requested(id), "启动已取消");
             let name = if extra { mods_sync::extra_name(&m) } else { m.file_name() };
             ensure!(name != ".." && !name.contains(['/', '\\', ':']), "Mod文件名无效");
             std::fs::rename(stage.join(&name), dir.join(&name))
@@ -588,6 +670,7 @@ async fn prepare_kotlin_mods(deps: &RoomDeps, id: &str, p: &Prepared, dir: &Path
     let extra = p.room.as_ref().map(|r| r.extra_mods.clone()).unwrap_or_default();
     let mods = dir.to_owned();
     let cache = deps.tools.join("kotlin-runtime");
+    ensure!(!deps.play.sessions.stop_requested(id), "启动已取消");
     let plan = tokio::task::spawn_blocking(move || kotlin_migration::repair(&mods, &cache, &base, &extra, fabric)).await??;
     restore_mods(deps, id, dir, plan.base, false).await?;
     restore_mods(deps, id, dir, plan.extra, true).await
@@ -602,6 +685,7 @@ async fn sync_room_mods(deps: &RoomDeps, session: &str, p: &Prepared, room: &Det
     for name in &base.delete {
         sessions.append(session, format!("[RDI] 移除已禁用基础Mod {name}"));
     }
+    ensure!(!stopped(), "启动已取消");
     mods_sync::delete(mods_dir, &base.delete)?;
     sync_mods(deps, session, mods_dir, base.download, false, "下载并同步基础Mod").await?;
     sessions.append(session, "[RDI] 房间基础Mod已同步");
@@ -614,6 +698,7 @@ async fn sync_room_mods(deps: &RoomDeps, session: &str, p: &Prepared, room: &Det
     for name in &extra.delete {
         sessions.append(session, format!("[RDI] 移除旧附加Mod {name}"));
     }
+    ensure!(!stopped(), "启动已取消");
     mods_sync::delete(mods_dir, &extra.delete)?;
     sync_mods(deps, session, mods_dir, extra.download, true, "下载并同步附加Mod").await?;
     sessions.append(session, "[RDI] 房间附加Mod已同步");
@@ -626,6 +711,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let cancel = sessions.cancel(session).context("该游戏已结束")?;
     let (database, version_id) = (deps.play.database.clone(), p.version_id.clone());
     let snapshot = tokio::task::spawn_blocking(move || crate::pack_options::snapshot(&database, &version_id)).await??;
+    cancel.check()?;
     ensure!(p.version_dir.exists(), "未找到整合包目录: {}", p.version_dir.display());
     let mods_dir = p.version_dir.join("mods");
     std::fs::create_dir_all(&mods_dir)?;
@@ -643,6 +729,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         prepare_kotlin_mods(deps, session, p, &mods_dir).await?;
     }
 
+    cancel.check()?;
     for name in mods_sync::cleanup_removed(&p.version_dir, fabric)? {
         sessions.append(session, format!("[RDI] 已移除不兼容Mod {name}"));
     }

@@ -80,6 +80,7 @@ pub fn safe_target(raw: &str) -> Result<String> {
         "整合包路径越界：{raw}"
     );
     let parts: Vec<_> = normalized.split('/').collect();
+    ensure!(!parts[0].eq_ignore_ascii_case(".rdi"), "整合包不能写入启动器管理文件");
     for segment in &parts {
         let base = segment
             .split('.')

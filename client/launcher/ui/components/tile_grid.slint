@@ -1,4 +1,5 @@
 import { TileData, Theme } from "../theme.slint";
+import { CircleIconButton } from "glass_button.slint";
 import { HostTile } from "host_tile.slint";
 export component TileGrid inherits Rectangle {
     out property <length> scroll-extent: root.row-major
@@ -54,6 +55,7 @@ export component TileGrid inherits Rectangle {
     callback hover(int,bool);
     callback press(int,bool);
     callback action(int,bool);
+    callback update(string);
     callback moved();
     clip: true;
     height: root.viewport-height;
@@ -89,6 +91,12 @@ export component TileGrid inherits Rectangle {
                     root.hover(i, on);
                 }
                 press(on) => {root.press(i,on);} action(right) => {root.action(i,right);}
+            }
+            if tile.latest != "" && root.fade > 0.9: CircleIconButton {
+                x: (parent.width + root.tile-size) / 2 - self.width + 3px; y: -3px;
+                glyph: "\u{f019}"; filled: true; hint: "增量更新至" + tile.latest;
+                accessible-label: "增量更新至" + tile.latest;
+                clicked => { root.update(tile.id); }
             }
             if root.captions: Text {
                 x: 0px; y: root.tile-size + root.caption-gap; width: parent.width; height: root.caption-height;

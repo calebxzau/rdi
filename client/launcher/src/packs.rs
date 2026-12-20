@@ -64,7 +64,9 @@ enum Reply {
     OptionsSaved(u64, Draft, bool, Result<()>),
     Pick(u64, String, Result<Option<String>>),
     Image(u64, String, Result<image::RgbaImage>),
-    InstallStarted(u64, Result<String>),
+    InstallStarted(u64, u64, Result<String>),
+    Estimate(u64, crate::tasks::Cancellation, Result<crate::pack_install::preview::Estimate>),
+    Recovery(crate::pack_install::tx::Report),
     /// J5c: an installed RDI pack played alone.
     SoloStarted(u64, String, Result<crate::play::Admitted>),
     /// J5c online play: the Microsoft sign-in link, then the resolved identity.
@@ -124,11 +126,14 @@ pub struct PackUi {
     collapsed: HashSet<String>,
     collapsed_candidates: HashSet<String>,
     session_id: String,
-    /// Running game versions, so a room pack install never replaces a version in use.
-    pub running: crate::pack_install::Running,
     install_prompt: Option<(String, String)>,
     /// Changes only with the signed-in session, so a started install survives other resets.
     install_generation: u64,
+    pub(crate) prompt_id: u64,
+    pub(crate) submitted: Option<(u64, String)>,
+    estimating: crate::tasks::Cancellation,
+    unlock: Option<String>,
+    recovering: bool,
     /// J5a: games started by Rust.
     pub play: crate::play::Sessions,
     native_play: Option<play_ui::NativePlay>,
@@ -194,9 +199,13 @@ impl PackUi {
             collapsed: Default::default(),
             collapsed_candidates: Default::default(),
             session_id: String::new(),
-            running: Default::default(),
             install_prompt: None,
             install_generation: 0,
+            prompt_id: 0,
+            submitted: None,
+            estimating: Default::default(),
+            unlock: None,
+            recovering: false,
             play: Default::default(),
             native_play: None,
             online_login: None,
@@ -243,6 +252,7 @@ impl PackUi {
         }
         self.native_play = None;
         self.install_generation += 1;
+        self.cancel_prompt();
         self.install_prompt = None;
         self.api = api;
         self.archive_cache.lock().unwrap().clear();
@@ -285,11 +295,7 @@ impl PackUi {
     pub(crate) fn install_deps(&self) -> Option<impl FnOnce() -> crate::pack_install::Deps + Send + 'static> {
         let api = self.api.as_ref()?;
         let (server, http) = (api.server().clone(), api.http.clone());
-        let (tasks, runtime, running) = (
-            self.native_tasks.clone(),
-            self.runtime.clone(),
-            self.running.clone(),
-        );
+        let (tasks, runtime, sessions) = (self.native_tasks.clone(), self.runtime.clone(), self.play.clone());
         Some(move || {
             let data = crate::paths::data_dir();
             crate::pack_install::Deps {
@@ -303,7 +309,7 @@ impl PackUi {
                 runtime,
                 versions: local_packs::versions_dir(),
                 prefer_mirror: crate::catalog::transport::prefer_mirror(&data.join("config.toml")),
-                running,
+                sessions,
             }
         })
     }
@@ -320,12 +326,43 @@ impl PackUi {
     }
     /// The download method dialog; `value` is `{modpackId, version, name, size, reinstall}` from
     /// the plaza or a room. `reinstall` (an installed version) asks 「确认重新下载」 first.
+    fn cancel_prompt(&mut self) {
+        self.estimating.cancel();
+        self.prompt_id += 1;
+        self.submitted = None;
+        self.install_prompt = None;
+    }
+    pub(crate) fn report(&mut self, ui: &AppWindow, report: crate::pack_install::tx::Report) {
+        ui.set_recovery_message(report.message.into());
+        ui.set_recovery_unlockable(report.unlock.is_some());
+        ui.set_confirm_unlock(false);
+        self.unlock = report.unlock;
+    }
+    fn recovery(&mut self, manual: bool) {
+        if self.recovering {
+            return;
+        }
+        let unlock = if manual {
+            let Some(id) = self.unlock.take() else { return };
+            Some(id)
+        } else {
+            None
+        };
+        let sessions = self.play.clone();
+        let tx = self.tx.clone();
+        self.recovering = true;
+        self.runtime.spawn_blocking(move || {
+            let report = crate::pack_install::tx::recover(&local_packs::versions_dir(), &sessions, unlock.as_deref());
+            let _ = tx.send(Reply::Recovery(report));
+        });
+    }
     fn prompt_install(&mut self, ui: &AppWindow, value: &str) {
         let Ok(v) = serde_json::from_str::<Value>(value) else {
             tracing::error!("安装整合包参数无效");
             return;
         };
         let (id, version) = (text(&v, "modpackId").to_owned(), text(&v, "version").to_owned());
+        self.cancel_prompt();
         if let Some(run) = self.native_tasks.active(&crate::pack_install::task_key(&id, &version)) {
             self.open_task(&run);
             return;
@@ -337,10 +374,85 @@ impl PackUi {
         ui.set_install_prompt_name(text(&v, "name").into());
         ui.set_install_prompt_title(prompt_title(text(&v, "name"), &version).into());
         ui.set_install_prompt_detail(detail.into());
-        ui.set_install_prompt_step(if v["reinstall"].as_bool() == Some(true) { 0 } else { 1 });
-        ui.set_install_prompt_extras(false);
+        if let Err(error) = crate::pack_install::check_ids(&id, &version) {
+            ui.set_action_error(error.to_string().into());
+            return;
+        }
+        let target = local_packs::versions_dir().join(crate::pack_install::version_id(&id, &version));
+        if target.exists() && !local_packs::installed_version(&target) {
+            ui.set_action_error(format!("版本{version}的目录不完整或已停用。请先检查并备份存档，再移走该目录后重试。\n{}", target.display()).into());
+            return;
+        }
+        let repair = v["reinstall"] == true || local_packs::installed_version(&target);
+        if repair && !crate::pack_install::REPAIR_ENABLED {
+            ui.set_action_error("整合包修复暂未开放，现有文件已保留".into());
+            return;
+        }
+        let source = if repair {
+            None
+        } else {
+            v["fromVersion"].as_str().map(str::to_owned).or_else(|| {
+                self.installed
+                    .values()
+                    .filter(|p| {
+                        local_packs::remote_name(&p.id).is_some_and(|(pid, _)| pid.eq_ignore_ascii_case(&id))
+                            && p.version != version
+                            && p.directory.join("mods").is_dir()
+                    })
+                    .max_by_key(|p| p.install_time())
+                    .map(|p| p.version.clone())
+            })
+        };
+        if source.is_some() || repair {
+            ui.set_install_prompt_detail("".into());
+        }
+        ui.set_install_prompt_step(1);
+        ui.set_upgrade_source(source.clone().unwrap_or_default().into());
+        ui.set_install_repair(repair);
+        ui.set_migrate_data(source.is_some());
+        ui.set_recycle_old(false);
+        ui.set_copy_worlds(false);
+        ui.set_recycle_reason("正在检查旧版本".into());
+        ui.set_install_saves("".into());
+        ui.set_install_prompt_extras(
+            repair
+                && crate::pack_install::preview::installed_extras(
+                    &local_packs::versions_dir().join(crate::pack_install::version_id(&id, &version)),
+                    &id,
+                    &version,
+                ),
+        );
         ui.set_install_prompt(true);
         self.install_prompt = Some((id, version));
+        self.estimate_install(ui);
+    }
+    fn install_update(ui: &AppWindow) -> crate::pack_install::Update {
+        let migrate = ui.get_migrate_data() && !ui.get_upgrade_source().is_empty();
+        crate::pack_install::Update {
+            from_version: migrate.then(|| ui.get_upgrade_source().to_string()),
+            migrate_user_data: migrate,
+            copy_saves: migrate && ui.get_copy_worlds(),
+            remove_old_version: migrate && ui.get_recycle_old() && ui.get_recycle_reason().is_empty(),
+            repair: ui.get_install_repair(),
+        }
+    }
+    fn estimate_install(&mut self, ui: &AppWindow) {
+        let Some((id, version)) = self.install_prompt.clone() else { return };
+        self.estimating.cancel();
+        self.estimating = Default::default();
+        let cancel = self.estimating.clone();
+        let update = Self::install_update(ui);
+        let Some(deps) = self.install_deps() else {
+            ui.set_estimating(false);
+            return;
+        };
+        let (seq, tx) = (self.prompt_id, self.tx.clone());
+        ui.set_install_estimate("正在估算下载量…".into());
+        ui.set_estimating(true);
+        self.runtime.spawn_blocking(move || {
+            let result = crate::pack_install::preview::estimate_update(&deps(), &id, &version, update, &cancel);
+            let _ = tx.send(Reply::Estimate(seq, cancel, result));
+        });
     }
     fn confirm_install(&mut self, ui: &AppWindow) {
         ui.set_install_prompt(false);
@@ -352,12 +464,15 @@ impl PackUi {
             return;
         };
         let include_extras = ui.get_install_prompt_extras();
-        let (tx, generation) = (self.tx.clone(), self.install_generation);
+        let (tx, generation, seq) = (self.tx.clone(), self.install_generation, self.prompt_id);
+        let update = Self::install_update(ui);
+        self.estimating.cancel();
         self.runtime.spawn_blocking(move || {
             let deps = deps();
             let result = crate::pack_install::start(
                 &deps,
                 crate::pack_install::InstallRequest {
+                    update,
                     modpack_id,
                     version,
                     include_extras,
@@ -366,7 +481,7 @@ impl PackUi {
             if let Err(error) = &result {
                 tracing::error!(error=%format!("{error:#}"),"开始安装整合包失败");
             }
-            let _ = tx.send(Reply::InstallStarted(generation, result));
+            let _ = tx.send(Reply::InstallStarted(generation, seq, result));
         });
     }
     pub fn has_running_tasks(&self) -> bool {
@@ -538,6 +653,15 @@ impl PackUi {
             }
         }
         if refresh {
+            if let Some(reason) = self.play.blocked_reason()
+                && let Some(ui) = self.ui.upgrade()
+            {
+                if self.unlock.is_none() {
+                    ui.set_recovery_unlockable(false);
+                    ui.set_confirm_unlock(false);
+                    ui.set_recovery_message(format!("整合包更新未完成，{reason}").into());
+                }
+            }
             tracing::info!("Rust任务结束，刷新整合包列表");
             self.refresh_packs();
         }
@@ -680,6 +804,7 @@ impl PackUi {
         if o.saved.is_none() || o.failed || o.saving {
             return;
         }
+        let sessions = self.play.clone();
         self.options.saving = true;
         self.render_options(ui);
         let draft = from_ui(&ui.get_options_draft());
@@ -690,7 +815,7 @@ impl PackUi {
         self.runtime.spawn(async move {
             let saved = draft.clone();
             let result = tokio::task::spawn_blocking(move || {
-                pack_options::save(&pack_options::database_path(), &version_id, &draft, total)
+                pack_options::save(&sessions, &pack_options::database_path(), &version_id, &draft, total)
             })
             .await
             .context("保存整合包设置失败")
@@ -882,11 +1007,23 @@ impl PackUi {
             "tasks.subscribe" => {
                 self.merge_tasks();
             }
+            "install.update" => {
+                if let Some(p) = self.installed.get(value)
+                    && let Some(latest) = &p.latest
+                    && let Some((id, old)) = local_packs::remote_name(value)
+                {
+                    let prompt = json!({"name":p.name,"modpackId":id,"version":latest,"fromVersion":old});
+                    self.prompt_install(&ui, &prompt.to_string());
+                }
+            }
+            "recovery.retry" => self.recovery(false),
+            "recovery.unlock" if ui.get_confirm_unlock() => self.recovery(true),
             "install.prompt" => self.prompt_install(&ui, value),
             "install.cancel" => {
                 ui.set_install_prompt(false);
-                self.install_prompt = None;
+                self.cancel_prompt();
             }
+            "install.estimate" => self.estimate_install(&ui),
             "install.confirm" => self.confirm_install(&ui),
             "install.open" => self.open_task(value),
             "tasks.cancel" => {
@@ -1002,9 +1139,46 @@ impl PackUi {
                 Reply::OnlineAccount(g, version_id, allow_duplicate, result) if g == self.generation => {
                     self.online_resolved(&version_id, allow_duplicate, result)
                 }
-                Reply::InstallStarted(g, result) if g == self.install_generation => match result {
-                    Ok(run) => self.open_task(&run),
+                Reply::Estimate(seq, cancel, result) if !cancel.cancelled() && seq == self.prompt_id && self.install_prompt.is_some() => {
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_estimating(false);
+                        match result {
+                            Ok(e) => {
+                                ui.set_install_estimate(e.description.into());
+                                ui.set_recycle_reason(if crate::pack_install::REPLACEMENT_ENABLED {
+                                    e.disabled_reason.into()
+                                } else {
+                                    "暂不支持回收旧版".into()
+                                });
+                                ui.set_install_saves(e.saves.into());
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error,"估算整合包下载量失败");
+                                ui.set_install_estimate("暂时无法估算下载量".into());
+                                ui.set_recycle_reason("无法确认旧版状态，请保留旧版".into());
+                                ui.set_install_saves("同时复制单人存档（跳过导入标记副本）".into());
+                            }
+                        }
+                    }
+                }
+                Reply::Recovery(report) => {
+                    self.recovering = false;
+                    if let Some(ui) = self.ui.upgrade() {
+                        self.report(&ui, report);
+                    }
+                    self.refresh_packs();
+                }
+                Reply::InstallStarted(g, seq, result) if g == self.install_generation => match result {
+                    Ok(run) => {
+                        if seq == self.prompt_id {
+                            self.submitted = Some((seq, run.clone()));
+                        }
+                        self.open_task(&run)
+                    }
                     Err(error) => {
+                        if seq == self.prompt_id {
+                            self.cancel_prompt();
+                        }
                         if let Some(ui) = self.ui.upgrade() {
                             ui.set_action_error(format!("{error}").into());
                         }

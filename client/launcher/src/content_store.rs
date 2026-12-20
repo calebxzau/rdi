@@ -93,7 +93,7 @@ pub fn no_symlink_under(root: &Path, path: &Path) -> Result<()> {
         }
         match std::fs::symlink_metadata(&current) {
             Ok(m) => ensure!(
-                !m.file_type().is_symlink(),
+                !crate::pack_install::linked(&m),
                 "内容路径不能穿过符号链接: {}",
                 current.display()
             ),
@@ -129,7 +129,7 @@ pub fn relative(raw: &str) -> Result<String> {
 fn verify(path: &Path, request: &Request, cancel: &Cancellation) -> Result<()> {
     let m = std::fs::symlink_metadata(path)?;
     ensure!(
-        m.is_file() && !m.file_type().is_symlink(),
+        m.is_file() && !crate::pack_install::linked(&m),
         "内容文件不存在: {}",
         path.display()
     );
@@ -175,6 +175,27 @@ fn link_or_copy(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 impl Store {
+    /// Blocking cache probe for incremental installs. Never patch corrupt bytes in place:
+    /// the cache entry may have hard links in an existing game.
+    pub fn verified_cache(&self, digest: &Digest, size: u64, cancel: &Cancellation) -> Result<Option<PathBuf>> {
+        let path = self.cache_path(digest);
+        if !present(&path)? {
+            return Ok(None);
+        }
+        let lock = digest_lock(digest);
+        let _guard = lock.blocking_lock();
+        no_symlink_under(&self.root, &path)?;
+        if !present(&path)? {
+            return Ok(None);
+        }
+        if std::fs::metadata(&path)?.len() == size && hash(&path, digest.algorithm, cancel)? == digest.value {
+            return Ok(Some(path));
+        }
+        cancel.check()?;
+        std::fs::remove_file(path)?;
+        Ok(None)
+    }
+
     pub fn cache_path(&self, d: &Digest) -> PathBuf {
         cache_file(&self.root, d)
     }
@@ -469,7 +490,7 @@ impl Store {
         let target = root.join(relative(&r.relative_path)?);
         no_symlink_under(root, target.parent().unwrap())?;
         let target_link =
-            std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
+            std::fs::symlink_metadata(&target).is_ok_and(|m| crate::pack_install::linked(&m));
         if !target_link && target.try_exists()? {
             self.checked(&target, r, c)
                 .await
@@ -490,7 +511,7 @@ impl Store {
         no_symlink_under(root, target.parent().unwrap())?;
         std::fs::create_dir_all(target.parent().unwrap())?;
         no_symlink_under(root, target.parent().unwrap())?;
-        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| crate::pack_install::linked(&m)) {
             // Remove only the link itself; never read or modify its referent.
             std::fs::remove_file(&target)?;
             if let Err(error) = link_or_copy(&source, &target).and_then(|()| verify(&target, r, c))

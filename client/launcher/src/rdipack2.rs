@@ -95,7 +95,26 @@ impl Collisions {
 }
 
 /// `excludedRdiPack2Path`: logs, crash reports, saves, screenshots and log files stay behind.
+fn managed(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let mut parts = lower.split('/').map(|s| s.trim_end_matches([' ', '.']));
+    match parts.next() {
+        Some("rdi-save-import-staging") => true,
+        Some(".rdi") => parts.next().is_some_and(|p| {
+            p.starts_with("repair-")
+                || matches!(
+                    p,
+                    "installed-manifest.json" | "update-backups" | "installing" | "tx-commit.marker" | "retired.json"
+                )
+        }),
+        _ => false,
+    }
+}
+
 pub fn excluded(path: &str, directory: bool) -> bool {
+    if managed(path) {
+        return true;
+    }
     let top = path.split('/').next().unwrap_or_default();
     if ["logs", "crash-reports", "saves", "screenshots", ".mixin.out"].iter().any(|t| top.eq_ignore_ascii_case(t))
         && (directory || path.contains('/'))
@@ -290,6 +309,9 @@ fn extract(ctx: &Context, file: &Path, identity: &Identity, staging: &Path, cach
         payload_entries += 1;
         payload_bytes = payload_bytes.checked_add(size).context("整合包文件总大小统计无效")?;
         limits(payload_entries, payload_bytes)?;
+        if managed(&relative) {
+            continue;
+        }
         let path = staging.join(&relative);
         ensure!(path.starts_with(staging), "归档路径越界：{relative}");
         if directory {
@@ -571,6 +593,9 @@ mod tests {
         std::fs::write(pack.join("mods/bad_cf_1.jar"), b"other").unwrap();
         std::fs::write(pack.join("logs/latest.log"), b"log").unwrap();
         std::fs::write(pack.join("config/很长的中文目录名".repeat(4)).join("设置.toml"), b"a=1").unwrap();
+        std::fs::create_dir_all(pack.join(".rdi/update-backups")).unwrap();
+        std::fs::write(pack.join(".rdi/installed-manifest.json"), b"fake").unwrap();
+        std::fs::write(pack.join(".rdi/update-backups/data"), b"private").unwrap();
         let output = base.join("out.rdipack2");
         export(&ctx, &pack, version_id, &output).unwrap();
         let identity = read_identity(&output).unwrap();
@@ -584,6 +609,8 @@ mod tests {
         let target = versions.join(version_id);
         assert_eq!(std::fs::read(target.join("config/很长的中文目录名".repeat(4)).join("设置.toml")).unwrap(), b"a=1");
         assert!(!target.join("logs").exists(), "logs stay behind");
+        assert!(!target.join(".rdi/installed-manifest.json").exists());
+        assert!(!target.join(".rdi/update-backups").exists());
         assert!(cache.join(format!("{murmur}.murmur2")).is_file());
         assert_eq!(std::fs::read_dir(&cache).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 2, "murmur2 and sha1 of the good jar only");
         assert!(target.join("mods/bad_cf_1.jar").is_file(), "a mismatched jar stays in the pack");

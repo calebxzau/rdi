@@ -43,6 +43,23 @@ fn host_id_schema() -> Value {
     json!({"type": "object", "properties": {"host_id": {"type": "string", "description": "The host (房间) id from host_list."}},
         "required": ["host_id"], "additionalProperties": false})
 }
+fn install_host_schema() -> Value {
+    let mut schema = host_id_schema();
+    schema["properties"]["from_version"] =
+        json!({"type":"string","description":"Installed source version of the same modpack. Required when migrating."});
+    for (name, description) in [
+        ("migrate_user_data", "Keep personal files and settings from from_version."),
+        ("copy_saves", "Also copy single-player worlds when keeping the old version."),
+        (
+            "remove_old_version",
+            "Move the old version to the recycle bin after migrating all data. Requires explicit permission.",
+        ),
+        ("include_extras", "Include resource and shader packs."),
+    ] {
+        schema["properties"][name] = json!({"type":"boolean","default":false,"description":description});
+    }
+    schema
+}
 fn play_host_schema() -> Value {
     json!({"type": "object", "properties": {
         "host_id": {"type": "string", "description": "The host (房间) id from host_list."},
@@ -225,8 +242,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "host_modpack_install",
-        description: "Start installing a host's modpack (整合包). Returns a task id; follow it with task_get. Call host_play again once it is done.",
-        schema: host_id_schema,
+        description: "Install a host's modpack. Reuses local files by default. Migrating personal data and recycling a previous version require explicit player consent. Follow with task_get then host_play.",
+        schema: install_host_schema,
     },
     Tool {
         name: "task_list",
@@ -618,23 +635,52 @@ async fn play_host(context: &Context, arguments: &Value) -> Result<Value> {
     let id = host_id(arguments)?.to_owned();
     let allow_duplicate = bool_arg(arguments, "allow_duplicate")?;
     let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
-    let request = crate::play::room::RoomStart { host_id: id, window: kit.window, allow_duplicate };
+    let request = crate::play::room::RoomStart {
+        expected: None,
+        host_id: id,
+        window: kit.window,
+        allow_duplicate,
+    };
     let entered = crate::play::room::enter(&kit.api, &kit.tasks, &context.versions, (context.java)(), kit.deps, request).await?;
     Ok(entered_result(entered))
 }
 
 async fn install_host_modpack(context: &Context, arguments: &Value) -> Result<Value> {
     let id = host_id(arguments)?.to_owned();
+    let update = crate::pack_install::Update {
+        from_version: arguments
+            .get("from_version")
+            .map(|_| string_arg(arguments, "from_version").map(str::to_owned))
+            .transpose()?,
+        migrate_user_data: bool_arg(arguments, "migrate_user_data")?,
+        copy_saves: bool_arg(arguments, "copy_saves")?,
+        remove_old_version: bool_arg(arguments, "remove_old_version")?,
+        repair: false,
+    };
+    update.check_release()?;
+    if update.remove_old_version && !update.migrate_user_data || update.copy_saves && !update.migrate_user_data {
+        bail!("请先选择保留个人数据");
+    }
+    if update.migrate_user_data && update.from_version.is_none() {
+        bail!("请选择旧版本");
+    }
     let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
     let deps = tokio::task::spawn_blocking(kit.deps).await.context("准备安装失败")?;
     let check = crate::play::room::pack_check(&kit.api, &id, &deps.tasks, &deps.versions).await?;
     let pack = match check {
         crate::play::room::PackCheck::Installed => return Ok(json!({"result": "installed"})),
-        crate::play::room::PackCheck::Installing(task) => return Ok(json!({"result": "installing", "task_id": task})),
+        crate::play::room::PackCheck::Installing(_) => bail!("该版本正在安装，请稍后重试"),
         crate::play::room::PackCheck::Missing(pack) => pack,
     };
-    let request = crate::pack_install::InstallRequest { modpack_id: pack.modpack_id, version: pack.version.clone(), include_extras: false };
-    let task = tokio::task::spawn_blocking(move || crate::pack_install::start(&deps, request)).await.context("开始安装整合包失败")??;
+    let request = crate::pack_install::InstallRequest {
+        update,
+        modpack_id: pack.modpack_id,
+        version: pack.version.clone(),
+        include_extras: bool_arg(arguments, "include_extras")?,
+    };
+    let task = tokio::task::spawn_blocking(move || crate::pack_install::start(&deps, request))
+        .await
+        .context("开始安装整合包失败")??;
     Ok(json!({"result": "started", "task_id": task, "modpack": pack.name, "modpack_version": pack.version}))
 }
 
@@ -726,7 +772,8 @@ fn stop_game(context: &Context, arguments: &Value) -> Result<Value> {
         bail!("这个游戏已经结束");
     }
     context.sessions.stop(&view.id, force)?;
-    Ok(json!({"result": "stopped", "session": view.id, "force": force}))
+    let result = if context.sessions.session_alive(&view.id) { "stopping" } else { "stopped" };
+    Ok(json!({"result": result, "session": view.id, "force": force}))
 }
 
 async fn restart_game(context: &Context, arguments: &Value) -> Result<Value> {

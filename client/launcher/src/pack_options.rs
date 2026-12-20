@@ -40,7 +40,7 @@ impl Default for Draft {
     }
 }
 /// A `modpack_launch_options` row, Kotlin `ModpackLaunchOptionsRecord`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub version_id: String,
     pub java_path: Option<String>,
@@ -89,12 +89,30 @@ pub fn load(db: &Path, version_id: &str) -> Result<Loaded> {
 }
 
 /// Blocking, since it may run the chosen `java`: validates and writes, or deletes an all-default row.
-pub fn save(db: &Path, version_id: &str, draft: &Draft, total_memory_mb: i32) -> Result<()> {
+pub fn save(sessions: &crate::play::Sessions, db: &Path, version_id: &str, draft: &Draft, total_memory_mb: i32) -> Result<()> {
+    let _lease = sessions.reserve_pack_mutation(&[version_id], crate::play::MutationKind::Options)?;
     let record = build_record(version_id, draft, total_memory_mb, validate_jdk_path)?;
     let connection = open(db)?;
     match record {
         Some(record) => upsert(&connection, &record),
         None => delete(&connection, version_id),
+    }
+}
+
+/// The installer holds the leases for both versions until the journal is complete.
+pub(crate) fn snapshot_row(db: &Path, id: &str) -> Result<Option<Record>> {
+    if !db.try_exists()? {
+        return Ok(None);
+    }
+    find(&open(db)?, id)
+}
+
+pub(crate) fn clone_options(db: &Path, snapshot: &Option<Record>, id: &str) -> Result<()> {
+    if let Some(mut row) = snapshot.clone() {
+        row.version_id = id.to_owned();
+        upsert(&open(db)?, &row)
+    } else {
+        forget(db, id)
     }
 }
 
@@ -525,12 +543,27 @@ mod tests {
         assert_eq!(load(&db, "absent").unwrap().draft, Draft::default());
 
         let custom = Draft { forgeguard_disabled: true, custom_jvm_params: " -Da=1 \r\n\r\n-Db=2".into(), ..Draft::default() };
-        save(&db, "rust", &custom, 16384).unwrap();
+        let sessions = crate::play::Sessions::default();
+        let lease = sessions
+            .reserve_pack_mutation(&["rust"], crate::play::MutationKind::Install)
+            .unwrap();
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| save(&sessions, &db, "rust", &custom, 16384))
+                    .join()
+                    .unwrap()
+                    .is_err()
+            );
+        });
+        assert_eq!(load(&db, "rust").unwrap().draft, Draft::default());
+        drop(lease);
+        save(&sessions, &db, "rust", &custom, 16384).unwrap();
         let connection = open(&db).unwrap();
         let record = find(&connection, "rust").unwrap().unwrap();
         assert_eq!(record.custom_jvm_params, "-Da=1\n-Db=2");
         assert_eq!(record.jdwp_param.as_deref(), Some(DEFAULT_JDWP_PARAM));
-        save(&db, "rust", &Draft::default(), 16384).unwrap();
+        save(&sessions, &db, "rust", &Draft::default(), 16384).unwrap();
         assert_eq!(find(&connection, "rust").unwrap(), None);
     }
 

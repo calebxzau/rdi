@@ -140,6 +140,18 @@ export component AppWindow inherits Window {
     in property <string> install-prompt-title;
     in-out property <int> install-prompt-step: 1;
     in-out property <bool> install-prompt-extras;
+    in property <string> upgrade-source;
+    in property <string> install-estimate;
+    in property <bool> estimating;
+    in property <string> install-saves;
+    in property <string> recycle-reason;
+    in property <bool> install-repair;
+    in-out property <bool> migrate-data;
+    in-out property <bool> copy-worlds;
+    in-out property <bool> recycle-old;
+    in property <string> recovery-message;
+    in property <bool> recovery-unlockable;
+    in-out property <bool> confirm-unlock;
     in property <int> plaza-install;
     in property <string> install-missing-text;
     in property <int> install-missing-count;
@@ -403,6 +415,7 @@ export component AppWindow inherits Window {
         pack-grid := MenuTileGrid {
             x: 0px; width: parent.width; viewport-height: parent.height;
             visible: !root.loading && !root.packs-loading && root.packs-error == "" && root.error == "" && root.tab-position > 0;
+            update(id) => {root.pack-action("install.update",id);}
             tiles: root.modpacks; scroll <=> root.modpack-scroll; fade: root.tab-position;
             pressed: root.modpack-pressed; press-scale: root.modpack-scale;
             press(i,on) => {root.tile-press(1,i,on);} action(i,r) => {if r {root.pack-tile = root.modpacks[i];} root.tile-action(1,i,r);} moved => {root.scroll-changed();}
@@ -880,10 +893,25 @@ export component AppWindow inherits Window {
         title: "有" + root.install-missing-count + "个文件无法自动下载"; message: root.install-missing-text; confirm-label: "继续导入";
         confirmed => {root.pack-action("installer.confirmMissing", "");} dismissed => {root.pack-action("installer.dismissMissing", "");}
     }
+    if root.recovery-message != "": GlassSurface {
+        x: 16px; y: 58px; width: root.width - 32px; height: 66px; background: #fff3d4; border-radius: 14px;
+        HorizontalLayout { padding: 10px; spacing: 8px;
+            Text { text: root.confirm-unlock ? "确认保留现场并解锁？" + root.recovery-message : root.recovery-message;
+                color: Theme.ink; vertical-alignment: center; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
+            GlassButton { width: 100px; label: root.confirm-unlock ? "取消" : "重试恢复";
+                clicked => { if root.confirm-unlock {root.confirm-unlock = false;} else {root.pack-action("recovery.retry","");} } }
+            if root.recovery-unlockable: GlassButton { width: 110px; label: root.confirm-unlock ? "确认解锁" : "人工解锁";
+                clicked => { if root.confirm-unlock {root.pack-action("recovery.unlock","");} root.confirm-unlock = !root.confirm-unlock; } }
+        }
+    }
     if root.install-prompt: InstallPackDialog { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(480px, root.width - 48px);
         pack-name: root.install-prompt-name; pack-title: root.install-prompt-title; detail: root.install-prompt-detail;
+        estimating: root.estimating;
+        source-version: root.upgrade-source; estimate: root.install-estimate; saves: root.install-saves; recycle-reason: root.recycle-reason;
+        repair: root.install-repair; migrate-data <=> root.migrate-data; copy-worlds <=> root.copy-worlds; recycle-old <=> root.recycle-old;
         step <=> root.install-prompt-step; include-extras <=> root.install-prompt-extras;
         init => {self.focus-dialog();}
+        reestimate => {root.pack-action("install.estimate","");}
         confirmed => {root.pack-action("install.confirm", "");} dismissed => {root.pack-action("install.cancel", "");}
         // 让朋友发我 / 从群文件下载 end in the 导入rdipack2 file picker.
         imported => {root.pack-action("install.cancel", ""); root.rdipack2("import", "");}

@@ -100,6 +100,7 @@ pub struct RoomPagesUi {
     ui: slint::Weak<AppWindow>,
     runtime: Handle,
     tasks: tasks::Manager,
+    sessions: crate::play::Sessions,
     api: Option<Client>,
     tx: mpsc::Sender<Reply>,
     rx: mpsc::Receiver<Reply>,
@@ -148,7 +149,7 @@ fn now_millis() -> i64 {
 }
 
 impl RoomPagesUi {
-    pub fn wire(ui: &AppWindow, runtime: Handle, tasks: tasks::Manager) -> Rc<std::cell::RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: Handle, tasks: tasks::Manager, sessions: crate::play::Sessions) -> Rc<std::cell::RefCell<Self>> {
         let (tx, rx) = mpsc::channel();
         let log_rows = Rc::new(VecModel::default());
         let rollback_rows = Rc::new(VecModel::default());
@@ -158,6 +159,7 @@ impl RoomPagesUi {
             ui: ui.as_weak(),
             runtime,
             tasks,
+            sessions,
             api: None,
             tx,
             rx,
@@ -655,8 +657,10 @@ impl RoomPagesUi {
         let Some(api) = self.api.clone() else { return };
         let server = api.server().clone();
         let runtime = self.runtime.clone();
+        let sessions = self.sessions.clone();
         let (task_host, task_saves, task_name) = (host.clone(), saves.clone(), host_name.clone());
         let run = self.tasks.submit(&self.runtime, world::task_title(&host_name), world::task_key(&host), move |context| {
+            let _lease = sessions.reserve_saves(&task_saves, None, crate::play::MutationKind::World)?;
             world::run_download(&server, &runtime, &task_host, &task_name, &task_saves, &context).map(|_| ())
         });
         self.download_run = Some((host.clone(), run));

@@ -244,6 +244,10 @@ impl Server {
                             let bad = request.lines().next().unwrap().contains("/bad");
                             let lower = request.to_ascii_lowercase();
                             let raw = lower.lines().find_map(|l| l.strip_prefix("range: bytes="));
+                            if request.contains("/quota") && !head && raw != Some("0-0") {
+                                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nX-RDI-Error-Code: DOWNLOAD_QUOTA_EXCEEDED\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                return;
+                            }
                             let mut a = 0;
                             let mut z = data.len() - 1;
                             let mut status = "200 OK";
@@ -298,6 +302,29 @@ impl Drop for Server {
         self.thread.take().unwrap().join().unwrap();
     }
 }
+#[tokio::test]
+async fn quota_stops_stream_and_range_workers_without_fallback() {
+    for size in [42, 4 * 1024 * 1024] {
+        let server = Server::new(vec![0; size], true);
+        let root = temp();
+        let err = Downloader { http: client() }
+            .download(&[server.source("/quota")], &root.join("pack"), Some(size as u64),
+                &Cancellation::default(), &|_| Ok(()), &|_| {})
+            .await.unwrap_err();
+        assert!(err.to_string().contains("额度不足"), "{err:#}");
+        let requests = server.requests.lock().unwrap();
+        if size == 42 {
+            assert_eq!(requests.len(), 1);
+        } else {
+            let ranges: Vec<_> = requests.iter().filter(|r| r.starts_with("GET"))
+                .map(|r| r.to_lowercase().lines().find(|l| l.starts_with("range:")).expect("single connection fallback").to_owned())
+                .collect();
+            assert!(ranges.len() >= 2);
+            assert_eq!(ranges.len(), ranges.iter().collect::<std::collections::HashSet<_>>().len());
+        }
+    }
+}
+
 #[tokio::test]
 async fn downloads_ranges_fallback_and_existing_target() {
     let bytes = vec![53u8; 5 * 1024 * 1024 + 3];

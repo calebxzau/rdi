@@ -51,6 +51,7 @@ pub fn should_copy(relative: &str, directory_name: &str, saves: bool) -> bool {
         return false;
     };
     let first = first.to_lowercase();
+    if first==".rdi" {return false;}
     if segments.len() > 1 {
         if [
             "logs",

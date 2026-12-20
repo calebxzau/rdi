@@ -33,7 +33,13 @@ pub struct Row {
     pub fraction: Option<f32>,
     pub done: bool,
 }
+enum Registration {
+    Running(String),
+    Conflict,
+}
+type Intent = (crate::pack_install::Update, bool);
 struct Entry {
+    intent: Option<Intent>,
     events: events::Events,
     id: String,
     title: String,
@@ -81,8 +87,7 @@ impl Context {
                 // The group row shows the step message with the overall fraction.
                 let steps = (e.rows.len() - 1) as f32;
                 e.rows[0].message = e.message.clone();
-                e.rows[0].fraction =
-                    Some(((current - 1) as f32 + fraction.unwrap_or(0.).clamp(0., 1.)) / steps);
+                e.rows[0].fraction = Some(((current - 1) as f32 + fraction.unwrap_or(0.).clamp(0., 1.)) / steps);
             }
         }
     }
@@ -121,7 +126,9 @@ impl Context {
     /// Ends the task with the work's result.
     pub fn complete(&self, result: Result<()>) {
         let mut entries = self.manager.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(e) = entries.iter_mut().find(|e| e.id == self.id) else { return };
+        let Some(e) = entries.iter_mut().find(|e| e.id == self.id) else {
+            return;
+        };
         e.events.record("The task ended.".into());
         match result {
             Ok(()) => {
@@ -165,9 +172,22 @@ impl Manager {
         steps: &[&str],
         work: impl FnOnce(Context) -> Result<()> + Send + 'static,
     ) -> String {
-        let context = match self.register(title, dedupe, steps) {
+        self.submit_checked(runtime, title, dedupe, steps, None, work)
+            .expect("普通任务按键复用")
+    }
+    pub(crate) fn submit_checked(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        title: String,
+        dedupe: String,
+        steps: &[&str],
+        intent: Option<Intent>,
+        work: impl FnOnce(Context) -> Result<()> + Send + 'static,
+    ) -> Result<String> {
+        let context = match self.register(title, dedupe, steps, intent) {
             Ok(context) => context,
-            Err(running) => return running,
+            Err(Registration::Running(id)) => return Ok(id),
+            Err(Registration::Conflict) => anyhow::bail!("该版本正在执行其他安装操作"),
         };
         let id = context.id.clone();
         runtime.spawn_blocking(move || {
@@ -180,25 +200,29 @@ impl Manager {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("任务意外中断")));
             context.complete(result);
         });
-        id
+        Ok(id)
     }
     /// A task whose work runs elsewhere (J6c: the launcher update on its own thread): the caller
     /// reports progress through the context and ends it with [`Context::complete`]. `None` when
     /// a task with this dedupe key still runs.
     pub fn begin(&self, title: String, dedupe: String) -> Option<Context> {
-        let context = self.register(title, dedupe, &[]).ok()?;
+        let context = self.register(title, dedupe, &[], None).ok()?;
         context.set_running();
         Some(context)
     }
-    /// Adds the entry; `Err` holds the id of a task with the same dedupe key that still runs.
-    fn register(&self, title: String, dedupe: String, steps: &[&str]) -> Result<Context, String> {
+    /// Compare the complete intent and register under the same mutex.
+    fn register(&self, title: String, dedupe: String, steps: &[&str], intent: Option<Intent>) -> Result<Context, Registration> {
         let mut entries = self.0.lock().unwrap();
         if let Some(e) = entries.iter().find(|e| e.dedupe == dedupe && e.status < 2) {
-            return Err(e.id.clone());
+            if intent.is_some() && e.intent != intent {
+                return Err(Registration::Conflict);
+            }
+            return Err(Registration::Running(e.id.clone()));
         }
         let id = uuid::Uuid::now_v7().to_string();
         let cancel = Cancellation::default();
         entries.push(Entry {
+            intent,
             events: Default::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -244,13 +268,7 @@ impl Manager {
         })
     }
     pub fn cancel(&self, id: &str) {
-        if let Some(e) = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| e.id == id && e.status < 2)
-        {
+        if let Some(e) = self.0.lock().unwrap().iter().find(|e| e.id == id && e.status < 2) {
             e.cancel.cancel();
         }
     }
@@ -259,6 +277,14 @@ impl Manager {
         self.0.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.cancel.clone())
     }
     /// The run id of the unfinished task with this dedupe key.
+    pub(crate) fn active_install(&self, key: &str, intent: &Intent) -> Result<Option<String>> {
+        let entries = self.0.lock().unwrap();
+        let Some(e) = entries.iter().find(|e| e.dedupe == key && e.status < 2) else {
+            return Ok(None);
+        };
+        ensure!(e.intent.as_ref() == Some(intent), "该版本正在执行其他安装操作");
+        Ok(Some(e.id.clone()))
+    }
     pub fn active(&self, dedupe: &str) -> Option<String> {
         self.0
             .lock()
@@ -267,32 +293,31 @@ impl Manager {
             .find(|e| e.dedupe == dedupe && e.status < 2)
             .map(|e| e.id.clone())
     }
+    pub(crate) fn install_identity(&self, run: &str) -> Option<(String, String)> {
+        let entries = self.0.lock().unwrap();
+        let key = &entries.iter().find(|e| e.id == run)?.dedupe;
+        let (id, version) = key.strip_prefix("modpack-install:")?.split_once(':')?;
+        Some((id.into(), version.into()))
+    }
     /// The status of the newest task with this dedupe key: 0 queued, 1 running, 2 done,
     /// 3 failed, 4 cancelled (Compose reads the last `Task2Entry` with the key).
     pub fn latest_status(&self, dedupe: &str) -> Option<u8> {
         self.0.lock().unwrap().iter().rev().find(|e| e.dedupe == dedupe).map(|e| e.status)
     }
     pub fn snapshot(&self, id: &str) -> Option<Value> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| e.id == id)
-            .map(Entry::snapshot)
+        self.0.lock().unwrap().iter().find(|e| e.id == id).map(Entry::snapshot)
     }
     pub fn list(&self) -> Vec<Value> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .map(Entry::snapshot)
-            .collect()
+        self.0.lock().unwrap().iter().rev().map(Entry::snapshot).collect()
     }
     /// A context for a task body run directly by a test; its progress goes nowhere.
     #[cfg(test)]
     pub fn test_context(&self) -> Context {
-        Context { manager: self.clone(), id: String::new(), cancel: Cancellation::default() }
+        Context {
+            manager: self.clone(),
+            id: String::new(),
+            cancel: Cancellation::default(),
+        }
     }
     pub fn running(&self) -> bool {
         self.0.lock().unwrap().iter().any(|e| e.status < 2)
@@ -316,12 +341,12 @@ mod tests {
     use super::*;
     #[test]
     fn shared_hierarchical_snapshot() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../protocol/fixtures/j4a.json")).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../protocol/fixtures/j4a.json")).unwrap();
         let entry = Entry {
             events: Default::default(),
             id: "run".into(),
             title: "安装".into(),
+            intent: None,
             dedupe: String::new(),
             status: 1,
             created_at: 1,
@@ -374,12 +399,7 @@ mod tests {
         assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 7);
         assert_eq!(
             id,
-            tasks.submit(
-                runtime.handle(),
-                "duplicate".into(),
-                "same".into(),
-                |_| panic!("dedupe")
-            )
+            tasks.submit(runtime.handle(), "duplicate".into(), "same".into(), |_| panic!("dedupe"))
         );
         tasks.shutdown(Duration::from_secs(2));
         let state = tasks.snapshot(&id).unwrap();
@@ -401,9 +421,7 @@ mod tests {
     fn panicking_worker_fails_its_task() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let tasks = Manager::default();
-        let id = tasks.submit(runtime.handle(), "崩溃".into(), "panic".into(), |_| {
-            panic!("worker panic")
-        });
+        let id = tasks.submit(runtime.handle(), "崩溃".into(), "panic".into(), |_| panic!("worker panic"));
         let until = Instant::now() + Duration::from_secs(2);
         while tasks.running() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
