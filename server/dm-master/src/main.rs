@@ -59,13 +59,16 @@ async fn main() -> Result<()> {
         tracing::info!(%listen, gateway_http = %dm_config::LOCAL_GATEWAY, "dm-master listening on HTTPS and local gateway HTTP");
         let public = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
             .handle(handle)
-            .serve(router(state).into_make_service());
+            .serve(router(state).into_make_service_with_connect_info::<std::net::SocketAddr>());
         tokio::try_join!(public, async { internal.await })?;
     } else {
         tracing::info!(%listen, "dm-master listening on HTTP");
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(shutdown())
-            .await?;
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
     }
     Ok(())
 }

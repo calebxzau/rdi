@@ -43,8 +43,11 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+mod limits;
+
 #[derive(Clone)]
 pub struct AppState {
+    limits: Arc<limits::Limits>,
     pub config: Config,
     pub store: HostDiskStore,
     pub repo: PgHostRepo,
@@ -115,6 +118,7 @@ impl AppState {
             repo,
             config,
             worlds: Registry::default(),
+            limits: Arc::default(),
             creation_gate: Arc::default(),
             registering: Arc::default(),
             presence: Presence::default(),
@@ -217,6 +221,7 @@ pub fn router(state: AppState) -> Router {
             put(renew_takeover).delete(release_takeover),
         )
         .route("/speedtest/upload", post(speed_test_upload))
+        .layer(DefaultBodyLimit::max(64 << 10))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_player,
@@ -242,7 +247,11 @@ pub fn router(state: AppState) -> Router {
             get(get_sync_chunks)
                 .put(add_sync_chunk)
                 .delete(remove_sync_chunk),
-        );
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_session_source,
+        ));
     Router::new()
         .route("/info", get(info))
         .merge(player_routes)
@@ -250,9 +259,9 @@ pub fn router(state: AppState) -> Router {
         .merge(gateway_routes(&state))
         .fallback(|| async { error("route not found") })
         .method_not_allowed_fallback(|| async { error("method not allowed") })
-        .layer(DefaultBodyLimit::max(
-            usize::try_from(state.config.max_upload_bytes.saturating_add(1024 * 1024))
-                .unwrap_or(usize::MAX),
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_anonymous,
         ))
         .with_state(state)
 }
@@ -262,7 +271,7 @@ pub fn gateway_router(state: AppState) -> Router {
 }
 
 fn gateway_routes(state: &AppState) -> Router<AppState> {
-    Router::new()
+    let normal = Router::new()
         .route("/gateway/heartbeat", post(gateway_heartbeat))
         .route(
             "/gateway/hosts/{host_id}",
@@ -272,7 +281,13 @@ fn gateway_routes(state: &AppState) -> Router<AppState> {
             "/gateway/hosts/{host_id}/registration",
             post(gateway_registration),
         )
-        .route("/gateway/sessions", put(gateway_sync))
+        .layer(DefaultBodyLimit::max(64 << 10));
+    normal
+        // Up to 65,535 allocated ports, each serialized session fits in 160 bytes.
+        .route(
+            "/gateway/sessions",
+            put(gateway_sync).layer(DefaultBodyLimit::max(12 << 20)),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_gateway,
@@ -306,6 +321,50 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+async fn limit_session_source(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> HttpResponse {
+    // Headers are untrusted. Never allocate a bucket for a caller-supplied UUID.
+    // Sync chunk mutations authenticate in the small JSON body.
+    let host = request
+        .uri()
+        .path()
+        .split('/')
+        .nth(2)
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let active = match (host, header_session(request.headers())) {
+        (Some(id), Ok(session)) => state.presence.has_active_session(id, session).await,
+        _ => false,
+    };
+    if !active {
+        if let Err(r) = state.limits.anonymous(&request) {
+            return r;
+        }
+    }
+    next.run(request).await
+}
+
+async fn limit_anonymous(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> HttpResponse {
+    let path = request.uri().path();
+    if path == "/info"
+        || request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_none()
+    {
+        if let Err(r) = state.limits.anonymous(&request) {
+            return r;
+        }
+    }
+    next.run(request).await
+}
+
 async fn require_player(
     State(state): State<AppState>,
     mut request: Request,
@@ -322,10 +381,17 @@ async fn require_player(
         });
     match player {
         Ok(player) => {
+            if let Err(r) = state.limits.check(limits::Key::player(player.id, &request)) {
+                return r;
+            }
             request.extensions_mut().insert(player);
             next.run(request).await
         }
-        Err(()) => unauthorized(),
+        Err(()) => state
+            .limits
+            .anonymous(&request)
+            .err()
+            .unwrap_or_else(unauthorized),
     }
 }
 
@@ -344,7 +410,11 @@ async fn require_gateway(
         .zip(bearer_token(request.headers()))
         .is_some_and(|(expected, presented)| constant_time_eq(expected, presented));
     if !authorized {
-        return unauthorized();
+        return state
+            .limits
+            .anonymous(&request)
+            .err()
+            .unwrap_or_else(unauthorized);
     }
     let instance = match gateway_instance(request.headers()) {
         Ok(instance) => instance,
@@ -392,10 +462,19 @@ where
         state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async {
-            axum::Json::<T>::from_request(req, state)
-                .await
-                .map(|Json(value)| Self(value))
-                .map_err(|_| error("invalid JSON request"))
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                axum::Json::<T>::from_request(req, state),
+            )
+            .await
+            {
+                Ok(Ok(Json(value))) => Ok(Self(value)),
+                Ok(Err(e)) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                    Err(limits::reject(e.status(), "BodyTooLarge"))
+                }
+                Ok(Err(_)) => Err(error("invalid JSON request")),
+                Err(_) => Err(limits::reject(StatusCode::REQUEST_TIMEOUT, "BodyTimeout")),
+            }
         }
     }
 }
@@ -412,7 +491,7 @@ where
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async {
-            match to_bytes(req.into_body(), 16 * 1024).await {
+            match limits::body(req, 16 * 1024).await {
                 Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
                     Ok(value) => Ok(Self(value)),
                     Err(_) => Err(sync_chunk_error(
@@ -420,10 +499,7 @@ where
                         "invalid SyncChunk JSON request",
                     )),
                 },
-                Err(_) => Err(sync_chunk_error(
-                    SyncChunkErrorReason::InvalidRequest,
-                    "invalid SyncChunk JSON request",
-                )),
+                Err(response) => Err(response),
             }
         }
     }
@@ -729,6 +805,9 @@ async fn announce_leaving(
         Err(response) => return response,
     };
     if state.presence.leaving(id, session).await {
+        if let Err(r) = state.limits.check(limits::Key::Control(session)) {
+            return r;
+        }
         json(Response::<()>::empty())
     } else {
         error("host session is unavailable")
@@ -926,11 +1005,11 @@ async fn release_takeover(
 const SPEED_TEST_MAX_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 async fn speed_test_upload(request: Request) -> HttpResponse {
-    match to_bytes(request.into_body(), SPEED_TEST_MAX_UPLOAD_BYTES).await {
+    match limits::body(request, SPEED_TEST_MAX_UPLOAD_BYTES).await {
         Ok(bytes) => json(Response::ok(SpeedTestUploadData {
             bytes: bytes.len() as u64,
         })),
-        Err(_) => error("speed test upload is too large"),
+        Err(response) => response,
     }
 }
 
@@ -994,6 +1073,9 @@ async fn get_sync_chunks(
             "host session is unavailable",
         );
     }
+    if let Err(r) = state.limits.check(limits::Key::Session(session_id)) {
+        return r;
+    }
     match state.repo.read_sync_chunks(host_id).await {
         Ok(snapshot) => json(Response::ok(sync_chunk_data(&state, snapshot, None))),
         Err(err) => database_error(err),
@@ -1026,6 +1108,9 @@ async fn mutate_sync_chunk(
             SyncChunkErrorReason::SessionUnavailable,
             "host session is unavailable",
         );
+    }
+    if let Err(r) = state.limits.check(limits::Key::Session(request.session_id)) {
+        return r;
     }
     match state.repo.role(host_id, request.player_id).await {
         Ok(Some(_)) => {}
@@ -1645,14 +1730,14 @@ mod tests {
         assert!(value.get("data").is_none());
     }
 
-    fn test_config(dir: &std::path::Path) -> Config {
+    pub(super) fn test_config(dir: &std::path::Path) -> Config {
         Config {
             data_dir: dir.to_owned(),
             ..Config::default()
         }
     }
 
-    fn unit_state(config: Config) -> AppState {
+    pub(super) fn unit_state(config: Config) -> AppState {
         let repo = PgHostRepo::test_lazy();
         let store = HostDiskStore::open(&config.data_dir).unwrap();
         AppState::with_storage(config, repo, store)
@@ -2147,6 +2232,12 @@ mod tests {
         for _ in 0..state.config.max_hosts_per_player {
             assert_eq!(create_room(&app, &ticket, None).await["code"], 0);
         }
+        assert_eq!(create_room(&app, &ticket, None).await["msg"], "RateLimited");
+        // Even with fresh request capacity, the persistent quota must still hold.
+        let app = router(AppState {
+            limits: Arc::default(),
+            ..state.clone()
+        });
         let refused = create_room(&app, &ticket, None).await;
         assert_eq!(refused["code"], -1);
         assert_eq!(refused["msg"], "你最多只能创建5个房间");
@@ -2702,6 +2793,29 @@ mod tests {
             membership(host_online(&state, host).await).await["data"],
             false
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_json_and_speed_rate_return_http_errors() {
+        let dir = tempdir().unwrap();
+        let app = authed_router(unit_state(test_config(dir.path())));
+        let req = Request::patch(format!("/hosts/{}", Uuid::now_v7()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec![b' '; 65537]))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 413);
+        for i in 0..4 {
+            let req = Request::post("/speedtest/upload")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            if i == 3 {
+                assert_eq!(res.status(), 429);
+                assert!(res.headers().contains_key(header::RETRY_AFTER));
+            } else {
+                assert_eq!(res.status(), 200);
+            }
+        }
     }
 
     #[tokio::test]

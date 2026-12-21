@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{fs, io::BufReader, path::PathBuf};
 use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::io::SyncIoBridge;
+use tokio_util::io::InspectReader;
 
 fn fail(code: StatusCode, reason: &str) -> HttpResponse {
     let mut res = (code, Json(json!({"code":-1,"msg":reason,"reason":reason}))).into_response();
@@ -56,10 +56,12 @@ pub(super) async fn receive_upload(
         .upload_receive_slots
         .try_acquire()
         .map_err(|_| busy())?;
-    let (file, digest) =
-        tokio::time::timeout(Duration::from_secs(600), receive_body(state, request))
-            .await
-            .map_err(|_| upload_timeout())??;
+    let (file, digest) = tokio::time::timeout(
+        Duration::from_secs(600),
+        receive_body(state, request, Duration::from_secs(30)),
+    )
+    .await
+    .map_err(|_| upload_timeout())??;
     // Keep both receive slots until handoff. Never hold a global processor while
     // waiting for the smaller creation pool.
     let processing = tokio::time::timeout(Duration::from_secs(15), async {
@@ -94,9 +96,22 @@ fn upload_timeout() -> HttpResponse {
     fail(StatusCode::REQUEST_TIMEOUT, "UploadTimeout")
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn idle_upload_removes_staged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::tests::unit_state(super::tests::test_config(dir.path()));
+    let (_client, server) = tokio::io::duplex(1);
+    let req = Request::new(Body::from_stream(ReaderStream::new(server)));
+    let result = receive_body(&state, req, Duration::from_millis(100)).await;
+    assert!(matches!(result, Err(response) if response.status()==408));
+    assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
+}
+
 async fn receive_body(
     state: &AppState,
     mut request: Request,
+    idle: Duration,
 ) -> Result<(TempFile, [u8; 20]), HttpResponse> {
     let limit = state.config.max_upload_bytes.min(512 << 20);
     let oversized = || fail(StatusCode::PAYLOAD_TOO_LARGE, "UploadTooLarge");
@@ -119,7 +134,6 @@ async fn receive_body(
         .map_err(recovering)?;
     let mut hash = Sha1::new();
     let mut total = 0u64;
-    let idle = Duration::from_secs(30);
     let mut deadline = tokio::time::Instant::now() + idle;
     while let Some(frame) = tokio::time::timeout_at(deadline, request.body_mut().frame())
         .await
@@ -393,6 +407,7 @@ pub(super) async fn checkpoint_session(
     if !state.presence.has_active_session(id, session).await {
         return Err(fail(StatusCode::CONFLICT, "SessionUnavailable"));
     }
+    state.limits.check(limits::Key::Session(session))?;
     Ok(session)
 }
 pub(super) async fn world_checkpoint_status(
@@ -536,13 +551,47 @@ async fn member(state: &AppState, id: Uuid, player: Uuid) -> Result<HostRecord, 
 }
 // The bounded bridge applies backpressure to the blocking codec without
 // retaining a registry lock or buffering an entire DMWD in memory.
+struct DownloadWriter(tokio::io::DuplexStream, Duration);
+
+impl std::io::Write for DownloadWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(self.1, self.0.write(data))
+                .await
+                .map_err(|_| std::io::ErrorKind::TimedOut)?
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn stream(
+    permit: limits::Download,
+    idle: Duration,
     root: PathBuf,
     send: impl FnOnce(&ObjectStore, &mut dyn std::io::Write) -> Result<()> + Send + 'static,
 ) -> HttpResponse {
     let (reader, writer) = tokio::io::duplex(128 << 10);
+    // Hold capacity until both encoding and response consumption finish. The writer
+    // has its own stall timeout because Hyper may stop polling a slow response.
+    let permit = Arc::new(permit);
+    let encoding = permit.clone();
+    let (progress, mut observed) = tokio::sync::watch::channel(());
+    let reader = InspectReader::new(reader, move |_| {
+        progress.send_replace(());
+    });
+    tokio::spawn(async move {
+        let _permit = permit;
+        while matches!(
+            tokio::time::timeout(idle, observed.changed()).await,
+            Ok(Ok(()))
+        ) {}
+    });
     tokio::task::spawn_blocking(move || {
-        let mut writer = std::io::BufWriter::with_capacity(64 << 10, SyncIoBridge::new(writer));
+        let _permit = encoding;
+        let mut writer = std::io::BufWriter::with_capacity(64 << 10, DownloadWriter(writer, idle));
         if let Err(e) = send(&ObjectStore::reader(&root), &mut writer)
             .and_then(|_| Ok(std::io::Write::flush(&mut writer)?))
         {
@@ -558,17 +607,42 @@ fn stream(
     )
         .into_response()
 }
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_response_releases_all_capacity_even_without_polling() {
+    let limits = limits::Limits::default();
+    let id = Uuid::now_v7();
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(stream(
+            limits.download(id).unwrap(),
+            Duration::from_millis(100),
+            PathBuf::new(),
+            |_, w| Ok(w.write_all(&vec![0; 512 << 10])?),
+        ));
+    }
+    assert!(limits.download(id).is_none());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while limits.download(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(streams);
+}
+
 pub(super) async fn sync_world(
     State(state): State<AppState>,
     Extension(player): Extension<TicketPlayer>,
     SafePath(id): SafePath<Uuid>,
     request: Request,
 ) -> HttpResponse {
-    let req = match to_bytes(request.into_body(), 60)
-        .await
-        .ok()
-        .and_then(|b| v3::SyncRequest::decode(&b).ok())
-    {
+    let bytes = match limits::body(request, 60).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let req = match v3::SyncRequest::decode(&bytes).ok() {
         Some(r) => r,
         None => return invalid("sync"),
     };
@@ -607,9 +681,15 @@ pub(super) async fn sync_world(
         )
             .into_response();
     }
-    stream(state.store.host_root(id), move |store, out| {
-        plan.send(store, out)
-    })
+    let Some(permit) = state.limits.download(player.id) else {
+        return busy();
+    };
+    stream(
+        permit,
+        Duration::from_secs(30),
+        state.store.host_root(id),
+        move |store, out| plan.send(store, out),
+    )
 }
 pub(super) async fn entries(
     State(state): State<AppState>,
@@ -617,11 +697,11 @@ pub(super) async fn entries(
     SafePath(id): SafePath<Uuid>,
     request: Request,
 ) -> HttpResponse {
-    let req = match to_bytes(request.into_body(), 2048)
-        .await
-        .ok()
-        .and_then(|b| v3::Entries::decode(&b).ok())
-    {
+    let bytes = match limits::body(request, 2048).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let req = match v3::Entries::decode(&bytes).ok() {
         Some(r) => r,
         None => return invalid("entries"),
     };
@@ -636,7 +716,13 @@ pub(super) async fn entries(
     if let Err(e) = req.keys(&r.manifest) {
         return invalid(e);
     }
-    stream(state.store.host_root(id), move |store, mut out| {
-        store.respond(&req, &r, &mut out)
-    })
+    let Some(permit) = state.limits.download(player.id) else {
+        return busy();
+    };
+    stream(
+        permit,
+        Duration::from_secs(30),
+        state.store.host_root(id),
+        move |store, mut out| store.respond(&req, &r, &mut out),
+    )
 }
