@@ -1084,6 +1084,11 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
         None => crate::upload::testrun::Target::Join,
         Some(_) => crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?,
     };
+    let task = start_draft_test(context, id, target).await?;
+    Ok(json!({"result": "started", "task_id": task, "target": target.name()}))
+}
+
+pub(crate) async fn start_draft_test(context: &Context, id: String, target: crate::upload::testrun::Target) -> Result<String> {
     // The draft is checked before asking the UI thread for the deps.
     context.drafts.with(&id, |_| Ok(()))?;
     let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
@@ -1091,8 +1096,7 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
     let room = tokio::task::spawn_blocking(kit.deps).await.context("准备整合包测试失败")?;
     let drafts = context.drafts.clone();
     let needs = crate::upload::tester::Needs { room, window };
-    let task = tokio::task::spawn_blocking(move || drafts.start_test(&id, target, needs)).await.context("开始整合包测试失败")??;
-    Ok(json!({"result": "started", "task_id": task, "target": target.name()}))
+    tokio::task::spawn_blocking(move || drafts.start_test(&id, target, needs)).await.context("开始整合包测试失败")?
 }
 
 fn upload_modpack_discard(context: &Context, arguments: &Value) -> Result<Value> {

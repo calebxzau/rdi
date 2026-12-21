@@ -1,6 +1,6 @@
 //! Rust pack/import/task UI adapters, game play and the console (all in Rust since J5c).
 use crate::{
-    AppWindow, CandidateRow, ContentRow, LogRow, OptionDraft, TaskRow,
+    AppWindow, CandidateRow, ContentRow, LogRow, OptionDraft, TaskItem, TaskRow,
     api::Client,
     images,
     local_packs::{self, PackList},
@@ -120,10 +120,9 @@ pub struct PackUi {
     content_rows: Rc<VecModel<ContentRow>>,
     logs: Rc<VecModel<LogRow>>,
     tasks: Rc<VecModel<TaskRow>>,
-    task_list: Rc<VecModel<CandidateRow>>,
+    task_list: Rc<VecModel<TaskItem>>,
     task: Value,
-    task_run_id: String,
-    collapsed: HashSet<String>,
+    cleared_tasks: HashSet<String>,
     collapsed_candidates: HashSet<String>,
     session_id: String,
     install_prompt: Option<(String, String)>,
@@ -195,8 +194,7 @@ impl PackUi {
             tasks,
             task_list,
             task: Value::Null,
-            task_run_id: String::new(),
-            collapsed: Default::default(),
+            cleared_tasks: Default::default(),
             collapsed_candidates: Default::default(),
             session_id: String::new(),
             install_prompt: None,
@@ -315,7 +313,7 @@ impl PackUi {
     }
     /// Shows one task in the task panel.
     pub fn open_task(&mut self, run: &str) {
-        self.collapsed.clear();
+        self.cleared_tasks.remove(run);
         self.watched = run.into();
         if let Some(task) = self.native_tasks.snapshot(run) {
             self.task = task;
@@ -626,25 +624,22 @@ impl PackUi {
         }
         self.native_render();
     }
-    /// Launcher-lifetime Rust task list, newest first.
     fn merge_tasks(&mut self) {
         let mut all = self.native_tasks.list();
-        all.sort_by_key(|t| std::cmp::Reverse(t["createdAt"].as_u64().unwrap_or(0)));
+        // Keep newest first within each section. Clearing only affects the player's list.
+        all.retain(|t| !self.cleared_tasks.contains(text(t, "runId")));
+        all.sort_by_key(task_priority);
         if let Some(ui) = self.ui.upgrade() {
             ui.set_tasks_running(all.iter().any(|t| t["terminal"] == false));
+            ui.set_activity_clearable(all.iter().any(|t| t["status"] == 2));
         }
-        let rows = all
-            .iter()
-            .enumerate()
-            .map(|(i, t)| CandidateRow {
-                name: text(t, "title").into(),
-                detail: text(t, "runId").into(),
-                index: i as i32,
-                // The task list reads `collapsed` as "running, show the cancel button".
-                collapsed: t["terminal"] == false,
-                ..Default::default()
-            })
-            .collect();
+        let rows = all.iter().map(|t| TaskItem {
+            title: text(t, "title").into(),
+            run: text(t, "runId").into(),
+            status: t["status"].as_i64().unwrap_or(0) as i32,
+            age: crate::human_time::relative_now(t["createdAt"].as_i64().unwrap_or_default()).into(),
+            step: task_step(t).into(),
+        }).collect();
         sync(&self.task_list, rows);
         let mut refresh = false;
         for task in &all {
@@ -665,17 +660,16 @@ impl PackUi {
             tracing::info!("Rust任务结束，刷新整合包列表");
             self.refresh_packs();
         }
-        if self.watched.is_empty()
-            && let Some(task) = all.first()
-        {
-            self.watched = text(task, "runId").into();
-            self.task = task.clone();
-            self.render_task();
-        }
-        if let Some(task) = self.native_tasks.snapshot(&self.watched)
-            && task != self.task
-        {
-            self.task = task;
+        let selected = all.iter().find(|t| text(t, "runId") == self.watched).or_else(|| all.first());
+        if let Some(task) = selected {
+            if task != &self.task {
+                self.watched = text(task, "runId").into();
+                self.task = task.clone();
+                self.render_task();
+            }
+        } else if !self.task.is_null() || !self.watched.is_empty() {
+            self.watched.clear();
+            self.task = Value::Null;
             self.render_task();
         }
     }
@@ -1035,23 +1029,17 @@ impl PackUi {
                 self.native_tasks.cancel(&run);
             }
             "tasks.watch" => {
-                self.collapsed.clear();
+                self.cleared_tasks.remove(value);
                 self.watched = value.into();
-                if let Some(task) = self.native_tasks.snapshot(value) {
-                    self.task = task;
-                    self.render_task();
-                }
+                self.merge_tasks();
             }
-            "tasks.toggle" => {
-                if let Some(i) = value.parse::<usize>().ok()
-                    && let Some(v) = self.visible_task_rows().get(i)
-                {
-                    let key = text(v, "key").to_string();
-                    if !self.collapsed.remove(&key) {
-                        self.collapsed.insert(key);
+            "tasks.clear" => {
+                for task in self.native_tasks.list() {
+                    if task["status"] == 2 && self.refreshed_tasks.contains(text(&task, "runId")) {
+                        self.cleared_tasks.insert(text(&task, "runId").to_owned());
                     }
-                    self.render_task();
                 }
+                self.merge_tasks();
             }
             "console.subscribe" | "console.select" | "console.clear" => self.console_action(action, value),
             "console.export" => self.export(ui.get_activity_log_text().to_string()),
@@ -1549,35 +1537,12 @@ impl PackUi {
             self.navigate("back");
         }
     }
-    fn visible_task_rows(&self) -> Vec<Value> {
-        let mut hidden_depth = None;
-        array(&self.task, "rows")
-            .iter()
-            .filter(|row| {
-                let depth = row["depth"].as_i64().unwrap_or(0);
-                if hidden_depth.is_some_and(|hidden| depth > hidden) {
-                    return false;
-                }
-                hidden_depth = None;
-                if self.collapsed.contains(text(row, "key")) {
-                    hidden_depth = Some(depth);
-                }
-                true
-            })
-            .cloned()
-            .collect()
-    }
     fn render_task(&mut self) {
-        let run_id = text(&self.task, "runId").to_string();
-        if self.task_run_id != run_id {
-            self.task_run_id = run_id;
-            self.collapsed = array(&self.task, "rows")
-                .iter()
-                .filter(|row| row["group"] == true && row["expanded"] == false)
-                .map(|row| text(row, "key").to_string())
-                .collect();
-        }
         if let Some(ui) = self.ui.upgrade() {
+            ui.set_activity_run(self.watched.clone().into());
+            ui.set_activity_status(self.task["status"].as_i64().unwrap_or_default() as i32);
+            ui.set_activity_step(task_step(&self.task).into());
+            ui.set_activity_retryable(self.native_tasks.failed_test(&self.watched).is_some());
             ui.set_activity_can_cancel(self.task["terminal"] == false);
             ui.set_activity_title(text(&self.task, "title").into());
             ui.set_activity_message(text(&self.task, "message").into());
@@ -1586,14 +1551,15 @@ impl PackUi {
         }
         sync(
             &self.tasks,
-            self.visible_task_rows()
+            array(&self.task, "rows")
                 .iter()
+                .filter(|r| r["group"] != true)
                 .map(|r| TaskRow {
                     title: text(r, "title").into(),
                     detail: text(r, "detail").into(),
                     depth: r["depth"].as_i64().unwrap_or(0) as i32,
                     group: r["group"] == true,
-                    expanded: !self.collapsed.contains(text(r, "key")),
+                    expanded: true,
                     status: r["status"].as_i64().unwrap_or(0) as i32,
                     progress: r["fraction"].as_f64().unwrap_or(-1.) as f32,
                 })
@@ -1657,6 +1623,24 @@ fn sync<T: Clone + PartialEq + 'static>(model: &Rc<VecModel<T>>, rows: Vec<T>) {
         }
     }
 }
+fn task_priority(task: &Value) -> u8 {
+    match task["status"].as_u64() {
+        Some(0 | 1) => 0,
+        Some(3) => 1,
+        _ => 2,
+    }
+}
+
+fn task_step(task: &Value) -> String {
+    let rows = array(task, "rows");
+    if rows.first().is_none_or(|row| row["group"] != true) || rows.len() < 2 {
+        return String::new();
+    }
+    let count = rows.len() - 1;
+    let step = rows[1..].iter().take_while(|r| r["status"] == 2).count() + 1;
+    format!("第{}/{count}步", step.min(count))
+}
+
 fn standard_name(name: &str) -> bool {
     let n = name.trim();
     (3..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

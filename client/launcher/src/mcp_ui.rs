@@ -35,6 +35,28 @@ impl McpUi {
             drafts: crate::upload::drafts::Drafts::launcher(),
             agent: Default::default(),
         };
+        let retry = context.clone();
+        let handle = runtime.clone();
+        let window = ui.as_weak();
+        ui.on_retry_test(move |run| {
+            let run = run.to_string();
+            let Some((draft, target)) = retry.tasks.failed_test(&run) else { return };
+            let (ctx, window) = (retry.clone(), window.clone());
+            handle.spawn(async move {
+                let result = match crate::upload::testrun::Target::parse(&target) {
+                    Ok(target) => mcp::tools::start_draft_test(&ctx, draft, target).await,
+                    Err(error) => Err(error),
+                };
+                let _ = window.upgrade_in_event_loop(move |ui| match result {
+                    Ok(id) if ui.get_activity_run() == run.as_str() => ui.invoke_pack_action("tasks.watch".into(), id.into()),
+                    Ok(_) => (),
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "重试测试失败");
+                        ui.invoke_notify(format!("无法重试：{error}").into());
+                    }
+                });
+            });
+        });
         let this = Rc::new(RefCell::new(Self { controller: Controller::new(mcp::settings_path(), runtime, context), requests, shown: None, icons: Default::default(), started: None, connected_once: false, hint: false }));
         let weak = Rc::downgrade(&this);
         let ui_weak = ui.as_weak();

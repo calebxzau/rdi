@@ -15,7 +15,8 @@ import { RScrollbar, SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingSt
 import { InstallPackDialog } from "components/install_dialog.slint";
 import { PackMenuDialog } from "components/pack_menu_dialog.slint";
 import { Hint, HintLayer } from "components/hint.slint";
-import { Console, TaskProgress } from "components/activity.slint";
+import { TaskCenter, TaskItem } from "components/task_center.slint";
+import { Console } from "components/activity.slint";
 import { TileData, Theme } from "theme.slint";
 import { TitleBar } from "title_bar.slint";
 import { AccountMenu } from "account_menu.slint";
@@ -42,7 +43,7 @@ import { Closet, SkinPreviewPage, ClosetDialogs } from "closet.slint";
 import { Worlds, WorldCard, WorldDetailRow, BaseWorldListPage, BaseWorldCreatePage, VersionBaseWorldPage, BaseWorldDialogs } from "base_world.slint";
 import { Content, ContentCard, ContentFile, ResourceCard, GalleryItem, ContentModsPage, ContentResourcesPage, ContentModDetailPage, ContentResourceDetailPage, ContentDialogs, ContentSnack } from "content.slint";
 export { Account, Inbox, MailRow, Settings, Rooms, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld, RoomPages, RollbackRow, RoomModRow, GithubAssetRow, SaveImport, SaveRoleRow, SaveMapRow, Closet, Worlds, WorldCard, WorldDetailRow, Content, ContentCard, ContentFile, ResourceCard, GalleryItem }
-export { LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit, PlazaChoice, PlazaUploader }
+export { TaskItem, LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit, PlazaChoice, PlazaUploader }
 
 component MenuTileGrid inherits TileGrid {
     row-major: true;
@@ -184,7 +185,15 @@ export component AppWindow inherits Window {
     in property <bool> activity-can-cancel;
     in property <[TaskRow]> activity-tasks;
     in property <[LogRow]> activity-logs;
-    in property <[CandidateRow]> activity-task-list;
+    in property <[TaskItem]> activity-task-list;
+    in property <string> activity-run;
+    in property <int> activity-status;
+    in property <string> activity-step;
+    in property <bool> activity-clearable;
+    in property <bool> activity-retryable;
+    callback retry-test(string);
+    private property <string> task-request;
+    changed upload-guide => { if !root.upload-guide { root.task-request = ""; } }
     /// The game whose log the console shows.
     in property <string> activity-console-title;
     in property <string> activity-title;
@@ -749,22 +758,21 @@ export component AppWindow inherits Window {
                 export => {root.pack-action("console.export", "");}
             }
         }
-        if root.activity-panel == 2: task-panel := Rectangle {
-            property <bool> has-list: root.activity-task-list.length > 1;
-            width: min(self.has-list ? 1000px : 760px, parent.width - 48px); height: min(520px, parent.height - 48px);
+        if root.activity-panel == 2: TaskCenter {
+            width: min(1120px, parent.width - 48px); height: min(660px, parent.height - 48px);
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            background: #fafcf4f2; border-radius: 24px;
-            TouchArea {}
-            if task-panel.has-list: ListView { x: 12px; y: 16px; width: 220px; height: parent.height - 32px;
-                for task in root.activity-task-list: Rectangle { height: 44px;
-                    GlassButton { width: task.collapsed ? parent.width - 40px : parent.width; height: 44px; label: task.name; clicked => {root.pack-action("tasks.watch",task.detail);} }
-                    if task.collapsed: CircleIconButton { x: parent.width - 36px; y: 4px; glyph: "\u{f04d}"; accessible-label: "取消任务"; clicked => {root.pack-action("tasks.cancel",task.detail);} }
-                }
-            }
-            TaskProgress { x: task-panel.has-list ? 236px : 0px; y: 0px; width: parent.width - self.x; height: parent.height; background: transparent;
-                can-cancel: root.activity-can-cancel; cancel => {root.pack-action("tasks.cancel", "");}
-                title: root.activity-title; message: root.activity-message; error: root.activity-error; fraction: root.activity-fraction; rows: root.activity-tasks;
-                toggle(i) => {root.pack-action("tasks.toggle",i);} hidden => {root.activity-panel = 0;}
+            tasks: root.activity-task-list; run: root.activity-run; status: root.activity-status;
+            step: root.activity-step; clearable: root.activity-clearable; retryable: root.activity-retryable;
+            title: root.activity-title; message: root.activity-message; error: root.activity-error;
+            fraction: root.activity-fraction; rows: root.activity-tasks; can-cancel: root.activity-can-cancel;
+            watch(id) => { root.pack-action("tasks.watch", id); }
+            clear => { root.pack-action("tasks.clear", ""); }
+            cancel => { root.pack-action("tasks.cancel", root.activity-run); }
+            hidden => { root.activity-panel = 0; }
+            retry => { root.retry-test(root.activity-run); }
+            solve => {
+                root.task-request = "请帮我解决RDI任务失败的问题。请先调用task_get读取任务（id=" + root.activity-run + "）的失败步骤和事件，自行查看相关日志与崩溃报告，找出原因并用中文告诉我。需要修改文件或重新执行任务时，请先征得我同意。";
+                root.upload-guide = true;
             }
         }
     }
@@ -824,7 +832,9 @@ export component AppWindow inherits Window {
     if Worlds.modal: BaseWorldDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if Closet.modal: ClosetDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if root.upload-guide: UploadGuideDialog { x: 0px; y: 0px; width: parent.width; height: parent.height;
-        title: root.upload-guide-title; allowed: root.upload-guide-allowed;
+        task-help: root.task-request != "";
+        title: self.task-help ? "让AI解决任务问题" : root.upload-guide-title;
+        allowed: self.task-help || root.upload-guide-allowed;
         running: root.mcp-state == 1; connected: root.mcp-connected; status: root.mcp-status; hint: root.mcp-hint;
         brand-icons: root.mcp-brand-icons;
         dismiss => {root.upload-guide = false;}
@@ -835,7 +845,7 @@ export component AppWindow inherits Window {
             else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
             else { root.upload-guide = false; }
         }
-        copy-request => { mcp-clip.text = root.upload-guide-request; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
+        copy-request => { mcp-clip.text = root.task-request != "" ? root.task-request : root.upload-guide-request; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
     }
     if root.login-register: Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(560px, root.width - 48px); height: 192px; border-radius: 24px; background: #f7faf0ff;
         VerticalLayout { padding: 24px; spacing: 16px;

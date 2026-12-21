@@ -61,12 +61,16 @@ struct Entry {
 }
 impl Entry {
     fn snapshot(&self) -> Value {
+        let overall = if self.status == 2 { Some(1.) } else { self.rows[0].fraction.or(self.fraction) };
         let mut snapshot = json!({"createdAt":self.created_at,"runId":self.id,"title":self.title,"message":self.message,
-            "fraction":self.fraction.unwrap_or(-1.),"error":self.error,"terminal":self.status>=2,"status":self.status,
-            "rows":self.rows.iter().map(|r| json!({"key":r.key,"title":r.title,"depth":r.depth,
+            "fraction":overall.unwrap_or(-1.),"error":self.error,"terminal":self.status>=2,"status":self.status,
+            "rows":self.rows.iter().enumerate().map(|(i,r)| json!({"key":r.key,"title":r.title,"depth":r.depth,
                 "group":r.group,"expanded":r.expanded,"detail":r.fraction.map(|f|format!("{}%",(f.clamp(0.,1.)*100.) as u32)).unwrap_or_else(||r.message.clone()),
                 "fraction":if r.done {1.} else {r.fraction.unwrap_or(-1.)},
-                "status":if r.done {2} else if self.status>=2 {self.status} else if !r.message.is_empty() {1} else {0}})).collect::<Vec<_>>()});
+                "status":if r.done {2} else if self.status>=2 && (i==0 || i==self.current) {self.status} else if !r.message.is_empty() {1} else {0}})).collect::<Vec<_>>()});
+        if self.status >= 3 {
+            snapshot["rows"][self.current]["detail"] = json!(if self.status == 3 { &self.error } else { &self.message });
+        }
         if !self.mod_rows.is_empty() {
             let rows = snapshot["rows"].as_array_mut().unwrap();
             if rows.len() == 1 {
@@ -320,6 +324,12 @@ impl Manager {
     pub fn latest_status(&self, dedupe: &str) -> Option<u8> {
         self.0.lock().unwrap().iter().rev().find(|e| e.dedupe == dedupe).map(|e| e.status)
     }
+    pub(crate) fn failed_test(&self, id: &str) -> Option<(String, String)> {
+        let entries = self.0.lock().unwrap();
+        let entry = entries.iter().find(|e| e.id == id && e.status == 3)?;
+        let (draft, target) = entry.dedupe.strip_prefix("modpack-test:")?.rsplit_once(':')?;
+        Some((draft.to_owned(), target.to_owned()))
+    }
     pub fn snapshot(&self, id: &str) -> Option<Value> {
         self.0.lock().unwrap().iter().find(|e| e.id == id).map(Entry::snapshot)
     }
@@ -355,6 +365,20 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_step_preserves_overall_progress_and_skips_later_steps() {
+        let tasks = Manager::default();
+        let ctx = tasks.register("测试".into(), "modpack-test:d:join".into(), &["下载", "准备", "启动", "进服", "停留"], None).ok().unwrap();
+        ctx.step(2);
+        ctx.progress("启动中", None);
+        assert!(tasks.failed_test(&ctx.id).is_none());
+        ctx.complete(Err(anyhow::anyhow!("服务器崩溃")));
+        let task = tasks.snapshot(&ctx.id).unwrap();
+        assert_eq!(task["fraction"], json!(0.4_f32));
+        assert_eq!(task["rows"][3]["detail"], "服务器崩溃");
+        assert_eq!(task["rows"].as_array().unwrap().iter().map(|r| r["status"].as_i64().unwrap()).collect::<Vec<_>>(), [3, 2, 2, 3, 0, 0]);
+        assert_eq!(tasks.failed_test(&ctx.id), Some(("d".into(), "join".into())));
+    }
     #[test]
     fn shared_hierarchical_snapshot() {
         let fixture: Value = serde_json::from_str(include_str!("../protocol/fixtures/j4a.json")).unwrap();

@@ -1,0 +1,152 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { GlassButton, CircleIconButton } from "glass_button.slint";
+import { TaskRow, RScrollbar } from "shared.slint";
+import { Spinner } from "spinner.slint";
+
+export struct TaskItem { run: string, title: string, status: int, step: string, age: string }
+
+global State {
+    pure public function label(s: int) -> string {
+        return s == 0 ? "排队中" : s == 1 ? "进行中" : s == 2 ? "已完成" : s == 3 ? "失败" : "已取消";
+    }
+    pure public function ink(s: int) -> color {
+        return s == 3 ? #af3736 : s == 1 ? #266293 : s == 2 ? Theme.accent : #72776e;
+    }
+}
+
+component Mark inherits Rectangle {
+    in property <int> status;
+    width: 20px; height: 20px; border-radius: 10px;
+    background: root.status >= 2 ? State.ink(root.status) : transparent;
+    border-width: root.status == 0 ? 1.5px : 0px; border-color: #b8bdb2;
+    if root.status == 1: Spinner { x: 1px; y: 1px; ink: State.ink(1); }
+    if root.status >= 2: Text {
+        text: root.status == 2 ? "\u{f00c}" : root.status == 3 ? "\u{f00d}" : "\u{f068}";
+        font-family: Theme.symbols; font-size: 12px; color: white;
+        vertical-alignment: center; horizontal-alignment: center;
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> ink: Theme.accent;
+    width: caption.preferred-width + 20px; height: 24px; border-radius: 12px;
+    background: root.ink.with-alpha(0.11);
+    caption := Text { text: root.label; color: root.ink; font-size: 12px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center; }
+}
+
+export component TaskCenter inherits Rectangle {
+    in property <[TaskItem]> tasks;
+    in property <[TaskRow]> rows;
+    in property <string> run;
+    in property <string> title;
+    in property <string> message;
+    in property <string> error;
+    in property <string> step;
+    in property <float> fraction;
+    in property <int> status;
+    in property <bool> clearable;
+    in property <bool> can-cancel;
+    in property <bool> retryable;
+    callback watch(string);
+    callback clear();
+    callback cancel();
+    callback retry();
+    callback solve();
+    callback hidden();
+    private property <length> sidebar: max(250px, self.width * 0.29);
+    background: #fcfcf8; border-radius: 24px; clip: true;
+    TouchArea {}
+    Rectangle { x: 0px; width: root.sidebar; background: Theme.backdrop; }
+    Rectangle { x: root.sidebar; width: 1px; background: #171a1f16; }
+    Rectangle { y: 68px; height: 1px; background: #171a1f16; }
+    HorizontalLayout { x: 18px; y: 0px; width: root.sidebar - 30px; height: 68px; spacing: 8px;
+        Text { text: "任务列表"; font-size: 19px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Badge { label: root.tasks.length; } }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout { alignment: center;
+            GlassButton { label: "清除已完成"; enabled: root.clearable; clicked => { root.clear(); } }
+        }
+    }
+    history := ListView {
+        x: 12px; y: 84px; width: root.sidebar - 24px; height: root.height - 98px;
+        vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: always-off;
+        for task in root.tasks: Rectangle { height: 74px;
+            Rectangle {
+                y: 0px; height: 66px; border-radius: 12px; clip: true;
+                background: task.run == root.run ? white : hit.has-hover ? #ffffff85 : transparent;
+                border-width: task.run == root.run ? 1px : 0px; border-color: Theme.rim;
+                accessible-role: button; accessible-label: task.title; accessible-action-default => { root.watch(task.run); }
+                if task.run == root.run: Rectangle { x: 0px; width: 4px; background: State.ink(task.status); }
+                Mark { x: 15px; y: 23px; status: task.status; }
+                Text { x: 46px; y: 11px; width: parent.width - 58px; text: task.title; font-size: 14px;
+                    font-weight: 600; color: Theme.ink; overflow: elide; }
+                HorizontalLayout { x: 46px; y: 36px; width: parent.width - 58px; height: 19px; spacing: 4px;
+                    Text { text: State.label(task.status) + (task.step != "" ? " · " + task.step : "");
+                        color: State.ink(task.status); font-size: 12px; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: task.age; font-size: 12px; color: #70756d; }
+                }
+                hit := TouchArea { mouse-cursor: pointer; clicked => { root.watch(task.run); } }
+            }
+        }
+    }
+    RScrollbar { x: root.sidebar - 8px; y: history.y; width: 5px; height: history.height;
+        viewport: history.height; extent: history.content-height; position: -history.content-y;
+        scrolled(offset) => { history.content-y = -offset; } }
+    pane := Rectangle { x: root.sidebar + 1px; width: root.width - self.x;
+        HorizontalLayout { x: 24px; y: 0px; width: parent.width - 38px; height: 68px; spacing: 10px;
+            Text { text: root.run == "" ? "任务详情" : root.title; color: Theme.ink; font-size: 19px;
+                font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            if root.run != "": VerticalLayout { alignment: center; Badge { label: State.label(root.status); ink: State.ink(root.status); } }
+            if root.can-cancel: VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f04d}"; accessible-label: "取消任务"; hint: "取消任务"; destructive: true; clicked => { root.cancel(); } }
+            }
+            VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f00d}"; accessible-label: "关闭任务列表"; hint: "关闭任务列表"; clicked => { root.hidden(); } }
+            }
+        }
+        if root.run == "": Text { text: "暂无任务"; color: #667064; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+        if root.run != "": detail := Rectangle { x: 24px; y: 88px; width: pane.width - 48px; height: pane.height - self.y - 14px;
+            Text { x: 0px; y: 0px; width: parent.width; height: 20px; font-size: 13px; color: #60695e; overflow: elide;
+                text: "整体进度" + (root.fraction >= 0 ? "  " + round(clamp(root.fraction,0,1)*100) + "%" : "")
+                    + (root.step != "" ? " · " + root.step : "") + (root.status != 3 && root.message != "" ? "    " + root.message : ""); }
+            Rectangle { y: 28px; height: 9px; background: #e6e9df; border-radius: 5px; clip: true;
+                Rectangle { x: 0px; width: parent.width * clamp(root.fraction,0,1); border-radius: 5px;
+                    background: root.status == 3 ? State.ink(3) : root.status == 4 ? State.ink(4) : Theme.accent; }
+            }
+            private property <bool> narrow: self.width < 600px;
+            if root.status == 3: Rectangle { y: 55px; height: detail.narrow ? 104px : 64px; border-radius: 12px;
+                background: #fff2f0; border-width: 1px; border-color: #edccca;
+                Text { x: 16px; y: detail.narrow ? 10px : 12px; height: 40px; width: parent.width - (detail.narrow ? 32px : root.retryable ? 248px : 150px);
+                    text: root.error != "" ? root.error : "任务未能完成"; color: State.ink(3);
+                    wrap: word-wrap; overflow: elide; font-size: 14px; vertical-alignment: center; }
+                HorizontalLayout { y: detail.narrow ? 56px : 14px; height: 36px; padding-right: 12px; spacing: 8px; alignment: end;
+                    if root.retryable: GlassButton { label: "重试"; glyph: "\u{f021}"; clicked => { root.retry(); } }
+                    GlassButton { label: "让AI解决"; filled: true; clicked => { root.solve(); } }
+                }
+            }
+            steps := ListView { y: root.status == 3 ? (detail.narrow ? 174px : 134px) : 54px; height: parent.height - self.y;
+                vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: always-off;
+                for row[i] in root.rows: Rectangle {
+                    height: row.detail == "" || row.status == 3 ? 48px : 64px;
+                    if row.status == 3: Rectangle { y: 0px; height: parent.height - 4px; border-radius: 10px; background: #fff1ef; }
+                    if i < root.rows.length - 1: Rectangle { x: 24px; y: 36px; width: 2px; height: parent.height - 28px; background: #dce1d7; }
+                    Mark { x: 15px; y: 12px; status: row.status; }
+                    Text { x: 46px; y: 12px; width: parent.width - 128px; height: 20px; text: row.title;
+                        color: row.status == 3 ? State.ink(3) : row.status == 0 ? #777d73 : Theme.ink;
+                        font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                    if row.status != 3 && row.detail != "": Text { x: 46px; y: 35px; width: parent.width - 128px;
+                        text: row.detail; color: #687064; font-size: 12px; overflow: elide; }
+                    Text { x: parent.width - 80px; y: 0px; width: 64px; height: 44px;
+                        text: row.status == 0 && root.status >= 3 ? "未执行" : State.label(row.status);
+                        color: State.ink(row.status); font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                }
+            }
+            RScrollbar { x: parent.width + 10px; y: steps.y; width: 6px; height: steps.height;
+                viewport: steps.height; extent: steps.content-height; position: -steps.content-y;
+                scrolled(offset) => { steps.content-y = -offset; } }
+        }
+    }
+}

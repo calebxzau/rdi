@@ -10,6 +10,7 @@ import { DialogCard, DialogTitle } from "room_pages.slint";
 export component UploadGuideDialog inherits Rectangle {
     in property <string> title;
     in property <bool> allowed;
+    in property <bool> task-help;
     /// The AI assistant is on, and an agent has sent requests lately.
     in property <bool> running;
     in property <bool> connected;
@@ -33,7 +34,7 @@ export component UploadGuideDialog inherits Rectangle {
                 GlassButton { label: "关闭"; clicked => { root.dismiss(); } }
                 GlassButton { label: "去绑定"; filled: true; clicked => { root.bind(); } }
             }
-            if root.allowed: Text { text: "上传由AI助手完成：它会检查整合包，自动开游戏进服测试，修好出错的Mod，通过后再上传。测试时会弹出游戏窗口，请不要关闭。"; color: Theme.ink; wrap: word-wrap; }
+            if root.allowed: Text { text: root.task-help ? "已关联失败任务。将提示词发送给AI助手，它会读取任务详情和相关日志，帮你排查原因。" : "上传由AI助手完成：它会检查整合包，自动开游戏进服测试，修好出错的Mod，通过后再上传。测试时会弹出游戏窗口，请不要关闭。"; color: Theme.ink; wrap: word-wrap; }
             if root.allowed: VerticalLayout { spacing: 6px;
                 HorizontalLayout { spacing: 8px;
                     Text { text: "① 连接AI助手"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
@@ -55,8 +56,8 @@ export component UploadGuideDialog inherits Rectangle {
             }
             if root.allowed: VerticalLayout { spacing: 6px;
                 HorizontalLayout { spacing: 8px;
-                    Text { text: "② 让AI开始传包"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout { alignment: center; CopyLink { clicked => { root.copy-request(); } } }
+                    Text { text: root.task-help ? "② 发送排查提示词" : "② 让AI开始传包"; color: Theme.ink; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; CopyLink { label: root.task-help ? "复制提示词" : "复制给AI"; clicked => { root.copy-request(); } } }
                 }
                 HorizontalLayout { padding-left: 22px; Text { text: "在已连接的AI软件中粘贴发送，再按AI说的做"; color: #5c6370; font-size: 13px; } }
             }

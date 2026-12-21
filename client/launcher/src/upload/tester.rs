@@ -592,6 +592,12 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
             worker.request_stop(target, run);
         }
         let state = worker.end(target, run, exit, failure);
+        if state.status == Status::Failed {
+            ctx.event(format!("Test draft_id={}, target={}.", input.draft_id, target.name()));
+            for file in &state.files {
+                ctx.event(format!("Test log: {}", file.display()));
+            }
+        }
         match state.status {
             Status::Passed => {
                 if matches!(result, Ok(End::Passed)) && !cancelled
