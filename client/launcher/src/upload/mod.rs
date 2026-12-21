@@ -14,6 +14,8 @@ pub mod draft;
 pub mod drafts;
 mod diagnostics;
 pub mod files;
+mod history;
+mod sides;
 pub mod archive;
 pub mod jar_meta;
 pub mod join;

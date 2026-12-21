@@ -321,7 +321,7 @@ impl PackUi {
                 java: PathBuf::new(),
                 host: crate::mc_launch::manifest::Host::current(),
             },
-            database: crate::pack_options::database_path(),
+            database: crate::data_db::current_path(),
             max_memory_mb: crate::mc_install::config_int(&config, "maxMemory", 0),
             launcher_version: env!("RDI_APP_VERSION").into(),
         })

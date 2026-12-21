@@ -15,10 +15,11 @@ pub enum ModFilter {
     All,
     Side(&'static str),
     MissingJar,
+    Review,
 }
 
 impl ModFilter {
-    pub const NAMES: [&'static str; 6] = ["all", "client", "server", "both", "unknown", "missing_jar"];
+    pub const NAMES: [&'static str; 7] = ["all", "client", "server", "both", "unknown", "missing_jar", "review"];
 
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
@@ -28,6 +29,7 @@ impl ModFilter {
             "both" => Self::Side("both"),
             "unknown" => Self::Side("unknown"),
             "missing_jar" => Self::MissingJar,
+            "review" => Self::Review,
             _ => return None,
         })
     }
@@ -37,6 +39,7 @@ impl ModFilter {
             Self::All => true,
             Self::Side(side) => m["side"] == side,
             Self::MissingJar => m["jar"].is_null(),
+            Self::Review => m["side_evidence"]["review"] == true,
         }
     }
 
@@ -47,6 +50,7 @@ impl ModFilter {
             Self::All => mods,
             Self::Side(side) => format!("{mods} with side {side}"),
             Self::MissingJar => format!("{mods} with no downloaded jar"),
+            Self::Review => format!("{mods} for side review"),
         }
     }
 }
@@ -433,6 +437,13 @@ fn mod_counts(v: &Value) -> Option<String> {
     if locked > 0 {
         let _ = write!(line, "; {} locked by the mod files", plural(locked, "side", "sides"));
     }
+    if mods.iter().any(|m| m["side_evidence"].is_object()) {
+        let used = |source: &str| mods.iter().filter(|m| m["side_evidence"]["source"] == source).count();
+        let review = mods.iter().filter(|m| ModFilter::Review.keeps(m)).count();
+        let conflicts = mods.iter().filter(|m| ModFilter::Review.keeps(m) && m["side_evidence"]["conflict"] == true).count();
+        let _ = write!(line, "\nSide reuse from exact files: local {}, Master {}. Review {review} including {conflicts} conflicts.",
+            used("local"), used("master"));
+    }
     Some(line)
 }
 
@@ -577,6 +588,20 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
         let mut side = s(&m["side"]).to_owned();
         if m["side_locked"] == true {
             side.push_str(", locked");
+        }
+        let evidence = &m["side_evidence"];
+        if let Some(source) = evidence["source"].as_str() {
+            let _ = write!(side, ", source={source}");
+            if evidence["conflict"] == true {
+                side.push_str(", conflicting votes");
+            }
+            for level in ["local", "file", "project", "slug"] {
+                let votes = &evidence[level];
+                if votes.is_object() {
+                    let _ = write!(side, ", {level} votes (client {}, server {}, both {})",
+                        votes["client"], votes["server"], votes["both"]);
+                }
+            }
         }
         if let Some(file) = present(&m["file_in_pack"]) {
             let _ = write!(side, ", in the pack as {file}");

@@ -19,6 +19,43 @@ WSL toolchain.
 Without both account variables (always in the release layout), the launcher opens the login page and uses saved-account
 prefill/auto-login settings. Rust reads saved passwords from the Compose-compatible account file; they never reach Slint properties.
 
+### Launcher database
+
+The Rust launcher manages `<data>/data.db` through [data_db.rs](src/data_db.rs). Startup holds
+`launcher.lock` and initializes the database before installation recovery. New profiles start
+at schema v6. An upgrade from v1–v5 runs in one transaction and keeps existing installation,
+scan, player cache and launch option rows. The application ID stays `0x524449`. Initialization
+errors are logged and the launcher leaves unrecognized or newer databases in place.
+
+Schema v6 adds `mod_side_test_run` and `mod_side_history`. Each successful join test writes its
+tested Mod list in one transaction, independent of publication or draft expiry. A history write
+failure is reported separately from the test result.
+
+Older launchers that require schema v5 reject v6. Before testing a downgrade, use an isolated
+`RDI_DATA_DIR` with a pre-upgrade copy. The updater does not roll back player data.
+Keep `protocol/fixtures/data_v5.db` unchanged for migration tests. Add future migrations to
+`src/data_db/` and append them to `MIGRATIONS` in version order.
+
+### Upload draft Mod sides
+
+When a draft opens, the launcher looks for a successful join test with the same Minecraft
+version, loader, platform, project ID, file ID and hash. Only the latest matching test from
+each pack counts. New packs use their name until they have an ID. Server pack merges,
+client overrides and sides declared by Fabric jars are excluded from local reuse.
+
+The launcher sends remaining keys to the authenticated `POST /modpack/mod-sides` endpoint
+in batches of up to 512. The request has `mcVer`, `modLoader` and a `mods` array. Each key
+contains `platform` and either `projectId` or `slug`, with optional `fileId` and `hash`.
+A hash requires a file ID. Project ID takes priority over slug. The response's `data[i]`
+corresponds to `mods[i]`, including duplicate keys and null entries for misses.
+The `file`, `project` and `slug` counts represent uploaded versions with status `OK`.
+Each pack contributes its latest matching vote for each level.
+
+Only unanimous exact file votes set a side automatically. Project and slug counts help
+with review. Missing or conflicting results keep the initial side. The MCP tool
+`modpack_upload_draft_get` summarizes reuse and accepts `mods=review` to list unresolved
+entries with their sources and votes. Reuse never grants a passed test to a new draft.
+
 ### Environment
 
 | Variable | Meaning |

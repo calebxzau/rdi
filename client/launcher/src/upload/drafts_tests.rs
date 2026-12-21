@@ -101,6 +101,7 @@ fn fabric_sides_declared_by_the_jar_are_locked() {
     assert_eq!(view["jars_missing"], 1);
     let mods = view["mods"].as_array().unwrap();
     assert_eq!(mods[0]["side_locked"], true);
+    assert_eq!(mods[0]["side_evidence"]["source"], "jar");
     assert_eq!(mods[0]["mod_id"], "sodium");
     assert_eq!(mods[1]["side"], "server");
     assert_eq!(mods[1]["side_locked"], false);
@@ -206,4 +207,117 @@ fn replacing_a_draft_mod_invalidates_passes_and_updates_the_test_input() {
         Ok(())
     }).unwrap();
     assert_eq!(drafts.test_input(&id, Target::Join).unwrap().0.mods, new);
+}
+
+#[test]
+fn reuse_exact_sides_across_drafts_with_ordered_master_fallback() -> anyhow::Result<()> {
+    use crate::mcp::tests::FakeServer;
+    use serde_json::json;
+    let dir = TestDir::new("rdi-side-reuse");
+    let file = crate::data_db::path(&dir);
+    crate::data_db::initialize(&file)?;
+    let db = crate::data_db::open(&file)?;
+    let a = mr("a", 1, Side::Both);
+    let b = mr("b", 2, Side::Both);
+    let c = mr("c", 3, Side::Both);
+    let d = mr("d", 4, Side::Both);
+    let e = mr("e", 5, Side::Both);
+    let f = mr("f", 6, Side::Both);
+    let mut g = mr("g", 7, Side::Client);
+    let h = mr("h", 8, Side::Both);
+    g.client_only_override = true;
+    for (run, pack, loader, mc, side) in [
+        (1, "other", "forge", "V201", "both"),
+        (2, "other", "forge", "V201", "client"),
+        (3, "different-loader", "fabric", "V201", "server"),
+        (4, "different-mc", "forge", "V211", "server"),
+    ] {
+        db.execute(
+            "INSERT INTO mod_side_test_run VALUES(?1,'draft',?1,?2,?2,'1',?3,?4,'s',?1,1)",
+            rusqlite::params![run, pack, mc, loader],
+        )?;
+        db.execute(
+            "INSERT INTO mod_side_history VALUES(?1,'mr','p1','f1','a',?2,'both',?3,'edited',1)",
+            rusqlite::params![run, a.hash, side],
+        )?;
+    }
+    db.execute_batch("INSERT INTO mod_side_history VALUES('2','mr','p2','f2','b','wrong','both','server','edited',1)")?;
+    for (run, side) in [(1, "server"), (2, "client")] {
+        db.execute(
+            "INSERT INTO mod_side_history VALUES(?1,'mr','p6','f6','f',?2,'both',?3,'edited',1)",
+            rusqlite::params![run, f.hash, side],
+        )?;
+    }
+    for (run, side) in [(1, "server"), (5, "client")] {
+        if run == 5 {
+            db.execute_batch("INSERT INTO mod_side_test_run VALUES('5','different',1,'pack2',NULL,'1','V201','forge','s',5,1)")?;
+        }
+        db.execute(
+            "INSERT INTO mod_side_history VALUES(?1,'mr','p8','f8','h',?2,'both',?3,'edited',1)",
+            rusqlite::params![run, h.hash, side],
+        )?;
+    }
+    let master = FakeServer::new(vec![(
+        "/modpack/mod-sides".into(),
+        json!([
+            null, {"file":{"client":0,"server":2,"both":0}},
+            {"project":{"client":4,"server":0,"both":0}},
+            {"file":{"client":5,"server":0,"both":1}}
+        ]),
+    )]);
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(loaded("forge", vec![a, b, c, d, e, f, g, h], false), &dir.join("cache"));
+    let runtime = tokio::runtime::Runtime::new()?;
+    drafts.with(&id, |draft| {
+        runtime.block_on(super::sides::apply(draft.pack_mut()?, &file, master.client().server()));
+        let view = draft.view();
+        let mods = view["mods"].as_array().unwrap();
+        assert_eq!(
+            mods.iter().map(|m| m["side"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["client", "both", "server", "both", "both", "client", "client", "both"]
+        );
+        assert_eq!(mods[0]["side_evidence"]["source"], "local");
+        assert_eq!(mods[0]["side_evidence"]["local"]["client"], 1);
+        assert_eq!(mods[1]["side_evidence"]["review"], true);
+        assert_eq!(mods[2]["side_evidence"]["source"], "master");
+        assert_eq!(mods[3]["side_evidence"]["project"]["client"], 4);
+        assert_eq!(mods[4]["side_evidence"]["conflict"], true);
+        assert_eq!(mods[6]["side_evidence"]["source"], "override");
+        assert_eq!(mods[7]["side_evidence"]["conflict"], true);
+        assert_eq!(mods[7]["side_evidence"]["review"], true);
+        draft.set_sides(&[("a".into(), Side::Server)])?;
+        assert_eq!(draft.view()["mods"][0]["side_evidence"]["source"], "manual");
+        assert_eq!(draft.view()["tests"]["join"]["status"], "not_run");
+        Ok(())
+    })?;
+    let requests = master.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(requests[0].strip_prefix("POST /modpack/mod-sides ").unwrap())?;
+    assert_eq!(body["mcVer"], "V201");
+    assert_eq!(body["modLoader"], "forge");
+    assert_eq!(body["mods"].as_array().unwrap().len(), 4);
+    assert_eq!(body["mods"][0], json!({"platform":"mr","projectId":"p2","fileId":"f2","hash":sha1_of(2)}));
+    Ok(())
+}
+
+#[test]
+fn a_short_response_never_shifts_votes_between_mods() -> anyhow::Result<()> {
+    let dir = TestDir::new("rdi-side-short");
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(
+        loaded("forge", vec![mr("a", 1, Side::Both), mr("b", 2, Side::Both)], false),
+        &dir.join("cache"),
+    );
+    let server = crate::mcp::tests::FakeServer::new(vec![(
+        "/modpack/mod-sides".into(),
+        serde_json::json!([{"file":{"client":2,"server":0,"both":0}}]),
+    )]);
+    let runtime = tokio::runtime::Runtime::new()?;
+    drafts.with(&id, |draft| {
+        let pack = draft.pack_mut()?;
+        runtime.block_on(super::sides::apply(pack, &dir.join("missing.db"), server.client().server()));
+        assert!(pack.mods.iter().all(|m| m.side == Side::Both));
+        assert_eq!(pack.warnings.len(), 2);
+        Ok(())
+    })
 }

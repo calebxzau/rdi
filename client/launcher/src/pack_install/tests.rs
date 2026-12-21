@@ -1457,6 +1457,7 @@ fn crash_child() {
     put(&old, "journeymap/mine", b"private");
     let db = d.join("data.db");
     std::fs::copy("protocol/fixtures/data_v5.db", &db).unwrap();
+    crate::data_db::initialize(&db).unwrap();
     let mut draft = crate::pack_options::Draft::default();
     draft.custom_jvm_params = "-Dkeep=true".into();
     crate::pack_options::save(&e.deps.sessions, &db, &old_id, &draft, 8192).unwrap();

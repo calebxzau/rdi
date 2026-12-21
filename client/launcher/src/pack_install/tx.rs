@@ -213,7 +213,7 @@ impl Upgrade {
     }
     fn finish(&mut self, root: &Path) -> Result<()> {
         let target = self.target(root)?;
-        let db = data(root)?.join("data.db");
+        let db = crate::data_db::path(data(root)?);
         ensure!(target.is_dir() && marker(&target, &self.tx_id)?, "无法确认新版安装结果");
         let (id, v) = validate_id(&self.new_version_id)?;
         let base = diff::exact(&target, &id, &v)?.context("新版安装记录丢失")?;
@@ -364,7 +364,7 @@ pub(super) fn commit(deps: &Deps, plan: &Plan, decisions: &diff::Decisions, tx: 
     let _lock = COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = &deps.versions;
     let old = version_id(&plan.modpack_id, plan.update.from_version.as_ref().context("未选择旧版本")?);
-    let options = pack_options::snapshot_row(&data(root)?.join("data.db"), &old)?;
+    let options = pack_options::snapshot_row(&crate::data_db::path(data(root)?), &old)?;
     let mut op = Upgrade {
         schema_version: 1,
         tx_id: tx.into(),

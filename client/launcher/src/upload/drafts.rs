@@ -15,7 +15,7 @@ use super::server_pack::LoadedServer;
 use super::source::Summary;
 use super::tester::{self, Tests};
 use super::testrun::Target;
-use super::{api, draft, jar_meta, manifest, platform, prepare};
+use super::{api, draft, jar_meta, manifest, platform, prepare, sides};
 use crate::pack_install::Deps;
 use crate::pack_install::mods::{Mod, Side};
 use anyhow::{Result, bail, ensure};
@@ -61,6 +61,7 @@ pub struct Pack {
     pub warnings: Vec<String>,
     /// `fabricEnvironmentSide`: Fabric mods whose jar declares its side; theirs stays.
     pub locked: BTreeSet<String>,
+    pub(super) evidence: BTreeMap<String, sides::Evidence>,
     /// Jar facts by `stable_key`, read once the jar is in the content store.
     meta: BTreeMap<String, jar_meta::JarMeta>,
     /// `jar_meta::has_content` by `stable_key`, read for client mods only.
@@ -97,7 +98,7 @@ impl Pack {
             all.insert(0, MCA_WARNING.to_owned());
         }
         let locked = declared_sides(cache, &loaded.mods, fabric);
-        Self { mods: loaded.mods.clone(), loaded, fabric, server: None, warnings: all, locked, meta: BTreeMap::new(), content: BTreeMap::new() }
+        Self { mods: loaded.mods.clone(), loaded, fabric, server: None, warnings: all, locked, evidence: BTreeMap::new(), meta: BTreeMap::new(), content: BTreeMap::new() }
     }
 
     /// `applyServerPack`.
@@ -106,6 +107,7 @@ impl Pack {
             self.warnings.insert(0, MCA_WARNING.to_owned());
         }
         self.locked = declared_sides(cache, &merged, self.fabric);
+        self.evidence.clear();
         self.mods = merged;
         self.server = Some(ServerPack { loaded });
     }
@@ -187,6 +189,13 @@ impl Draft {
             ensure!(before.contains(m) || processed.contains(m), "{}与启动器的Mod过滤或分端规则冲突", m.slug);
         }
         pack.locked = declared_sides(&cache, &next, pack.fabric);
+        let previous: BTreeMap<_, _> = before.iter().map(|m| (prepare::stable_key(m), m.side)).collect();
+        for m in &next {
+            let key = prepare::stable_key(m);
+            if previous.get(&key) != Some(&m.side) {
+                pack.evidence.entry(key).or_default().edited = true;
+            }
+        }
         pack.mods = next;
         self.tests.mods_changed();
         Ok(true)
@@ -220,6 +229,7 @@ impl Draft {
         let before: Vec<Side> = pack.mods.iter().map(|m| m.side).collect();
         for (index, side) in &found {
             pack.mods[*index].side = *side;
+            pack.evidence.entry(prepare::stable_key(&pack.mods[*index])).or_default().edited = true;
         }
         let touched: BTreeSet<usize> = found.iter().map(|(index, _)| *index).collect();
         let changed = touched.into_iter().filter(|index| pack.mods[*index].side != before[*index]).count();
@@ -288,11 +298,14 @@ impl Draft {
                         suspicious = *pack.content.entry(key.clone()).or_insert_with(|| jar_meta::has_content(file));
                     }
                     let meta = pack.meta.get(&key);
+                    let fixed = sides::fixed(m, pack.locked.contains(&key), pack.server.is_some(), pack.fabric);
+                    let evidence = pack.evidence.get(&key).unwrap_or(&sides::Evidence::default()).view(fixed);
                     json!({
                         "id": key,
                         "slug": m.slug,
                         "platform": m.platform,
                         "side": side_name(m.side),
+                        "side_evidence": evidence,
                         "side_locked": pack.locked.contains(&key),
                         "mod_id": meta.and_then(|meta| meta.mod_id.clone()),
                         "mod_version": meta.and_then(|meta| meta.version.clone()),
@@ -478,10 +491,17 @@ impl Drafts {
         let task = tasks.submit(&runtime, title, format!("modpack-upload-read:{draft_id}"), move |ctx| {
             let cache = deps.store.root.clone();
             let (result, warnings) = read(&deps, &ctx, &work_dir, |rctx| prepare::client(rctx, &cache, &path));
+            let result = result.and_then(|loaded| {
+                ctx.cancel.check()?;
+                let mut pack = Pack::new(loaded, &cache, warnings);
+                deps.runtime.block_on(sides::apply(&mut pack, &crate::data_db::current_path(), &deps.server));
+                ctx.cancel.check()?;
+                Ok(pack)
+            });
             let failed = result.as_ref().err().map(|error| format!("{error:#}"));
             this.finish(&draft_id, false, |draft| match result {
-                Ok(loaded) => {
-                    draft.pack = Some(Pack::new(loaded, &cache, warnings));
+                Ok(pack) => {
+                    draft.pack = Some(pack);
                     draft.phase = Phase::Ready;
                 }
                 Err(_) => draft.phase = Phase::Failed(failed.clone().unwrap_or_default()),
@@ -559,6 +579,9 @@ impl Drafts {
 
     fn input(draft: &mut Draft, target: Target) -> Result<(tester::Input, Tests)> {
         let (summary, work, cache, tests, draft_id) = (draft.summary.clone(), draft.work_dir.join("tests"), draft.cache.clone(), draft.tests.clone(), draft.id.clone());
+        let name = draft.form.name.clone();
+        let version = draft.form.version.clone();
+        let modpack_id = draft.update.as_ref().map(|t| t.id.clone());
         let pack = draft.pack_mut()?;
         let label = target.label();
         let missing = prepare::missing_mods(&cache, &pack.mods).len();
@@ -570,6 +593,7 @@ impl Drafts {
         let input = tester::Input {
             target,
             draft_id,
+            history: super::history::Snapshot::new(pack, name, version, modpack_id),
             name: summary.name.clone(),
             source: pack.loaded.source_dir.clone(),
             server_files: pack.server.as_ref().map(|s| s.loaded.extras.clone()).unwrap_or_default(),

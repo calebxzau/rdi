@@ -118,7 +118,7 @@ pub fn trash_pack(directory: &Path, version_id: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         _ => anyhow::bail!("无法确认整合包目录已移入回收站"),
     }
-    crate::pack_options::forget(&crate::pack_options::database_path(), version_id)
+    crate::pack_options::forget(&crate::data_db::current_path(), version_id)
         .context("整合包已移入回收站，清除启动设置失败")
 }
 

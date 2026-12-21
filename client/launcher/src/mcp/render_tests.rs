@@ -133,7 +133,7 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
          Warnings:\n  - 有1个Mod无法从平台下载\n\
          Tests:\n  join test failed at stage client_start: Client startup failed. The test client crashed.\n    log: C:\\t\\logs\\latest.log\n  server test passed (4.2 s)\n\
          Last 1 line of the join test:\nboom\n\
-         For the mod rows, call modpack_upload_draft_get with mods=all, client, server, both, unknown, missing_jar."
+         For the mod rows, call modpack_upload_draft_get with mods=all, client, server, both, unknown, missing_jar, review."
     );
     let all = render("modpack_upload_draft_get", &json!({"mods": "all"}), &draft());
     let rows = all.split_once("\n3 mods").map(|(_, rows)| rows).expect("mod rows");
@@ -264,4 +264,17 @@ fn the_text_is_smaller_than_the_json_was() {
     let rows = render("modpack_upload_draft_get", &json!({"mods": "all"}), &big);
     assert!(summary.len() * 10 < json.len(), "summary {} vs json {}", summary.len(), json.len());
     assert!(rows.len() * 2 < json.len(), "rows {} vs json {}", rows.len(), json.len());
+}
+
+#[test]
+fn side_review_shows_unresolved_votes_and_keeps_other_mods_out() {
+    let mut value = draft();
+    value["mods"][0]["side_evidence"] = json!({"source":"initial", "review":true, "conflict":true,
+        "file":{"client":2,"server":0,"both":1}});
+    value["mods"][1]["side_evidence"] = json!({"source":"local", "review":false});
+    value["mods"][2]["side_evidence"] = json!({"source":"master", "review":false});
+    let text = render("modpack_upload_draft_get", &json!({"mods":"review"}), &value);
+    assert!(text.contains("local 1, Master 1. Review 1 including 1 conflicts."), "{text}");
+    assert!(text.contains("jei runs on both, source=initial, conflicting votes, file votes (client 2, server 0, both 1)"));
+    assert!(!text.contains("tweaks runs") && !text.contains("source=local"));
 }

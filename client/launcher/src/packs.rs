@@ -508,7 +508,7 @@ impl PackUi {
         let generation = self.import_generation;
         self.runtime.spawn_blocking(move || {
             let data = crate::paths::data_dir();
-            let list = crate::import::scanner::scan(&data.join("data.db"), &data.join("mc"));
+            let list = crate::import::scanner::scan(&crate::data_db::path(&data), &data.join("mc"));
             let _ = tx.send(Reply::Scan(generation, list));
         });
     }
@@ -766,7 +766,7 @@ impl PackUi {
         let generation = self.options.generation;
         self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                pack_options::load(&pack_options::database_path(), &version_id)
+                pack_options::load(&crate::data_db::current_path(), &version_id)
             })
             .await
             .context("读取整合包设置失败")
@@ -815,7 +815,7 @@ impl PackUi {
         self.runtime.spawn(async move {
             let saved = draft.clone();
             let result = tokio::task::spawn_blocking(move || {
-                pack_options::save(&sessions, &pack_options::database_path(), &version_id, &draft, total)
+                pack_options::save(&sessions, &crate::data_db::current_path(), &version_id, &draft, total)
             })
             .await
             .context("保存整合包设置失败")

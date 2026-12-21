@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -201,13 +200,7 @@ pub fn directory(path: &Path) -> Result<Vec<Candidate>> {
 }
 pub fn scan(db: &Path, managed: &Path) -> Vec<Candidate> {
     let result = (|| -> Result<Vec<Candidate>> {
-        let conn = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(app == 0x524449 && version == 5, "启动器数据版本不兼容");
+        let conn = crate::data_db::read_only(db)?;
         let mut statement =
             conn.prepare("SELECT path FROM minecraft_installation ORDER BY path")?;
         let paths = statement

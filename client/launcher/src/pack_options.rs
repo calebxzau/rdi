@@ -1,16 +1,10 @@
 //! J2: per-pack launch options in `data.db`, ported from Kotlin `ModpackOptionViewModel`.
-//! Kotlin owns the schema until J6 (D4): this module never creates or migrates the file.
+use crate::data_db::open;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::{
-    path::{Component, Path, PathBuf},
-    time::Duration,
-};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_JDWP_PARAM: &str = "transport=dt_socket,server=y,suspend=y,address=*:5005";
-/// Kotlin `MinecraftInstallationDatabase.APPLICATION_ID` and `SCHEMA_VERSION`.
-const APPLICATION_ID: i64 = 0x524449;
-const SCHEMA_VERSION: i64 = 5;
 const RESERVED_JVM_ARGUMENTS: [&str; 6] = ["-Xmx", "-agentlib:jdwp", "-Drdi.play=", "-Drdi.dm.server=", "-Drdi.dm.pack=", "-Drdi.dm.open="];
 
 /// Kotlin `ModpackOptionDraft`.
@@ -77,10 +71,6 @@ pub struct Loaded {
     pub total_memory_mb: i32,
 }
 
-pub fn database_path() -> PathBuf {
-    crate::paths::data_dir().join("data.db")
-}
-
 /// Blocking: reads the saved row. Errors carry the reason only; the caller adds 读取整合包设置失败.
 pub fn load(db: &Path, version_id: &str) -> Result<Loaded> {
     let total_memory_mb = total_memory_mb();
@@ -114,21 +104,6 @@ pub(crate) fn clone_options(db: &Path, snapshot: &Option<Record>, id: &str) -> R
     } else {
         forget(db, id)
     }
-}
-
-fn open(db: &Path) -> Result<Connection> {
-    ensure!(db.is_file(), "启动器数据文件不存在");
-    let connection = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    // Slint and Compose may hold the file at the same time.
-    connection.busy_timeout(Duration::from_secs(5))?;
-    let application_id: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
-    ensure!(application_id == APPLICATION_ID, "启动器数据文件不属于RDI");
-    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    ensure!(version == SCHEMA_VERSION, "启动器数据版本不兼容，请更新启动器");
-    Ok(connection)
 }
 
 fn find(connection: &Connection, version_id: &str) -> Result<Option<Record>> {
@@ -416,8 +391,7 @@ pub struct Snapshot {
     pub forgeguard_disabled: bool,
 }
 
-/// Kotlin `ModpackLaunchOptionsService.loadSnapshot`. Blocking. Rust never creates `data.db`, so
-/// a missing file means no saved options, as for a pack that never had any.
+/// Kotlin `ModpackLaunchOptionsService.loadSnapshot`. Blocking. A missing file means no saved options, as for a pack that never had any.
 pub fn snapshot(db: &Path, version_id: &str) -> Result<Snapshot> {
     if !db.exists() {
         tracing::info!(version_id, "启动器数据文件不存在，使用默认启动设置");
@@ -484,6 +458,7 @@ mod tests {
             &db,
         )
         .unwrap();
+        crate::data_db::initialize(&db).unwrap();
         db
     }
 
@@ -574,9 +549,9 @@ mod tests {
         assert_eq!(load(&missing, "v").err().unwrap().to_string(), "启动器数据文件不存在");
         assert!(!missing.exists());
         let connection = Connection::open(&db).unwrap();
-        connection.pragma_update(None, "user_version", 6).unwrap();
+        connection.pragma_update(None, "user_version", 7).unwrap();
         assert_eq!(load(&db, "v").err().unwrap().to_string(), "启动器数据版本不兼容，请更新启动器");
-        connection.pragma_update(None, "user_version", 5).unwrap();
+        connection.pragma_update(None, "user_version", 6).unwrap();
         connection.pragma_update(None, "application_id", 1).unwrap();
         assert_eq!(load(&db, "v").err().unwrap().to_string(), "启动器数据文件不属于RDI");
     }

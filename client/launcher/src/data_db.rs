@@ -1,0 +1,122 @@
+//! The launcher owns data.db. Only startup, under the data directory lock, can create or upgrade it.
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const APPLICATION_ID: i64 = 0x524449;
+// SQLDelight versions 1 and 2 have the same installation tables. Append one entry per new version.
+const MIGRATIONS: &[&str] = &[
+    include_str!("data_db/installations.sql"),
+    "",
+    include_str!("data_db/player_info.sql"),
+    include_str!("data_db/launch_options.sql"),
+    include_str!("data_db/jvm_options.sql"),
+    include_str!("data_db/mod_sides.sql"),
+];
+const VERSION: i64 = MIGRATIONS.len() as i64;
+
+pub fn path(data: &Path) -> PathBuf {
+    data.join("data.db")
+}
+
+pub fn current_path() -> PathBuf {
+    path(&crate::paths::data_dir())
+}
+
+fn connect(file: &Path, flags: OpenFlags) -> Result<Connection> {
+    let db = Connection::open_with_flags(file, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    Ok(db)
+}
+
+fn version(db: &Connection) -> Result<i64> {
+    let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    ensure!(app == APPLICATION_ID, "启动器数据文件不属于RDI");
+    let version = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!((1..=VERSION).contains(&version), "启动器数据版本不兼容，请更新启动器");
+    Ok(version)
+}
+
+fn existing(file: &Path, flags: OpenFlags) -> Result<Connection> {
+    ensure!(file.is_file(), "启动器数据文件不存在");
+    let db = connect(file, flags)?;
+    ensure!(version(&db)? == VERSION, "启动器数据库尚未升级");
+    Ok(db)
+}
+
+pub fn open(file: &Path) -> Result<Connection> {
+    existing(file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+pub fn read_only(file: &Path) -> Result<Connection> {
+    existing(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+/// Verify the tables that other launcher features rely on before committing a migration.
+fn validate(db: &Connection) -> Result<()> {
+    for sql in [
+        "SELECT path, first_discovered_at, last_seen_at FROM minecraft_installation",
+        "SELECT id, last_full_scan_at FROM minecraft_scan_state",
+        "SELECT player_id, name, is_slim, skin_url, cape_url, updated_at FROM player_info_cache",
+        "SELECT version_id, java_path, max_memory_mb, jdwp_enabled, jdwp_param, custom_jvm_params, forgeguard_disabled FROM modpack_launch_options",
+        "SELECT id, draft_id, run_number, modpack_name, modpack_id, version, mc_version, loader, mods_signature, tested_at, duration_ms FROM mod_side_test_run",
+        "SELECT run_id, platform, project_id, file_id, slug, hash, original_side, tested_side, source, reusable FROM mod_side_history",
+    ] {
+        db.prepare(sql)?;
+    }
+    Ok(())
+}
+
+fn migrate(db: &mut Connection, new: bool) -> Result<()> {
+    if !new && version(db)? == VERSION {
+        return validate(db);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let from = if new {
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        0
+    } else {
+        let from = version(&tx)?;
+        let check: String = tx.pragma_query_value(None, "quick_check", |r| r.get(0))?;
+        ensure!(check == "ok", "启动器数据库完整性检查失败：{check}");
+        from
+    };
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(from as usize) {
+        tx.execute_batch(sql)
+            .with_context(|| format!("升级启动器数据库至v{}失败", index + 1))?;
+    }
+    validate(&tx)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.commit()?;
+    tracing::info!(from, to = VERSION, "启动器数据库已初始化");
+    Ok(())
+}
+
+pub fn initialize(file: &Path) -> Result<()> {
+    if file.try_exists()? {
+        let mut db = connect(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        return migrate(&mut db, false);
+    }
+    // A crash during first launch must not leave an unowned or partial data.db.
+    let staging = file.with_file_name(format!(".data-{}.tmp", uuid::Uuid::now_v7()));
+    std::fs::File::create_new(&staging)?;
+    let result = (|| {
+        let mut db = connect(&staging, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        migrate(&mut db, true)?;
+        db.close().map_err(|(_, e)| e)?;
+        ensure!(!file.try_exists()?, "启动器数据文件已存在");
+        std::fs::rename(&staging, file)?;
+        Ok(())
+    })();
+    if result.is_err()
+        && let Err(error) = std::fs::remove_file(&staging)
+    {
+        tracing::warn!(%error, "清理临时数据库失败");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

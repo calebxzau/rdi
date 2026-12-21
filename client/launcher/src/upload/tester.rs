@@ -517,6 +517,7 @@ impl Tests {
 /// What one run needs from the draft.
 pub struct Input {
     pub target: Target,
+    pub(super) history: super::history::Snapshot,
     /// The draft, for the task's dedupe key.
     pub draft_id: String,
     /// The pack's name, for the task title.
@@ -566,6 +567,7 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
     let key = task_key(&input.draft_id, target);
     let (tasks, handle) = (needs.room.install.tasks.clone(), needs.room.install.runtime.clone());
     let worker = tests.clone();
+    let started = Instant::now();
     let task = tasks.submit_steps(&handle, title, key, steps(target), move |ctx| {
         let result = match target {
             Target::Join => execute_join(&worker, run, &input, &mods, &needs, &ctx),
@@ -592,6 +594,12 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
         let state = worker.end(target, run, exit, failure);
         match state.status {
             Status::Passed => {
+                if matches!(result, Ok(End::Passed)) && !cancelled
+                    && let Err(error) = super::history::record(&needs.room.play.database, &input, run, &state, &mods, started.elapsed())
+                {
+                    tracing::warn!(error = %format!("{error:#}"), "保存进服测试分端记录失败");
+                    ctx.event("进服测试已通过，但未能保存本地Mod分端记录");
+                }
                 ctx.finish(format!("{}通过，用时{}秒", target.label(), state.pass_seconds.unwrap_or_default()));
                 Ok(())
             }

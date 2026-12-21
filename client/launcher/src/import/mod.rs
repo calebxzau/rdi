@@ -37,16 +37,16 @@ mod tests {
             }
         }
         let db = root.join("data.db");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("PRAGMA application_id=5391433; PRAGMA user_version=5; CREATE TABLE minecraft_installation(path TEXT);").unwrap();
+        crate::data_db::initialize(&db).unwrap();
+        let conn = crate::data_db::open(&db).unwrap();
         conn.execute(
-            "INSERT INTO minecraft_installation VALUES (?1)",
+            "INSERT INTO minecraft_installation VALUES (?1, 0, 0)",
             [root.to_str().unwrap()],
         )
         .unwrap();
         assert_eq!(scanner::scan(&db, &root.join("managed")).len(), 4);
         assert!(scanner::scan(&db, &root).is_empty());
-        conn.execute_batch("PRAGMA user_version=6;").unwrap();
+        conn.execute_batch("PRAGMA user_version=7;").unwrap();
         assert!(scanner::scan(&db, &root.join("managed")).is_empty());
         assert!(scanner::scan(&root.join("missing.db"), &root).is_empty());
         assert!(!root.join("missing.db").exists());

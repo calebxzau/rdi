@@ -342,6 +342,80 @@ fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
 }
 
 #[test]
+fn only_complete_join_runs_commit_their_own_side_snapshot() -> anyhow::Result<()> {
+    let dir = TestDir::new("rdi-side-history");
+    let db = crate::data_db::path(&dir);
+    crate::data_db::initialize(&db)?;
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(dir.join("root"));
+    let mut mods = vec![mr("a", 1, Side::Both), mr("b", 2, Side::Client)];
+    mods[1].client_only_override = true;
+    for m in &mods {
+        cache_jar(&cache, m);
+    }
+    let id = drafts.insert_read(loaded("forge", mods), &cache);
+    drafts.with(&id, |draft| {
+        draft.form.name = "修订包名".into();
+        draft.form.version = "1.1".into();
+        draft.set_sides(&[("a".into(), Side::Client)])
+    })?;
+    let (input, tests) = drafts.test_input(&id, Target::Join)?;
+    let (server, _) = drafts.test_input(&id, Target::Server)?;
+    let mods = super::testrun::run_mods(&input.mods, input.fabric);
+    let store = |input: &super::tester::Input, run, state: &super::testrun::State| {
+        super::history::record(&db, input, run, state, &mods, Duration::from_secs(8))
+    };
+    let conn = crate::data_db::open(&db)?;
+    let count = || conn.query_row("SELECT count(*) FROM mod_side_test_run", [], |r| r.get::<_, i64>(0));
+    let run = tests.begin(Target::Server, signature(&mods))?;
+    tests.line(Target::Server, run, "Done (4.2s)! For help", "");
+    store(&server, run, &tests.end(Target::Server, run, Some(Some(0)), None))?;
+    let run = tests.begin(Target::Join, signature(&mods))?;
+    store(&input, run, &tests.end(Target::Join, run, None, Some("failed".into())))?;
+    let run = tests.begin(Target::Join, signature(&mods))?;
+    tests.request_stop(Target::Join, run);
+    store(&input, run, &tests.end(Target::Join, run, None, None))?;
+    assert_eq!(count()?, 0);
+
+    let run = tests.begin(Target::Join, signature(&mods))?;
+    tests.pass(Target::Join, run);
+    let state = tests.end(Target::Join, run, None, None);
+    drafts.with(&id, |draft| draft.set_sides(&[("a".into(), Side::Both)]))?;
+    assert!(super::history::record(&db, &input, run, &state, &mods[..1], Duration::ZERO).is_err());
+    conn.execute_batch("CREATE TRIGGER reject_row BEFORE INSERT ON mod_side_history
+                        WHEN NEW.slug='b' BEGIN SELECT RAISE(ABORT,'test rollback'); END;")?;
+    assert!(store(&input, run, &state).is_err());
+    assert_eq!(count()?, 0);
+    conn.execute_batch("DROP TRIGGER reject_row")?;
+    store(&input, run, &state)?;
+    store(&input, run, &state)?;
+    assert_eq!(count()?, 1);
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM mod_side_history h JOIN mod_side_test_run t ON t.id=h.run_id
+         WHERE modpack_name='修订包名' AND version='1.1' AND duration_ms=8000 AND tested_side='client'
+         AND ((slug='a' AND original_side='both' AND reusable=1) OR (slug='b' AND reusable=0))",
+        [], |r| r.get(0),
+    )?;
+    assert_eq!(n, 2);
+
+    // Reopen the recorded run from a different draft. Local hits need no Master request.
+    let other = drafts.insert_read(loaded("forge", vec![mr("a", 1, Side::Both)]), &cache);
+    let server = crate::mcp::tests::FakeServer::new(vec![]);
+    let runtime = tokio::runtime::Runtime::new()?;
+    drafts.with(&other, |draft| {
+        runtime.block_on(super::sides::apply(draft.pack_mut()?, &db, server.client().server()));
+        let view = draft.view();
+        assert_eq!(view["mods"][0]["side"], "client");
+        assert_eq!(view["mods"][0]["side_evidence"]["source"], "local");
+        assert!(server.hits.lock().unwrap().is_empty());
+        Ok(())
+    })?;
+    conn.execute("DELETE FROM mod_side_test_run", [])?;
+    assert_eq!(conn.query_row("SELECT count(*) FROM mod_side_history", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
 fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     let dir = TestDir::new("rdi-a6d-gate");
     let drafts = Drafts::new(dir.join("root"));

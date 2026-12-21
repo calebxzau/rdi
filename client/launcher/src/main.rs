@@ -14,6 +14,7 @@ mod settings_ui;
 mod rdipack2;
 mod rdipack2_ui;
 mod paths;
+mod data_db;
 mod startup;
 mod credentials;
 mod msa_sessions;
@@ -157,6 +158,9 @@ fn run() -> anyhow::Result<()> {
         drop(instance);
         update::relaunch(&launcher);
         return Ok(());
+    }
+    if let Err(error) = data_db::initialize(&data_db::path(&data)) {
+        tracing::error!(error = %format!("{error:#}"), "初始化启动器数据库失败，保留原文件");
     }
     // Captured once at start before any background update can swap the binary on disk, so
     // `pending::confirm` can prove this running process really is the pending new launcher.
