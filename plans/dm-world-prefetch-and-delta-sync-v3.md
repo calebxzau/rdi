@@ -1,6 +1,8 @@
 # DM存档同步与锚点差量预下载实施计划 v3
 
-2026-12-20 · **正式定稿版架构与协议详规（待按阶段实施）** · 首批支持Minecraft 1.21.1 NeoForge · 演进自[v2](dm-world-prefetch-and-delta-sync-v2.md)与[原方案](dm-world-prefetch-and-delta-sync.md)
+2026-12-20 · **正式定稿版架构与协议详规** · 首批支持Minecraft 1.21.1 NeoForge · 演进自[v2](dm-world-prefetch-and-delta-sync-v2.md)与[原方案](dm-world-prefetch-and-delta-sync.md)
+
+实施进度见[本地验收记录](dm/p0e-v3-validation.md)。P0a至P0d已接入，P0e已完成双客户端交接与部分故障验证。下文保留原始设计和完整验收目标。
 
 ## 1. 目标、原则与v2→v3核心调整
 
@@ -188,6 +190,7 @@
    - 源码`RegionFile.java:130-152,175-200`在区块头截断、压缩数据截断、压缩ID非法或外置`.mcc`丢失时均仅记日志并返回`null`，`IOWorker.loadAsync()`随之包装为`Optional.empty()`，与真正空槽（`offset == 0`）无法区分，极易导致损坏的实体/POI区块被误当空槽`DELETE`。
    - DM读取未加载区块（FIFO读与`runFinal`读盘扫描）必须显式返回三态**`ChunkReadResult = Present(bytes/tag) | Absent | Corrupt(reason)`**：
      - 仅当明确确认槽位`offset == 0`（或区域文件不存在）时返回`Absent`（允许`DELETE`）；
+     - 原版首次只读打开区域也会创建**0字节**的`.mca`。此时没有可核验的槽位偏移，禁止据此删除或覆盖任何已知记录。排队读取和退出读盘都要确认对应`.mcc`不存在、当前服务端基准与本地已确认清单均无该槽记录，才允许将该槽按空处理。任一检查不通过则中止提交。无磁盘底本且所有内存POI覆盖项均为空时，省略合成的空`Sections`记录。详见[实测](dm/p0b-1-validation.md)。
      - 任一头截断、流截断、非法压缩ID、解压异常或缺失`.mcc`均返回`Corrupt` → **整轮采集或最终提交立即中止失败，保留服务端上一健康存档**。
 
 ### 3.2 主线程同一`ServerTickEvent.Post`步骤、后台收尾与退出保存完整性判定（P0-7/P0-10/P0-11/P0-12）
@@ -201,7 +204,7 @@
 2. **开启`DmStrictCaptureGuard`，主线程冻结全部核心数据**：
    - 记录`capturedAtMs`（MCA秒级取`/1000`）；
    - 按3.1.3构造并压平`level.dat`；
-   - 遍历`server.playerList.players`，调`player.saveWithoutId(CompoundTag())`压平为`byte[]`（同步保存`stats/`、`advancements/`并触发`EventHooks.firePlayerSavingEvent`）；
+   - 遍历`server.playerList.players`，调`player.saveWithoutId(CompoundTag())`压平玩家NBT，用原版编码器将统计和进度冻结为UTF-8 JSON，保留`EventHooks.firePlayerSavingEvent`。后台只对NBT做GZIP压缩。周期采集只对已冻结的具体路径跳过磁盘写入状态校验，离线玩家档和最终退出保存仍执行原有检查。
    - 调用各维度`dataStorage.save()`，在`SavedData.save`中拦截已深拷贝的`copied`并压平为`byte[]`，触发`LevelEvent.Save(level)`后捕获`saveTasks = AccessorIOUtilities.rdi$getSaveDataTasks()`；
    - 对`keepSet`三类区块：地形按3.1.4策略（默认所有已加载列调`ChunkSerializer.write`+`ChunkDataEvent.Save`后直接`NbtIo.write`压平，需读的未加载列投递FIFO `chunkMap.read(pos)`）；实体已加载列调`serializeEntities`压平，未加载列投递FIFO `entityStorage.simpleRegionStorage.read(pos)`；POI提取内存覆盖层并按需投递FIFO `poiStorage.read(pos)`；
    - 冻结本轮截止代号`captureGen = writeGeneration.get()`，关闭守卫并把脱离的批次交后台虚拟线程。

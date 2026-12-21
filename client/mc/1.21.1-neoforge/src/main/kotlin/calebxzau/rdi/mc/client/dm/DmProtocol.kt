@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.*
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
@@ -7,7 +8,7 @@ import java.io.OutputStream
 import java.util.UUID
 
 object DmProtocol {
-    private val PREFACE = byteArrayOf('D'.code.toByte(), 'M'.code.toByte(), 'G'.code.toByte(), '1'.code.toByte())
+    private val PREFACE = byteArrayOf('D'.code.toByte(), 'M'.code.toByte(), 'G'.code.toByte(), '2'.code.toByte())
     const val ROLE_CONTROL: Int = 1
     const val ROLE_ATTACH: Int = 2
     const val ROLE_CONTROL_CLAIM: Int = 3
@@ -22,10 +23,11 @@ object DmProtocol {
     const val MASTER_UNAVAILABLE: Int = 9
     const val CLAIM_REFUSED: Int = 10
     const val TICKET_REFUSED: Int = 11
+    const val VERSION_OUTDATED = 13
     const val NOT_OWNER: Int = 12
 
     /** [ticket] proves who is registering; [claimId] is the takeover claim this player was elected with, if any. */
-    fun writeRegister(output: OutputStream, hostId: UUID, ticket: String, claimId: UUID? = null) {
+    internal fun writeRegister(output: OutputStream, hostId: UUID, ticket: String, base: Version, claimId: UUID? = null) {
         val data = DataOutputStream(output)
         data.write(PREFACE)
         data.writeByte(if (claimId == null) ROLE_CONTROL else ROLE_CONTROL_CLAIM)
@@ -36,9 +38,10 @@ object DmProtocol {
             data.writeLong(claimId.leastSignificantBits)
         }
         val ticketBytes = ticket.toByteArray(Charsets.US_ASCII)
-        require(ticketBytes.size in 1..0xFFFF) { "DM票据长度无效" }
+        require(ticketBytes.size in 1..2048) { "DM票据长度无效" }
         data.writeShort(ticketBytes.size)
         data.write(ticketBytes)
+        data.version(base)
         data.flush()
     }
 
@@ -57,6 +60,7 @@ object DmProtocol {
             MASTER_UNAVAILABLE -> RegistrationReply.MasterUnavailable
             CLAIM_REFUSED -> RegistrationReply.ClaimRefused
             TICKET_REFUSED -> RegistrationReply.TicketRefused
+            VERSION_OUTDATED -> RegistrationReply.VersionOutdated
             NOT_OWNER -> RegistrationReply.NotOwner
             else -> error("未知DM网关注册响应")
         }
@@ -101,6 +105,7 @@ object DmProtocol {
         data object MasterUnavailable : RegistrationReply
         data object ClaimRefused : RegistrationReply
         data object TicketRefused : RegistrationReply
+        data object VersionOutdated : RegistrationReply
         data object NotOwner : RegistrationReply
     }
 

@@ -18,6 +18,7 @@ struct State {
     gateway_healthy: bool,
     sync_required: bool,
     last_heartbeat: Option<Instant>,
+    gateway_instance: Option<Uuid>,
     sessions: HashMap<Uuid, SessionRequest>,
     /// Sessions whose host announced it is shutting down: still connected so its final checkpoint
     /// can upload, but no longer joinable or open to takeover.
@@ -31,6 +32,7 @@ impl Default for Presence {
                 gateway_healthy: false,
                 sync_required: true,
                 last_heartbeat: None,
+                gateway_instance: None,
                 sessions: HashMap::new(),
                 leaving: HashMap::new(),
             })),
@@ -38,22 +40,40 @@ impl Default for Presence {
     }
 }
 
+impl State {
+    fn check_active_instance(&self, instance: Uuid) -> Result<(), String> {
+        if self.gateway_instance != Some(instance) {
+            return Err("stale gateway instance".into());
+        }
+        Ok(())
+    }
+}
+
 impl Presence {
-    pub async fn heartbeat(&self) -> bool {
+    /// A replacement must have observed the instance it is replacing. A delayed
+    /// first heartbeat cannot displace a running gateway, even after clock rollback.
+    pub async fn heartbeat(&self, instance: Uuid, previous: Option<Uuid>) -> Result<bool, Uuid> {
         let mut state = self.state.lock().await;
-        if state
-            .last_heartbeat
-            .is_some_and(|last| last.elapsed() > HEARTBEAT_EXPIRY)
+        if let Some(active) = state.gateway_instance
+            && active != instance
+            && previous != Some(active)
         {
+            return Err(active);
+        }
+        if state.gateway_instance != Some(instance) {
+            state.gateway_instance = Some(instance);
             state.sync_required = true;
         }
+        expire(&mut state);
         state.gateway_healthy = true;
         state.last_heartbeat = Some(Instant::now());
-        state.sync_required
+        Ok(state.sync_required)
     }
 
-    pub async fn sync(&self, sessions: Vec<SessionRequest>) -> Result<(), String> {
+    pub async fn sync(&self, instance: Uuid, sessions: Vec<SessionRequest>) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        state.check_active_instance(instance)?;
+        expire(&mut state);
         if !state.gateway_healthy {
             return Err("gateway heartbeat has not been received".into());
         }
@@ -64,13 +84,21 @@ impl Presence {
         let State {
             sessions, leaving, ..
         } = &mut *state;
-        leaving.retain(|host, session| sessions.get(host).is_some_and(|s| s.session_id == *session));
+        leaving
+            .retain(|host, session| sessions.get(host).is_some_and(|s| s.session_id == *session));
         state.sync_required = false;
         Ok(())
     }
 
-    pub async fn online(&self, host_id: Uuid, session: SessionRequest) -> Result<(), String> {
+    pub async fn online(
+        &self,
+        instance: Uuid,
+        host_id: Uuid,
+        session: SessionRequest,
+    ) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        state.check_active_instance(instance)?;
+        expire(&mut state);
         if !state.gateway_healthy || state.sync_required {
             return Err("gateway synchronization is required".into());
         }
@@ -97,8 +125,14 @@ impl Presence {
         current
     }
 
-    pub async fn offline(&self, host_id: Uuid, session_id: Uuid) {
+    pub async fn offline(
+        &self,
+        instance: Uuid,
+        host_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        state.check_active_instance(instance)?;
         if state
             .sessions
             .get(&host_id)
@@ -107,17 +141,17 @@ impl Presence {
             state.sessions.remove(&host_id);
             state.leaving.remove(&host_id);
         }
+        Ok(())
+    }
+
+    pub async fn is_instance_accepted(&self, instance: Uuid) -> bool {
+        let state = self.state.lock().await;
+        state.check_active_instance(instance).is_ok()
     }
 
     pub async fn state_for(&self, host_id: Uuid) -> (PresenceState, Option<u16>) {
         let mut state = self.state.lock().await;
-        if state
-            .last_heartbeat
-            .is_some_and(|last| last.elapsed() > HEARTBEAT_EXPIRY)
-        {
-            state.gateway_healthy = false;
-            state.sync_required = true;
-        }
+        expire(&mut state);
         if !state.gateway_healthy || state.sync_required {
             return (PresenceState::Unavailable, None);
         }
@@ -149,9 +183,13 @@ impl Presence {
 }
 
 fn expire(state: &mut State) {
+    expire_at(state, Instant::now());
+}
+
+fn expire_at(state: &mut State, now: Instant) {
     if state
         .last_heartbeat
-        .is_some_and(|last| last.elapsed() > HEARTBEAT_EXPIRY)
+        .is_some_and(|last| now.duration_since(last) > HEARTBEAT_EXPIRY)
     {
         state.gateway_healthy = false;
         state.sync_required = true;
@@ -161,6 +199,7 @@ fn expire(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const GW: Uuid = Uuid::from_u128(0x019aa000000070008000000000000001);
 
     fn session(host_id: Uuid, session_id: Uuid) -> SessionRequest {
         SessionRequest {
@@ -176,10 +215,10 @@ mod tests {
         let host_id = Uuid::now_v7();
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
-        presence.heartbeat().await;
-        presence.sync(vec![]).await.unwrap();
+        presence.heartbeat(GW, None).await.unwrap();
+        presence.sync(GW, vec![]).await.unwrap();
         presence
-            .online(host_id, session(host_id, first))
+            .online(GW, host_id, session(host_id, first))
             .await
             .unwrap();
         assert!(!presence.leaving(host_id, second).await);
@@ -190,25 +229,28 @@ mod tests {
         ));
         assert!(presence.has_active_session(host_id, first).await);
         // A gateway resync that still lists the session keeps the mark.
-        presence.sync(vec![session(host_id, first)]).await.unwrap();
+        presence
+            .sync(GW, vec![session(host_id, first)])
+            .await
+            .unwrap();
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Leaving
         ));
-        presence.offline(host_id, first).await;
+        presence.offline(GW, host_id, first).await.unwrap();
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Offline
         ));
 
         presence
-            .online(host_id, session(host_id, first))
+            .online(GW, host_id, session(host_id, first))
             .await
             .unwrap();
         assert!(presence.leaving(host_id, first).await);
         // The next host's session is online, not leaving.
         presence
-            .online(host_id, session(host_id, second))
+            .online(GW, host_id, session(host_id, second))
             .await
             .unwrap();
         assert!(matches!(
@@ -223,22 +265,22 @@ mod tests {
         let host_id = Uuid::now_v7();
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
-        assert!(presence.heartbeat().await);
-        presence.sync(vec![]).await.unwrap();
+        assert!(presence.heartbeat(GW, None).await.unwrap());
+        presence.sync(GW, vec![]).await.unwrap();
         presence
-            .online(host_id, session(host_id, first))
+            .online(GW, host_id, session(host_id, first))
             .await
             .unwrap();
         presence
-            .online(host_id, session(host_id, second))
+            .online(GW, host_id, session(host_id, second))
             .await
             .unwrap();
-        presence.offline(host_id, first).await;
+        presence.offline(GW, host_id, first).await.unwrap();
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Online
         ));
-        presence.offline(host_id, second).await;
+        presence.offline(GW, host_id, second).await.unwrap();
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Offline
@@ -246,13 +288,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_expiry_is_strict() {
+        let presence = Presence::default();
+        presence.heartbeat(GW, None).await.unwrap();
+        presence.sync(GW, vec![]).await.unwrap();
+        let mut state = presence.state.lock().await;
+        let deadline = state.last_heartbeat.unwrap() + HEARTBEAT_EXPIRY;
+        expire_at(&mut state, deadline - Duration::from_nanos(1));
+        assert!(!state.sync_required);
+        expire_at(&mut state, deadline);
+        assert!(!state.sync_required);
+        expire_at(&mut state, deadline + Duration::from_nanos(1));
+        assert!(state.sync_required);
+    }
+
+    #[tokio::test]
     async fn heartbeat_after_expiry_requires_full_sync() {
         let presence = Presence::default();
         let host_id = Uuid::now_v7();
-        presence.heartbeat().await;
-        presence.sync(vec![]).await.unwrap();
+        presence.heartbeat(GW, None).await.unwrap();
+        presence.sync(GW, vec![]).await.unwrap();
         presence
-            .online(host_id, session(host_id, Uuid::now_v7()))
+            .online(GW, host_id, session(host_id, Uuid::now_v7()))
             .await
             .unwrap();
         {
@@ -263,15 +320,78 @@ mod tests {
             presence.state_for(host_id).await.0,
             PresenceState::Unavailable
         ));
-        assert!(presence.heartbeat().await);
+        assert!(presence.heartbeat(GW, None).await.unwrap());
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Unavailable
         ));
-        presence.sync(vec![]).await.unwrap();
+        presence.sync(GW, vec![]).await.unwrap();
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Offline
+        ));
+    }
+
+    #[tokio::test]
+    async fn gateway_instance_switch_forces_sync_and_fences_stale_requests() {
+        let presence = Presence::default();
+        let host_a = Uuid::now_v7();
+        let host_b = Uuid::now_v7();
+        let s1 = Uuid::now_v7();
+        let s2 = Uuid::now_v7();
+        let g1 = Uuid::now_v7();
+        let g2 = Uuid::now_v7();
+
+        // G1 boots, syncs, registers host_a/s1.
+        assert!(presence.heartbeat(g1, None).await.unwrap());
+        presence.sync(g1, vec![]).await.unwrap();
+        presence
+            .online(g1, host_a, session(host_a, s1))
+            .await
+            .unwrap();
+        assert!(matches!(
+            presence.state_for(host_a).await,
+            (PresenceState::Online, Some(26000))
+        ));
+
+        // G2 restarts immediately (<1s later): master detects new instance and requires sync!
+        assert_eq!(presence.heartbeat(g2, None).await, Err(g1));
+        assert!(presence.heartbeat(g2, Some(g1)).await.unwrap());
+        assert_eq!(presence.heartbeat(Uuid::now_v7(), Some(g1)).await, Err(g2));
+        assert!(matches!(
+            presence.state_for(host_a).await,
+            (PresenceState::Unavailable, None)
+        ));
+
+        // Stale requests from retired G1 are rejected (cannot resurrect or wipe!).
+        assert!(presence.heartbeat(g1, None).await.is_err());
+        assert!(presence.sync(g1, vec![session(host_a, s1)]).await.is_err());
+        assert!(
+            presence
+                .online(g1, host_a, session(host_a, s1))
+                .await
+                .is_err()
+        );
+        assert!(!presence.is_instance_accepted(g1).await);
+        assert!(presence.is_instance_accepted(g2).await);
+
+        // G2 finishes empty snapshot -> host_a is Offline, host_b comes Online on G2.
+        presence.sync(g2, vec![]).await.unwrap();
+        assert!(matches!(
+            presence.state_for(host_a).await,
+            (PresenceState::Offline, None)
+        ));
+        presence
+            .online(g2, host_b, session(host_b, s2))
+            .await
+            .unwrap();
+
+        // Late DELETE from G1 or for old session s1 cannot touch host_b/s2.
+        assert!(presence.offline(g1, host_b, s2).await.is_err());
+        presence.offline(g2, host_b, s1).await.unwrap();
+        assert!(matches!(
+            presence.state_for(host_b).await,
+            (PresenceState::Online, Some(26000))
         ));
     }
 }

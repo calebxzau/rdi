@@ -26,7 +26,6 @@ class DmJoinScreen(
     private lateinit var hostIdBox: EditBox
     private var message = Component.literal(initialMessage)
     private var joinButton: Button? = null
-    private var redownloadButton: Button? = null
     private var takeoverButton: Button? = null
     /** The room last found without a host; the takeover button acts on it until the ID or the query changes. */
     private var offlineRoom: OfflineRoom? = null
@@ -39,10 +38,8 @@ class DmJoinScreen(
         initialHostId?.let { hostIdBox.value = it.toString() }
         hostIdBox.setResponder { forgetOfflineRoom() }
         addRenderableWidget(hostIdBox)
-        joinButton = addRenderableWidget(Button.builder(Component.literal("加入/重连")) { join(false) }
-            .bounds(width / 2 - 120, height / 2 + 5, 115, 20).build()).also { it.active = !waiting }
-        redownloadButton = addRenderableWidget(Button.builder(Component.literal("重新下载资料")) { join(true) }
-            .bounds(width / 2 + 5, height / 2 + 5, 115, 20).build()).also { it.active = !waiting }
+        joinButton = addRenderableWidget(Button.builder(Component.literal("加入/重连")) { join() }
+            .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build()).also { it.active = !waiting }
         takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
             .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
             .also { it.visible = offlineRoom != null }
@@ -50,13 +47,13 @@ class DmJoinScreen(
             .bounds(width / 2 - 120, height / 2 + 59, 240, 20).build())
         if (autoJoin) {
             autoJoin = false
-            join(false)
+            join()
         }
     }
 
     internal fun showMessage(text: String) { message = Component.literal(text) }
 
-    private fun join(forceDownload: Boolean) {
+    private fun join() {
         val id = runCatching { UUID.fromString(hostIdBox.value.trim()) }.getOrElse {
             message = Component.literal("房间ID格式无效")
             return
@@ -71,7 +68,6 @@ class DmJoinScreen(
         val token = generation.incrementAndGet()
         forgetOfflineRoom()
         joinButton?.active = false
-        redownloadButton?.active = false
         message = Component.literal("正在查询房间…")
         executor.submit {
             runCatching {
@@ -85,12 +81,7 @@ class DmJoinScreen(
                         return@runCatching null
                     }
                 }
-                val cache = DmWorldCache(Minecraft.getInstance().gameDirectory.toPath(), id)
-                val downloadBps = if (forceDownload || !cache.isPrepared) {
-                    update(token, "正在下载世界资料…")
-                    cache.downloadAndReplace(client) { generation.get() != token }.getOrThrow().downloadBps
-                } else null
-                val host = client.getHost(id).getOrThrow()
+                val host = room
                 if (host.gamePort == null || host.gamePort !in 1..65535) {
                     if (DmTakeoverService.canStartManually(host)) {
                         update(token, if (mods.detail == null) {
@@ -100,7 +91,7 @@ class DmJoinScreen(
                         })
                         offerTakeover(token, OfflineRoom(id, config))
                     } else {
-                        update(token, "世界资料已准备，房主当前离线")
+                        update(token, "房主当前离线")
                     }
                     return@runCatching null
                 }
@@ -111,14 +102,13 @@ class DmJoinScreen(
                 val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
                 JoinTarget(
                     id, config, endpoint.host, endpoint.port, host.gamePort, host.name,
-                    endpoint.gameAddress(host.gamePort), joinTicket, downloadBps,
+                    endpoint.gameAddress(host.gamePort), joinTicket, null,
                 )
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
                     if (generation.get() != token) return@execute
                     if (target == null) {
                         joinButton?.active = true
-                        redownloadButton?.active = true
                         return@execute
                     }
                     DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
@@ -136,7 +126,6 @@ class DmJoinScreen(
                 Minecraft.getInstance().execute {
                     if (generation.get() == token) {
                         joinButton?.active = true
-                        redownloadButton?.active = true
                     }
                 }
             }

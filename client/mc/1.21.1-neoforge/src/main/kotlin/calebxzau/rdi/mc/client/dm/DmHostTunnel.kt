@@ -21,7 +21,8 @@ private const val MAX_TICKET_REFUSALS = 3
 /** The gateway pings every 5s and drops a host after 20s of silence; the host gives up on the gateway as fast. */
 private const val CONTROL_SILENCE_MILLIS = 20_000L
 
-class DmHostTunnel(
+class DmHostTunnel internal constructor(
+    private val base: () -> calebxzau.rdi.mc.client.dm.v3.Version,
     private val endpoint: DmEndpoint,
     private val hostId: UUID,
     private val targetPort: Int,
@@ -43,6 +44,7 @@ class DmHostTunnel(
         ClaimRefused("接管资格已失效，或其他玩家正在接管这个房间"),
         TicketRefused("账号验证失败，请重启RDI启动器后再试"),
         LoginExpired("登录已过期，请重启RDI启动器后再试"),
+        VersionOutdated("房间存档已更新，请退出后重新打开房间"),
         NotOwner("房间已由其他玩家接管，请通过「加入DM房间」进入"),
         TakenOver("房间已由其他玩家接管，你断线后的改动不会进入房间。请保存并退出，再通过「加入DM房间」进入"),
     }
@@ -124,6 +126,7 @@ class DmHostTunnel(
             if (error is DmLoginExpiredException) throw TerminalException(TerminalFailure.LoginExpired)
             throw IOException("暂时无法验证账号", error)
         }
+        val opened = base()
         attempt.startWatchdog()
         val control = attempt.newSocket()
         attempt.controlSocket = control
@@ -135,7 +138,7 @@ class DmHostTunnel(
         control.soTimeout = 5000
         val output = control.getOutputStream()
         val input = DataInputStream(control.getInputStream())
-        attempt.withSetupDeadline(control) { DmProtocol.writeRegister(output, hostId, ticket, claimId) }
+        attempt.withSetupDeadline(control) { DmProtocol.writeRegister(output, hostId, ticket, opened, claimId) }
         val reply = attempt.withSetupDeadline(control) { DmProtocol.readRegistrationReply(input) }
         when (reply) {
             is DmProtocol.RegistrationReply.Ready -> {
@@ -151,6 +154,7 @@ class DmHostTunnel(
             DmProtocol.RegistrationReply.NoPort -> throw TerminalException(TerminalFailure.NoPort)
             DmProtocol.RegistrationReply.HostNotFound -> throw TerminalException(TerminalFailure.HostNotFound)
             DmProtocol.RegistrationReply.ClaimRefused -> throw TerminalException(TerminalFailure.ClaimRefused)
+            DmProtocol.RegistrationReply.VersionOutdated -> throw TerminalException(TerminalFailure.VersionOutdated)
             DmProtocol.RegistrationReply.NotOwner -> throw TerminalException(TerminalFailure.NotOwner)
             DmProtocol.RegistrationReply.TicketRefused -> {
                 // A ticket can run out on the way; a new one that is refused too will not get better.

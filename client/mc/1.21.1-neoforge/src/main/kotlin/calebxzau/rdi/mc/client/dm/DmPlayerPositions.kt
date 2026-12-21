@@ -24,7 +24,7 @@ class DmPlayerPositions {
         Files.list(directory).use { files ->
             files.filter { it.fileName.toString().endsWith(".dat") }.forEach { file ->
                 val id = runCatching { UUID.fromString(file.fileName.toString().removeSuffix(".dat")) }.getOrNull() ?: return@forEach
-                runCatching { NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap()) }
+                runCatching { NbtIo.readCompressed(file, NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES)) }
                     .onSuccess { tag -> chunkOf(tag)?.let { chunks.putIfAbsent(id, it); loaded++ } }
                     .onFailure { error -> logger.warn("Failed to read the position of DM player {}", id, error) }
             }

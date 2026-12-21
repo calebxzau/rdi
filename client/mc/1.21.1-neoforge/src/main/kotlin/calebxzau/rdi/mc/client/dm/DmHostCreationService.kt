@@ -1,5 +1,13 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.*
+import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
+import calebxzau.rdi.mc.syncchunk.SyncChunkKey
+import com.google.gson.JsonObject
+import net.minecraft.client.gui.screens.GenericMessageScreen
+import net.minecraft.client.gui.screens.TitleScreen
+import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
+import net.minecraft.world.level.storage.LevelStorageSource
 import net.minecraft.client.Minecraft
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
@@ -53,8 +61,8 @@ object DmHostCreationService {
         // LevelResource.ROOT is "."; resolve it before choosing a sibling staging directory.
         val root = runCatching { server.getWorldPath(LevelResource.ROOT).toRealPath() }
             .getOrElse { return Result.failure(IllegalStateException("无法定位当前世界目录", it)) }
-        val association = DmWorldAssociationStore.read(root).getOrElse { return Result.failure(it) }
-        if (association != null) return Result.failure(IllegalStateException("此世界已经关联DM房间：${association.hostId}"))
+        if (root.startsWith(minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm/hosting")))
+            return Result.failure(IllegalStateException("当前已在房间副本中"))
         val name = DmPackContext.defaultHostName(minecraft.user.name, pack.modpackName)
         val mods = runCatching { DmModFingerprints.local(server) }
             .getOrElse { error ->
@@ -63,6 +71,8 @@ object DmHostCreationService {
             }
         val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods)
         if (job != null) return Result.failure(IllegalStateException("DM房间创建正在进行"))
+        // Opening the pause screen itself triggers an autosave before the explicit flush.
+        DmStrictCaptureGuard.begin(server)
         job = next
         DmHostCreationScreen.update("正在准备", 0f, true, null)
         minecraft.setScreen(next.screen)
@@ -102,15 +112,6 @@ object DmHostCreationService {
         }
     }
 
-    fun retryAssociationSave() {
-        val current = job ?: return
-        val hostId = current.createdHost ?: return
-        if (current.minecraft.getSingleplayerServer() !== current.server) return
-        DmWorldAssociationStore.write(current.root, hostId).onSuccess {
-            finishCreated(current, hostId)
-        }.onFailure { error -> showFailure(current, "关联文件保存失败：${error.message ?: "未知错误"}", hostId, error) }
-    }
-
     private fun run(current: Job) {
         var tempDirectory: Path? = null
         current.worker = Thread.currentThread()
@@ -123,39 +124,79 @@ object DmHostCreationService {
                 Thread.sleep(25)
             }
             checkCurrentWorld(current)
-            showProgress("正在保存世界", 0f, true)
-            val saved = CompletableFuture<Boolean>()
-            current.server.execute { saved.complete(runCatching { current.server.saveEverything(false, true, true) }.getOrDefault(false)) }
-            check(saved.get(2, TimeUnit.MINUTES)) { "世界保存失败" }
-            check(!current.cancelled.get()) { "已取消DM房间创建" }
-            checkCurrentWorld(current)
-
-            tempDirectory = Files.createTempDirectory(current.root.parent, "rdi-dm-create-")
-            val archive = tempDirectory.resolve("world-init.zip")
-            showProgress("正在打包世界初始化资料", 0f, true)
-            DmWorldInitArchive.create(current.root, archive) { current.cancelled.get() }.getOrThrow()
-            check(!current.cancelled.get()) { "已取消DM房间创建" }
-            checkCurrentWorld(current)
-
-            current.uploadStarted = true
-            showProgress("正在上传DM房间资料", 0f, true)
-            var lastProgress = 0L
-            val host = DmHttpClient(current.config).createHost(current.name, current.pack.modpackId, current.pack.packVer, archive, current.mods) { sent, total ->
-                if (current.cancelled.get()) throw CancellationException("已取消上传")
-                if (sent == total || sent - lastProgress >= 256 * 1024) {
-                    lastProgress = sent
-                    showProgress("正在上传DM房间资料", if (total == 0L) 0f else sent.toFloat() / total, true)
-                }
-            }.getOrThrow()
-            current.createdHost = host.id
-            if (current.cancelled.get()) throw CancellationException("已取消DM房间创建")
-            checkCurrentWorld(current)
-
-            DmWorldAssociationStore.write(current.root, host.id).getOrElse { error ->
-                showFailure(current, "房间已创建：${host.id}；关联文件保存失败", host.id, error)
-                return
+            val dm = current.minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm")
+            Files.createDirectories(dm)
+            val bytes = Files.walk(current.root).use { paths ->
+                paths.filter { Files.isRegularFile(it) }.mapToLong { Files.size(it) }.sum()
             }
-            finishCreated(current, host.id)
+            check(Files.getFileStore(dm).usableSpace >= bytes + bytes / 5 + (512L shl 20)) { "磁盘剩余空间不足，无法保留原世界副本" }
+            showProgress("正在保存世界", 0f, true)
+            val saved = CompletableFuture<CompletableFuture<Void>>()
+            val guard = checkNotNull(DmStrictCaptureGuard.session(current.server))
+            val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2)
+            current.server.execute {
+                try {
+                    check(!current.cancelled.get() && DmStrictCaptureGuard.session(current.server) === guard)
+                    check(current.server.saveEverything(false, true, true)) { "世界保存失败" }
+                    saved.complete(AccessorIOUtilities.`rdi$getSaveDataTasks`())
+                } catch (error: Throwable) {
+                    saved.completeExceptionally(error)
+                }
+            }
+            val result = guard.health.saveResult(saved.get(2, TimeUnit.MINUTES), deadline)
+            check(result == FinalSaveResult.Success) { "建房保存失败：$result" }
+            check(!current.cancelled.get()) { "已取消DM房间创建" }
+            checkCurrentWorld(current)
+
+            val workspace = Files.createTempDirectory(dm, "create-")
+            tempDirectory = workspace
+            val archive = workspace.resolve("initial.dmin")
+            val player = requireNotNull(current.minecraft.player)
+            val pos = player.chunkPosition()
+            val center = SyncChunkKey(player.level().dimension().location().toString(), pos.x, pos.z)
+            val account = current.minecraft.user.profileId
+            fun active() { if (current.cancelled.get()) throw CancellationException() }
+            showProgress("正在准备房间存档", 0f, true)
+            val builder = DmWorldBuilder(workspace, null, ::active)
+            builder.capture(current.root, DmCheckpointKeepSet.build(emptySet(), listOf(center)), null, emptyMap())
+            val meta = JsonObject().apply {
+                addProperty("name", current.name)
+                addProperty("hostPlayerId", account.toString())
+                addProperty("modpackId", current.pack.modpackId.toString())
+                addProperty("packVer", current.pack.packVer)
+                addProperty("createRequestId", newCycle().toString())
+                addProperty("capturedAtMs", builder.time)
+                add("modFingerprint", current.mods.toJson())
+            }
+            builder.initial(meta.toString().encodeToByteArray(), archive)
+            val copy = workspace.resolve("copy")
+            showProgress("正在保留完整本机副本", 0f, true)
+            copyOriginal(current.root, copy, ::active)
+            DmWorldCache.removeLevelPlayer(copy).getOrThrow()
+            checkCurrentWorld(current)
+            active()
+            current.uploadStarted = true
+            val (id, version) = DmHttpClient(current.config).createWorld(archive, current.cancelled::get) { sent, total ->
+                active()
+                showProgress("正在上传房间存档", sent.toFloat() / total, true)
+            }.getOrThrow()
+            current.createdHost = id
+            val cache = DmWorldCache(current.minecraft.gameDirectory.toPath(), id, current.config, account)
+            cache.access(cancelled = { current.cancelled.get() }) { pool ->
+                val manifest = builder.target.copy(host = id)
+                require(manifest.version() == version)
+                pool.stage(manifest)
+                Files.newInputStream(archive).buffered().use { input ->
+                    Envelope.decodeFrames(input, StreamType.Initial, null, null, { error("初始存档不能依赖旧数据") },
+                        pool.store::put).getOrThrow()
+                }
+                pool.publish(manifest)
+                check(!Files.exists(cache.directory))
+                Files.createDirectories(cache.directory)
+                moveAtomic(copy, cache.world)
+                cache.session.open(version)
+            }
+            finishCreated(current, cache)
         } catch (error: CancellationException) {
             finishCancelled(current)
         } catch (error: Throwable) {
@@ -173,7 +214,8 @@ object DmHostCreationService {
             if (current.createdHost == null) finishWithoutHost(current, message)
             else showFailure(current, message, current.createdHost, error)
         } finally {
-            tempDirectory?.let { DmWorldInitArchive.deleteRecursively(it) }
+            DmStrictCaptureGuard.end(current.server)
+            tempDirectory?.let { calebxzau.rdi.mc.client.dm.v3.removeTree(it) }
             current.worker = null
             current.processing = false
         }
@@ -182,7 +224,7 @@ object DmHostCreationService {
     private fun finishCancelled(current: Job) {
         val hostId = current.createdHost
         when {
-            hostId != null -> showFailure(current, "房间已创建：${hostId}；创建已取消，可重试保存关联", hostId)
+            hostId != null -> showFailure(current, "房间已创建：${hostId}；已取消切换，可从房间列表重新打开", hostId)
             current.uploadStarted -> finishWithoutHost(current, "上传已取消，创建结果可能未知；不会自动重试")
             else -> finishWithoutHost(current, "已取消DM房间创建")
         }
@@ -207,21 +249,31 @@ object DmHostCreationService {
         check(result.get(5, TimeUnit.SECONDS)) { "世界已离开暂停状态，已停止创建房间" }
     }
 
-    private fun finishCreated(current: Job, hostId: UUID) {
+    internal fun copyOriginal(source: Path, copy: Path, active: () -> Unit) {
+        require(!copy.toAbsolutePath().normalize().startsWith(source.toAbsolutePath().normalize()))
+        Files.walk(source).use { paths ->
+            paths.forEach { path ->
+                active()
+                DmWorldDataCapture.rejectWindowsReparsePoint(path)
+                val relative = source.relativize(path)
+                if (relative.toString().replace('\\', '/').lowercase() in setOf("session.lock", "rdi/host.json")) return@forEach
+                require(!Files.isSymbolicLink(path)) { "原世界含符号链接，无法安全复制" }
+                val dest = copy.resolve(relative)
+                if (Files.isDirectory(path)) Files.createDirectories(dest) else Files.copy(path, dest)
+            }
+        }
+    }
+
+    private fun finishCreated(current: Job, cache: DmWorldCache) {
         current.minecraft.execute {
             if (job !== current) return@execute
             job = null
-            if (current.minecraft.getSingleplayerServer() === current.server) {
-                current.minecraft.setScreen(null)
-                if (current.cancelled.get()) {
-                    sendMessage(current.minecraft, "房间已创建：${hostId}；创建操作已取消，暂未托管")
-                    return@execute
-                }
-                DmHostService.start(hostId).onFailure { error ->
-                    logger.error("DM room {} was created but hosting failed", hostId, error)
-                    sendMessage(current.minecraft, "房间已创建：${hostId}；托管失败：${error.message ?: "未知错误"}")
-                }
-            }
+            val mc = current.minecraft
+            if (mc.getSingleplayerServer() !== current.server || current.cancelled.get()) return@execute
+            mc.level?.disconnect()
+            mc.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
+            WorldOpenFlows(mc, LevelStorageSource.createDefault(cache.directory))
+                .openWorld(DmWorldCache.WORLD_NAME) { mc.setScreen(TitleScreen()) }
         }
     }
 

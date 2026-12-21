@@ -83,7 +83,7 @@ class DmWorldSnapshotArchiveTest {
             assertEquals(false, metadata.get("restoreSafe").asBoolean)
             assertTrue(DmWorldSnapshotArchive.sha1(output.archive) { false }.matches(Regex("[0-9a-f]{40}")))
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 }

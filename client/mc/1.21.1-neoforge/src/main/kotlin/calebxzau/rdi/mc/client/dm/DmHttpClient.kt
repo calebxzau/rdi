@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.*
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.io.BufferedInputStream
@@ -38,9 +39,8 @@ data class DmHostInfo(
     val modpackId: UUID? = null,
     val packVer: String? = null,
     val checkpointSequence: Long = 0,
+    val checkpointManifestSha1: String? = null,
 )
-data class DmCheckpointDownload(val sequence: Long, val cycleId: UUID?)
-data class DmWorldDownload(val checkpoint: DmCheckpointDownload?, val downloadBps: Long?)
 data class DmCandidateMetrics(
     val startupMs: Long?,
     val maxMemoryBytes: Long,
@@ -64,31 +64,6 @@ data class DmGatewayInfo(
     val worldCheckpointApiVersion: Int? = null,
     val serverTimeSeconds: Long? = null,
 )
-data class DmWorldCheckpointLimits(
-    val maxUploadBytes: Long,
-    val maxWorldBytes: Long,
-    val maxJournalBytes: Long,
-    val maxFileBytes: Long,
-    val maxMetadataBytes: Long,
-    val maxWorldEntries: Int,
-    val maxPathBytes: Int,
-    val maxPathDepth: Int,
-)
-data class DmWorldCheckpointStatus(
-    val lastUploadSessionId: UUID?,
-    val lastUploadSequence: Long?,
-    val lastUploadCycleId: UUID?,
-    val appliedSequence: Long,
-    val baselineComplete: Boolean,
-    val limits: DmWorldCheckpointLimits,
-    val lastUploadSha1: String? = null,
-    val lastUploadZipBytes: Long? = null,
-)
-data class DmWorldCheckpointFile(val path: String, val bytes: Long, val sha1: String)
-data class DmWorldCheckpointFiles(val files: List<DmWorldCheckpointFile>, val directories: Set<String>)
-data class DmWorldCheckpointRegion(val path: String, val digest: String)
-data class DmWorldCheckpointReceipt(val sessionId: UUID, val sequence: Long, val cycleId: UUID, val uploadSha1: String, val uploadZipBytes: Long, val baselineComplete: Boolean, val appliedSequence: Long)
-/** Limits Master publishes so a client can fail fast before building an oversized cycle. */
 data class DmWorldSnapshotLimits(
     val maxUploadBytes: Long,
     val maxExpandedBytes: Long,
@@ -225,74 +200,51 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         }
     }
 
-    fun createHost(
-        name: String,
-        modpackId: UUID,
-        packVer: String,
-        archive: Path,
-        fingerprint: DmModFingerprint? = null,
-        onProgress: (Long, Long) -> Unit = { _, _ -> },
-    ): Result<DmHostInfo> = runCatching {
-        require(name.isNotBlank()) { "房间名称不能为空" }
-        require('\r' !in name && '\n' !in name) { "房间名称不能包含换行" }
-        require(Files.isRegularFile(archive)) { "初始化资料不存在" }
-        val boundary = "rdi-${UUID.randomUUID()}"
+    internal fun createWorld(archive: Path, cancelled: () -> Boolean = { false }, onProgress: (Long, Long) -> Unit): Result<Pair<UUID, Version>> = runCatching {
         val size = Files.size(archive)
-        fun field(field: String, value: String) = "--$boundary\r\nContent-Disposition: form-data; name=\"${field}\"\r\n\r\n$value\r\n"
-        val prefix = buildString {
-            append(field("name", name))
-            append(field("modpackId", modpackId.toString()))
-            append(field("packVer", packVer))
-            fingerprint?.let { append(field("modFingerprint", it.toJson().toString())) }
-        }.toByteArray(Charsets.UTF_8)
-        val filePrefix = "--$boundary\r\nContent-Disposition: form-data; name=\"worldInit\"; filename=\"world-init.zip\"\r\nContent-Type: application/zip\r\n\r\n".toByteArray(Charsets.UTF_8)
-        val suffix = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
-        val uploaded = java.util.concurrent.atomic.AtomicLong()
-        val request = playerRequest("hosts")
-            .header("Content-Type", "multipart/form-data; boundary=$boundary")
+        fun send(): JsonObject = sendCheckpointJson(playerRequest("hosts")
+            .header("Content-Type", "application/octet-stream")
             .POST(HttpRequest.BodyPublishers.ofInputStream {
-                SequenceInputStream(
-                    ByteArrayInputStream(prefix),
-                    SequenceInputStream(
-                        ByteArrayInputStream(filePrefix),
-                        SequenceInputStream(
-                            ProgressInputStream(Files.newInputStream(archive)) { value ->
-                                onProgress(uploaded.addAndGet(value), size)
-                            },
-                            ByteArrayInputStream(suffix),
-                        ),
-                    ),
-                )
-            })
-            .build()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-        hostInfo(parseResponse(response.body(), response.statusCode()))
+                ProgressInputStream(Files.newInputStream(archive)) { onProgress(it, size) }
+            }))
+        val result = try {
+            send()
+        } catch (e: java.io.IOException) {
+            if (cancelled() || Thread.currentThread().isInterrupted || generateSequence<Throwable>(e) { it.cause }
+                    .any { it is java.util.concurrent.CancellationException || it is InterruptedException }) throw e
+            send()
+        }
+        UUID.fromString(result.get("id").asString) to result.getAsJsonObject("version").asVersion()
     }
 
-    /** Measure just the successful ZIP request and copy, before extraction or world replacement. */
-    fun downloadWorld(id: UUID, destination: Path, initial: Boolean): Result<DmWorldDownload> = runCatching {
-        val path = if (initial) "world-init" else "world-checkpoint/download"
-        val request = playerRequest("hosts/$id/$path").GET().build()
-        destination.parent?.let(Files::createDirectories)
+    internal fun worldUpload(id: UUID, session: UUID, archive: Path, sha: String) = runCatching {
+        sendCheckpointJson(request("hosts/$id/world-checkpoint/upload")
+            .timeout(Duration.ofSeconds(DmWorldSyncTiming.UPLOAD_TIMEOUT_SECONDS))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-DM-Session", session.toString())
+            .header("X-DM-Upload-Sha1", sha)
+            .POST(HttpRequest.BodyPublishers.ofFile(archive))).asVersion()
+    }
+
+    internal fun worldStatus(id: UUID, session: UUID): Result<Pair<Version, String?>> = runCatching {
+        val data = checkpointJson("hosts/$id/world-checkpoint/status", session)
+        data.getAsJsonObject("version").asVersion() to data.stringOrNull("uploadSha1")
+    }
+
+    internal fun transfer(id: UUID, route: String, bytes: ByteArray, receive: (java.io.DataInputStream) -> Unit): Long? {
         val started = System.nanoTime()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
-        val contentType = response.headers().firstValue("Content-Type").orElse("")
-        if (!contentType.lowercase().startsWith("application/zip")) {
-            val body = response.body().use { it.readBytes().toString(Charsets.UTF_8) }
-            if (initial) parseResponse(body, response.statusCode()) else parseCheckpointResponse(body, response.statusCode())
-            error("DM服务器没有返回世界ZIP")
+        val response = client.send(playerRequest("hosts/$id/world-checkpoint/$route")
+            .header("Content-Type", "application/octet-stream")
+            .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build(), HttpResponse.BodyHandlers.ofInputStream())
+        var total = 0L
+        response.body().use { input ->
+            if (response.statusCode() != 200) {
+                parseCheckpointResponse(input.readNBytes(8192).decodeToString(), response.statusCode())
+                error("存档服务器响应无效")
+            }
+            receive(java.io.DataInputStream(ProgressInputStream(input) { total = it }.buffered(65536)))
         }
-        val bytes = response.body().use { input ->
-            require(response.statusCode() == 200) { "DM服务器返回HTTP${response.statusCode()}" }
-            Files.newOutputStream(destination).buffered().use { output -> input.copyTo(output) }
-        }
-        val elapsed = System.nanoTime() - started
-        val headers = response.headers()
-        val checkpoint = if (initial) null else DmCheckpointDownload(
-            headers.firstValue("X-DM-Checkpoint-Sequence").orElseThrow { IllegalStateException("世界checkpoint响应缺少序号") }.toLong(),
-            headers.firstValue("X-DM-Checkpoint-Cycle").map(UUID::fromString).orElse(null),
-        )
-        DmWorldDownload(checkpoint, if (bytes > 0 && elapsed > 0) bytesPerSecond(bytes, elapsed) else null)
+        return if (total >= 32768L) bytesPerSecond(total, System.nanoTime() - started) else null
     }
 
     fun isSessionMember(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
@@ -308,73 +260,6 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         val member = envelope.getAsJsonPrimitive("data")
         require(member != null && member.isBoolean) { "房间成员核验响应无效" }
         member.asBoolean
-    }
-
-    fun getWorldCheckpointStatus(hostId: UUID, sessionId: UUID): Result<DmWorldCheckpointStatus> = runCatching {
-        val data = checkpointJson("hosts/$hostId/world-checkpoint/status", sessionId)
-        val upload = data.get("lastUpload")?.takeUnless { it.isJsonNull }?.asJsonObject
-        val limits = parseCheckpointLimits(data.getAsJsonObject("limits") ?: error("世界checkpoint响应缺少limits"))
-        DmWorldCheckpointStatus(
-            upload?.get("sessionId")?.asString?.let(UUID::fromString),
-            upload?.get("sequence")?.asLong,
-            upload?.get("cycleId")?.asString?.let(UUID::fromString),
-            data.get("appliedSequence").asLong,
-            data.get("baselineComplete").asBoolean,
-            limits,
-            upload?.get("uploadSha1")?.asString,
-            upload?.get("uploadZipBytes")?.asLong,
-        )
-    }
-
-    fun getWorldCheckpointFiles(hostId: UUID, sessionId: UUID): Result<DmWorldCheckpointFiles> = runCatching {
-        val data = checkpointJson("hosts/$hostId/world-checkpoint/files", sessionId)
-        val files = data.getAsJsonArray("files").map { value ->
-            val item = value.asJsonObject
-            DmWorldCheckpointFile(item.get("path").asString, item.get("bytes").asLong, item.get("sha1").asString)
-        }
-        val directories = data.getAsJsonArray("directories")?.map { it.asString }?.toSet() ?: emptySet()
-        DmWorldCheckpointFiles(files, directories)
-    }
-
-    fun getWorldCheckpointRegions(hostId: UUID, sessionId: UUID): Result<List<DmWorldCheckpointRegion>> = runCatching {
-        val data = checkpointJson("hosts/$hostId/world-checkpoint/regions", sessionId)
-        data.getAsJsonArray("regions").map { value ->
-            val item = value.asJsonObject
-            DmWorldCheckpointRegion(item.get("path").asString, item.get("digest").asString)
-        }
-    }
-
-    fun getWorldCheckpointRegion(hostId: UUID, sessionId: UUID, path: String): Result<List<DmRegionSlot>> = runCatching {
-        val response = client.send(
-            request("hosts/$hostId/world-checkpoint/regions/${path.trimStart('/')}")
-                .header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(30)).GET().build(),
-            HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
-        )
-        val envelope = JsonParser.parseString(response.body()).asJsonObject
-        if (response.statusCode() != 200 || envelope.get("code")?.asInt != 0) {
-            throw SyncChunkRequestError("Http${response.statusCode()}", envelope.stringOrNull("msg") ?: "DM服务器请求失败")
-        }
-        envelope.get("data").asJsonArray.map { value -> DmRegionSlot(value.asJsonObject.get("timestamp").asInt, value.asJsonObject.get("sectorCount").asInt) }
-    }
-
-    fun uploadWorldCheckpoint(hostId: UUID, archive: Path, sessionId: UUID, sequence: Long, cycleId: UUID, sha1: String): Result<DmWorldCheckpointReceipt> = runCatching {
-        require(Files.isRegularFile(archive)) { "世界checkpointZIP不存在" }
-        val request = request("hosts/$hostId/world-checkpoint")
-            .header("Content-Type", "application/zip")
-            .header("X-DM-Session", sessionId.toString())
-            .header("X-DM-Checkpoint-Sequence", sequence.toString())
-            .header("X-DM-Sync-Cycle", cycleId.toString())
-            .header("X-DM-SHA1", sha1)
-            .timeout(Duration.ofSeconds(DmWorldSyncTiming.UPLOAD_TIMEOUT_SECONDS))
-            .PUT(HttpRequest.BodyPublishers.ofFile(archive)).build()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-        val data = parseCheckpointResponse(response.body(), response.statusCode())
-        DmWorldCheckpointReceipt(
-            UUID.fromString(data.get("sessionId").asString), data.get("sequence").asLong,
-            UUID.fromString(data.get("cycleId").asString), data.get("uploadSha1").asString,
-            data.get("uploadZipBytes").asLong, data.get("baselineComplete").asBoolean,
-            data.get("appliedSequence").asLong,
-        )
     }
 
     fun reportCandidate(hostId: UUID, candidateId: UUID, metrics: DmCandidateMetrics): Result<Unit> = runCatching {
@@ -393,8 +278,11 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     /** Errors other than "the host is still online" arrive as [SyncChunkRequestError] with the master's reason. */
-    fun claimTakeover(hostId: UUID, candidateId: UUID): Result<DmTakeoverClaim> = runCatching {
-        val body = JsonObject().apply { addProperty("candidateId", candidateId.toString()) }
+    internal fun claimTakeover(hostId: UUID, candidateId: UUID, completed: Version? = null): Result<DmTakeoverClaim> = runCatching {
+        val body = JsonObject().apply {
+            addProperty("candidateId", candidateId.toString())
+            completed?.let { add("completed", it.json()) }
+        }
         val data = try {
             sendCheckpointJson(playerRequest("hosts/$hostId/takeover").timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json")
@@ -697,7 +585,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             .getOrElse { throw SyncChunkRequestError("InvalidResponse", "DM服务器返回了无效的同步区块响应", it) }
         if (status != 200) {
             val data = json.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
-            throw SyncChunkRequestError(data?.stringOrNull("reason") ?: "Http$status", json.stringOrNull("msg") ?: "DM服务器返回HTTP$status")
+            throw SyncChunkRequestError(data?.stringOrNull("reason") ?: json.stringOrNull("reason") ?: "Http$status", json.stringOrNull("msg") ?: "DM服务器返回HTTP$status")
         }
         if (json.get("code")?.asInt != 0) {
             val data = json.getAsJsonObject("data")
@@ -796,21 +684,10 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         val json = JsonParser.parseString(body).asJsonObject
         if (status != 200 || json.get("code")?.asInt != 0) {
             val data = json.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
-            throw SyncChunkRequestError(data?.stringOrNull("reason") ?: "Http$status", json.stringOrNull("msg") ?: "DM服务器请求失败")
+            throw SyncChunkRequestError(data?.stringOrNull("reason") ?: json.stringOrNull("reason") ?: "Http$status", json.stringOrNull("msg") ?: "DM服务器请求失败")
         }
         return json.getAsJsonObject("data") ?: JsonObject()
     }
-
-    private fun parseCheckpointLimits(json: JsonObject) = DmWorldCheckpointLimits(
-        json.get("maxUploadBytes").asLong,
-        json.get("maxWorldBytes").asLong,
-        json.get("maxJournalBytes").asLong,
-        json.get("maxFileBytes").asLong,
-        json.get("maxMetadataBytes").asLong,
-        json.get("maxWorldEntries").asInt,
-        json.get("maxPathBytes").asInt,
-        json.get("maxPathDepth").asInt,
-    )
 
     private fun parseResponse(body: String, status: Int): JsonObject {
         checkAuthenticated(status)
@@ -828,7 +705,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         if (status != 200) {
             val data = json.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
             throw SyncChunkRequestError(
-                data?.stringOrNull("reason") ?: "Http$status",
+                data?.stringOrNull("reason") ?: json.stringOrNull("reason") ?: "Http$status",
                 json.stringOrNull("msg") ?: "DM服务器返回HTTP$status",
             )
         }
@@ -1124,6 +1001,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             json.stringOrNull("modpackId")?.let(UUID::fromString),
             json.stringOrNull("packVer"),
             json.get("checkpointSequence")?.asLong ?: 0,
+            json.stringOrNull("checkpointManifestSha1"),
         )
     }
 
@@ -1137,7 +1015,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             val count = super.read(buffer, offset, length)
             if (count > 0) {
                 read += count
-                progress(count.toLong())
+                progress(read)
             }
             return count
         }
@@ -1146,7 +1024,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             val value = super.read()
             if (value >= 0) {
                 read++
-                progress(1)
+                progress(read)
             }
             return value
         }
@@ -1181,3 +1059,19 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         val LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE)
     }
 }
+
+internal fun JsonObject.asVersion() = Version(
+    get("sequence").asString.toUInt(), UUID.fromString(get("cycleId").asString),
+    java.util.HexFormat.of().parseHex(get("manifestSha1").asString),
+)
+
+internal fun Version.json() = JsonObject().apply {
+    addProperty("sequence", sequence.toLong())
+    addProperty("cycleId", cycle.toString())
+    addProperty("manifestSha1", java.util.HexFormat.of().formatHex(digest))
+}
+
+internal fun DmHostInfo.version() = Version(
+    checkpointSequence.also { require(it in 1..UInt.MAX_VALUE.toLong()) }.toUInt(),
+    requireNotNull(checkpointCycleId), java.util.HexFormat.of().parseHex(requireNotNull(checkpointManifestSha1)),
+)

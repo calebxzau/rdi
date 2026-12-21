@@ -266,6 +266,7 @@ sourceSets.named('main') {
 }
 
 sourceSets.named('test') {
+    resources.srcDir '../../../common/dm-v3-vectors'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21Test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/21Test/kotlin'
@@ -318,6 +319,9 @@ dependencies {
     additionalRuntimeClasspath "net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0"
     additionalRuntimeClasspath "io.fusionauth:java-http:1.4.0"
     */
+    // DM v3 entry hashes
+    implementation(jarJar("com.dynatrace.hash4j:hash4j:0.31.0"))
+    additionalRuntimeClasspath "com.dynatrace.hash4j:hash4j:0.31.0"
     //lalangmine
     implementation(jarJar("io.heapy.kotaml:kotaml-jvm:0.108.0"))
     jarJar("com.squareup.okio:okio-jvm:3.17.0")

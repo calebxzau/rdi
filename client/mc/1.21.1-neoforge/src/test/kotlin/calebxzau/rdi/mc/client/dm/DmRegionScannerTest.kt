@@ -17,7 +17,7 @@ class DmRegionScannerTest {
             Files.createDirectories(world.resolve("region"))
             block(world)
         } finally {
-            DmWorldInitArchive.deleteRecursively(world)
+            calebxzau.rdi.mc.client.dm.v3.removeTree(world)
         }
     }
 

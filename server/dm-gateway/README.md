@@ -12,15 +12,15 @@ DM是Distributed Multiplayer（分布式多人游戏）的缩写。这个独立R
 cargo build --release
 ```
 
-输出为`target/release/dm-gateway`，Windows下为`target/release/dm-gateway.exe`。只需为网关服务器构建此程序，房主电脑使用客户端Mod。首次构建会生成依赖锁文件`Cargo.lock`。此处只提供命令，交付时没有执行构建。
+输出为`target/release/dm-gateway`，Windows下为`target/release/dm-gateway.exe`。只需为网关服务器构建此程序，房主电脑使用客户端Mod。首次构建会生成依赖锁文件`Cargo.lock`。
 
 ## 运行
 
 按[部署说明](../dm-deploy/README.md)准备共享配置，执行`./dm-gateway`或`./dm-gateway --config PATH`。服务器网络需允许访问网关TCP端口。
 
-房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`gateway.master_url`确认房间存在和接管资格，访问`/gateway/*`时带上`auth.gateway_token`。控制隧道注册时发送hostId的16字节UUID，接管房间时还会发送claimId，最后是2字节长度加玩家的`tunnel`票据。
+房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`gateway.master_url`确认房间存在和接管资格，访问`/gateway/*`时带上`auth.gateway_token`。注册时携带房间ID、可选的接管资格、玩家票据和实际打开的存档版本。
 
-注册成功后，聊天栏显示可点击复制的房间ID。访客通过多人游戏界面的DM入口输入永久房间ID加入。房主继续在自己的世界里游玩，通过`/dm status`查看连接状态；退出世界会停止托管。
+注册成功后，聊天栏显示可点击复制的房间ID。访客通过多人游戏界面的DM入口输入永久房间ID加入。房主在托管副本中游玩，通过`/rdi host status`查看连接状态。退出世界会停止托管。
 
 完整客户端说明见[DM_GATEWAY.md](../../client/mc/1.21.1-neoforge/DM_GATEWAY.md)。
 
@@ -57,15 +57,15 @@ TCP连接建立及初始隧道握手的超时为5秒，访客等待配对的超�
 
 ## 协议
 
-隧道TCP连接以ASCII字节`DMG1`和1字节角色开始：
+隧道TCP连接以ASCII字节`DMG2`和1字节角色开始：
 
 | 角色 | 后续字段 |
 | --- | --- |
-| `1`，房主控制连接 | hostId的16字节UUID |
+| `1`，房主控制连接 | hostId的16字节UUID、票据、存档版本 |
 | `2`，数据连接 | 会话UUID的16字节，连接编号`u64` |
-| `3`，接管后的房主控制连接 | hostId的16字节UUID，接管资格claimId的16字节UUID |
+| `3`，接管后的房主控制连接 | hostId的16字节UUID，接管资格claimId的16字节UUID、票据、存档版本 |
 
-多字节整数使用大端字节序。控制消息使用1字节操作码：
+票据由大端u16字节长度和1至2048字节的票据正文组成。存档版本依次包含非零u32序号（最短ULEB128）、16字节cycleId和20字节manifestSha1。网关将完整版本交给dm-master核对。其余定宽整数使用大端字节序，控制操作码占1字节。
 
 | 操作码 | 消息 | 后续字段 |
 | --- | --- | --- |
@@ -75,6 +75,9 @@ TCP连接建立及初始隧道握手的超时为5秒，访客等待配对的超�
 | `8` | HOST_NOT_FOUND | 无 |
 | `9` | MASTER_UNAVAILABLE | 无 |
 | `10` | CLAIM_REFUSED | 无 |
+| `11` | TICKET_REFUSED | 无 |
+| `12` | NOT_OWNER | 无 |
+| `13` | VERSION_OUTDATED | 无 |
 | `4` | OPEN | 连接编号`u64` |
 | `5` | FAILED | 连接编号`u64` |
 | `6` | PING | 无 |
@@ -82,9 +85,9 @@ TCP连接建立及初始隧道握手的超时为5秒，访客等待配对的超�
 
 数据连接头之后立即开始传输原始游戏字节，不额外发送确认帧。隧道头和控制消息不会送入Minecraft连接。
 
-## 首版范围
+## 服务边界
 
-首版只实现多房间TCP转发，不接入RDI账号、成员权限、注册表校验、世界同步或自动房主迁移。网关不增加认证、TLS或额外压缩；Minecraft自身的握手、压缩和加密数据仍原样通过。
+网关负责注册、会话状态和游戏连接转发。房间成员、接管选举、存档版本和下载由dm-master管理。客户端与dm-master直接传输存档，网关只转发游戏流量。旧版控制握手会被拒绝。
 
 网关构建和测试需要在`server/dm-gateway`目录运行`cargo fmt --check`、`cargo check`和`cargo test`。真实双机联机仍需单独验证。
 

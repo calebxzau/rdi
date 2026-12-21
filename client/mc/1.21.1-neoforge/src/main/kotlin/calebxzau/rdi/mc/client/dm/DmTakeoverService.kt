@@ -4,6 +4,7 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.screens.ConfirmScreen
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.Screen
@@ -195,9 +196,14 @@ object DmTakeoverService {
 
     private fun claimLoop(current: Flow, client: DmHttpClient) {
         val participant = current.participant
+        val mc = Minecraft.getInstance()
+        val cache = DmWorldCache(mc.gameDirectory.toPath(), participant.hostId, participant.config, mc.user.profileId)
+        val completed = runCatching {
+            cache.access(replace = true, cancelled = { !isCurrent(current) }) { it.current()?.version() }
+        }.getOrElse { logger.warn("Cache progress unavailable", it); null }
         var failures = 0
         while (isCurrent(current)) {
-            val claim = client.claimTakeover(participant.hostId, participant.candidateId).getOrElse { error ->
+            val claim = client.claimTakeover(participant.hostId, participant.candidateId, completed).getOrElse { error ->
                 failures++
                 logger.warn("DM takeover claim failed ({}/{})", failures, MAX_CLAIM_FAILURES, error)
                 if (failures >= MAX_CLAIM_FAILURES) {
@@ -263,13 +269,22 @@ object DmTakeoverService {
         val renewer = executor.submit { renewLoop(current, client, attempt) }
         try {
             status = "正在下载最新世界…"
-            val cache = DmWorldCache(Minecraft.getInstance().gameDirectory.toPath(), hostId)
-            val download = cache.downloadAndReplace(client) { !isCurrent(current) || attempt.claimLost }.getOrElse { error ->
-                if (isCurrent(current) && attempt.claimLost) return onClaimLost(current, hostId)
-                throw error
-            }
-            DmWorldCache.removeLevelPlayer(cache.world).getOrThrow()
-            DmWorldAssociationStore.write(cache.world, DmWorldAssociation(hostId, DmCheckpointMark(download.checkpoint?.cycleId))).getOrThrow()
+            val mc = Minecraft.getInstance()
+            val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.user.profileId)
+            val host = client.getHost(hostId).getOrThrow()
+            check(host.state == "Offline")
+            val cancelled = { !isCurrent(current) || attempt.claimLost }
+            cache.session.prepareWithPrompt(
+                acquire = { prepare ->
+                    cache.sync(client, current.participant.candidateId, calebxzau.rdi.mc.client.dm.v3.Mode.Takeover,
+                        cancelled) { pool, latest ->
+                        require(latest.version() == host.version()) { "房间存档已更新，请重新申请接管" }
+                        prepare(pool, latest)
+                    }
+                },
+                choose = { choice -> chooseRecovery(current, choice, cancelled) },
+                notify = { message -> onClient(current) { mc.gui.chat.addMessage(Component.literal(message)) } },
+            )
             if (!isCurrent(current)) return false
             status = "正在打开世界…"
             onClient(current) {
@@ -296,6 +311,7 @@ object DmTakeoverService {
                     flow = null
                 }
                 HostingResult.Failed -> {
+                    if (attempt.opening) leaveWorld(current, attempt)
                     release(current, client, claimId)
                     finish(current, "无法开始托管房间")
                 }
@@ -310,6 +326,40 @@ object DmTakeoverService {
             throw error
         } finally {
             renewer.cancel(true)
+        }
+    }
+
+    private fun chooseRecovery(current: Flow, choice: DmWorldSession.Choice, cancelled: () -> Boolean): Boolean {
+        val complete = choice == DmWorldSession.Choice.CompleteUpload
+        val answer = CompletableFuture<Boolean>()
+        val mc = Minecraft.getInstance()
+        var dialog: ConfirmScreen? = null
+        var previous: Screen? = null
+        onClient(current) {
+            if (answer.isDone || cancelled()) return@onClient
+            previous = mc.screen
+            dialog = ConfirmScreen({ yes ->
+                if (!cancelled()) answer.complete(if (complete) yes else !yes)
+            }, Component.literal("发现上次未同步的存档"),
+                Component.literal(if (complete) "上次退出时已完整保存，是否恢复并上传进度？"
+                    else "上次保存可能不完整。建议使用房间存档。抢救本机副本可能导致物品异常或部分回档。"),
+                Component.literal(if (complete) "恢复并上传（推荐）" else "使用房间存档（推荐）"),
+                Component.literal(if (complete) "使用房间存档" else "尝试抢救本机副本"))
+            mc.setScreen(dialog)
+        }
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+            while (!cancelled()) {
+                try {
+                    return answer.get(100, TimeUnit.MILLISECONDS)
+                } catch (timeout: TimeoutException) {
+                    if (System.nanoTime() >= deadline) throw timeout
+                }
+            }
+            throw java.util.concurrent.CancellationException("接管已取消")
+        } finally {
+            answer.cancel(false)
+            mc.execute { if (dialog != null && mc.screen === dialog) mc.setScreen(previous) }
         }
     }
 

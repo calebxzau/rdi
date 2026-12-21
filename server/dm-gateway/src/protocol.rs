@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
-pub const PREFACE: &[u8; 4] = b"DMG1";
+pub const PREFACE: &[u8; 4] = b"DMG2";
 pub const ROLE_CONTROL: u8 = 1;
 pub const ROLE_ATTACH: u8 = 2;
 /// A control connection that also carries the takeover claim it was elected with.
@@ -21,6 +21,7 @@ pub const CLAIM_REFUSED: u8 = 10;
 /// The player's ticket is invalid or expired; a new one may work.
 pub const TICKET_REFUSED: u8 = 11;
 /// Without a takeover claim, only the room's last host may register.
+pub const VERSION_OUTDATED: u8 = 13;
 pub const NOT_OWNER: u8 = 12;
 
 const MAX_TICKET_BYTES: usize = 2048;
@@ -30,8 +31,12 @@ pub enum TunnelHandshake {
         host: Uuid,
         claim: Option<Uuid>,
         ticket: String,
+        base: serde_json::Value,
     },
-    Attach { session: Uuid, connection: u64 },
+    Attach {
+        session: Uuid,
+        connection: u64,
+    },
 }
 
 pub async fn read_tunnel_handshake<R: AsyncRead + Unpin>(
@@ -58,6 +63,7 @@ pub async fn read_tunnel_handshake<R: AsyncRead + Unpin>(
                 host: Uuid::from_bytes(uuid),
                 claim: None,
                 ticket: read_ticket(reader).await?,
+                base: read_base(reader).await?,
             })
         }
         ROLE_CONTROL_CLAIM => {
@@ -72,6 +78,7 @@ pub async fn read_tunnel_handshake<R: AsyncRead + Unpin>(
                 host: Uuid::from_bytes(host),
                 claim: Some(Uuid::from_bytes(claim)),
                 ticket: read_ticket(reader).await?,
+                base: read_base(reader).await?,
             })
         }
         ROLE_ATTACH => {
@@ -90,13 +97,41 @@ pub async fn read_tunnel_handshake<R: AsyncRead + Unpin>(
     }
 }
 
+async fn read_base<R: AsyncRead + Unpin>(reader: &mut R) -> Result<serde_json::Value> {
+    let mut sequence = 0u32;
+    for i in 0..5 {
+        let b = reader.read_u8().await?;
+        if i == 4 && b > 15 {
+            bail!("sequence overflow")
+        }
+        sequence |= u32::from(b & 127) << (7 * i);
+        if b & 128 == 0 {
+            if b == 0 {
+                bail!("non-canonical or zero sequence")
+            }
+            break;
+        }
+    }
+    let mut cycle = [0; 16];
+    let mut digest = [0; 20];
+    reader.read_exact(&mut cycle).await?;
+    reader.read_exact(&mut digest).await?;
+    let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(
+        serde_json::json!({"sequence":sequence,"cycleId":Uuid::from_bytes(cycle),"manifestSha1":hash}),
+    )
+}
+
 async fn read_ticket<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let length = usize::from(reader.read_u16().await.context("read ticket length")?);
     if length == 0 || length > MAX_TICKET_BYTES {
         bail!("invalid ticket length {length}");
     }
     let mut ticket = vec![0u8; length];
-    reader.read_exact(&mut ticket).await.context("read ticket")?;
+    reader
+        .read_exact(&mut ticket)
+        .await
+        .context("read ticket")?;
     String::from_utf8(ticket).context("ticket is not text")
 }
 
@@ -114,7 +149,13 @@ pub async fn write_ready<W: AsyncWrite + Unpin>(
 pub async fn write_status<W: AsyncWrite + Unpin>(writer: &mut W, status: u8) -> Result<()> {
     if !matches!(
         status,
-        BUSY | NO_PORT | HOST_NOT_FOUND | MASTER_UNAVAILABLE | CLAIM_REFUSED | TICKET_REFUSED | NOT_OWNER
+        BUSY | NO_PORT
+            | HOST_NOT_FOUND
+            | MASTER_UNAVAILABLE
+            | CLAIM_REFUSED
+            | TICKET_REFUSED
+            | NOT_OWNER
+            | VERSION_OUTDATED
     ) {
         return Err(anyhow!("invalid status opcode {status}"));
     }
@@ -166,6 +207,13 @@ mod tests {
     use tokio::io::duplex;
 
     #[tokio::test]
+    async fn old_preface_and_truncated_versions_are_rejected() {
+        assert!(read_tunnel_handshake(&mut &b"DMG1"[..]).await.is_err());
+        for b in [&[0u8][..], &[128, 0], &[1, 2], &[255, 255, 255, 255, 16]] {
+            assert!(read_base(&mut &b[..]).await.is_err())
+        }
+    }
+    #[tokio::test]
     async fn control_handshake_reads_uuidv7_host_id() {
         let host = Uuid::now_v7();
         let (mut writer, mut reader) = duplex(64);
@@ -175,10 +223,11 @@ mod tests {
             writer.write_all(host.as_bytes()).await.unwrap();
             writer.write_u16(6).await.unwrap();
             writer.write_all(b"ticket").await.unwrap();
+            writer.write_all(&[1; 37]).await.unwrap();
         });
 
         assert!(
-            matches!(read_tunnel_handshake(&mut reader).await.unwrap(), TunnelHandshake::Register { host: actual, claim: None, ticket } if actual == host && ticket == "ticket")
+            matches!(read_tunnel_handshake(&mut reader).await.unwrap(), TunnelHandshake::Register { host: actual, claim: None, ticket,base } if base["sequence"]==1 && actual == host && ticket == "ticket")
         );
     }
 
@@ -194,10 +243,11 @@ mod tests {
             writer.write_all(claim.as_bytes()).await.unwrap();
             writer.write_u16(6).await.unwrap();
             writer.write_all(b"ticket").await.unwrap();
+            writer.write_all(&[1; 37]).await.unwrap();
         });
 
         assert!(
-            matches!(read_tunnel_handshake(&mut reader).await.unwrap(), TunnelHandshake::Register { host: actual, claim: Some(presented), ticket } if actual == host && presented == claim && ticket == "ticket")
+            matches!(read_tunnel_handshake(&mut reader).await.unwrap(), TunnelHandshake::Register { host: actual, claim: Some(presented), ticket,base } if base["sequence"]==1 && actual == host && presented == claim && ticket == "ticket")
         );
     }
 

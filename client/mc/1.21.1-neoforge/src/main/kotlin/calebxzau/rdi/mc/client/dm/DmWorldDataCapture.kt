@@ -81,6 +81,7 @@ object DmWorldDataCapture {
         policy: DmWorldSyncPolicy,
         limits: DmWorldSnapshotLimits? = null,
         deadlineNanos: Long,
+        frozen: Map<String, ByteArray> = emptyMap(),
         cancelled: () -> Boolean,
     ): Result<Capture> = runCatching {
         val rootAttributes = Files.readAttributes(
@@ -96,15 +97,34 @@ object DmWorldDataCapture {
         var lastError: IllegalStateException? = null
         for (attempt in 1..DmWorldSyncTiming.MAX_WORLD_CAPTURE_ATTEMPTS) {
             checkProgress(cancelled, deadlineNanos)
-            if (Files.exists(staging)) DmWorldInitArchive.deleteRecursively(staging).getOrThrow()
+            if (Files.exists(staging)) calebxzau.rdi.mc.client.dm.v3.removeTree(staging).getOrThrow()
             Files.createDirectories(staging)
             val before = scan(root, policy, limits)
             require(before.files.containsKey("level.dat")) {
                 "世界根目录缺少纳入同步的level.dat"
             }
-            val files = copyAll(root, staging, before, limits, deadlineNanos, cancelled)
+            val copies = before.copy(files = before.files - frozen.keys)
+            val files = copyAll(root, staging, copies, limits, deadlineNanos, cancelled).toMutableList()
+            for ((path, bytes) in frozen) {
+                validatePath(path)
+                if (excluded(path, policy)) continue
+                validatePublishedPath(path, limits)
+                require(bytes.size <= effectiveFileLimit(limits))
+                val target = staging.resolve(path).normalize()
+                require(target.startsWith(staging))
+                Files.createDirectories(target.parent)
+                Files.write(target, bytes, StandardOpenOption.CREATE_NEW)
+                val digest = MessageDigest.getInstance("SHA-1").digest(bytes)
+                files += DmWorldFileEntry(path, bytes.size.toLong(), digest.joinToString("") { "%02x".format(it) })
+            }
+            if (frozen.isNotEmpty()) {
+                validatePathConflicts(files.map { it.path }, before.directories)
+                require(files.size + before.directories.size <= effectiveEntryLimit(limits))
+                require(files.sumOf { it.bytes } <= minOf(MAX_TOTAL_BYTES, limits?.maxExpandedBytes ?: MAX_TOTAL_BYTES))
+                files.sortBy { it.path }
+            }
             val after = scan(root, policy, limits)
-            if (before.files == after.files && before.directories == after.directories) {
+            if (copies.files == after.files - frozen.keys && before.directories == after.directories) {
                 return@runCatching Capture(
                     files,
                     before.directories,
@@ -186,7 +206,7 @@ object DmWorldDataCapture {
         require(!attrs.isOther) { "世界目录包含不受支持的特殊文件：$path" }
     }
 
-    private fun rejectWindowsReparsePoint(path: Path) {
+    internal fun rejectWindowsReparsePoint(path: Path) {
         if (!shouldCheckWindowsReparsePoint()) return
         // On Windows, a provider exposing DOS attributes must also expose the raw flag;
         // a read failure is observable and must not silently weaken this check.

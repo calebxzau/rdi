@@ -23,6 +23,42 @@ data class DmSnapshotPoiOverlay(
     val knownEmpty: Boolean,
 )
 
+/** Null means unknown. Optional.empty must erase a stale section when we merge a disk base. */
+internal class DmPoiSections<T : Any>(
+    val minY: Int,
+    val sections: Array<Optional<T>?>,
+    val needsDisk: Boolean,
+    val overlayCount: Int,
+) {
+    inline fun overlays(encode: (Int, T) -> CompoundTag): List<DmSnapshotPoiOverlay> {
+        if (overlayCount == 0) return emptyList()
+        val updates = ArrayList<DmSnapshotPoiOverlay>(overlayCount)
+        for (index in sections.indices) {
+            val value = sections[index] ?: continue
+            val y = minY + index
+            if (value.isPresent) updates += DmSnapshotPoiOverlay(y, encode(y, value.get()), false)
+            else if (needsDisk) updates += DmSnapshotPoiOverlay(y, null, true)
+        }
+        return updates
+    }
+
+    companion object {
+        inline fun <T : Any> collect(min: Int, max: Int, lookup: (Int) -> Optional<T>?): DmPoiSections<T> {
+            val sections = arrayOfNulls<Optional<T>>(max - min)
+            var known = 0
+            var present = 0
+            for (index in sections.indices) {
+                val cached = lookup(min + index) ?: continue
+                sections[index] = cached
+                known++
+                if (cached.isPresent) present++
+            }
+            val needsDisk = known != sections.size
+            return DmPoiSections(min, sections, needsDisk, if (needsDisk) known else present)
+        }
+    }
+}
+
 class DmSnapshotReadiness {
     @Volatile
     var blockers: List<String> = emptyList()
@@ -110,8 +146,10 @@ object DmSnapshotMemoryHelpers {
         disk: CompoundTag?,
         overlays: List<DmSnapshotPoiOverlay>,
         dataVersion: Int,
+        complete: Boolean = false,
     ): CompoundTag? {
-        if (disk == null && overlays.isEmpty()) return null
+        require(!complete || disk == null) { "完整内存POI不能合并磁盘记录" }
+        if (!complete && disk == null && overlays.isEmpty()) return null
         val result = disk?.copy() ?: CompoundTag().apply { putInt("DataVersion", dataVersion) }
         if (disk != null) {
             require(disk.contains("DataVersion", 3)) { "POI记录缺少DataVersion" }
@@ -156,7 +194,10 @@ class DmSnapshotMemoryBudget(
     private val reserved = AtomicLong(0L)
 
     fun reserve(tag: net.minecraft.nbt.Tag, description: String): Long {
-        val size = tag.sizeInBytes().toLong()
+        return reserve(tag.sizeInBytes().toLong(), description)
+    }
+
+    fun reserve(size: Long, description: String): Long {
         require(size >= 0L) { "Negative NBT size estimate: $description" }
         while (true) {
             val current = reserved.get()

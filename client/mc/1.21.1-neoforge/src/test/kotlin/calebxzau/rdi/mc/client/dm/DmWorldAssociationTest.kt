@@ -38,7 +38,7 @@ class DmWorldAssociationTest {
             assertNull(legacy.checkpoint)
             assertFalse(legacy.isStaleAgainst(first))
         } finally {
-            DmWorldInitArchive.deleteRecursively(root)
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root)
         }
     }
 
@@ -57,7 +57,7 @@ class DmWorldAssociationTest {
             DmWorldAssociationStore.markConfirmed(root, hostId, second).getOrThrow()
             assertEquals(DmCheckpointMark(second), DmWorldAssociationStore.read(root).getOrThrow()!!.checkpoint)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root)
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root)
         }
     }
 }

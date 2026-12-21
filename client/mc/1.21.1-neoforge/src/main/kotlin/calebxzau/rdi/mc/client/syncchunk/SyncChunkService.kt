@@ -149,7 +149,9 @@ object SyncChunkService {
         private fun active() = lifecycle.get() == binding?.epoch && binding?.owner === server && scopeId == binding?.scopeId
 
         override fun onSnapshot(snapshot: DmSyncChunkSnapshot, loading: Boolean) {
-            if (active()) sendPayload(server, snapshot.chunks)
+            if (!active()) return
+            if (!loading) calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            sendPayload(server, snapshot.chunks)
         }
 
         override fun onOperationAccepted(operation: DmSyncChunkOperation, mutation: DmSyncChunkMutation) {

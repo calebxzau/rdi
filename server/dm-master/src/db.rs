@@ -51,7 +51,7 @@ impl PgHostRepo {
     }
 
     pub async fn checkpoint_hosts(&self) -> Result<Vec<Uuid>, sqlx::Error> {
-        sqlx::query_scalar("SELECT id FROM host")
+        sqlx::query_scalar("SELECT id FROM host WHERE manifest_sha1 IS NOT NULL")
             .fetch_all(&self.0)
             .await
     }
@@ -270,48 +270,6 @@ impl PgHostRepo {
         Ok(())
     }
 
-    pub async fn commit_checkpoint(
-        &self,
-        host: Uuid,
-        summary: &crate::world_checkpoints::CheckpointSummary,
-    ) -> Result<()> {
-        let mut tx = self.0.begin().await?;
-        let (sequence, cycle): (i64, Option<Uuid>) = sqlx::query_as(
-            "SELECT checkpoint_sequence, checkpoint_cycle_id FROM host WHERE id = $1 FOR UPDATE",
-        )
-        .bind(host)
-        .fetch_one(&mut *tx)
-        .await?;
-        if sequence < summary.metadata.sequence {
-            anyhow::ensure!(
-                sequence.checked_add(1) == Some(summary.metadata.sequence),
-                "checkpoint sequence gap"
-            );
-            sqlx::query(
-                "UPDATE host SET checkpoint_sequence = $2, checkpoint_cycle_id = $3,
-                 baseline_complete = $4, world_bytes = $5 WHERE id = $1",
-            )
-            .bind(host)
-            .bind(summary.metadata.sequence)
-            .bind(summary.metadata.cycle_id)
-            .bind(summary.baseline_complete)
-            .bind(i64::try_from(summary.world_bytes)?)
-            .execute(&mut *tx)
-            .await?;
-            if let Some(fingerprint) = &summary.metadata.mod_fingerprint {
-                Self::write_mods(&mut tx, host, fingerprint, summary.metadata.host_player_id)
-                    .await?;
-            }
-        } else if sequence == summary.metadata.sequence {
-            anyhow::ensure!(
-                cycle == Some(summary.metadata.cycle_id),
-                "checkpoint cycle conflict"
-            );
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     pub async fn read_sync_chunks(&self, host: Uuid) -> Result<SyncChunkSnapshot, sqlx::Error> {
         let mut tx = self.0.begin().await?;
         let revision =
@@ -472,4 +430,122 @@ async fn startup_migrates_once_and_rejects_changed_history(pool: PgPool) {
         err.downcast_ref::<sqlx::migrate::MigrateError>(),
         Some(sqlx::migrate::MigrateError::VersionMismatch(1))
     ));
+}
+
+use crate::v3::{Version, storage::Revision};
+#[derive(sqlx::FromRow)]
+pub struct Receipt {
+    checkpoint_sequence: i64,
+    checkpoint_cycle_id: Uuid,
+    manifest_sha1: String,
+    pub upload_sha1: Option<String>,
+    pub upload_session_id: Option<Uuid>,
+}
+impl Receipt {
+    pub fn version(&self) -> Result<Version> {
+        let mut digest = [0; 20];
+        hex::decode_to_slice(&self.manifest_sha1, &mut digest)?;
+        Ok(Version {
+            sequence: self.checkpoint_sequence.try_into()?,
+            cycle: self.checkpoint_cycle_id,
+            digest,
+        })
+    }
+}
+impl PgHostRepo {
+    pub async fn receipt(&self, host: Uuid) -> Result<Receipt> {
+        Ok(sqlx::query_as("SELECT checkpoint_sequence,checkpoint_cycle_id,manifest_sha1,upload_session_id,upload_sha1 FROM host WHERE id=$1 AND manifest_sha1 IS NOT NULL")
+           .bind(host).fetch_one(&self.0).await?)
+    }
+    pub async fn created(
+        &self,
+        creator: Uuid,
+        request: Uuid,
+        sha: &str,
+    ) -> Result<Option<(Uuid, Version)>> {
+        let row: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
+            "SELECT id,first_cycle_id,first_manifest_sha1,creation_sha1
+         FROM host WHERE creator_id=$1 AND create_request_id=$2",
+        )
+        .bind(creator)
+        .bind(request)
+        .fetch_optional(&self.0)
+        .await?;
+        row.map(|(host, cycle, hex, expected)| {
+            anyhow::ensure!(sha == expected, "创建请求与首次提交不一致");
+            let mut digest = [0; 20];
+            hex::decode_to_slice(hex, &mut digest)?;
+            Ok((
+                host,
+                Version {
+                    sequence: 1,
+                    cycle,
+                    digest,
+                },
+            ))
+        })
+        .transpose()
+    }
+    pub async fn create_world(
+        &self,
+        meta: &crate::v3::Creation,
+        revision: &Revision,
+        sha: &str,
+        limit: usize,
+    ) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        let creator = meta.host_player_id;
+        let host = revision.manifest.host;
+        Self::lock_creator(&mut tx, creator).await?;
+        Self::check_create_on(&mut tx, creator, meta.modpack_id, limit).await?;
+        sqlx::query(
+            "INSERT INTO host (id,name,creator_id,last_host_id,modpack_id,pack_ver,
+             create_request_id,creation_sha1,first_cycle_id,first_manifest_sha1,manifest_sha1,
+             checkpoint_sequence,checkpoint_cycle_id,world_bytes,baseline_complete)
+             VALUES ($1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$9,1,$8,$10,true)",
+        )
+        .bind(host)
+        .bind(meta.name.trim())
+        .bind(creator)
+        .bind(meta.modpack_id)
+        .bind(&meta.pack_ver)
+        .bind(meta.create_request_id)
+        .bind(sha)
+        .bind(revision.id.cycle)
+        .bind(hex::encode(revision.id.digest))
+        .bind(revision.bytes() as i64)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO host_member(host_id,account_id,role) VALUES ($1,$2,'OWNER')")
+            .bind(host)
+            .bind(creator)
+            .execute(&mut *tx)
+            .await?;
+        Self::write_mods(&mut tx, host, &meta.mod_fingerprint, creator).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn commit_world(
+        &self,
+        base: Version,
+        r: &Revision,
+        info: &crate::v3::Upload,
+        sha: &str,
+        mods: Option<&ModFingerprint>,
+    ) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        let host = r.manifest.host;
+        let changed = sqlx::query(
+             "UPDATE host SET checkpoint_sequence=$2,checkpoint_cycle_id=$3,manifest_sha1=$4,
+              upload_session_id=$5,upload_sha1=$6,world_bytes=$7
+              WHERE id=$1 AND last_host_id=$8 AND checkpoint_sequence=$9 AND checkpoint_cycle_id=$10 AND manifest_sha1=$11")
+            .bind(host).bind(i64::from(r.id.sequence)).bind(r.id.cycle).bind(hex::encode(r.id.digest)).bind(info.session).bind(sha).bind(r.bytes() as i64)
+            .bind(info.player).bind(i64::from(base.sequence)).bind(base.cycle).bind(hex::encode(base.digest)).execute(&mut *tx).await?;
+        anyhow::ensure!(changed.rows_affected() == 1, "checkpoint base changed");
+        if let Some(fp) = mods {
+            Self::write_mods(&mut tx, host, fp, info.player).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }

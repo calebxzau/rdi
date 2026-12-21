@@ -1,19 +1,24 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.mixin.AccessorChunkMap
+import calebxzau.rdi.mc.client.mixin.AccessorDmStorage
 import calebxzau.rdi.mc.client.mixin.AccessorEntityStorage
 import calebxzau.rdi.mc.client.mixin.AccessorPersistentEntitySectionManager
 import calebxzau.rdi.mc.client.mixin.AccessorSectionStorage
 import calebxzau.rdi.mc.client.mixin.AccessorServerLevel
+import net.minecraft.SharedConstants
+import net.minecraft.client.server.IntegratedServer
 import net.minecraft.core.SectionPos
+import net.minecraft.core.registries.Registries
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.IntArrayTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.NbtOps
 import net.minecraft.nbt.NbtUtils
+import net.minecraft.resources.ResourceKey
+import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ChunkHolder
 import net.minecraft.server.level.ServerLevel
-import net.minecraft.SharedConstants
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.ai.village.poi.PoiSection
 import net.minecraft.world.level.ChunkPos
@@ -35,6 +40,15 @@ import java.util.concurrent.Executor
  * contain no live level or entity objects.
  */
 object DmSnapshotMemoryCapture {
+    // Encoding uses the current level's RegistryOps. The codec itself has no level or registry.
+    private val poiCodec by lazy(LazyThreadSafetyMode.PUBLICATION) { PoiSection.codec {} }
+
+    internal fun preload() {
+        poiCodec
+        DmSnapshotMemoryBudget()
+        DmSnapshotMemoryHelpers.classifyColumn(false, false, false)
+    }
+
     data class Plan(
         val column: DmSnapshotArchive.Column,
         var terrain: CompoundTag?,
@@ -48,7 +62,12 @@ object DmSnapshotMemoryCapture {
         val terrainStored: Boolean,
         val entityStored: Boolean,
         val poiStored: Boolean,
-    )
+        var terrainBytes: ByteArray? = null,
+        var entityBytes: ByteArray? = null,
+    ) {
+        fun mergePoi(disk: CompoundTag?): CompoundTag? =
+            DmSnapshotMemoryHelpers.mergePoiOverlay(disk, poiOverlays, poiDataVersion, complete = !poiStored)
+    }
 
     data class Batch(
         val plans: List<Plan>,
@@ -73,8 +92,6 @@ object DmSnapshotMemoryCapture {
         val coordinates: List<String> = blockers.map { it.coordinate }
     }
 
-    private data class PoiState(val sectionY: Int, val knownEmpty: Boolean, val section: PoiSection?)
-
     private data class ColumnState(
         val column: DmSnapshotArchive.Column,
         val level: ServerLevel,
@@ -86,9 +103,8 @@ object DmSnapshotMemoryCapture {
         val entityStored: Boolean,
         val entitySections: List<net.minecraft.world.level.entity.EntitySection<Entity>>,
         val entityStorage: SimpleRegionStorage?,
-        val poiStates: List<PoiState>,
+        val poi: DmPoiSections<PoiSection>,
         val poiStorage: SimpleRegionStorage?,
-        val poiStored: Boolean,
     )
 
     private data class TerrainResolution(
@@ -97,19 +113,29 @@ object DmSnapshotMemoryCapture {
         val reason: String,
     )
 
+    private fun resolveLevels(owner: IntegratedServer, columns: List<DmSnapshotArchive.Column>): Map<String, ServerLevel> {
+        val levels = HashMap<String, ServerLevel>()
+        for (column in columns) {
+            levels.getOrPut(column.dimensionId) {
+                val key = ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(column.dimensionId))
+                owner.getLevel(key) ?: error("维度不存在：${column.dimensionId}")
+            }
+        }
+        return levels
+    }
+
     /** Performs the complete no-load readiness pass before any payload is serialized. */
     fun preflight(
-        owner: net.minecraft.client.server.IntegratedServer,
+        owner: IntegratedServer,
         columns: List<DmSnapshotArchive.Column>,
     ) {
+        if (owner.playerList.players.any(DmTickCapture::temporaryItems)) {
+            throw Deferred(emptyList(), "等待玩家关闭临时槽位以完成存档同步")
+        }
         val wait = ArrayList<ReadinessBlocker>()
-        columns.forEach { column ->
-            val level = owner.getLevel(
-                net.minecraft.resources.ResourceKey.create(
-                    net.minecraft.core.registries.Registries.DIMENSION,
-                    net.minecraft.resources.ResourceLocation.parse(column.dimensionId),
-                ),
-            ) ?: error("维度不存在：${column.dimensionId}")
+        val levels = resolveLevels(owner, columns)
+        for (column in columns) {
+            val level = levels.getValue(column.dimensionId)
             val pos = ChunkPos(column.chunkX, column.chunkZ)
             val key = pos.toLong()
             val chunkMap = level.chunkSource.chunkMap
@@ -126,20 +152,14 @@ object DmSnapshotMemoryCapture {
             val manager = (level as AccessorServerLevel).`rdi$getEntityManager`()
             val managerAccessor = manager as AccessorPersistentEntitySectionManager
             val loaded = level.areEntitiesLoaded(key)
-            val sections = managerAccessor.`rdi$getSectionStorage`().getExistingSectionsInChunk(key).toList()
-            val stableStored = !loaded && !managerAccessor.`rdi$getChunkLoadStatuses`().containsKey(key) &&
-                !managerAccessor.`rdi$getChunksToUnload`().contains(key) && sections.none { !it.isEmpty }
             val unloading = managerAccessor.`rdi$getChunksToUnload`().contains(key)
-            val resident = sections.any { !it.isEmpty }
-            if (unloading) {
+            if (loaded && !unloading) continue
+            val statusKnown = managerAccessor.`rdi$getChunkLoadStatuses`().containsKey(key)
+            val resident = managerAccessor.`rdi$getSectionStorage`().getExistingSectionsInChunk(key).anyMatch { !it.isEmpty }
+            if (unloading || statusKnown || resident) {
                 wait += ReadinessBlocker(
                     describe(column),
-                    "entities loaded=$loaded statusKnown=${managerAccessor.`rdi$getChunkLoadStatuses`().containsKey(key)} unloading=true resident=$resident",
-                )
-            } else if (!loaded && !stableStored) {
-                wait += ReadinessBlocker(
-                    describe(column),
-                    "entities loaded=$loaded statusKnown=${managerAccessor.`rdi$getChunkLoadStatuses`().containsKey(key)} unloading=false resident=$resident",
+                    "entities loaded=$loaded statusKnown=$statusKnown unloading=$unloading resident=$resident",
                 )
             }
         }
@@ -149,25 +169,24 @@ object DmSnapshotMemoryCapture {
         }
     }
 
-    fun capture(
-        owner: net.minecraft.client.server.IntegratedServer,
+    internal fun capture(
+        owner: IntegratedServer,
         columns: List<DmSnapshotArchive.Column>,
         cancelled: () -> Boolean,
         transformExecutor: Executor,
+        tick: DmTickCapture? = null,
+        terrainCache: DmTerrainCache? = null,
     ): Batch {
-        val levels = columns.map { column ->
-            val key = net.minecraft.resources.ResourceKey.create(
-                net.minecraft.core.registries.Registries.DIMENSION,
-                net.minecraft.resources.ResourceLocation.parse(column.dimensionId),
-            )
-            column to (owner.getLevel(key) ?: error("维度不存在：${column.dimensionId}"))
-        }
-        val gameTimes = levels.associate { it.second.dimension().location().toString() to it.second.gameTime }
+        val buffer = DmNbtBuffer()
+        val flatten = tick != null || !java.lang.Boolean.getBoolean("rdi.dm.snapshot.copy")
+        val levels = resolveLevels(owner, columns)
+        val gameTimes = levels.mapValues { it.value.gameTime }
+        val dataVersion = currentDataVersion()
         val plans = ArrayList<Plan>(columns.size)
         val wait = ArrayList<ReadinessBlocker>()
-        var terrainMs = 0L
-        var entityMs = 0L
-        var poiMs = 0L
+        var terrainNanos = 0L
+        var entityNanos = 0L
+        var poiNanos = 0L
         var memory = 0
         var stored = 0
         var mixed = 0
@@ -175,7 +194,8 @@ object DmSnapshotMemoryCapture {
         var storedEntities = 0
         val budget = DmSnapshotMemoryBudget()
 
-        val states = levels.map { (column, level) ->
+        val states = columns.map { column ->
+            val level = levels.getValue(column.dimensionId)
             check(!cancelled()) { "快照测试已取消" }
             val pos = ChunkPos(column.chunkX, column.chunkZ)
             val key = pos.toLong()
@@ -204,77 +224,92 @@ object DmSnapshotMemoryCapture {
             }
             val poiStorageAccessor = level.poiManager as AccessorSectionStorage
             val poiMap = poiStorageAccessor.`rdi$getStorage`()
-            val poiStates = ArrayList<PoiState>()
-            var poiUnknown = false
-            for (sectionY in level.minSection until level.maxSection) {
-                val sectionKey = SectionPos.asLong(column.chunkX, sectionY, column.chunkZ)
-                if (!poiMap.containsKey(sectionKey)) {
-                    poiUnknown = true
-                } else {
-                    val cached = poiMap[sectionKey]
-                    poiStates += PoiState(sectionY, cached == null || cached.isEmpty, cached?.orElse(null))
-                }
+            val poi = DmPoiSections.collect(level.minSection, level.maxSection) { sectionY ->
+                poiMap.get(SectionPos.asLong(column.chunkX, sectionY, column.chunkZ))
             }
-            ColumnState(column, level, pos, visible ?: updating, terrain.chunk, terrain.source == DmSnapshotTerrainSource.Stored, entityKind == "memory", entityKind == "stored", entitySections, entityStorage, poiStates, if (poiUnknown) poiStorageAccessor.`rdi$getSimpleRegionStorage`() else null, poiUnknown)
+            ColumnState(
+                column, level, pos, visible ?: updating, terrain.chunk, terrain.source == DmSnapshotTerrainSource.Stored,
+                entityKind == "memory", entityKind == "stored", entitySections, entityStorage, poi,
+                if (poi.needsDisk) poiStorageAccessor.`rdi$getSimpleRegionStorage`() else null,
+            )
         }
         if (wait.isNotEmpty()) {
             val blockers = compactBlockers(wait)
             throw Deferred(blockers, "选中列仍在过渡状态：${blockers.joinToString()}")
         }
-        val opsByLevel = states.associate { it.level to it.level.registryAccess().createSerializationContext(NbtOps.INSTANCE) }
+        val opsByLevel = levels.values.associateWith { it.registryAccess().createSerializationContext(NbtOps.INSTANCE) }
         states.forEach { state ->
             check(!cancelled()) { "快照测试已取消" }
             var terrain: CompoundTag? = null
+            var terrainBytes: ByteArray? = null
             var terrainRead: CompletableFuture<Optional<CompoundTag>>? = null
             if (state.terrainStored) {
-                terrainRead = dispatchRead(state.level.chunkSource.chunkMap.read(state.pos), transformExecutor, budget, "terrain ${describe(state.column)}")
+                terrainRead = dispatchRead(
+                    tick?.read(state.level.chunkSource.chunkMap.chunkScanner(), state.column, "region")
+                        ?: state.level.chunkSource.chunkMap.read(state.pos), transformExecutor, budget, "terrain ${describe(state.column)}")
             } else {
                 val chunk = state.terrainChunk ?: error("捕获期间terrain未就绪：${describe(state.column)}")
                 val started = System.nanoTime()
-                val serialized = ChunkSerializer.write(state.level, chunk)
+                val serialized = terrainCache?.serialize(state.level, chunk) ?: ChunkSerializer.write(state.level, chunk)
                 NeoForge.EVENT_BUS.post(ChunkDataEvent.Save(chunk, state.level, serialized))
-                terrain = DmSnapshotArchive.prepareTerrain(serialized)
-                validateTerrain(terrain, state.column)
-                budget.reserve(terrain, "terrain ${describe(state.column)}")
-                terrainMs += (System.nanoTime() - started) / 1_000_000L
+                validateTerrain(serialized, state.column)
+                if (flatten) {
+                    terrainBytes = buffer.freeze(serialized)
+                    budget.reserve(terrainBytes.size.toLong(), "terrain ${describe(state.column)}")
+                } else {
+                    terrain = serialized.copy()
+                    budget.reserve(terrain, "terrain ${describe(state.column)}")
+                }
+                terrainNanos += System.nanoTime() - started
             }
             var entities: CompoundTag? = null
+            var entityBytes: ByteArray? = null
             var entitiesRead: CompletableFuture<Optional<CompoundTag>>? = null
             val entitiesAbsent: Boolean
             if (state.entityLoaded) {
                 val started = System.nanoTime()
-                entities = serializeEntities(state.entitySections, state.column)
-                entitiesAbsent = entities == null
-                entities?.let { budget.reserve(it, "entities ${describe(state.column)}") }
-                entityMs += (System.nanoTime() - started) / 1_000_000L
+                val serialized = serializeEntities(state.entitySections, state.column)
+                entitiesAbsent = serialized == null
+                if (serialized != null && flatten) {
+                    entityBytes = buffer.freeze(serialized)
+                    budget.reserve(entityBytes.size.toLong(), "entities ${describe(state.column)}")
+                } else {
+                    entities = serialized?.copy()
+                    entities?.let { budget.reserve(it, "entities ${describe(state.column)}") }
+                }
+                entityNanos += System.nanoTime() - started
             } else {
-                entitiesRead = dispatchRead(state.entityStorage!!.read(state.pos), transformExecutor, budget, "entities ${describe(state.column)}")
+                entitiesRead = dispatchRead(
+                    tick?.read((state.entityStorage!! as AccessorDmStorage).`rdi$worker`(), state.column, "entities")
+                        ?: state.entityStorage!!.read(state.pos), transformExecutor, budget, "entities ${describe(state.column)}")
                 entitiesAbsent = false
             }
-            val poiOverlays = ArrayList<DmSnapshotPoiOverlay>()
             var poiRead: CompletableFuture<Optional<CompoundTag>>? = null
             val startedPoi = System.nanoTime()
-            val ops = opsByLevel[state.level]!!
-            state.poiStates.forEach { poi ->
-                if (poi.knownEmpty) poiOverlays += DmSnapshotPoiOverlay(poi.sectionY, null, true)
-                else {
-                    val encoded = PoiSection.codec {}.encodeStart(ops, poi.section!!).result()
-                        .orElseThrow { IllegalStateException("无法编码POI：${describe(state.column)} sectionY=${poi.sectionY}") } as CompoundTag
-                    budget.reserve(encoded, "poi ${describe(state.column)} sectionY=${poi.sectionY}")
-                    poiOverlays += DmSnapshotPoiOverlay(poi.sectionY, encoded, false)
-                }
+            val poiOverlays = state.poi.overlays { sectionY, section ->
+                val encoded = poiCodec.encodeStart(opsByLevel.getValue(state.level), section).result()
+                    .orElseThrow { IllegalStateException("无法编码POI：${describe(state.column)} sectionY=$sectionY") } as CompoundTag
+                budget.reserve(encoded, "poi ${describe(state.column)} sectionY=$sectionY")
+                encoded.copy()
             }
-            if (state.poiStorage != null) poiRead = dispatchRead(state.poiStorage.read(state.pos), transformExecutor, budget, "poi ${describe(state.column)}")
-            poiMs += (System.nanoTime() - startedPoi) / 1_000_000L
-            when (DmSnapshotMemoryHelpers.classifyColumn(state.terrainStored, state.entityStored, state.poiStored)) {
+            if (state.poiStorage != null) poiRead = dispatchRead(
+                    tick?.read((state.poiStorage as AccessorDmStorage).`rdi$worker`(), state.column, "poi", allowReuse = poiOverlays.isEmpty())
+                        ?: state.poiStorage.read(state.pos), transformExecutor, budget, "poi ${describe(state.column)}")
+            poiNanos += System.nanoTime() - startedPoi
+            when (DmSnapshotMemoryHelpers.classifyColumn(state.terrainStored, state.entityStored, state.poi.needsDisk)) {
                 "memory" -> memory++
                 "stored" -> stored++
                 else -> mixed++
             }
             if (state.entityLoaded) memoryEntities++ else storedEntities++
-            plans += Plan(state.column, terrain, terrainRead, entities, entitiesRead, entitiesAbsent, poiOverlays, poiRead, currentDataVersion(), state.terrainStored, state.entityStored, state.poiStored)
+            plans += Plan(
+                state.column, terrain, terrainRead,
+                entities, entitiesRead, entitiesAbsent,
+                poiOverlays, poiRead, dataVersion, state.terrainStored, state.entityStored, state.poi.needsDisk,
+                terrainBytes, entityBytes,
+            )
         }
-        return Batch(plans, budget, gameTimes, memory, stored, mixed, memoryEntities, storedEntities, terrainMs, entityMs, poiMs, 0L)
+        return Batch(plans, budget, gameTimes, memory, stored, mixed, memoryEntities, storedEntities, terrainNanos / 1_000_000, entityNanos / 1_000_000, poiNanos / 1_000_000, 0L)
     }
 
     private fun dispatchRead(

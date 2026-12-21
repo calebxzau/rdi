@@ -31,8 +31,6 @@ class DmHostCreationScreen : Screen(Component.literal("创建DM房间")) {
             addRenderableWidget(Button.builder(Component.literal("复制房间ID")) {
                 stateHostId?.let { id -> Minecraft.getInstance().keyboardHandler.clipboard = id.toString() }
             }.bounds(width / 2 - 105, height / 2 + 55, 210, 20).build())
-            addRenderableWidget(Button.builder(Component.literal("重试保存关联")) { DmHostCreationService.retryAssociationSave() }
-                .bounds(width / 2 - 105, height / 2 + 80, 210, 20).build())
         }
     }
 

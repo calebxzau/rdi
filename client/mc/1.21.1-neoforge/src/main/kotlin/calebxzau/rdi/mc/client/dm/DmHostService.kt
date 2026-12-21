@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.components.toasts.SystemToast
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
@@ -30,6 +31,7 @@ object DmHostService {
         val hostId: UUID,
         val config: DmConfig,
     ) {
+        lateinit var cache: DmWorldCache
         var state: State = State.Connecting
         var tunnel: DmHostTunnel? = null
         var keepNoticeShown = false
@@ -49,6 +51,10 @@ object DmHostService {
             return Result.failure(IllegalStateException("DM服务器未配置"))
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
+        val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.user.profileId)
+        if (server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize() != cache.world)
+            return Result.failure(IllegalStateException("请从房间列表打开房间副本"))
+        val opened = runCatching { cache.session.read().confirmed }.getOrElse { return Result.failure(it) }
         try {
             if (!server.isPublished && !server.publishServer(null, false, HttpUtil.getAvailablePort())) {
                 return Result.failure(IllegalStateException("无法开放单人世界"))
@@ -57,23 +63,19 @@ object DmHostService {
             logger.error("Failed to publish integrated server for DM host {}", hostId, error)
             return Result.failure(IllegalStateException("无法开放单人世界", error))
         }
-        val association = DmWorldAssociationStore.read(server.getWorldPath(LevelResource.ROOT)).getOrElse { error ->
-            logger.error("Failed to read DM world association for {}", hostId, error)
-            return Result.failure(IllegalStateException("无法读取DM房间关联", error))
-        }
         val mods = runCatching { DmModFingerprints.local(server) }.getOrElse { error ->
             logger.error("Failed to read the mod fingerprint for DM host {}", hostId, error)
             return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
         }
         val hosting = Hosting(generationCounter.incrementAndGet(), server, hostId, config)
+        hosting.cache = cache
         hosting.mods = mods
         active = hosting
         executor.submit {
             val client = DmHttpClient(config)
             val stale = client.getHost(hostId).mapCatching { host ->
                 check(host.state == "Offline") { "房间当前不可托管，请稍后重试" }
-                host.checkpointSequence > 0 && (association?.hostId != hostId ||
-                    !association.matchesLatest(host.checkpointSequence, host.checkpointCycleId))
+                host.version() != opened
             }
             if (stale.getOrDefault(false) || stale.isFailure) {
                 stale.exceptionOrNull()?.let { error -> logger.error("Failed to check DM world freshness for {}", hostId, error) }
@@ -165,16 +167,14 @@ object DmHostService {
         val minecraft = Minecraft.getInstance()
         val server = minecraft.getSingleplayerServer() ?: return
         val root = server.getWorldPath(LevelResource.ROOT)
-        DmWorldAssociationStore.read(root).onSuccess { association ->
-            association?.let {
-                start(it.hostId).onFailure { error ->
-                    logger.warn("DM自动托管失败", error)
-                    DmTakeoverService.onHostingFailed(it.hostId)
-                }
-            }
-        }.onFailure { error ->
-            logger.error("Failed to read DM world association", error)
-            sendMessage(minecraft, "无法读取DM房间关联：${error.message ?: "文件错误"}")
+        val path = root.toAbsolutePath().normalize()
+        val hosting = minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm/hosting")
+        if (path.fileName.toString() != "world" || path.parent?.parent != hosting) return
+        val id = UUID.fromString(path.parent.fileName.toString())
+        start(id).onFailure { error ->
+            logger.warn("DM自动托管失败", error)
+            DmTakeoverService.onHostingFailed(id)
+            sendMessage(minecraft, "无法开始托管，${error.message}")
         }
     }
 
@@ -186,8 +186,13 @@ object DmHostService {
             sendMessage(minecraft, "单人世界端口无效")
             return
         }
+        DmStrictCaptureGuard.begin(hosting.owner)
         val claimId = DmTakeoverService.claimFor(hosting.hostId)
-        val tunnel = DmHostTunnel(endpoint, hosting.hostId, targetPort, claimId = claimId, listener = object : DmHostTunnel.Listener {
+        val tunnel = DmHostTunnel({
+            hosting.cache.session.registrationBase {
+                DmHttpClient(hosting.config).getHost(hosting.hostId).getOrThrow().version()
+            }
+        }, endpoint, hosting.hostId, targetPort, claimId = claimId, listener = object : DmHostTunnel.Listener {
             override fun onReady(session: UUID, gamePort: Int) {
                 minecraft.execute {
                     if (!isCurrent(hosting)) return@execute
@@ -204,7 +209,7 @@ object DmHostService {
                     sendMessage(minecraft, Component.literal("DM房间已上线：").append(copyableHostId(hosting.hostId)))
                     if (!hosting.keepNoticeShown) {
                         hosting.keepNoticeShown = true
-                        sendMessage(minecraft, "房间只保存同步区块和玩家附近的区域，换房主后其他地方会重新生成")
+                        sendMessage(minecraft, "原单人存档保留在单人列表。换房主或重开后仅保留标记的同步区块与玩家周围3×3，请记得标记第二基地和铁路")
                     }
                 }
             }
@@ -233,6 +238,11 @@ object DmHostService {
                     DmWorldCheckpointService.stop(hosting.owner)
                     SyncChunkService.stop(hosting.owner)
                     sendMessage(minecraft, failure.message)
+                    SystemToast.add(
+                        minecraft.toasts, SystemToast.SystemToastId.WORLD_ACCESS_FAILURE,
+                        Component.literal("房间同步已停止"),
+                        Component.literal("后续进度不会上传，请尽快保存并退出。"),
+                    )
                 }
             }
         })
@@ -257,10 +267,11 @@ object DmHostService {
      */
     fun beginLeaving(): Boolean {
         val current = active ?: return false
-        if (current.state != State.Connected || current.sessionId == null) return false
+        if (current.state != State.Retrying && (current.state != State.Connected || current.sessionId == null)) return false
         // Minecraft.disconnect clears singleplayerServer before LoggingOut fires; the server thread is still running.
         if (current.owner.isShutdown) return false
         current.leaving = true
+        if (current.state == State.Retrying) current.tunnel?.close()
         logger.info("DM host {} is leaving; keeping the session for the final checkpoint", current.hostId)
         return true
     }
@@ -294,7 +305,7 @@ object DmHostService {
     fun onTick() {
         val current = active ?: return
         val minecraft = Minecraft.getInstance()
-        if (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner) stop()
+        if (!current.leaving && (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner)) stop()
     }
 
     /** `/dm status`; the room ID in it can be clicked to copy. */
@@ -310,7 +321,7 @@ object DmHostService {
             .append("；${DmWorldCheckpointService.status()}")
     }
 
-    private fun isCurrent(hosting: Hosting): Boolean = active === hosting &&
+    private fun isCurrent(hosting: Hosting): Boolean = active === hosting && !hosting.leaving &&
         hosting.generation == active?.generation &&
         Minecraft.getInstance().hasSingleplayerServer() &&
         Minecraft.getInstance().getSingleplayerServer() === hosting.owner

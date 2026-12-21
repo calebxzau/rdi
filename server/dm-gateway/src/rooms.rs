@@ -1,7 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -9,9 +9,9 @@ use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{split, AsyncReadExt},
+    io::{AsyncReadExt, split},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::{self, timeout},
 };
@@ -31,12 +31,16 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// the host's own control timeout (`DmHostTunnel`) must stay above the ping interval.
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PONG_TIMEOUT: Duration = Duration::from_secs(20);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const GATEWAY_INSTANCE_HEADER: &str = "x-dm-gateway-instance";
 
 pub enum GatewayEvent {
     Register {
         host: Uuid,
         claim: Option<Uuid>,
         ticket: String,
+        base: serde_json::Value,
         stream: TcpStream,
     },
     Attach {
@@ -85,7 +89,7 @@ struct PresenceSession {
 }
 
 enum PresenceCommand {
-    Online(PresenceSession),
+    Online(PresenceSession, oneshot::Sender<()>),
     Offline { host: Uuid, session: Uuid },
 }
 
@@ -98,7 +102,6 @@ struct ApiResponse<T> {
 
 #[derive(Deserialize)]
 struct HeartbeatData {
-    #[serde(default)]
     #[serde(rename = "syncRequired")]
     sync_required: bool,
 }
@@ -133,24 +136,41 @@ enum GatewayWake {
     ChildCompleted(Option<std::result::Result<(), tokio::task::JoinError>>),
 }
 
+// SessionEnded closes the registration gate immediately. Only an acknowledged
+// DELETE or snapshot for that same session may reopen it.
+type PendingOffline = Arc<StdMutex<HashMap<Uuid, Uuid>>>;
+
 pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
+    let gateway_instance = Uuid::now_v7();
     let tunnel = TcpListener::bind(config.tunnel_listen)
         .await
         .context("bind tunnel listener")?;
-    tracing::info!(address = %config.tunnel_listen, "DM gateway tunnel listener started");
+    tracing::info!(
+        address = %config.tunnel_listen,
+        %gateway_instance,
+        "DM gateway tunnel listener started"
+    );
     let mut events = mpsc::channel(EVENT_CAPACITY);
     let (presence_tx, presence_rx) = mpsc::channel(EVENT_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (synced_tx, synced_rx) = watch::channel(false);
+    let pending_offline_hosts: PendingOffline = Arc::default();
     let handshake_slots = Arc::new(Semaphore::new(EVENT_CAPACITY));
     let mut tasks = JoinSet::new();
-    let mut master_auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.master_token))
-        .context("DM_GATEWAY_TOKEN is not a valid header value")?;
+    let mut master_auth =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.master_token))
+            .context("DM_GATEWAY_TOKEN is not a valid header value")?;
     master_auth.set_sensitive(true);
+    let instance_header = reqwest::header::HeaderValue::from_str(&gateway_instance.to_string())
+        .context("gateway instance UUID is not a valid header value")?;
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(reqwest::header::AUTHORIZATION, master_auth);
+    default_headers.insert(
+        reqwest::header::HeaderName::from_static(GATEWAY_INSTANCE_HEADER),
+        instance_header,
+    );
     let http = Client::builder()
-        .default_headers(reqwest::header::HeaderMap::from_iter([(
-            reqwest::header::AUTHORIZATION,
-            master_auth,
-        )]))
+        .default_headers(default_headers)
         .timeout(Duration::from_secs(5))
         .build()
         .context("build master HTTP client")?;
@@ -159,14 +179,26 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
         http.clone(),
         presence_rx,
         shutdown_rx.clone(),
+        synced_tx,
+        pending_offline_hosts.clone(),
     ));
     let mut rooms: HashMap<Uuid, Room> = HashMap::new();
     let mut sessions: HashMap<Uuid, SessionHandle> = HashMap::new();
     let mut routes = HashMap::new();
     let mut next_port = 1;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let terminate = async {
+        #[cfg(unix)]
+        terminate.recv().await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(terminate);
 
     loop {
         let wake = tokio::select! {
+            _ = &mut terminate => GatewayWake::Shutdown(Ok(())),
             signal = tokio::signal::ctrl_c() => GatewayWake::Shutdown(signal),
             accepted = tunnel.accept() => GatewayWake::TunnelAccepted(accepted),
             event = events.1.recv() => GatewayWake::Event(event),
@@ -211,6 +243,8 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                     &events.0,
                     &presence_tx,
                     &shutdown_rx,
+                    &synced_rx,
+                    &pending_offline_hosts,
                 )
                 .await;
             }
@@ -232,6 +266,13 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+    if *synced_rx.borrow() {
+        let _ = time::timeout(
+            Duration::from_secs(1),
+            send_snapshot(&http, &config.master_url, Vec::new()),
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -247,16 +288,39 @@ async fn tunnel_handshake(
         let mut input = prefix.as_slice().chain(&mut stream);
         let event = if &prefix == protocol::PREFACE {
             match protocol::read_tunnel_handshake(&mut input).await? {
-                TunnelHandshake::Register { host, claim, ticket } => GatewayEvent::Register { host, claim, ticket, stream },
-                TunnelHandshake::Attach { session, connection } => GatewayEvent::Attach { session, connection, stream },
+                TunnelHandshake::Register {
+                    host,
+                    claim,
+                    base,
+                    ticket,
+                } => GatewayEvent::Register {
+                    host,
+                    claim,
+                    base,
+                    ticket,
+                    stream,
+                },
+                TunnelHandshake::Attach {
+                    session,
+                    connection,
+                } => GatewayEvent::Attach {
+                    session,
+                    connection,
+                    stream,
+                },
             }
         } else {
             let raw = rdi_proxy_rs::read_frame(&mut input, 4096, IO_TIMEOUT).await?;
             let packet = rdi_proxy_rs::parse_handshake(raw)?;
-            GatewayEvent::Guest { port: packet.port, handshake: packet.raw, stream }
+            GatewayEvent::Guest {
+                port: packet.port,
+                handshake: packet.raw,
+                stream,
+            }
         };
         Ok::<_, anyhow::Error>(event)
-    }).await;
+    })
+    .await;
     match handshake {
         Ok(Ok(event)) => {
             if tx.try_send(event).is_err() {
@@ -280,20 +344,34 @@ async fn handle_event(
     gateway_tx: &mpsc::Sender<GatewayEvent>,
     presence_tx: &mpsc::Sender<PresenceCommand>,
     shutdown_rx: &watch::Receiver<bool>,
+    synced_rx: &watch::Receiver<bool>,
+    pending_offline_hosts: &PendingOffline,
 ) {
     match event {
         GatewayEvent::Register {
             host,
             claim,
             ticket,
+            base,
             stream,
         } => {
+            if !*synced_rx.borrow() {
+                tracing::info!(%host, "deferring registration until initial master sync completes");
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            }
+            if pending_offline_hosts.lock().unwrap().contains_key(&host) {
+                tracing::info!(%host, "deferring registration while prior offline report is pending");
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            }
             if rooms.contains_key(&host) {
                 tracing::info!(%host, "rejected registration for an active room");
                 send_status(tasks, stream, protocol::BUSY);
                 return;
             }
-            match authorize_registration(http, &config.master_url, host, claim, &ticket).await {
+            match authorize_registration(http, &config.master_url, host, claim, &ticket, base).await
+            {
                 Ok(Registration::Allowed) => {}
                 Ok(Registration::HostNotFound) => {
                     tracing::info!(%host, "rejected registration for unknown host");
@@ -308,6 +386,10 @@ async fn handle_event(
                 Ok(Registration::TicketRefused) => {
                     tracing::info!(%host, "rejected registration with an invalid ticket");
                     send_status(tasks, stream, protocol::TICKET_REFUSED);
+                    return;
+                }
+                Ok(Registration::VersionOutdated) => {
+                    send_status(tasks, stream, protocol::VERSION_OUTDATED);
                     return;
                 }
                 Ok(Registration::NotOwner) => {
@@ -332,7 +414,9 @@ async fn handle_event(
             routes.insert(port, session);
             sessions.insert(session, SessionHandle { tx });
             tracing::info!(%host, %session, port, "host registered");
+            let (ack, registered) = oneshot::channel();
             tasks.spawn(session_actor(
+                registered,
                 host,
                 session,
                 port,
@@ -343,18 +427,25 @@ async fn handle_event(
                 shutdown_rx.clone(),
             ));
             if presence_tx
-                .send(PresenceCommand::Online(PresenceSession {
-                    host,
-                    session,
-                    game_port: port,
-                }))
+                .send(PresenceCommand::Online(
+                    PresenceSession {
+                        host,
+                        session,
+                        game_port: port,
+                    },
+                    ack,
+                ))
                 .await
                 .is_err()
             {
                 tracing::debug!(%host, %session, "presence reporter stopped");
             }
         }
-        GatewayEvent::Guest { port, handshake, stream } => {
+        GatewayEvent::Guest {
+            port,
+            handshake,
+            stream,
+        } => {
             let Some(&session) = routes.get(&port) else {
                 tracing::debug!(port, "closing guest for offline room");
                 return;
@@ -362,7 +453,11 @@ async fn handle_event(
             let Some(handle) = sessions.get(&session) else {
                 return;
             };
-            if handle.tx.try_send(SessionCommand::Guest(stream, handshake)).is_err() {
+            if handle
+                .tx
+                .try_send(SessionCommand::Guest(stream, handshake))
+                .is_err()
+            {
                 tracing::warn!(port, %session, "dropping guest because host queue is full");
             }
         }
@@ -389,6 +484,7 @@ async fn handle_event(
                 if let Some(room) = rooms.remove(&host) {
                     routes.remove(&room.port);
                 }
+                pending_offline_hosts.lock().unwrap().insert(host, session);
                 if presence_tx
                     .send(PresenceCommand::Offline { host, session })
                     .await
@@ -425,15 +521,28 @@ fn send_status(tasks: &mut JoinSet<()>, mut stream: TcpStream, status: u8) {
 }
 
 async fn session_actor(
+    registered: oneshot::Receiver<()>,
     host: Uuid,
     session: Uuid,
     port: u16,
-    stream: TcpStream,
+    mut stream: TcpStream,
     mut commands: mpsc::Receiver<SessionCommand>,
     command_tx: mpsc::Sender<SessionCommand>,
     gateway_tx: mpsc::Sender<GatewayEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Only the session waits. Other hosts continue to be served while master commits presence.
+    if !matches!(timeout(IO_TIMEOUT, registered).await, Ok(Ok(()))) {
+        let _ = timeout(
+            IO_TIMEOUT,
+            protocol::write_status(&mut stream, protocol::MASTER_UNAVAILABLE),
+        )
+        .await;
+        let _ = gateway_tx
+            .send(GatewayEvent::SessionEnded { host, session })
+            .await;
+        return;
+    }
     let (mut reader, mut writer) = split(stream);
     let (out_tx, mut out_rx) = mpsc::channel(CONTROL_CAPACITY);
     let mut io_tasks = JoinSet::new();
@@ -583,6 +692,7 @@ enum Registration {
     ClaimRefused,
     TicketRefused,
     NotOwner,
+    VersionOutdated,
 }
 
 #[derive(Deserialize)]
@@ -598,10 +708,11 @@ async fn authorize_registration(
     host: Uuid,
     claim: Option<Uuid>,
     ticket: &str,
+    base: serde_json::Value,
 ) -> Result<Registration> {
     let response = client
         .post(format!("{master_url}/gateway/hosts/{host}/registration"))
-        .json(&serde_json::json!({ "claimId": claim, "ticket": ticket }))
+        .json(&serde_json::json!({ "claimId": claim, "ticket": ticket,"base":base }))
         .send()
         .await
         .context("ask master to authorize registration")?
@@ -624,6 +735,7 @@ fn registration_outcome(body: ApiResponse<RegistrationData>) -> Result<Registrat
     match body.data {
         Some(data) if data.allowed => Ok(Registration::Allowed),
         Some(data) => Ok(match data.refusal.as_deref() {
+            Some("versionOutdated") => Registration::VersionOutdated,
             Some("ticket") => Registration::TicketRefused,
             Some("notOwner") => Registration::NotOwner,
             _ => Registration::ClaimRefused,
@@ -638,42 +750,88 @@ async fn presence_reporter(
     client: Client,
     mut commands: mpsc::Receiver<PresenceCommand>,
     mut shutdown: watch::Receiver<bool>,
+    synced_tx: watch::Sender<bool>,
+    pending_offline_hosts: PendingOffline,
 ) {
     let mut desired: HashMap<Uuid, PresenceSession> = HashMap::new();
-    let mut dirty = HashSet::new();
     let mut pending_offline: HashMap<Uuid, Uuid> = HashMap::new();
-    let mut heartbeat = time::interval(Duration::from_secs(10));
+    let mut initial_sync_pending = true;
+    let mut resync_pending = false;
+    let mut next_tick = tokio::time::Instant::now();
     loop {
+        if !pending_offline.is_empty() {
+            next_tick = next_tick.min(tokio::time::Instant::now() + SYNC_RETRY_INTERVAL);
+        }
+        let timer = time::sleep_until(next_tick);
+        tokio::pin!(timer);
         tokio::select! {
             command = commands.recv() => match command {
-                Some(PresenceCommand::Online(session)) => {
-                    dirty.insert(session.host);
-                    pending_offline.remove(&session.host);
-                    desired.insert(session.host, session);
-                    flush_dirty(&client, &master_url, &desired, &mut pending_offline, &mut dirty).await;
+                Some(PresenceCommand::Online(session, ack)) => {
+                    let host = session.host;
+                    if !ack.is_closed() {
+                        match send_online(&client, &master_url, &session).await {
+                            Ok(()) if ack.send(()).is_ok() => {
+                                desired.insert(host, session);
+                                continue;
+                            }
+                            result => tracing::warn!(%host, ?result, "registration unconfirmed"),
+                        }
+                    }
+                    // A lost PUT response can still mean the session was committed.
+                    pending_offline_hosts.lock().unwrap().insert(host, session.session);
+                    pending_offline.insert(host, session.session);
+                    flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
                 }
                 Some(PresenceCommand::Offline { host, session }) => {
                     if desired.get(&host).is_some_and(|current| current.session == session) {
                         desired.remove(&host);
                         pending_offline.insert(host, session);
-                        dirty.insert(host);
-                        flush_dirty(&client, &master_url, &desired, &mut pending_offline, &mut dirty).await;
+                        flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
+                    } else if !pending_offline.contains_key(&host) {
+                        // Failed registration was already withdrawn before SessionEnded.
+                        offline_confirmed(&pending_offline_hosts, host, session);
                     }
                 }
                 None => break,
             },
-            _ = heartbeat.tick() => {
-                flush_dirty(&client, &master_url, &desired, &mut pending_offline, &mut dirty).await;
-                match send_heartbeat(&client, &master_url).await {
-                    Ok(sync_required) if sync_required => {
-                        if send_snapshot(&client, &master_url, desired.values().cloned().collect()).await.is_ok() {
-                            dirty.clear();
-                            pending_offline.clear();
+            _ = &mut timer => {
+                if !initial_sync_pending {
+                    flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
+                }
+                match send_heartbeat(&client, &master_url, initial_sync_pending).await {
+                    Ok(sync_required) if sync_required || initial_sync_pending || resync_pending => {
+                        match send_snapshot(&client, &master_url, desired.values().cloned().collect()).await {
+                            Ok(()) => {
+                                if initial_sync_pending {
+                                    tracing::info!(sessions = desired.len(), "completed initial DM gateway presence sync");
+                                }
+                                initial_sync_pending = false;
+                                resync_pending = false;
+                                let _ = synced_tx.send(true);
+                                for (host, session) in pending_offline.drain() {
+                                    offline_confirmed(&pending_offline_hosts, host, session);
+                                }
+                            }
+                            Err(error) => {
+                                synced_tx.send_replace(false);
+                                resync_pending = true;
+                                tracing::warn!(%error, "master presence snapshot failed; will retry");
+                            }
                         }
                     }
                     Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "master heartbeat failed"),
+                    Err(error) => {
+                        tracing::warn!(%error, "master heartbeat failed");
+                        synced_tx.send_replace(false);
+                        resync_pending = true;
+                    }
                 }
+                let delay = if initial_sync_pending || resync_pending || !pending_offline.is_empty() {
+                    SYNC_RETRY_INTERVAL
+                } else {
+                    HEARTBEAT_INTERVAL
+                };
+                next_tick = tokio::time::Instant::now() + delay;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { break; }
@@ -682,29 +840,30 @@ async fn presence_reporter(
     }
 }
 
-async fn flush_dirty(
+fn offline_confirmed(blocked: &PendingOffline, host: Uuid, session: Uuid) {
+    let mut hosts = blocked.lock().unwrap();
+    if hosts.get(&host) == Some(&session) {
+        hosts.remove(&host);
+    }
+}
+
+async fn flush_offline(
     client: &Client,
     master_url: &str,
-    desired: &HashMap<Uuid, PresenceSession>,
-    pending_offline: &mut HashMap<Uuid, Uuid>,
-    dirty: &mut HashSet<Uuid>,
+    pending: &mut HashMap<Uuid, Uuid>,
+    blocked: &PendingOffline,
 ) {
-    let hosts: Vec<Uuid> = dirty.iter().copied().collect();
-    for host in hosts {
-        let result = match desired.get(&host) {
-            Some(session) => send_online(client, master_url, session).await,
-            None => match pending_offline.get(&host).copied() {
-                Some(session) => send_offline(client, master_url, host, session).await,
-                None => Ok(()),
-            },
-        };
-        if let Err(error) = result {
-            tracing::warn!(%host, %error, "master presence report failed");
-        } else {
-            dirty.remove(&host);
-            pending_offline.remove(&host);
+    let mut failed = HashMap::new();
+    for (host, session) in pending.drain() {
+        match send_offline(client, master_url, host, session).await {
+            Ok(()) => offline_confirmed(blocked, host, session),
+            Err(error) => {
+                tracing::warn!(%host, %error, "master offline report failed");
+                failed.insert(host, session);
+            }
         }
     }
+    *pending = failed;
 }
 
 async fn send_online(client: &Client, master_url: &str, session: &PresenceSession) -> Result<()> {
@@ -751,12 +910,28 @@ async fn send_change(request: reqwest::RequestBuilder) -> Result<()> {
     }
 }
 
-async fn send_heartbeat(client: &Client, master_url: &str) -> Result<bool> {
-    let response = client
-        .post(format!("{master_url}/gateway/heartbeat"))
+async fn send_heartbeat(client: &Client, master_url: &str, starting: bool) -> Result<bool> {
+    let url = format!("{master_url}/gateway/heartbeat");
+    let mut response = client
+        .post(&url)
         .send()
         .await
-        .context("send master heartbeat")?
+        .context("send master heartbeat")?;
+    // Only the newly bound listener may replace an existing instance. Never
+    // let a superseded reporter reclaim ownership on a periodic heartbeat.
+    if starting && response.status() == reqwest::StatusCode::CONFLICT {
+        let previous: Uuid = response
+            .json()
+            .await
+            .context("read previous gateway instance")?;
+        response = client
+            .post(&url)
+            .header("x-dm-previous-instance", previous.to_string())
+            .send()
+            .await
+            .context("confirm gateway replacement")?;
+    }
+    let response = response
         .error_for_status()
         .context("master returned an HTTP error")?;
     let body: ApiResponse<HeartbeatData> = response
@@ -764,7 +939,7 @@ async fn send_heartbeat(client: &Client, master_url: &str) -> Result<bool> {
         .await
         .context("decode master heartbeat response")?;
     if body.code == 0 {
-        Ok(body.data.is_some_and(|data| data.sync_required))
+        Ok(body.data.context("missing heartbeat data")?.sync_required)
     } else {
         Err(anyhow!("master rejected heartbeat: {}", body.msg))
     }
@@ -821,11 +996,62 @@ async fn write_outbound<W: tokio::io::AsyncWrite + Unpin>(
 mod registration_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn ready_requires_master_ack() {
+        for accepted in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (ack, registered) = oneshot::channel();
+            let (tx, rx) = mpsc::channel(4);
+            let (events, mut ended) = mpsc::channel(4);
+            let (_stop, shutdown) = watch::channel(false);
+            let task = tokio::spawn(session_actor(
+                registered,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                25565,
+                stream,
+                rx,
+                tx,
+                events,
+                shutdown,
+            ));
+            assert!(
+                timeout(Duration::from_millis(30), peer.read_u8())
+                    .await
+                    .is_err()
+            );
+            let expected = if accepted {
+                ack.send(()).unwrap();
+                protocol::READY
+            } else {
+                drop(ack);
+                protocol::MASTER_UNAVAILABLE
+            };
+            assert_eq!(
+                timeout(IO_TIMEOUT, peer.read_u8()).await.unwrap().unwrap(),
+                expected
+            );
+            drop(peer);
+            assert!(matches!(
+                timeout(IO_TIMEOUT, ended.recv()).await.unwrap(),
+                Some(GatewayEvent::SessionEnded { .. })
+            ));
+            task.await.unwrap();
+        }
+    }
+
     fn response(code: i8, data: Option<bool>) -> ApiResponse<RegistrationData> {
         ApiResponse {
             code,
             msg: String::new(),
-            data: data.map(|allowed| RegistrationData { allowed, refusal: None }),
+            data: data.map(|allowed| RegistrationData {
+                allowed,
+                refusal: None,
+            }),
         }
     }
 
@@ -855,14 +1081,201 @@ mod registration_tests {
                 refusal: Some(refusal.to_owned()),
             }),
         };
-        assert_eq!(registration_outcome(refused("ticket")).unwrap(), Registration::TicketRefused);
-        assert_eq!(registration_outcome(refused("notOwner")).unwrap(), Registration::NotOwner);
-        assert_eq!(registration_outcome(refused("claim")).unwrap(), Registration::ClaimRefused);
-        assert_eq!(registration_outcome(refused("newer")).unwrap(), Registration::ClaimRefused);
+        assert_eq!(
+            registration_outcome(refused("ticket")).unwrap(),
+            Registration::TicketRefused
+        );
+        assert_eq!(
+            registration_outcome(refused("notOwner")).unwrap(),
+            Registration::NotOwner
+        );
+        assert_eq!(
+            registration_outcome(refused("claim")).unwrap(),
+            Registration::ClaimRefused
+        );
+        assert_eq!(
+            registration_outcome(refused("newer")).unwrap(),
+            Registration::ClaimRefused
+        );
     }
 
     #[test]
     fn an_answer_without_a_decision_does_not_start_a_session() {
         assert!(registration_outcome(response(0, None)).is_err());
+    }
+
+    #[test]
+    fn late_offline_ack_does_not_unblock_a_newer_session() {
+        let host = Uuid::now_v7();
+        let current = Uuid::now_v7();
+        let blocked = PendingOffline::default();
+        blocked.lock().unwrap().insert(host, current);
+        offline_confirmed(&blocked, host, Uuid::now_v7());
+        assert!(blocked.lock().unwrap().contains_key(&host));
+        offline_confirmed(&blocked, host, current);
+        assert!(blocked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reporter_forces_initial_sync_retries_failures_and_gates_synced() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        #[derive(Default)]
+        struct MockMaster {
+            fail_first_heartbeats: usize,
+            fail_first_snapshots: usize,
+            heartbeats: usize,
+            snapshots: usize,
+            sessions: HashMap<Uuid, (Uuid, u16)>,
+            instances_seen: Vec<String>,
+        }
+
+        let host = Uuid::now_v7();
+        let old_session = Uuid::now_v7();
+        let state = Arc::new(Mutex::new(MockMaster {
+            fail_first_heartbeats: 1,
+            fail_first_snapshots: 1,
+            sessions: HashMap::from([(host, (old_session, 4))]),
+            ..Default::default()
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = srv_state.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.split();
+                    let mut br = BufReader::new(r);
+                    loop {
+                        let mut req_line = String::new();
+                        if br.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let mut content_len = 0usize;
+                        let mut inst = None;
+                        loop {
+                            let mut h = String::new();
+                            if br.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                } else if k.eq_ignore_ascii_case(GATEWAY_INSTANCE_HEADER) {
+                                    inst = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        let mut body = vec![0u8; content_len];
+                        if content_len > 0 && br.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let (status_line, resp_body) = {
+                            let mut s = st.lock().unwrap();
+                            if let Some(i) = inst {
+                                s.instances_seen.push(i);
+                            }
+                            match (method, path) {
+                                ("POST", "/gateway/heartbeat") => {
+                                    s.heartbeats += 1;
+                                    if s.fail_first_heartbeats > 0 {
+                                        s.fail_first_heartbeats -= 1;
+                                        (
+                                            "503 Service Unavailable",
+                                            r#"{"code":-1,"msg":"busy"}"#.to_string(),
+                                        )
+                                    } else {
+                                        // Initial sync is mandatory even if the heartbeat did not request it.
+                                        (
+                                            "200 OK",
+                                            r#"{"code":0,"msg":"","data":{"syncRequired":false}}"#
+                                                .to_string(),
+                                        )
+                                    }
+                                }
+                                ("PUT", "/gateway/sessions") => {
+                                    s.snapshots += 1;
+                                    if s.fail_first_snapshots > 0 {
+                                        s.fail_first_snapshots -= 1;
+                                        (
+                                            "503 Service Unavailable",
+                                            r#"{"code":-1,"msg":"transient"}"#.to_string(),
+                                        )
+                                    } else {
+                                        s.sessions.clear();
+                                        ("200 OK", r#"{"code":0,"msg":""}"#.to_string())
+                                    }
+                                }
+                                _ => ("200 OK", r#"{"code":0,"msg":""}"#.to_string()),
+                            }
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        if w.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static(GATEWAY_INSTANCE_HEADER),
+            reqwest::header::HeaderValue::from_str(&Uuid::now_v7().to_string()).unwrap(),
+        );
+        let client = Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let (_tx, rx) = mpsc::channel(8);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (synced_tx, mut synced_rx) = watch::channel(false);
+        let pending_hosts = Arc::new(StdMutex::new(HashMap::new()));
+        let rep = tokio::spawn(presence_reporter(
+            format!("http://{addr}"),
+            client,
+            rx,
+            stop_rx,
+            synced_tx,
+            pending_hosts,
+        ));
+
+        // Must stay unsynced while first heartbeat and first snapshot fail!
+        time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !*synced_rx.borrow(),
+            "must not mark synced before snapshot succeeds"
+        );
+
+        timeout(Duration::from_secs(9), synced_rx.wait_for(|v| *v))
+            .await
+            .expect("reporter must converge after transient failures")
+            .unwrap();
+        {
+            let s = state.lock().unwrap();
+            assert!(s.heartbeats >= 3);
+            assert!(s.snapshots >= 2);
+            assert!(
+                s.sessions.is_empty(),
+                "startup snapshot must clear stale sessions"
+            );
+            assert!(!s.instances_seen.is_empty());
+        }
+        let _ = stop_tx.send(true);
+        rep.await.unwrap();
+        server.abort();
     }
 }

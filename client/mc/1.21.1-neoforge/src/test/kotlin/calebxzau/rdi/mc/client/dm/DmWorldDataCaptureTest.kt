@@ -14,6 +14,36 @@ import kotlin.test.assertTrue
 
 class DmWorldDataCaptureTest {
     @Test
+    fun frozenFilesOverrideLaterWritesAndIncludeNewPlayers() {
+        val root = Files.createTempDirectory("dm-frozen-")
+        try {
+            val world = Files.createDirectories(root.resolve("world"))
+            val staging = root.resolve("staging")
+            writeLevel(world.resolve("level.dat"))
+            Files.createDirectories(world.resolve("data"))
+            Files.writeString(world.resolve("data/maps.dat"), "later")
+            var changed = false
+            val frozen = mapOf("data/maps.dat" to "earlier".encodeToByteArray(), "playerdata/new.dat" to byteArrayOf(7))
+            val result = DmWorldDataCapture.capture(
+                world, staging, DmWorldSyncPolicy.EMPTY, deadlineNanos = System.nanoTime() + 10_000_000_000,
+                frozen = frozen,
+            ) {
+                if (!changed && Files.isDirectory(staging)) {
+                    changed = true
+                    Files.writeString(world.resolve("data/maps.dat"), "later again")
+                }
+                false
+            }.getOrThrow()
+            assertEquals("earlier", Files.readString(staging.resolve("data/maps.dat")))
+            assertEquals(1, result.attempts)
+            assertEquals("later again", Files.readString(world.resolve("data/maps.dat")))
+            assertEquals(1L, result.files.single { it.path == "playerdata/new.dat" }.bytes)
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
+        }
+    }
+
+    @Test
     fun recognizesWindowsReparsePointFlag(): Unit {
         assertTrue(DmWorldDataCapture.hasWindowsReparsePoint(0x400))
         assertTrue(DmWorldDataCapture.hasWindowsReparsePoint(0x401))
@@ -64,7 +94,7 @@ class DmWorldDataCaptureTest {
             assertFalse("region/r.0.0.mca" in capture.files.map { it.path })
             assertFalse("session.lock" in capture.files.map { it.path })
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -90,7 +120,7 @@ class DmWorldDataCaptureTest {
             assertFalse("backup.dat" in paths)
             assertFalse("custom/skip.txt" in paths)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -135,7 +165,7 @@ class DmWorldDataCaptureTest {
                 ).isFailure,
             )
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -162,7 +192,7 @@ class DmWorldDataCaptureTest {
             assertFalse((staged.get("Data") as CompoundTag).contains("Player"))
             assertEquals(Files.size(root.resolve("staging/level.dat")), capture.files.single { it.path == "level.dat" }.bytes)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -182,7 +212,7 @@ class DmWorldDataCaptureTest {
                 ).isFailure,
             )
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 

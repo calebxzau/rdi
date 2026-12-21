@@ -30,14 +30,17 @@ The fixtures apply the RDI account migration and the DM migrations in each test 
 
 ## HTTP contract
 
-Application responses use HTTP 200 with `{"code":0,"msg":"","data":{}}` on
-success and `{"code":-1,"msg":"...","data":{...}}` on failure. ZIP downloads
-are the successful binary exception and use `application/zip`.
+The master advertises world checkpoint API version 3 in `GET /info`. Ordinary
+responses use the JSON envelope `{"code":0,"msg":"","data":{}}`. The binary
+sync endpoints use `application/octet-stream` and return a JSON reason with a
+non-success HTTP status on failure.
 
-Only `GET /info` is public. Player routes use an API ticket. `GET /hosts`
-lists the player's own and invited hosts newest first. `POST /hosts` accepts
-multipart `name`, `modpackId`, `packVer` and optional `modFingerprint` before
-the `worldInit` ZIP. A player can create one host per modpack, within
+Player routes require an API ticket. `GET /hosts` lists the player's own and
+invited hosts. `POST /hosts` accepts a DMIN stream containing creation metadata,
+a complete manifest with a placeholder host ID, and the initial entries. The
+master assigns the permanent host ID and returns the first confirmed version.
+Retry the identical stream with its original UUIDv7 `createRequestId`. Changing
+its content returns HTTP 409. A player can create one host per modpack, within
 `master.max_hosts_per_player` (default 5).
 
 Members can read host details, the Mod fingerprint and the world, and take over
@@ -58,7 +61,7 @@ omits the field and the master estimates 1,000,000 bytes per second. There is
 no dedicated download probe. The client still measures latency via `GET /info`
 and upload throughput via the authenticated `POST /speedtest/upload`.
 
-The active DM session uses `X-DM-Session: UUID` for roster and snapshot reads.
+The active DM session uses `X-DM-Session: UUID` for roster and checkpoint requests.
 `PUT` and `DELETE /hosts/{hostId}/sync-chunks` accept:
 
 ```json
@@ -81,51 +84,42 @@ successful at capacity. The persisted chunk schema uses `ownerId`.
 Only the active routes above are accepted. Section-shaped requests, `ownerUuid`,
 and the former section-based routes are invalid.
 
-## World Checkpoints (v6)
+## World synchronization v3
 
-The production synchronization route is `PUT /hosts/{hostId}/world-checkpoint`. It
-uses `X-DM-Session`, positive `X-DM-Checkpoint-Sequence` (the old snapshot header
-is accepted during rollout), UUIDv7 `X-DM-Sync-Cycle`, and lowercase SHA-1 in
-`X-DM-SHA1`. `/info` advertises `worldCheckpointApiVersion: 3`.
+The [wire specification](../../plans/dm-world-prefetch-and-delta-sync-v3.md) and
+[shared test vectors](../../common/dm-v3-vectors/README.md) cover both codecs.
+Update the NeoForge client, gateway and master together. Migration 0002 adds
+the v3 receipt fields. It does not import historical ZIP worlds. Use a fresh
+test host for v3.
 
-Each checkpoint is created after vanilla `saveEverything` and contains changed
-non-region files under `world/` plus opaque vanilla Anvil entries under
-`regions/<regionPath>/<index>`. Region members are stored without recompression.
-`metadata.json` is format6 `world-checkpoint` data and includes file hashes,
-removed files, region timestamps, sector counts, and a `baselineComplete` flag.
-The master applies the upload through a journal and keeps a directly playable
-world under `world-checkpoint/world/`. A download is available at
-`GET /hosts/{hostId}/world-checkpoint/download` once the baseline is complete.
+All paths in this table are under `/hosts/{hostId}/world-checkpoint`.
 
-Session-authenticated inspection routes are:
+| Request | Credential | Purpose |
+| --- | --- | --- |
+| `POST /upload` | `X-DM-Session` and `X-DM-Upload-Sha1` | Submit one DMUP against the last confirmed version. Repeating the same successful upload returns its receipt. |
+| `GET /status` | `X-DM-Session` | Resolve an uncertain upload before retrying. |
+| `POST /sync` | API ticket | PREFETCH follows a distribution anchor. TAKEOVER requires offline hosting rights or the winning lease and follows the latest version. |
+| `POST /entries` | API ticket | Fetch up to 256 missing entries totaling at most 64MiB uncompressed. HTTP 410 requires fresh negotiation. |
 
-- `GET /hosts/{hostId}/world-checkpoint/status`
-- `GET /hosts/{hostId}/world-checkpoint/files`
-- `GET /hosts/{hostId}/world-checkpoint/regions`
-- `GET /hosts/{hostId}/world-checkpoint/regions/{regionPath}`
+`GET /hosts/{hostId}` includes the latest sequence, cycle UUID and manifest
+SHA-1. The gateway must submit all three during registration. A stale base is
+refused. Members with no cache receive a streaming DMWD. A returning member
+can use a shared DMPT chain or a manifest followed by missing entries.
+The master schedules an anchor on a commit at least 180 seconds after the
+previous anchor and keeps up to 32MiB of patches per host.
 
-The limits are published in status and can be changed with `master.max_upload_mib`,
-`master.max_world_mib` (default8192), and `master.max_journal_mib` (default1024). Region
-compression bytes are opaque to the master; the client only taps vanilla
-`RegionFile` writes. If the host exits abnormally, the playable world can lag by
-about one minute, with small item duplication or loss windows. A second copy of
-the same world must not host concurrently; takeover and lineage fencing remain
-out of scope.
+Under `master.data_dir/hosts/<hostId>/`, `objects/` stores independent immutable
+entries in 16 buckets. `manifests/` contains compressed manifests, `anchor.bin`
+selects the distribution version, and `history/` contains reusable patches.
+The PostgreSQL receipt identifies the authoritative version. During startup
+the master replays validated `journal/<sequence>.bin` uploads before garbage
+collection. Back up the database and host data together while writes are stopped.
 
-Persistent checkpoint data is kept under:
+The protocol caps uploads at 512MiB and expanded worlds at 8192MiB. Operators
+can lower these with `master.max_upload_mib` and `master.max_world_mib`.
+A single pending upload must also fit `master.max_journal_mib` (default 1024).
 
-```text
-data/hosts/<hostId>/world-checkpoint/
-  state.json
-  world/
-  journal/<sequence>.zip
-  staging/
-```
-
-The former `world-snapshot` routes are retired and return the application
-unknown-route response.
-
-Authentication: player routes need `Authorization: Bearer <api ticket>` from the
+Player routes need `Authorization: Bearer <api ticket>` from the
 RDI master's `POST /player/dm-ticket`. dm-master holds only the Ed25519 public key
 (`auth.ticket_public_keys`, base64 of the raw 32 bytes, as an array during a key
 change). Routes that check `X-DM-Session` need no ticket: only a host that passed

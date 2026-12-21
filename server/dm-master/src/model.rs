@@ -52,6 +52,7 @@ pub struct HostRecord {
     pub checkpoint_sequence: i64,
     pub checkpoint_cycle_id: Option<Uuid>,
     pub world_bytes: i64,
+    pub manifest_sha1: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, sqlx::Type)]
@@ -133,6 +134,7 @@ pub struct HostData {
     pub checkpoint_sequence: i64,
     #[serde(rename = "checkpointCycleId", skip_serializing_if = "Option::is_none")]
     pub checkpoint_cycle_id: Option<Uuid>,
+    pub checkpoint_manifest_sha1: Option<String>,
     /// Overall hash of the room's static registries; the full fingerprint is at `/hosts/{id}/mods`.
     #[serde(rename = "modFingerprint", skip_serializing_if = "Option::is_none")]
     pub mod_fingerprint: Option<String>,
@@ -143,6 +145,8 @@ pub struct HostData {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverRequest {
+    pub completed: Option<VersionData>,
+    pub staging: Option<StagedData>,
     #[serde(rename = "candidateId")]
     pub candidate_id: Uuid,
 }
@@ -207,6 +211,7 @@ pub struct HostSessionRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RegistrationRequest {
+    pub base: Option<VersionData>,
     #[serde(rename = "claimId", default)]
     pub claim_id: Option<Uuid>,
     /// The player's tunnel ticket, passed on by the gateway.
@@ -218,6 +223,7 @@ pub struct RegistrationRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RegistrationRefusal {
+    VersionOutdated,
     /// The takeover claim is missing, lost, or belongs to someone else.
     Claim,
     /// The ticket is invalid or expired.
@@ -337,4 +343,39 @@ pub enum SyncChunkErrorReason {
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncChunkErrorData {
     pub reason: SyncChunkErrorReason,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionData {
+    pub sequence: u32,
+    pub cycle_id: Uuid,
+    pub manifest_sha1: String,
+}
+impl VersionData {
+    pub fn version(&self) -> Option<crate::v3::Version> {
+        let mut digest = [0; 20];
+        hex::decode_to_slice(&self.manifest_sha1, &mut digest).ok()?;
+        Some(crate::v3::Version {
+            sequence: self.sequence,
+            cycle: self.cycle_id,
+            digest,
+        })
+    }
+}
+impl From<crate::v3::Version> for VersionData {
+    fn from(v: crate::v3::Version) -> Self {
+        Self {
+            sequence: v.sequence,
+            cycle_id: v.cycle,
+            manifest_sha1: hex::encode(v.digest),
+        }
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedData {
+    #[serde(flatten)]
+    pub version: VersionData,
+    pub remaining_bytes: u64,
 }

@@ -11,6 +11,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.neoforged.api.distmarker.Dist
 import net.neoforged.bus.api.SubscribeEvent
@@ -19,7 +20,10 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent
 import net.neoforged.neoforge.client.event.ClientTickEvent
 import net.neoforged.neoforge.client.event.ScreenEvent
 import net.neoforged.neoforge.event.GameShuttingDownEvent
+import net.neoforged.neoforge.event.TagsUpdatedEvent
 import net.neoforged.neoforge.event.entity.player.PlayerEvent
+import net.neoforged.neoforge.event.level.ChunkEvent
+import net.neoforged.neoforge.event.level.LevelEvent
 import net.neoforged.neoforge.event.server.ServerStoppedEvent
 import net.neoforged.neoforge.event.server.ServerStoppingEvent
 import net.neoforged.neoforge.event.tick.ServerTickEvent
@@ -46,6 +50,17 @@ class DmClientEvents {
                     context.source.sendSuccess({ DmHostService.status() }, false)
                     1
                 })
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onServerAboutToStart(event: net.neoforged.neoforge.event.server.ServerAboutToStartEvent) {
+            val server = event.server as? IntegratedServer ?: return
+            val root = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT).toAbsolutePath().normalize()
+            val hosting = Minecraft.getInstance().gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm/hosting")
+            if (root.parent?.parent == hosting && root.fileName.toString() == DmWorldCache.WORLD_NAME) {
+                DmStrictCaptureGuard.begin(server)
+            }
         }
 
         @SubscribeEvent
@@ -87,9 +102,14 @@ class DmClientEvents {
         @JvmStatic
         fun onServerStopped(event: ServerStoppedEvent) {
             val server = event.server as? IntegratedServer ?: return
-            if (!DmHostService.isLeaving(server)) return
-            DmWorldCheckpointService.runFinal(server)
-            DmHostService.finishLeaving(server)
+            try {
+                if (DmHostService.isLeaving(server)) {
+                    DmWorldCheckpointService.runFinal(server)
+                    DmHostService.finishLeaving(server)
+                }
+            } finally {
+                DmStrictCaptureGuard.end(server)
+            }
         }
 
         @SubscribeEvent
@@ -118,6 +138,25 @@ class DmClientEvents {
         @JvmStatic
         fun onScreenOpening(event: ScreenEvent.Opening) {
             if (event.newScreen is TitleScreen) DmParticipantSession.recordStartup()
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onChunkUnload(event: ChunkEvent.Unload) {
+            val level = event.level as? ServerLevel ?: return
+            DmWorldCheckpointService.onChunkUnload(level, event.chunk.pos)
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onLevelUnload(event: LevelEvent.Unload) {
+            if (event.level is ServerLevel) DmWorldCheckpointService.invalidateTerrain()
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onTagsUpdated(event: TagsUpdatedEvent) {
+            if (event.updateCause == TagsUpdatedEvent.UpdateCause.SERVER_DATA_LOAD) DmWorldCheckpointService.invalidateTerrain()
         }
 
         @SubscribeEvent

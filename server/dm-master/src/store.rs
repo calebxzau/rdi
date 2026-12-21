@@ -1,8 +1,8 @@
-use crate::snapshot_io::{atomic_write, publish_file, rename_replace, sync_parent};
+use crate::snapshot_io::{atomic_write, sync_parent};
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::{self, ErrorKind},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -36,16 +36,12 @@ impl HostDiskStore {
         &self.hosts
     }
 
-    pub fn publish_world_init(&self, id: Uuid, creator: Uuid, upload: &Path) -> Result<()> {
-        validate_zip(upload)?;
+    pub fn begin_creation(&self, id: Uuid, creator: Uuid) -> Result<()> {
         atomic_write(
             &self.pending_create.join(id.to_string()),
             creator.to_string().as_bytes(),
         )?;
-        let stage = self.staging.join(format!("host-{id}"));
-        fs::create_dir(&stage)?;
-        publish_file(upload, &stage.join("world-init.zip"))?;
-        rename_replace(&stage, &self.host_root(id), false)?;
+        fs::create_dir(self.host_root(id))?;
         sync_parent(&self.hosts)
     }
 
@@ -79,10 +75,6 @@ impl HostDiskStore {
         sync_parent(&self.hosts)
     }
 
-    pub fn world_init(&self, id: Uuid) -> PathBuf {
-        self.host_root(id).join("world-init.zip")
-    }
-
     pub fn host_root(&self, id: Uuid) -> PathBuf {
         self.hosts.join(id.to_string())
     }
@@ -96,50 +88,9 @@ fn remove_dir(path: &Path) -> Result<()> {
     }
 }
 
-pub fn validate_zip(path: &Path) -> Result<()> {
-    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).context("invalid ZIP archive")?;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).context("invalid ZIP entry")?;
-        validate_entry_path(entry.name())?;
-        io::copy(&mut entry, &mut io::sink()).context("invalid ZIP entry data")?;
-    }
-    Ok(())
-}
-
-pub fn validate_entry_path(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('\0') || name.contains('\\') {
-        bail!("invalid ZIP entry path")
-    }
-    let path = Path::new(name);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        bail!("invalid ZIP entry path: {name}")
-    }
-    Ok(())
-}
-
 pub fn validate_name(name: &str) -> Result<()> {
     if name.trim().is_empty() || name.contains(['\n', '\r', '\0']) || name.chars().count() > 256 {
         bail!("房间名称需为1到256个字符，且不能包含换行");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_traversal_and_backslash_paths() {
-        assert!(validate_entry_path("../outside").is_err());
-        assert!(validate_entry_path("folder\\outside").is_err());
-        assert!(validate_entry_path("world/level.dat").is_ok());
-    }
 }

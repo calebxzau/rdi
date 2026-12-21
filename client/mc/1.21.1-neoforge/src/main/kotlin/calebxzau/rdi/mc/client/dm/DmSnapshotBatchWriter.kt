@@ -51,8 +51,8 @@ object DmSnapshotBatchWriter {
         try {
             batch.plans.forEach { plan ->
                 check()
-                val terrainFromStorage = plan.terrain == null
-                val terrain = plan.terrain ?: read(plan.terrainRead, "terrain ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")?.let(DmSnapshotArchive::prepareTerrain)
+                val terrainFromStorage = plan.terrainStored
+                val terrain = plan.terrain ?: plan.terrainBytes?.let { net.minecraft.nbt.NbtIo.read(java.io.DataInputStream(it.inputStream())) } ?: read(plan.terrainRead, "terrain ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
                     ?: error("缺少terrain记录：${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
                 if (terrainFromStorage) batch.budget.reserve(terrain, "prepared terrain ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
                 require(terrain.contains("xPos", 3) && terrain.contains("zPos", 3) && terrain.getInt("xPos") == plan.column.chunkX && terrain.getInt("zPos") == plan.column.chunkZ) {
@@ -60,7 +60,7 @@ object DmSnapshotBatchWriter {
                 }
                 require(terrain.getString("Status") == "minecraft:full") { "terrain不是FULL状态：${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}" }
                 writeRecord(plan.column, "terrain", terrain)
-                val entities = plan.entities ?: read(plan.entitiesRead, "entities ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
+                val entities = plan.entities ?: plan.entityBytes?.let { net.minecraft.nbt.NbtIo.read(java.io.DataInputStream(it.inputStream())) } ?: read(plan.entitiesRead, "entities ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
                 entities?.let {
                     val position = it.getIntArray("Position")
                     require(position.size == 2 && position[0] == plan.column.chunkX && position[1] == plan.column.chunkZ) {
@@ -69,7 +69,7 @@ object DmSnapshotBatchWriter {
                     writeRecord(plan.column, "entities", it)
                 }
                 val diskPoi = read(plan.poiRead, "poi ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
-                val poi = DmSnapshotMemoryHelpers.mergePoiOverlay(diskPoi, plan.poiOverlays, plan.poiDataVersion)
+                val poi = plan.mergePoi(diskPoi)
                 poi?.let {
                     if (diskPoi != null) batch.budget.reserve(it, "merged poi ${plan.column.dimensionId},${plan.column.chunkX},${plan.column.chunkZ}")
                     writeRecord(plan.column, "poi", it)
@@ -88,6 +88,8 @@ object DmSnapshotBatchWriter {
         } finally {
             // Clear every plan, including plans not reached after a failed write.
             batch.plans.forEach { plan ->
+                plan.terrainBytes = null
+                plan.entityBytes = null
                 plan.terrain = null
                 plan.entities = null
                 plan.terrainRead = null

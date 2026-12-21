@@ -542,7 +542,7 @@ object DmSnapshotTestService {
             addProperty("capturedAt", job.capturedAt)
             addProperty("columns", job.columns.size)
             addProperty("absentRecordMeaning", "no persisted record in this snapshot; never retain data from an older snapshot")
-            addProperty("terrainPreparation", "removed computed heightmaps and light arrays; preserved mod light-source data")
+            addProperty("terrainPreparation", if (job.mode == DmSnapshotMode.Memory) "complete NBT" else "removed computed heightmaps and light arrays")
             addProperty("exclusions", "player and world-global data are excluded; this is not restore-safe")
             addProperty("restoreSafe", false)
             add("gameTime", JsonObject().apply { job.gameTimes.forEach { (dimension, time) -> addProperty(dimension, time) } })

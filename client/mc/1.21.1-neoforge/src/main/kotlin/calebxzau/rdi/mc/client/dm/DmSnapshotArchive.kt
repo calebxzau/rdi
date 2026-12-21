@@ -47,8 +47,10 @@ object DmSnapshotArchive {
         return "$namespace/$path"
     }
 
-    fun readRecord(directory: Path, x: Int, z: Int): Result<CompoundTag?> = runCatching {
-        readRecordInternal(directory, x, z)
+    fun readRecord(directory: Path, x: Int, z: Int): Result<CompoundTag?> = readRecord(directory, x, z, null)
+
+    internal fun readRecord(directory: Path, x: Int, z: Int, onEmptyRegion: (() -> Unit)?): Result<CompoundTag?> = runCatching {
+        readRecordInternal(directory, x, z, onEmptyRegion)
     }.fold(
         onSuccess = { Result.success(it) },
         onFailure = { Result.failure(IllegalStateException("Failed to read chunk ($x,$z): ${it.message}", it)) },
@@ -157,17 +159,25 @@ object DmSnapshotArchive {
         Files.size(archivePath)
     }
 
-    private fun readRecordInternal(directory: Path, x: Int, z: Int): CompoundTag? {
+    private fun readRecordInternal(directory: Path, x: Int, z: Int, onEmptyRegion: (() -> Unit)?): CompoundTag? {
         val regionX = Math.floorDiv(x, 32)
         val regionZ = Math.floorDiv(z, 32)
         val localX = Math.floorMod(x, 32)
         val localZ = Math.floorMod(z, 32)
         val region = directory.resolve("r.$regionX.$regionZ.mca")
-        if (!Files.exists(region, LinkOption.NOFOLLOW_LINKS)) return null
+        if (Files.notExists(region, LinkOption.NOFOLLOW_LINKS)) return null
         require(Files.isRegularFile(region, LinkOption.NOFOLLOW_LINKS)) { "Anvil region is not a regular file: $region" }
 
         RandomAccessFile(region.toFile(), "r").use { file ->
             val fileLength = file.length()
+            // RegionFile opens with CREATE even for reads. Only its first write creates the header.
+            if (fileLength == 0L && onEmptyRegion != null) {
+                check(Files.notExists(directory.resolve("c.$x.$z.mcc"), LinkOption.NOFOLLOW_LINKS)) {
+                    "Cannot confirm an empty Anvil region with an external record"
+                }
+                onEmptyRegion()
+                return null
+            }
             if (fileLength < HEADER_BYTES) throw IOException("Anvil header is truncated")
             file.seek((localX + localZ * 32L) * 4L)
             val location = file.readInt()

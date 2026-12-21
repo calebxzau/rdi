@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.*
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -23,13 +24,14 @@ class DmProtocolTest {
     @Test
     fun registersWithoutAClaimUsingTheControlRole() {
         val host = UUID.fromString("0199a000-0000-7000-8000-000000000001")
-        val bytes = ByteArrayOutputStream().also { DmProtocol.writeRegister(it, host, "ticket") }.toByteArray()
+        val bytes = ByteArrayOutputStream().also { DmProtocol.writeRegister(it, host, "ticket", Version(128u, host, ByteArray(20))) }.toByteArray()
         val input = DataInputStream(ByteArrayInputStream(bytes))
-        assertEquals("DMG1", String(input.readNBytes(4), Charsets.US_ASCII))
+        assertEquals("DMG2", String(input.readNBytes(4), Charsets.US_ASCII))
         assertEquals(DmProtocol.ROLE_CONTROL, input.readUnsignedByte())
         assertEquals(host, UUID(input.readLong(), input.readLong()))
         assertEquals(6, input.readUnsignedShort())
         assertEquals("ticket", String(input.readNBytes(6), Charsets.US_ASCII))
+        assertEquals(Version(128u, host, ByteArray(20)), input.version())
         assertEquals(-1, input.read())
     }
 
@@ -37,14 +39,15 @@ class DmProtocolTest {
     fun registersWithAClaimUsingTheClaimRole() {
         val host = UUID.fromString("0199a000-0000-7000-8000-000000000001")
         val claim = UUID.fromString("0199a000-0000-7000-8000-000000000002")
-        val bytes = ByteArrayOutputStream().also { DmProtocol.writeRegister(it, host, "ticket", claim) }.toByteArray()
+        val bytes = ByteArrayOutputStream().also { DmProtocol.writeRegister(it, host, "ticket", Version(128u, host, ByteArray(20)), claim) }.toByteArray()
         val input = DataInputStream(ByteArrayInputStream(bytes))
-        assertEquals("DMG1", String(input.readNBytes(4), Charsets.US_ASCII))
+        assertEquals("DMG2", String(input.readNBytes(4), Charsets.US_ASCII))
         assertEquals(DmProtocol.ROLE_CONTROL_CLAIM, input.readUnsignedByte())
         assertEquals(host, UUID(input.readLong(), input.readLong()))
         assertEquals(claim, UUID(input.readLong(), input.readLong()))
         assertEquals(6, input.readUnsignedShort())
         assertEquals("ticket", String(input.readNBytes(6), Charsets.US_ASCII))
+        assertEquals(Version(128u, host, ByteArray(20)), input.version())
         assertEquals(-1, input.read())
     }
 

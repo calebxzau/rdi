@@ -19,11 +19,11 @@ pub struct WorldCheckpointLimits {
 impl Default for WorldCheckpointLimits {
     fn default() -> Self {
         Self {
-            max_upload_bytes: 256 * 1024 * 1024,
+            max_upload_bytes: 512 * 1024 * 1024,
             max_world_bytes: 8192 * 1024 * 1024,
             max_journal_bytes: 1024 * 1024 * 1024,
-            max_file_bytes: 256 * 1024 * 1024,
-            max_metadata_bytes: 32 * 1024 * 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            max_metadata_bytes: 16 * 1024 * 1024,
             max_world_entries: 100_000,
             max_path_bytes: 1024,
             max_path_depth: 64,
@@ -53,7 +53,7 @@ impl Default for Config {
         Self {
             http_listen: "0.0.0.0:15566".parse().unwrap(),
             data_dir: PathBuf::from("./data"),
-            max_upload_bytes: 256 * 1024 * 1024,
+            max_upload_bytes: 512 * 1024 * 1024,
             sync_chunk_max_total: 256,
             database: None,
             tls: None,
@@ -81,7 +81,7 @@ impl Config {
                 .filter(|n| *n > 0)
                 .context("invalid MiB limit")
         };
-        let max_upload_bytes = mib(master.max_upload_mib.unwrap_or(256))?;
+        let max_upload_bytes = mib(master.max_upload_mib.unwrap_or(512).min(512))?;
         let sync_chunk_max_total = master.max_sync_chunks.unwrap_or(256);
         let max_hosts_per_player = master.max_hosts_per_player.unwrap_or(5);
         if sync_chunk_max_total == 0 || max_hosts_per_player == 0 {
@@ -95,7 +95,7 @@ impl Config {
             max_hosts_per_player,
             world_checkpoint: WorldCheckpointLimits {
                 max_upload_bytes,
-                max_world_bytes: mib(master.max_world_mib.unwrap_or(8192))?,
+                max_world_bytes: mib(master.max_world_mib.unwrap_or(8192).min(8192))?,
                 max_journal_bytes: mib(master.max_journal_mib.unwrap_or(1024))?,
                 ..Default::default()
             },

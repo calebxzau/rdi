@@ -23,7 +23,6 @@ pub const MIN_UPLOAD_BPS: u64 = 250_000;
 pub const MAX_RTT_MS: u32 = 250;
 /// Used when a candidate could not measure the value.
 const FALLBACK_DOWNLOAD_BPS: u64 = 1_000_000;
-const FALLBACK_STARTUP_MS: u64 = 120_000;
 const CLAIMED_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,46 +76,61 @@ impl CandidateMetrics {
             && self.rtt_ms.is_some_and(|value| value <= MAX_RTT_MS)
     }
 
-    /// Estimated takeover time: world download plus game startup as a proxy for world load.
-    pub fn estimate_ms(&self, world_bytes: u64) -> u64 {
-        let download_bps = self.download_bps.unwrap_or(FALLBACK_DOWNLOAD_BPS);
-        let download_ms = world_bytes.saturating_mul(1000) / download_bps;
-        download_ms.saturating_add(self.startup_ms.unwrap_or(FALLBACK_STARTUP_MS))
+    pub fn estimate_ms(&self, bytes: u64) -> u64 {
+        bytes.saturating_mul(1000) / self.download_bps.unwrap_or(FALLBACK_DOWNLOAD_BPS).max(1)
     }
 }
-
-/// Lower is better: qualified candidates first, then the faster estimated takeover, then
-/// the faster upload, then whoever claimed first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rank {
     tier: u8,
-    estimate_ms: u64,
+    first: u64,
+    second: u64,
     upload: Reverse<u64>,
     order: usize,
 }
-
-pub fn rank(metrics: Option<&CandidateMetrics>, world_bytes: u64, order: usize) -> Rank {
-    match metrics {
-        Some(metrics) => Rank {
-            tier: if metrics.qualified() { 0 } else { 1 },
-            estimate_ms: metrics.estimate_ms(world_bytes),
-            upload: Reverse(metrics.upload_bps.unwrap_or(0)),
-            order,
-        },
-        None => Rank {
-            tier: 2,
-            estimate_ms: u64::MAX,
+pub fn rank(metrics: Option<&CandidateMetrics>, bytes: u64, order: usize) -> Rank {
+    let Some(m) = metrics else {
+        return Rank {
+            tier: 3,
+            first: 0,
+            second: 0,
             upload: Reverse(0),
             order,
-        },
+        };
+    };
+    let dl = m.estimate_ms(bytes);
+    let upload = m.upload_bps.unwrap_or_default();
+    let (tier, first, second) = if m.qualified() {
+        let penalty = u64::from(m.rtt_ms.unwrap()) + 50_000_000 / upload.min(2_500_000) - 20;
+        if dl <= 5000 {
+            (0, penalty, dl)
+        } else {
+            (1, dl, penalty)
+        }
+    } else {
+        (2, dl, 0)
+    };
+    Rank {
+        tier,
+        first,
+        second,
+        upload: Reverse(upload),
+        order,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    Granted { claim_id: Uuid, lease: Duration },
-    Pending { retry_after: Duration },
-    Claimed { retry_after: Duration },
+    Granted {
+        claim_id: Uuid,
+        lease: Duration,
+    },
+    Pending {
+        retry_after: Duration,
+    },
+    Claimed {
+        retry_after: Duration,
+    },
     /// The candidate reported registries that differ from the room's.
     Incompatible,
 }
@@ -145,7 +159,10 @@ impl Candidate {
     /// Candidates that never reported a fingerprint are let through; the host's own check before
     /// its first checkpoint upload still stops one with different mods.
     fn fits(&self, room_fingerprint: Option<&str>) -> bool {
-        match (room_fingerprint, self.metrics.registry_fingerprint.as_deref()) {
+        match (
+            room_fingerprint,
+            self.metrics.registry_fingerprint.as_deref(),
+        ) {
             (Some(room), Some(reported)) => room == reported,
             _ => true,
         }
@@ -161,6 +178,7 @@ struct Winner {
 
 #[derive(Clone, Copy)]
 struct Claimant {
+    remaining: u64,
     candidate: Uuid,
     player: Uuid,
 }
@@ -277,8 +295,18 @@ impl Takeovers {
         if election.winner.is_none() {
             let elapsed = now.duration_since(election.opened_at);
             if elapsed < ELECTION_WINDOW {
-                if !election.claimants.iter().any(|known| known.candidate == candidate) {
-                    election.claimants.push(Claimant { candidate, player });
+                if let Some(c) = election
+                    .claimants
+                    .iter_mut()
+                    .find(|c| c.candidate == candidate)
+                {
+                    c.remaining = world_bytes;
+                } else {
+                    election.claimants.push(Claimant {
+                        candidate,
+                        player,
+                        remaining: world_bytes,
+                    });
                 }
                 return ClaimOutcome::Pending {
                     retry_after: ELECTION_WINDOW - elapsed,
@@ -295,11 +323,15 @@ impl Takeovers {
                         .candidates
                         .get(&claimant.candidate)
                         .map(|value| &value.metrics);
-                    rank(metrics, world_bytes, *order)
+                    rank(metrics, claimant.remaining, *order)
                 })
                 .map(|(_, claimant)| *claimant)
                 // Every claimant vanished from the list only if none claimed in the window.
-                .unwrap_or(Claimant { candidate, player });
+                .unwrap_or(Claimant {
+                    candidate,
+                    player,
+                    remaining: world_bytes,
+                });
             election.winner = Some(Winner {
                 candidate: best.candidate,
                 player: best.player,
@@ -320,7 +352,13 @@ impl Takeovers {
         }
     }
 
-    pub fn renew(&self, host: Uuid, claim_id: Uuid, player: Uuid, now: Instant) -> Option<Duration> {
+    pub fn renew(
+        &self,
+        host: Uuid,
+        claim_id: Uuid,
+        player: Uuid,
+        now: Instant,
+    ) -> Option<Duration> {
         let mut hosts = self.hosts.lock().expect("takeover registry poisoned");
         let entry = hosts.get_mut(&host)?;
         entry.expire(now);
@@ -378,6 +416,25 @@ impl Takeovers {
     }
 
     /// The room was deleted; nothing about it is needed any more.
+    pub fn can_download_latest(
+        &self,
+        host: Uuid,
+        candidate: Uuid,
+        player: Uuid,
+        last: Uuid,
+    ) -> bool {
+        let mut hosts = self.hosts.lock().unwrap();
+        let entry = hosts.entry(host).or_default();
+        entry.expire(Instant::now());
+        match &entry.election {
+            None => player == last,
+            Some(e) => e
+                .winner
+                .as_ref()
+                .is_some_and(|w| w.player == player && w.candidate == candidate),
+        }
+    }
+
     pub fn forget(&self, host: Uuid) {
         self.hosts
             .lock()
@@ -429,6 +486,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ranking_uses_actual_gap_and_saturates_bandwidth() {
+        let slow = metrics(0, 1_000_000, 250_000);
+        let mut fast = metrics(3_600_000, 1_000_000, 2_500_000);
+        fast.rtt_ms = Some(80);
+        let mut extra = fast.clone();
+        extra.upload_bps = Some(10_000_000);
+        let mut unqualified = slow.clone();
+        unqualified.max_memory_bytes = (4 << 30) - 1;
+        let quick = rank(Some(&fast), 5_000_000, 4);
+        assert_eq!((quick.tier, quick.first, quick.second), (0, 80, 5000));
+        assert!(quick < rank(Some(&slow), 0, 1));
+        assert_eq!(rank(Some(&extra), 5_000_000, 5).first, quick.first);
+        assert!(rank(Some(&extra), 5_000_000, 5) < quick);
+        let cold = rank(Some(&fast), 5_001_000, 0);
+        assert_eq!((cold.tier, cold.first, cold.second), (1, 5001, 80));
+        assert!(rank(Some(&slow), 5_000_000, 1) < cold);
+        assert!(cold < rank(Some(&unqualified), 0, 2));
+        assert!(rank(Some(&unqualified), 0, 2) < rank(None, 0, 0));
+    }
+
     fn granted(outcome: ClaimOutcome) -> Uuid {
         match outcome {
             ClaimOutcome::Granted { claim_id, .. } => claim_id,
@@ -449,7 +527,7 @@ mod tests {
         metrics.validate().unwrap();
         assert!(metrics.qualified());
         assert_eq!(metrics.download_bps, None);
-        assert_eq!(metrics.estimate_ms(10 * FALLBACK_DOWNLOAD_BPS), 40_000);
+        assert_eq!(metrics.estimate_ms(10 * FALLBACK_DOWNLOAD_BPS), 10_000);
     }
 
     #[test]
@@ -460,10 +538,22 @@ mod tests {
         let fast = Uuid::now_v7();
         let start = Instant::now();
         takeovers
-            .report(host, slow, PLAYER, metrics(90_000, 10_000_000, 1_000_000), start)
+            .report(
+                host,
+                slow,
+                PLAYER,
+                metrics(90_000, 5_000_000, 1_000_000),
+                start,
+            )
             .unwrap();
         takeovers
-            .report(host, fast, PLAYER, metrics(30_000, 10_000_000, 1_000_000), start)
+            .report(
+                host,
+                fast,
+                PLAYER,
+                metrics(30_000, 10_000_000, 1_000_000),
+                start,
+            )
             .unwrap();
 
         assert!(matches!(
@@ -471,7 +561,14 @@ mod tests {
             ClaimOutcome::Pending { .. }
         ));
         assert!(matches!(
-            takeovers.claim(host, fast, PLAYER, 100_000_000, None, start + Duration::from_secs(1)),
+            takeovers.claim(
+                host,
+                fast,
+                PLAYER,
+                100_000_000,
+                None,
+                start + Duration::from_secs(1)
+            ),
             ClaimOutcome::Pending { .. }
         ));
         assert_eq!(takeovers.state(host, start), Some(TakeoverState::Electing));
@@ -498,10 +595,22 @@ mod tests {
         let late = Uuid::now_v7();
         let start = Instant::now();
         takeovers
-            .report(host, reported, PLAYER, metrics(200_000, 1_000_000, 300_000), start)
+            .report(
+                host,
+                reported,
+                PLAYER,
+                metrics(200_000, 1_000_000, 300_000),
+                start,
+            )
             .unwrap();
         takeovers
-            .report(host, late, PLAYER, metrics(1_000, 100_000_000, 10_000_000), start)
+            .report(
+                host,
+                late,
+                PLAYER,
+                metrics(1_000, 100_000_000, 10_000_000),
+                start,
+            )
             .unwrap();
         takeovers.claim(host, unknown, PLAYER, 0, None, start);
         takeovers.claim(host, reported, PLAYER, 0, None, start);
@@ -539,10 +648,16 @@ mod tests {
             .unwrap();
         // The faster candidate has different mods.
         takeovers
-            .report(host, other, PLAYER, CandidateMetrics {
-                startup_ms: Some(10),
-                ..with_fingerprint(&"b".repeat(40))
-            }, start)
+            .report(
+                host,
+                other,
+                PLAYER,
+                CandidateMetrics {
+                    startup_ms: Some(10),
+                    ..with_fingerprint(&"b".repeat(40))
+                },
+                start,
+            )
             .unwrap();
         assert_eq!(
             takeovers.claim(host, other, PLAYER, 0, Some(&room), start),
@@ -616,7 +731,11 @@ mod tests {
 
         let late = chosen + CLAIM_LEASE - Duration::from_secs(1);
         assert!(takeovers.authorize_registration(host, Some(claim), PLAYER, late));
-        assert!(takeovers.renew(host, claim, PLAYER, chosen + CLAIM_LEASE).is_some());
+        assert!(
+            takeovers
+                .renew(host, claim, PLAYER, chosen + CLAIM_LEASE)
+                .is_some()
+        );
 
         let expired = chosen + CLAIM_LEASE * 3;
         assert!(!takeovers.authorize_registration(host, Some(claim), PLAYER, expired));
@@ -645,7 +764,8 @@ mod tests {
             takeovers.claim(host, second, PLAYER, 0, None, expired),
             ClaimOutcome::Pending { .. }
         ));
-        let second_claim = granted(takeovers.claim(host, second, PLAYER, 0, None, expired + ELECTION_WINDOW));
+        let second_claim =
+            granted(takeovers.claim(host, second, PLAYER, 0, None, expired + ELECTION_WINDOW));
         assert!(!takeovers.release(host, claim, PLAYER));
         assert!(takeovers.release(host, second_claim, PLAYER));
         assert_eq!(takeovers.state(host, expired + ELECTION_WINDOW), None);
@@ -670,7 +790,11 @@ mod tests {
             Err(ReportError::TooManyCandidates)
         );
         takeovers
-            .report(host, Uuid::now_v7(), PLAYER, metrics(1, 1, 1),
+            .report(
+                host,
+                Uuid::now_v7(),
+                PLAYER,
+                metrics(1, 1, 1),
                 start + CANDIDATE_EXPIRY,
             )
             .unwrap();
@@ -694,18 +818,44 @@ mod tests {
         let candidate = Uuid::now_v7();
         let start = Instant::now();
         takeovers.claim(host, candidate, PLAYER, 0, None, start);
-        let claim = granted(takeovers.claim(host, candidate, PLAYER, 0, None, start + ELECTION_WINDOW));
+        let claim =
+            granted(takeovers.claim(host, candidate, PLAYER, 0, None, start + ELECTION_WINDOW));
 
         assert!(matches!(
-            takeovers.claim(host, candidate, OTHER_PLAYER, 0, None, start + ELECTION_WINDOW),
+            takeovers.claim(
+                host,
+                candidate,
+                OTHER_PLAYER,
+                0,
+                None,
+                start + ELECTION_WINDOW
+            ),
             ClaimOutcome::Claimed { .. }
         ));
-        assert!(takeovers.renew(host, claim, OTHER_PLAYER, start + ELECTION_WINDOW).is_none());
+        assert!(
+            takeovers
+                .renew(host, claim, OTHER_PLAYER, start + ELECTION_WINDOW)
+                .is_none()
+        );
         assert!(!takeovers.release(host, claim, OTHER_PLAYER));
-        assert!(!takeovers.authorize_registration(host, Some(claim), OTHER_PLAYER, start + ELECTION_WINDOW));
+        assert!(!takeovers.authorize_registration(
+            host,
+            Some(claim),
+            OTHER_PLAYER,
+            start + ELECTION_WINDOW
+        ));
 
-        assert!(takeovers.renew(host, claim, PLAYER, start + ELECTION_WINDOW).is_some());
-        assert!(takeovers.authorize_registration(host, Some(claim), PLAYER, start + ELECTION_WINDOW));
+        assert!(
+            takeovers
+                .renew(host, claim, PLAYER, start + ELECTION_WINDOW)
+                .is_some()
+        );
+        assert!(takeovers.authorize_registration(
+            host,
+            Some(claim),
+            PLAYER,
+            start + ELECTION_WINDOW
+        ));
     }
 
     #[test]
@@ -714,7 +864,9 @@ mod tests {
         let host = Uuid::now_v7();
         let candidate = Uuid::now_v7();
         let start = Instant::now();
-        takeovers.report(host, candidate, PLAYER, metrics(1, 1, 1), start).unwrap();
+        takeovers
+            .report(host, candidate, PLAYER, metrics(1, 1, 1), start)
+            .unwrap();
         assert_eq!(
             takeovers.report(host, candidate, OTHER_PLAYER, metrics(1, 1, 1), start),
             Err(ReportError::NotYourCandidate)

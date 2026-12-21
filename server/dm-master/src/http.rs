@@ -4,12 +4,12 @@ use crate::{
     config::{Config, MAX_MEMBERS_PER_HOST},
     db::PgHostRepo,
     model::{
-        AddMemberRequest, CreatedHostData, HeartbeatData, HostBriefData, HostData, HostRecord,
-        HostRole, HostSessionRequest, InfoData, OfflineRequest, RegistrationRefusal,
-        RegistrationRequest, RenameHostRequest, Response, SessionListRequest, SessionRequest,
-        SpeedTestUploadData, SyncChunkErrorData, SyncChunkErrorReason, SyncChunkLimits,
-        SyncChunkMutationRequest, SyncChunkOutcome, SyncChunksData, TakeoverData,
-        TakeoverErrorReason, TakeoverOutcome, TakeoverRequest,
+        AddMemberRequest, HeartbeatData, HostBriefData, HostData, HostRecord, HostRole,
+        HostSessionRequest, InfoData, OfflineRequest, RegistrationRefusal, RegistrationRequest,
+        RenameHostRequest, Response, SessionListRequest, SessionRequest, SpeedTestUploadData,
+        SyncChunkErrorData, SyncChunkErrorReason, SyncChunkLimits, SyncChunkMutationRequest,
+        SyncChunkOutcome, SyncChunksData, TakeoverData, TakeoverErrorReason, TakeoverOutcome,
+        TakeoverRequest,
     },
     mods::ModFingerprint,
     presence::Presence,
@@ -17,14 +17,12 @@ use crate::{
     sync_chunks::{MutationError, MutationOutcome},
     takeover::{CandidateMetrics, ClaimOutcome, ReportError, Takeovers},
     tickets::{self, TicketPlayer},
-    world_checkpoints::{self, WorldCheckpointStore},
+    v3::distribution::Registry,
 };
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{
-        DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Multipart, Path, Request, State,
-    },
+    extract::{DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
@@ -35,21 +33,15 @@ use serde::de::DeserializeOwned;
 use sha1::{Digest, Sha1};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant, SystemTime},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OwnedMutexGuard, RwLock, RwLockReadGuard, Semaphore},
 };
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
-
-static UPLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
-const MAX_FINGERPRINT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -57,12 +49,15 @@ pub struct AppState {
     pub store: HostDiskStore,
     pub repo: PgHostRepo,
     creation_gate: Arc<Mutex<()>>,
-    registering: Arc<StdMutex<HashMap<Uuid, Instant>>>,
+    registering: Arc<StdMutex<HashMap<Uuid, (Instant, Uuid)>>>,
     pub presence: Presence,
     upload_slots: Arc<Semaphore>,
     host_upload_slots: Arc<StdMutex<HashMap<Uuid, Arc<Semaphore>>>>,
-    pub world_checkpoints: WorldCheckpointStore,
-    pub commit_gate: Arc<Mutex<()>>,
+    pub worlds: Registry,
+    // Full gateway reconciliation replaces all sessions. Other mutations only
+    // serialize on the host they affect. A stream owns its revision independently.
+    gateway_sync_gate: Arc<RwLock<()>>,
+    host_gates: Arc<StdMutex<HashMap<Uuid, std::sync::Weak<Mutex<()>>>>>,
     pub takeovers: Takeovers,
 }
 
@@ -76,10 +71,15 @@ impl AppState {
         )
         .await?;
         let store = HostDiskStore::open(&config.data_dir)?;
-        let world_checkpoints = WorldCheckpointStore::new(store.clone(), config.world_checkpoint);
-        let state = Self::with_storage(config, repo, store, world_checkpoints);
+        let state = Self::with_storage(config, repo, store);
         state.recover_creations().await?;
+        crate::v3::storage::Scratch::clean_interrupted(state.store.staging_path())?;
         for host in state.repo.checkpoint_hosts().await? {
+            if let Err(error) =
+                crate::v3::storage::Scratch::clean_interrupted(&state.store.host_root(host))
+            {
+                tracing::warn!(%host,%error,"interrupted upload cleanup failed");
+            }
             if let Err(error) = state.flush_checkpoint(host).await {
                 tracing::error!(%host, %error, "checkpoint recovery failed");
             }
@@ -106,23 +106,19 @@ impl AppState {
         Ok(state)
     }
 
-    fn with_storage(
-        config: Config,
-        repo: PgHostRepo,
-        store: HostDiskStore,
-        world_checkpoints: WorldCheckpointStore,
-    ) -> Self {
+    fn with_storage(config: Config, repo: PgHostRepo, store: HostDiskStore) -> Self {
         Self {
             store,
             repo,
             config,
-            world_checkpoints,
+            worlds: Registry::default(),
             creation_gate: Arc::default(),
             registering: Arc::default(),
             presence: Presence::default(),
             upload_slots: Arc::new(Semaphore::new(2)),
             host_upload_slots: Arc::default(),
-            commit_gate: Arc::default(),
+            gateway_sync_gate: Arc::default(),
+            host_gates: Arc::default(),
             takeovers: Takeovers::default(),
         }
     }
@@ -152,41 +148,28 @@ impl AppState {
         Ok(())
     }
 
-    async fn flush_checkpoint(&self, host: Uuid) -> anyhow::Result<()> {
-        let store = self.world_checkpoints.clone();
-        let (summaries, status) = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>((store.commit_summaries(host)?, store.status(host)?))
-        })
-        .await??;
-        for summary in summaries {
-            self.repo.commit_checkpoint(host, &summary).await?;
-            if let Err(error) = self
-                .world_checkpoints
-                .finish_summary(host, summary.metadata.sequence)
-            {
-                tracing::warn!(%host, %error, "cannot clear committed checkpoint journal");
-            }
-        }
-        let record = self
-            .repo
-            .get(host)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("host does not exist"))?;
-        anyhow::ensure!(
-            record.checkpoint_sequence == status.applied_sequence
-                && record.checkpoint_cycle_id == status.last_upload.map(|receipt| receipt.cycle_id),
-            "checkpoint journal and database disagree for host {host}"
-        );
-        Ok(())
-    }
-
     fn registration_pending(&self, host: Uuid) -> bool {
         let mut registering = self
             .registering
             .lock()
             .expect("host registration registry poisoned");
-        registering.retain(|_, time| time.elapsed() < Duration::from_secs(30));
+        registering.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(30));
         registering.contains_key(&host)
+    }
+
+    async fn host_gate(&self, id: Uuid) -> (OwnedMutexGuard<()>, RwLockReadGuard<'_, ()>) {
+        let gate = {
+            let mut gates = self.host_gates.lock().unwrap();
+            gates.retain(|_, g| g.strong_count() > 0);
+            let weak = gates.entry(id).or_default();
+            weak.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(Mutex::new(()));
+                *weak = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        let guard = gate.lock_owned().await;
+        (guard, self.gateway_sync_gate.read().await)
     }
 
     fn host_upload_slot(&self, host_id: Uuid) -> Arc<Semaphore> {
@@ -216,11 +199,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(remove_member),
         )
         .route("/hosts/{host_id}/mods", get(get_host_mods))
-        .route("/hosts/{host_id}/world-init", get(download_world_init))
-        .route(
-            "/hosts/{host_id}/world-checkpoint/download",
-            get(download_world_checkpoint),
-        )
+        .route("/hosts/{host_id}/world-checkpoint/sync", post(sync_world))
+        .route("/hosts/{host_id}/world-checkpoint/entries", post(entries))
         .route(
             "/hosts/{host_id}/candidates/{candidate_id}",
             put(report_candidate),
@@ -248,20 +228,8 @@ pub fn router(state: AppState) -> Router {
             get(world_checkpoint_status),
         )
         .route(
-            "/hosts/{host_id}/world-checkpoint/files",
-            get(world_checkpoint_files),
-        )
-        .route(
-            "/hosts/{host_id}/world-checkpoint/regions",
-            get(world_checkpoint_regions),
-        )
-        .route(
-            "/hosts/{host_id}/world-checkpoint/regions/{*path}",
-            get(world_checkpoint_region),
-        )
-        .route(
-            "/hosts/{host_id}/world-checkpoint",
-            put(upload_world_checkpoint),
+            "/hosts/{host_id}/world-checkpoint/upload",
+            post(upload_world_checkpoint),
         )
         .route(
             "/hosts/{host_id}/sync-chunks",
@@ -355,9 +323,12 @@ async fn require_player(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GatewayInstance(Uuid);
+
 async fn require_gateway(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> HttpResponse {
     let authorized = state
@@ -366,11 +337,15 @@ async fn require_gateway(
         .as_deref()
         .zip(bearer_token(request.headers()))
         .is_some_and(|(expected, presented)| constant_time_eq(expected, presented));
-    if authorized {
-        next.run(request).await
-    } else {
-        unauthorized()
+    if !authorized {
+        return unauthorized();
     }
+    let instance = match gateway_instance(request.headers()) {
+        Ok(instance) => instance,
+        Err(response) => return response,
+    };
+    request.extensions_mut().insert(GatewayInstance(instance));
+    next.run(request).await
 }
 
 /// Takes the same time wherever the values differ, so a guess cannot be refined byte by byte.
@@ -387,14 +362,13 @@ async fn info(State(state): State<AppState>) -> HttpResponse {
     json(Response::ok(InfoData {
         public_host: state.config.public_host.clone(),
         tunnel_port: state.config.tunnel_port,
-        world_checkpoint_api_version: world_checkpoints::API_VERSION,
+        world_checkpoint_api_version: 3,
         world_checkpoint_limits: state.config.world_checkpoint,
         server_time_seconds: tickets::unix_seconds(),
     }))
 }
 
 #[derive(Debug)]
-struct SafeMultipart(Multipart);
 
 struct SafeJson<T>(T);
 
@@ -449,24 +423,6 @@ where
     }
 }
 
-impl<S> FromRequest<S> for SafeMultipart
-where
-    S: Send + Sync,
-{
-    type Rejection = HttpResponse;
-    fn from_request(
-        req: Request,
-        state: &S,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        async {
-            Multipart::from_request(req, state)
-                .await
-                .map(Self)
-                .map_err(|_| error("invalid multipart request"))
-        }
-    }
-}
-
 struct SafePath<T>(T);
 
 impl<S, T> FromRequestParts<S> for SafePath<T>
@@ -487,189 +443,7 @@ where
     }
 }
 
-async fn create_host(
-    State(state): State<AppState>,
-    Extension(player): Extension<TicketPlayer>,
-    SafeMultipart(mut multipart): SafeMultipart,
-) -> HttpResponse {
-    let _permit = match state.upload_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => return error("too many uploads"),
-    };
-    let upload_name = format!(
-        "upload-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or_default(),
-        UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let upload_path = state.store.staging_path().join(upload_name);
-    let upload_cleanup = crate::snapshot_io::TempFile::new(upload_path.clone());
-    let mut file = match tokio::fs::File::create(&upload_path).await {
-        Ok(file) => file,
-        Err(_) => return error("cannot create upload staging file"),
-    };
-    let mut host_name = None;
-    let mut modpack_id = None;
-    let mut pack_ver = None;
-    let mut fingerprint = None;
-    let mut has_world = false;
-    let mut total = 0_u64;
-    loop {
-        let Some(mut field) = (match multipart.next_field().await {
-            Ok(field) => field,
-            Err(_) => return finish_upload_error(&upload_path, "invalid multipart request").await,
-        }) else {
-            break;
-        };
-        let field_name = field.name().unwrap_or_default().to_owned();
-        if field_name == "name" {
-            match field.text().await {
-                Ok(value) if validate_name(value.trim()).is_ok() => {
-                    host_name = Some(value.trim().to_owned())
-                }
-                Ok(_) => return finish_upload_error(&upload_path, "host name is too long").await,
-                Err(_) => {
-                    return finish_upload_error(&upload_path, "invalid host name field").await;
-                }
-            }
-        } else if field_name == "modpackId" {
-            modpack_id = field
-                .text()
-                .await
-                .ok()
-                .and_then(|value| value.parse::<Uuid>().ok())
-                .filter(|value| value.as_bytes()[12..] == [0; 4]);
-        } else if field_name == "packVer" {
-            pack_ver = field
-                .text()
-                .await
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| {
-                    !value.is_empty() && value.len() <= 512 && !value.contains(['\n', '\r', '\0'])
-                });
-        } else if field_name == "modFingerprint" {
-            let parsed = match field.text().await {
-                Ok(value) if value.len() <= MAX_FINGERPRINT_BYTES => {
-                    serde_json::from_str::<ModFingerprint>(&value).map_err(anyhow::Error::from)
-                }
-                Ok(_) => Err(anyhow::anyhow!("mod fingerprint is too large")),
-                Err(err) => Err(anyhow::Error::from(err)),
-            };
-            match parsed.and_then(|value| value.validate().map(|()| value)) {
-                Ok(value) => fingerprint = Some(value),
-                Err(_) => {
-                    return finish_upload_error(&upload_path, "invalid modFingerprint field").await;
-                }
-            }
-        } else if field_name == "worldInit" {
-            let (Some(_), Some(pack), Some(_)) = (&host_name, modpack_id, &pack_ver) else {
-                return error("请先提交有效的房间名称、整合包和版本");
-            };
-            if has_world {
-                return error("请求只能包含一个初始世界");
-            }
-            if let Err(err) = state
-                .repo
-                .check_create(player.id, pack, state.config.max_hosts_per_player)
-                .await
-            {
-                return business_error(err);
-            }
-            has_world = true;
-            loop {
-                let chunk = match field.chunk().await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) => break,
-                    Err(_) => {
-                        return finish_upload_error(&upload_path, "invalid multipart request")
-                            .await;
-                    }
-                };
-                total = total.saturating_add(chunk.len() as u64);
-                if total > state.config.max_upload_bytes {
-                    return finish_upload_error(&upload_path, "world initialization is too large")
-                        .await;
-                }
-                if file.write_all(&chunk).await.is_err() {
-                    return finish_upload_error(&upload_path, "cannot write upload").await;
-                }
-            }
-        }
-    }
-    let (Some(name), Some(modpack_id), Some(pack_ver), true) =
-        (host_name, modpack_id, pack_ver, has_world)
-    else {
-        return error("缺少房间名称、整合包版本或初始世界");
-    };
-    if file.flush().await.is_err() {
-        return error("无法保存上传的世界");
-    }
-    drop(file);
-    let id = Uuid::now_v7();
-    let record = HostRecord {
-        id,
-        name,
-        creator_id: player.id,
-        last_host_id: player.id,
-        modpack_id,
-        pack_ver,
-        checkpoint_sequence: 0,
-        checkpoint_cycle_id: None,
-        world_bytes: 0,
-    };
-    let gate = state.creation_gate.clone().lock_owned().await;
-    let result = tokio::spawn(async move {
-        let _gate = gate;
-        let disk = state.store.clone();
-        let upload = tokio::task::spawn_blocking(move || {
-            let _upload_cleanup = upload_cleanup;
-            disk.publish_world_init(id, player.id, &upload_path)
-        })
-        .await?;
-        upload?;
-        if let Err(error) = state
-            .repo
-            .create(
-                &record,
-                fingerprint.as_ref(),
-                state.config.max_hosts_per_player,
-            )
-            .await
-        {
-            if !state.resolve_creation(id, player.id).await? {
-                return Err(error);
-            }
-        } else if let Err(error) = state.store.finish_creation(id, true) {
-            tracing::warn!(%id, %error, "cannot clear host creation staging");
-        }
-        Ok::<_, anyhow::Error>(record)
-    })
-    .await;
-    match result {
-        Ok(Ok(host)) => json(Response::ok(CreatedHostData {
-            id: host.id,
-            name: host.name,
-            modpack_id: host.modpack_id,
-            pack_ver: host.pack_ver,
-        })),
-        Ok(Err(err)) => business_error(err),
-        Err(err) => database_error(err),
-    }
-}
-
-async fn finish_upload_error(path: &std::path::Path, message: &str) -> HttpResponse {
-    let _ = tokio::fs::remove_file(path).await;
-    error(message)
-}
-
-/// Only the rooms the player created: a room ID is enough to join or take over a room, so other
-/// players' rooms must not be listed.
 const NO_HOST_ACCESS: &str = "房间不存在或无权访问";
-
 fn database_error(err: impl std::fmt::Display) -> HttpResponse {
     tracing::error!(error = %err, "DM storage operation failed");
     error("房间服务暂时不可用，请稍后重试")
@@ -723,7 +497,7 @@ async fn delete_host(
 ) -> HttpResponse {
     use crate::model::PresenceState;
     const BUSY: &str = "房间正忙，请稍后再试";
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
         Ok(HostRole::Member) => return error("只有房间创建者才能删除房间"),
@@ -743,7 +517,7 @@ async fn delete_host(
     let Ok(_upload) = slot.try_acquire_owned() else {
         return error(BUSY);
     };
-    if state.world_checkpoints.try_while_idle(|| ()).is_none() {
+    if state.worlds.with(id, |v| v.busy()).unwrap_or_default() {
         return error(BUSY);
     }
     match state.repo.delete(id).await {
@@ -751,6 +525,7 @@ async fn delete_host(
         Ok(false) => return error(NO_HOST_ACCESS),
         Err(err) => return database_error(err),
     }
+    state.worlds.forget(id);
     state.takeovers.forget(id);
     state
         .host_upload_slots
@@ -804,6 +579,7 @@ async fn get_host(
         pack_ver: host.pack_ver,
         checkpoint_sequence: host.checkpoint_sequence,
         checkpoint_cycle_id: host.checkpoint_cycle_id,
+        checkpoint_manifest_sha1: host.manifest_sha1,
         mod_fingerprint: fingerprint,
         takeover: state.takeovers.state(id, Instant::now()),
     }))
@@ -830,7 +606,7 @@ async fn rename_host(
     SafePath(id): SafePath<Uuid>,
     SafeJson(request): SafeJson<RenameHostRequest>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
         Ok(HostRole::Member) => return error("只有房间创建者才能重命名房间"),
@@ -866,7 +642,7 @@ async fn add_member(
     SafePath(id): SafePath<Uuid>,
     SafeJson(request): SafeJson<AddMemberRequest>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
         Ok(HostRole::Member) => return error("只有房间创建者才能邀请好友"),
@@ -888,7 +664,7 @@ async fn remove_member(
     SafePath((host, account)): SafePath<(Uuid, Uuid)>,
 ) -> HttpResponse {
     use crate::model::PresenceState;
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(host).await;
     match require_role(&state, host, player.id).await {
         Ok(HostRole::Owner) if player.id != account => {}
         Ok(HostRole::Member) if player.id == account => {}
@@ -921,7 +697,7 @@ async fn session_member(
     SafePath((host, account)): SafePath<(Uuid, Uuid)>,
     headers: HeaderMap,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(host).await;
     if let Err(response) = checkpoint_session(&state, host, &headers).await {
         return response;
     }
@@ -960,15 +736,16 @@ fn takeover_error(reason: TakeoverErrorReason, message: impl Into<String>) -> Ht
     ))
 }
 
-async fn takeover_host(
-    state: &AppState,
+async fn takeover_host<'a>(
+    state: &'a AppState,
     host_id: &str,
     player: Uuid,
-) -> Result<Uuid, HttpResponse> {
+) -> Result<(Uuid, (OwnedMutexGuard<()>, RwLockReadGuard<'a, ()>)), HttpResponse> {
     let host = Uuid::parse_str(host_id)
         .map_err(|_| takeover_error(TakeoverErrorReason::InvalidRequest, "invalid host id"))?;
+    let guard = state.host_gate(host).await;
     require_role(state, host, player).await?;
-    Ok(host)
+    Ok((host, guard))
 }
 
 fn duration_ms(value: std::time::Duration) -> u64 {
@@ -981,8 +758,7 @@ async fn report_candidate(
     Path((host_id, candidate_id)): Path<(String, String)>,
     SafeJson(metrics): SafeJson<CandidateMetrics>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
-    let host = match takeover_host(&state, &host_id, player.id).await {
+    let (host, _gate) = match takeover_host(&state, &host_id, player.id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1014,8 +790,7 @@ async fn claim_takeover(
     Path(host_id): Path<String>,
     SafeJson(request): SafeJson<TakeoverRequest>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
-    let host = match takeover_host(&state, &host_id, player.id).await {
+    let (host, _gate) = match takeover_host(&state, &host_id, player.id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1052,13 +827,12 @@ async fn claim_takeover(
     if let Err(err) = state.flush_checkpoint(host).await {
         return database_error(err);
     }
-    let world_bytes = match state.repo.get(host).await {
-        Ok(Some(record)) if record.world_bytes != 0 => record.world_bytes as u64,
-        Ok(Some(_)) => tokio::fs::metadata(state.store.world_init(host))
-            .await
-            .map_or(0, |file| file.len()),
-        Ok(None) => return error(NO_HOST_ACCESS),
-        Err(err) => return database_error(err),
+    let completed = request.completed.as_ref().and_then(|v| v.version());
+    let staged = request
+        .staging
+        .and_then(|s| Some((s.version.version()?, s.remaining_bytes)));
+    let Some(world_bytes) = state.worlds.with(host, |v| v.remaining(completed, staged)) else {
+        return error("world unavailable");
     };
     let room_fingerprint = match state.repo.mods(host).await {
         Ok(mods) => mods.map(|value| value.fingerprint.registries.overall),
@@ -1106,8 +880,7 @@ async fn renew_takeover(
     Extension(player): Extension<TicketPlayer>,
     Path((host_id, claim_id)): Path<(String, String)>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
-    let host = match takeover_host(&state, &host_id, player.id).await {
+    let (host, _gate) = match takeover_host(&state, &host_id, player.id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1133,8 +906,7 @@ async fn release_takeover(
     Extension(player): Extension<TicketPlayer>,
     Path((host_id, claim_id)): Path<(String, String)>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
-    let host = match takeover_host(&state, &host_id, player.id).await {
+    let (host, _gate) = match takeover_host(&state, &host_id, player.id).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1154,27 +926,6 @@ async fn speed_test_upload(request: Request) -> HttpResponse {
         })),
         Err(_) => error("speed test upload is too large"),
     }
-}
-
-async fn download_world_init(
-    State(state): State<AppState>,
-    Extension(player): Extension<TicketPlayer>,
-    SafePath(id): SafePath<Uuid>,
-) -> HttpResponse {
-    if let Err(response) = require_role(&state, id, player.id).await {
-        return response;
-    }
-    let file = match tokio::fs::File::open(state.store.world_init(id)).await {
-        Ok(file) => file,
-        Err(_) => return error("world initialization is unavailable"),
-    };
-    let stream = ReaderStream::new(file);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/zip")],
-        Body::from_stream(stream),
-    )
-        .into_response()
 }
 
 fn sync_chunk_limits(state: &AppState) -> SyncChunkLimits {
@@ -1230,7 +981,7 @@ async fn get_sync_chunks(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(host_id).await;
     if !state.presence.has_active_session(host_id, session_id).await {
         return sync_chunk_error(
             SyncChunkErrorReason::SessionUnavailable,
@@ -1259,7 +1010,7 @@ async fn mutate_sync_chunk(
             "expectedRevision must be nonnegative",
         );
     }
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(host_id).await;
     if !state
         .presence
         .has_active_session(host_id, request.session_id)
@@ -1334,600 +1085,58 @@ async fn remove_sync_chunk(
     mutate_sync_chunk(state, host_id, request, true).await
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorldCheckpointStatusData {
-    api_version: u32,
-    last_upload: Option<world_checkpoints::UploadReceipt>,
-    applied_sequence: i64,
-    baseline_complete: bool,
-    limits: crate::config::WorldCheckpointLimits,
-}
+mod worlds;
+use worlds::*;
 
-#[derive(serde::Serialize)]
-struct WorldCheckpointFilesData {
-    files: Vec<world_checkpoints::WorldFile>,
-    directories: Vec<String>,
-}
+const GATEWAY_INSTANCE_HEADER: &str = "x-dm-gateway-instance";
 
-#[derive(serde::Serialize)]
-struct WorldCheckpointRegionsData {
-    regions: Vec<RegionDigestData>,
-}
-
-#[derive(serde::Serialize)]
-struct RegionDigestData {
-    path: String,
-    digest: String,
-}
-
-#[derive(serde::Serialize)]
-struct RegionSlotData {
-    timestamp: i32,
-    #[serde(rename = "sectorCount")]
-    sector_count: u8,
-}
-
-async fn checkpoint_session(
-    state: &AppState,
-    host_id: Uuid,
-    headers: &HeaderMap,
-) -> Result<Uuid, HttpResponse> {
-    let session = header_session(headers)?;
-    if !state.presence.has_active_session(host_id, session).await {
-        return Err(world_checkpoint_error(
-            world_checkpoints::ErrorReason::SessionUnavailable,
-            "host session is unavailable",
-        ));
-    }
-    Ok(session)
-}
-
-fn world_checkpoint_error(
-    reason: world_checkpoints::ErrorReason,
-    message: impl Into<String>,
-) -> HttpResponse {
-    json(Response::<()>::error_data(
-        message,
-        serde_json::json!({"reason": reason}),
-    ))
-}
-
-async fn world_checkpoint_status(
-    State(state): State<AppState>,
-    Path(host_id): Path<String>,
-    headers: HeaderMap,
-) -> HttpResponse {
-    let host_id = match Uuid::parse_str(&host_id) {
-        Ok(value) => value,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid host id",
-            );
-        }
-    };
-    if let Err(response) = checkpoint_session(&state, host_id, &headers).await {
-        return response;
-    }
-    let store = state.world_checkpoints.clone();
-    // A host that sees an unfinished checkpoint waits instead of uploading, so this is what retries it.
-    let status = tokio::task::spawn_blocking(move || {
-        if let Err(error) = store.apply_pending(host_id) {
-            tracing::error!(host = %host_id, error = %format!("{error:#}"), "world checkpoint is still not applied");
-        }
-        store.status(host_id)
-    });
-    match status.await {
-        Ok(Ok(status)) => json(Response::ok(WorldCheckpointStatusData {
-            api_version: world_checkpoints::API_VERSION,
-            last_upload: status.last_upload,
-            applied_sequence: status.applied_sequence,
-            baseline_complete: status.baseline_complete,
-            limits: status.limits,
-        })),
-        Ok(Err(error)) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-        Err(error) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-    }
-}
-
-async fn world_checkpoint_files(
-    State(state): State<AppState>,
-    Path(host_id): Path<String>,
-    headers: HeaderMap,
-) -> HttpResponse {
-    let host_id = match Uuid::parse_str(&host_id) {
-        Ok(value) => value,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid host id",
-            );
-        }
-    };
-    if let Err(response) = checkpoint_session(&state, host_id, &headers).await {
-        return response;
-    }
-    let store = state.world_checkpoints.clone();
-    match tokio::task::spawn_blocking(move || store.files(host_id)).await {
-        Ok(Ok((files, directories))) => json(Response::ok(WorldCheckpointFilesData {
-            files,
-            directories,
-        })),
-        Ok(Err(error)) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-        Err(error) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-    }
-}
-
-async fn world_checkpoint_regions(
-    State(state): State<AppState>,
-    Path(host_id): Path<String>,
-    headers: HeaderMap,
-) -> HttpResponse {
-    let host_id = match Uuid::parse_str(&host_id) {
-        Ok(value) => value,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid host id",
-            );
-        }
-    };
-    if let Err(response) = checkpoint_session(&state, host_id, &headers).await {
-        return response;
-    }
-    let store = state.world_checkpoints.clone();
-    match tokio::task::spawn_blocking(move || store.regions(host_id)).await {
-        Ok(Ok(regions)) => json(Response::ok(WorldCheckpointRegionsData {
-            regions: regions
-                .into_iter()
-                .map(|(path, digest)| RegionDigestData { path, digest })
-                .collect(),
-        })),
-        Ok(Err(error)) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-        Err(error) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-    }
-}
-
-async fn world_checkpoint_region(
-    State(state): State<AppState>,
-    Path((host_id, path)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> HttpResponse {
-    let host_id = match Uuid::parse_str(&host_id) {
-        Ok(value) => value,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid host id",
-            );
-        }
-    };
-    if let Err(response) = checkpoint_session(&state, host_id, &headers).await {
-        return response;
-    }
-    let store = state.world_checkpoints.clone();
-    match tokio::task::spawn_blocking(move || store.region_table(host_id, &path)).await {
-        Ok(Ok(table)) => json(Response::ok(
-            table
-                .slots
-                .into_iter()
-                .map(|slot| RegionSlotData {
-                    timestamp: slot.timestamp,
-                    sector_count: slot.sector_count,
-                })
-                .collect::<Vec<_>>(),
-        )),
-        Ok(Err(error)) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::InvalidRequest,
-            error.to_string(),
-        ),
-        Err(error) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-    }
-}
-
-async fn upload_world_checkpoint(
-    State(state): State<AppState>,
-    Path(host_id): Path<String>,
-    request: Request,
-) -> HttpResponse {
-    let host_id = match Uuid::parse_str(&host_id) {
-        Ok(value) => value,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid host id",
-            );
-        }
-    };
-    if !request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/zip"))
-        })
-    {
-        return world_checkpoint_error(
-            world_checkpoints::ErrorReason::InvalidRequest,
-            "Content-Type must be application/zip",
-        );
-    }
-    let session = match header_session(request.headers()) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if !state.presence.has_active_session(host_id, session).await {
-        return world_checkpoint_error(
-            world_checkpoints::ErrorReason::SessionUnavailable,
-            "host session is unavailable",
-        );
-    }
-    let _host_permit = match state.host_upload_slot(host_id).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::Busy,
-                "checkpoint upload for this host is busy",
-            );
-        }
-    };
-    let _permit = match state.upload_slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::Busy,
-                "checkpoint upload is busy",
-            );
-        }
-    };
-    let sequence = request
-        .headers()
-        .get("x-dm-checkpoint-sequence")
-        .or_else(|| request.headers().get("x-dm-snapshot-sequence"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|v| *v > 0);
-    let sequence = match sequence {
-        Some(value) => value,
-        None => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid checkpoint sequence",
-            );
-        }
-    };
-    let cycle = match request
-        .headers()
-        .get("x-dm-sync-cycle")
+fn gateway_instance(headers: &HeaderMap) -> Result<Uuid, HttpResponse> {
+    headers
+        .get(GATEWAY_INSTANCE_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| Uuid::parse_str(v).ok())
-    {
-        Some(value) if value.get_version_num() == 7 => value,
-        Some(_) | None => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid cycle id",
-            );
-        }
-    };
-    let declared_sha1 = match request
-        .headers()
-        .get("x-dm-sha1")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| {
-            v.len() == 40
-                && v.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        }) {
-        Some(value) => value.to_owned(),
-        None => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::InvalidRequest,
-                "invalid X-DM-SHA1",
-            );
-        }
-    };
-    let staging = state.store.staging_path().join(format!(
-        "world-checkpoint-{}-{}",
-        std::process::id(),
-        Uuid::now_v7()
-    ));
-    let mut file = match tokio::fs::File::create(&staging).await {
-        Ok(value) => value,
-        Err(error) => {
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::StorageError,
-                error.to_string(),
-            );
-        }
-    };
-    let mut body = request.into_body();
-    let mut hasher = Sha1::new();
-    let mut total = 0u64;
-    while let Some(frame) = body.frame().await {
-        let data = match frame {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => data,
-                Err(_) => {
-                    let _ = tokio::fs::remove_file(&staging).await;
-                    return world_checkpoint_error(
-                        world_checkpoints::ErrorReason::InvalidRequest,
-                        "invalid request body",
-                    );
-                }
-            },
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&staging).await;
-                return world_checkpoint_error(
-                    world_checkpoints::ErrorReason::InvalidRequest,
-                    error.to_string(),
-                );
-            }
-        };
-        total = total.saturating_add(data.len() as u64);
-        if total > state.config.world_checkpoint.max_upload_bytes {
-            let _ = tokio::fs::remove_file(&staging).await;
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::TooLarge,
-                "checkpoint upload is too large",
-            );
-        }
-        hasher.update(&data);
-        if let Err(error) = file.write_all(&data).await {
-            let _ = tokio::fs::remove_file(&staging).await;
-            return world_checkpoint_error(
-                world_checkpoints::ErrorReason::StorageError,
-                error.to_string(),
-            );
-        }
-    }
-    if let Err(error) = file.sync_all().await {
-        let _ = tokio::fs::remove_file(&staging).await;
-        return world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        );
-    }
-    drop(file);
-    if hex::encode(hasher.finalize()) != declared_sha1 {
-        let _ = tokio::fs::remove_file(&staging).await;
-        return world_checkpoint_error(
-            world_checkpoints::ErrorReason::InvalidRequest,
-            "checkpoint SHA-1 does not match header",
-        );
-    }
-    let result = commit_world_checkpoint(
-        &state,
-        host_id,
-        session,
-        staging.clone(),
-        sequence,
-        cycle,
-        declared_sha1,
-        total,
-    )
-    .await;
-    let _ = tokio::fs::remove_file(&staging).await;
-    match result {
-        Ok(receipt) => json(Response::ok(receipt)),
-        Err((reason, message)) => world_checkpoint_error(reason, message),
-    }
-}
-
-type CheckpointFailure = (world_checkpoints::ErrorReason, String);
-
-fn checkpoint_failure(
-    error: anyhow::Error,
-    otherwise: world_checkpoints::ErrorReason,
-) -> CheckpointFailure {
-    use world_checkpoints::ErrorReason;
-    let message = format!("{error:#}");
-    let reason = if message.contains("journal is busy") {
-        ErrorReason::Busy
-    } else if message.contains("sequence must") {
-        ErrorReason::SequenceConflict
-    } else if message.contains("host not found") {
-        ErrorReason::StorageError
-    } else {
-        otherwise
-    };
-    if matches!(reason, ErrorReason::StorageError) {
-        return storage_failure(&message);
-    }
-    (reason, message)
-}
-
-/// Storage errors can name server paths, so the details stay in the log.
-fn storage_failure(detail: &str) -> CheckpointFailure {
-    tracing::error!(error = detail, "world checkpoint storage failed");
-    (
-        world_checkpoints::ErrorReason::StorageError,
-        "world checkpoint storage failed".to_owned(),
-    )
-}
-
-async fn run_checkpoint_task<T: Send + 'static>(
-    otherwise: world_checkpoints::ErrorReason,
-    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> Result<T, CheckpointFailure> {
-    match tokio::task::spawn_blocking(task).await {
-        Ok(result) => result.map_err(|error| checkpoint_failure(error, otherwise)),
-        Err(error) => Err(storage_failure(&error.to_string())),
-    }
-}
-
-/// Stores a fully received upload. The session is checked again under `commit_gate`, which host
-/// changes also take, so an upload from a replaced host can never change the world after the new
-/// host downloaded it. Only the fast durable step runs under that lock: it is shared by all rooms.
-#[allow(clippy::too_many_arguments)]
-async fn commit_world_checkpoint(
-    state: &AppState,
-    host: Uuid,
-    session: Uuid,
-    staged: std::path::PathBuf,
-    sequence: i64,
-    cycle: Uuid,
-    sha1: String,
-    bytes: u64,
-) -> Result<world_checkpoints::UploadReceipt, CheckpointFailure> {
-    use world_checkpoints::ErrorReason;
-    let store = state.world_checkpoints.clone();
-    let metadata = {
-        let (store, staged) = (store.clone(), staged.clone());
-        run_checkpoint_task(ErrorReason::InvalidRequest, move || {
-            store.validate_upload(host, &staged, session, sequence, cycle)
-        })
-        .await?
-    };
-    state
-        .flush_checkpoint(host)
-        .await
-        .map_err(|error| storage_failure(&error.to_string()))?;
-    let mut receipt = {
-        let _gate = state.commit_gate.lock().await;
-        if !state.presence.has_active_session(host, session).await {
-            return Err((
-                ErrorReason::SessionUnavailable,
-                "host session is unavailable".to_owned(),
-            ));
-        }
-        let current = state
-            .repo
-            .get(host)
-            .await
-            .map_err(|error| storage_failure(&error.to_string()))?
-            .ok_or_else(|| {
-                (
-                    ErrorReason::SessionUnavailable,
-                    "host session is unavailable".to_owned(),
-                )
-            })?;
-        if metadata.host_player_id != current.last_host_id {
-            return Err((
-                ErrorReason::InvalidRequest,
-                "checkpoint player does not match the host session".to_owned(),
-            ));
-        }
-        let store = store.clone();
-        run_checkpoint_task(ErrorReason::StorageError, move || {
-            store.accept(host, &staged, &metadata, &sha1, bytes)
-        })
-        .await?
-    };
-    state
-        .flush_checkpoint(host)
-        .await
-        .map_err(|error| storage_failure(&error.to_string()))?;
-    receipt.applied_sequence = sequence;
-    Ok(receipt)
-}
-
-async fn download_world_checkpoint(
-    State(state): State<AppState>,
-    Extension(player): Extension<TicketPlayer>,
-    SafePath(host_id): SafePath<Uuid>,
-) -> HttpResponse {
-    if let Err(response) = require_role(&state, host_id, player.id).await {
-        return response;
-    }
-    let Ok(upload) = state.host_upload_slot(host_id).try_acquire_owned() else {
-        return world_checkpoint_error(
-            world_checkpoints::ErrorReason::Busy,
-            "world checkpoint is pending",
-        );
-    };
-    if let Err(err) = state.flush_checkpoint(host_id).await {
-        return database_error(err);
-    }
-    let store = state.world_checkpoints.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _upload = upload;
-        store.download(host_id)
-    })
-    .await
-    {
-        Ok(Ok(Some(download))) => {
-            let mut response = (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/zip".to_owned()),
-                    (
-                        header::HeaderName::from_static("x-dm-checkpoint-sequence"),
-                        download.sequence.to_string(),
-                    ),
-                ],
-                Body::from(download.bytes),
+        .filter(|id| id.get_version_num() == 7)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "missing or invalid gateway instance",
             )
-                .into_response();
-            if let Some(cycle_id) = download.cycle_id {
-                response.headers_mut().insert(
-                    header::HeaderName::from_static("x-dm-checkpoint-cycle"),
-                    header::HeaderValue::from_str(&cycle_id.to_string())
-                        .expect("UUID is a valid header value"),
-                );
-            }
-            response
-        }
-        Ok(Ok(None)) => {
-            let mut response = world_checkpoint_error(
-                world_checkpoints::ErrorReason::NoCheckpoint,
-                "world checkpoint is not ready",
-            );
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            response
-        }
-        Ok(Err(error)) => {
-            tracing::error!(host = %host_id, error = %format!("{error:#}"), "world checkpoint download failed");
-            let mut response = world_checkpoint_error(
-                world_checkpoints::ErrorReason::StorageError,
-                "world checkpoint is temporarily unavailable",
-            );
-            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-            response
-        }
-        Err(error) => world_checkpoint_error(
-            world_checkpoints::ErrorReason::StorageError,
-            error.to_string(),
-        ),
-    }
+                .into_response()
+        })
 }
 
-async fn gateway_heartbeat(State(state): State<AppState>) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
-    json(Response::ok(HeartbeatData {
-        sync_required: state.presence.heartbeat().await,
-    }))
+fn service_unavailable(message: &str) -> HttpResponse {
+    let mut response = error(message);
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response
+}
+
+async fn gateway_heartbeat(
+    State(state): State<AppState>,
+    Extension(GatewayInstance(instance)): Extension<GatewayInstance>,
+    headers: HeaderMap,
+) -> HttpResponse {
+    let previous = headers
+        .get("x-dm-previous-instance")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v).ok());
+    // Serialize the switch with registration and checkpoint commit checks.
+    let _gate = if previous.is_some() {
+        Some(state.gateway_sync_gate.write().await)
+    } else {
+        None
+    };
+    match state.presence.heartbeat(instance, previous).await {
+        Ok(sync_required) => json(Response::ok(HeartbeatData { sync_required })),
+        Err(active) => (StatusCode::CONFLICT, Json(active)).into_response(),
+    }
 }
 
 /// The gateway asks this before starting a host session; storage errors must not read as "no such room".
 async fn gateway_registration(
     State(state): State<AppState>,
     Path(host_id): Path<String>,
+    Extension(GatewayInstance(instance)): Extension<GatewayInstance>,
     SafeJson(request): SafeJson<RegistrationRequest>,
 ) -> HttpResponse {
     fn storage_failure(message: &str) -> HttpResponse {
@@ -1952,7 +1161,10 @@ async fn gateway_registration(
     else {
         return refused(RegistrationRefusal::Ticket);
     };
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(id).await;
+    if !state.presence.is_instance_accepted(instance).await {
+        return service_unavailable("stale gateway instance");
+    }
     let record = match state.repo.get(id).await {
         Ok(Some(record)) => record,
         Ok(None) => return error("host not found"),
@@ -1966,19 +1178,32 @@ async fn gateway_registration(
     if request.claim_id.is_none() && record.last_host_id != player.id {
         return refused(RegistrationRefusal::NotOwner);
     }
-    if !matches!(
-        state.presence.state_for(id).await.0,
-        crate::model::PresenceState::Offline
-    ) || state.registration_pending(id)
-    {
+    match state.presence.state_for(id).await.0 {
+        crate::model::PresenceState::Offline => {}
+        crate::model::PresenceState::Online => return refused(RegistrationRefusal::Claim),
+        crate::model::PresenceState::Unavailable => {
+            return service_unavailable("gateway presence is unavailable");
+        }
+        crate::model::PresenceState::Leaving => {
+            return service_unavailable("host is saving its final checkpoint");
+        }
+    }
+    if state.registration_pending(id) {
         return refused(RegistrationRefusal::Claim);
     }
     let Ok(_upload) = state.host_upload_slot(id).try_acquire_owned() else {
-        return refused(RegistrationRefusal::Claim);
+        return service_unavailable("world checkpoint is pending");
     };
     if let Err(err) = state.flush_checkpoint(id).await {
         tracing::error!(host = %id, %err, "cannot reconcile checkpoint before registration");
         return storage_failure("world checkpoint is unavailable");
+    }
+    if request
+        .base
+        .and_then(|v| v.version())
+        .is_none_or(|v| state.worlds.latest(id).is_none_or(|r| r.id != v))
+    {
+        return refused(RegistrationRefusal::VersionOutdated);
     }
     if !state
         .takeovers
@@ -1992,7 +1217,7 @@ async fn gateway_registration(
                 .registering
                 .lock()
                 .expect("host registration registry poisoned")
-                .insert(id, Instant::now());
+                .insert(id, (Instant::now(), instance));
             json(Response::ok(serde_json::json!({ "allowed": true })))
         }
         Err(err) => {
@@ -2018,6 +1243,7 @@ async fn validate_gateway_host(state: &AppState, host: Uuid) -> Result<(), HttpR
 async fn gateway_online(
     State(state): State<AppState>,
     Path(host_id): Path<String>,
+    Extension(GatewayInstance(instance)): Extension<GatewayInstance>,
     SafeJson(request): SafeJson<HostSessionRequest>,
 ) -> HttpResponse {
     let id = match Uuid::parse_str(&host_id) {
@@ -2025,7 +1251,7 @@ async fn gateway_online(
         Err(_) => return error("invalid host id"),
     };
     // Checked under the gate so that a room deleted just now cannot come online.
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.host_gate(id).await;
     if let Err(response) = validate_gateway_host(&state, id).await {
         return response;
     }
@@ -2034,7 +1260,7 @@ async fn gateway_online(
         session_id: request.session_id,
         game_port: request.game_port,
     };
-    match state.presence.online(id, session).await {
+    match state.presence.online(instance, id, session).await {
         Ok(()) => {
             state.takeovers.host_online(id);
             state
@@ -2051,22 +1277,45 @@ async fn gateway_online(
 async fn gateway_offline(
     State(state): State<AppState>,
     Path(host_id): Path<String>,
+    Extension(GatewayInstance(instance)): Extension<GatewayInstance>,
     SafeJson(request): SafeJson<OfflineRequest>,
 ) -> HttpResponse {
     let id = match Uuid::parse_str(&host_id) {
         Ok(id) => id,
         Err(_) => return error("invalid host id"),
     };
-    let _gate = state.commit_gate.lock().await;
-    state.presence.offline(id, request.session_id).await;
+    let _gate = state.host_gate(id).await;
+    if let Err(message) = state
+        .presence
+        .offline(instance, id, request.session_id)
+        .await
+    {
+        return error(message);
+    }
+    if matches!(
+        state.presence.state_for(id).await.0,
+        crate::model::PresenceState::Offline
+    ) {
+        let mut registering = state
+            .registering
+            .lock()
+            .expect("host registration registry poisoned");
+        if registering
+            .get(&id)
+            .is_some_and(|(_, reg_instance)| *reg_instance == instance)
+        {
+            registering.remove(&id);
+        }
+    }
     json(Response::<()>::empty())
 }
 
 async fn gateway_sync(
     State(state): State<AppState>,
+    Extension(GatewayInstance(instance)): Extension<GatewayInstance>,
     SafeJson(request): SafeJson<SessionListRequest>,
 ) -> HttpResponse {
-    let _gate = state.commit_gate.lock().await;
+    let _gate = state.gateway_sync_gate.write().await;
     for session in &request.sessions {
         if let Err(response) = validate_gateway_host(&state, session.host_id).await {
             return response;
@@ -2077,12 +1326,14 @@ async fn gateway_sync(
         .iter()
         .map(|session| session.host_id)
         .collect();
-    match state.presence.sync(request.sessions).await {
+    match state.presence.sync(instance, request.sessions).await {
         Ok(()) => {
             let mut registering = state
                 .registering
                 .lock()
                 .expect("host registration registry poisoned");
+            // Pending registrations from a previous dead gateway instance can never finish PUT online.
+            registering.retain(|_, (_, reg_instance)| *reg_instance == instance);
             for host in hosts {
                 registering.remove(&host);
                 state.takeovers.host_online(host);
@@ -2096,13 +1347,13 @@ async fn gateway_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const GW: Uuid = Uuid::from_u128(0x019aa000000070008000000000000001);
     use crate::tickets::test_support::{TEST_PLAYER, test_key, valid_ticket};
     use axum::body::Body;
     use http_body_util::BodyExt;
-    use std::io::Write;
+
     use tempfile::tempdir;
     use tower::ServiceExt;
-    use zip::{ZipWriter, write::SimpleFileOptions};
 
     const TEST_GATEWAY_TOKEN: &str = "test-gateway-token";
 
@@ -2116,6 +1367,12 @@ mod tests {
     fn authed_router(state: AppState) -> Router {
         router(with_auth_config(state)).layer(axum::middleware::map_request(
             |mut request: Request| async move {
+                if request.uri().path().starts_with("/gateway/") {
+                    request
+                        .headers_mut()
+                        .entry(GATEWAY_INSTANCE_HEADER)
+                        .or_insert(GW.to_string().parse().unwrap());
+                }
                 if !request.headers().contains_key(header::AUTHORIZATION) {
                     let credential = if request.uri().path().starts_with("/gateway/") {
                         TEST_GATEWAY_TOKEN.to_owned()
@@ -2132,42 +1389,43 @@ mod tests {
         ))
     }
 
-    fn zip_bytes() -> Vec<u8> {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = ZipWriter::new(&mut bytes);
-            writer
-                .start_file("level.dat", SimpleFileOptions::default())
-                .unwrap();
-            writer.write_all(b"init").unwrap();
-            writer.finish().unwrap();
+    fn initial(name: &str, creator: Uuid) -> Vec<u8> {
+        use crate::v3::*;
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "name":name, "hostPlayerId":creator, "createRequestId":Uuid::now_v7(),
+            "modpackId":test_pack_id(), "packVer":"1.0", "capturedAtMs":123,
+            "modFingerprint":crate::mods::tests::fingerprint(&[("minecraft","a")])
+        }))
+        .unwrap();
+        let mut records = Records::default();
+        records
+            .files
+            .insert("level.dat".into(), File::Raw(Object::of(b"init").unwrap()));
+        let mut body = vec![];
+        Envelope::Initial {
+            meta,
+            manifest: Manifest {
+                host: Uuid::nil(),
+                sequence: 1,
+                cycle: Uuid::now_v7(),
+                records,
+            },
         }
-        bytes.into_inner()
+        .encode(&mut body, None, |_| Ok(b"init".to_vec()))
+        .unwrap();
+        body
     }
 
-    fn multipart(name: &str, zip: &[u8]) -> (String, Vec<u8>) {
-        let boundary = "dm-test-boundary";
-        let mut body = Vec::new();
-        write!(
-            body,
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n"
+    async fn test_version(app: &Router, host: Uuid) -> serde_json::Value {
+        let data = player_call(
+            app,
+            "GET",
+            &format!("/hosts/{host}"),
+            &valid_ticket(tickets::AUDIENCE_API, TEST_PLAYER, None),
         )
-        .unwrap();
-        let pack = test_pack_id();
-        write!(
-            body,
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"modpackId\"\r\n\r\n{pack}\r\n"
-        )
-        .unwrap();
-        write!(
-            body,
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"packVer\"\r\n\r\n1.0\r\n"
-        )
-        .unwrap();
-        write!(body, "--{boundary}\r\nContent-Disposition: form-data; name=\"worldInit\"; filename=\"world.zip\"\r\nContent-Type: application/zip\r\n\r\n").unwrap();
-        body.extend_from_slice(zip);
-        write!(body, "\r\n--{boundary}--\r\n").unwrap();
-        (format!("multipart/form-data; boundary={boundary}"), body)
+        .await;
+        let h = &data["data"];
+        serde_json::json!({"sequence":h["checkpointSequence"],"cycleId":h["checkpointCycleId"],"manifestSha1":h["checkpointManifestSha1"]})
     }
 
     #[tokio::test]
@@ -2179,6 +1437,18 @@ mod tests {
         });
         let host_a = Uuid::now_v7();
         let host_b = Uuid::now_v7();
+        let guard = state.host_gate(host_a).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), state.host_gate(host_a))
+                .await
+                .is_err()
+        );
+        let other_gate = tokio::time::timeout(Duration::from_secs(1), state.host_gate(host_b))
+            .await
+            .unwrap();
+        assert!(state.gateway_sync_gate.try_write().is_err());
+        drop((guard, other_gate));
+        assert!(state.gateway_sync_gate.try_write().is_ok());
         let first = state.host_upload_slot(host_a).try_acquire_owned().unwrap();
         assert!(state.host_upload_slot(host_a).try_acquire_owned().is_err());
         let other = state.host_upload_slot(host_b).try_acquire_owned().unwrap();
@@ -2221,7 +1491,7 @@ mod tests {
             ..Config::default()
         };
         let app = authed_router(pg_state(config, pool).await);
-        let (content_type, body) = multipart("Room", &zip_bytes());
+        let (content_type, body) = ("application/octet-stream", initial("Room", TEST_PLAYER));
         let request = Request::builder()
             .method("POST")
             .uri("/hosts")
@@ -2261,15 +1531,13 @@ mod tests {
     fn unit_state(config: Config) -> AppState {
         let repo = PgHostRepo::test_lazy();
         let store = HostDiskStore::open(&config.data_dir).unwrap();
-        let checkpoints = WorldCheckpointStore::new(store.clone(), config.world_checkpoint);
-        AppState::with_storage(config, repo, store, checkpoints)
+        AppState::with_storage(config, repo, store)
     }
 
     async fn pg_state(config: Config, pool: sqlx::PgPool) -> AppState {
         let repo = PgHostRepo::test_pool(pool).await;
         let store = HostDiskStore::open(&config.data_dir).unwrap();
-        let checkpoints = WorldCheckpointStore::new(store.clone(), config.world_checkpoint);
-        let state = with_auth_config(AppState::with_storage(config, repo, store, checkpoints));
+        let state = with_auth_config(AppState::with_storage(config, repo, store));
         state.repo.test_account(TEST_PLAYER).await;
         state
     }
@@ -2291,6 +1559,7 @@ mod tests {
             checkpoint_sequence: 0,
             checkpoint_cycle_id: None,
             world_bytes: 0,
+            manifest_sha1: None,
         }
     }
 
@@ -2300,19 +1569,14 @@ mod tests {
 
     async fn room_with_creator(state: &AppState, creator: Uuid) -> Uuid {
         state.repo.test_account(creator).await;
-        let record = test_host(creator);
-        let upload = state
-            .store
-            .staging_path()
-            .join(format!("{}.zip", record.id));
-        std::fs::write(&upload, zip_bytes()).unwrap();
-        state
-            .store
-            .publish_world_init(record.id, creator, &upload)
-            .unwrap();
-        state.repo.create(&record, None, usize::MAX).await.unwrap();
-        state.store.finish_creation(record.id, true).unwrap();
-        record.id
+        let app = router(state.clone());
+        let reply = create_room(
+            &app,
+            &valid_ticket(tickets::AUDIENCE_API, creator, None),
+            None,
+        )
+        .await;
+        serde_json::from_value(reply["data"]["id"].clone()).unwrap_or_else(|_| panic!("{reply}"))
     }
 
     async fn status_with(
@@ -2323,7 +1587,9 @@ mod tests {
     ) -> StatusCode {
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(credential) = credential {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {credential}"));
+            builder = builder
+                .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                .header(GATEWAY_INSTANCE_HEADER, GW.to_string());
         }
         app.clone()
             .oneshot(builder.body(Body::empty()).unwrap())
@@ -2345,9 +1611,9 @@ mod tests {
             .header(
                 header::AUTHORIZATION,
                 format!("Bearer {TEST_GATEWAY_TOKEN}"),
-            )
+            ).header(GATEWAY_INSTANCE_HEADER, GW.to_string())
             .body(Body::from(
-                serde_json::json!({"claimId": claim, "ticket": ticket}).to_string(),
+                serde_json::json!({"claimId": claim, "ticket": ticket, "base":test_version(app,room).await}).to_string(),
             ))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -2372,8 +1638,8 @@ mod tests {
             ("POST", "/hosts".to_owned()),
             ("GET", format!("/hosts/{room}")),
             ("GET", format!("/hosts/{room}/mods")),
-            ("GET", format!("/hosts/{room}/world-init")),
-            ("GET", format!("/hosts/{room}/world-checkpoint/download")),
+            ("POST", format!("/hosts/{room}/world-checkpoint/sync")),
+            ("POST", format!("/hosts/{room}/world-checkpoint/entries")),
             ("PUT", format!("/hosts/{room}/candidates/{candidate}")),
             ("POST", format!("/hosts/{room}/takeover")),
             ("PUT", format!("/hosts/{room}/takeover/{claim}")),
@@ -2437,6 +1703,28 @@ mod tests {
     async fn local_gateway_only_serves_authenticated_gateway_routes() {
         let dir = tempdir().unwrap();
         let app = gateway_router(with_auth_config(unit_state(test_config(dir.path()))));
+        for invalid in [
+            None,
+            Some("bad"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/gateway/heartbeat")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {TEST_GATEWAY_TOKEN}"),
+                );
+            if let Some(value) = invalid {
+                request = request.header(GATEWAY_INSTANCE_HEADER, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
         assert_eq!(
             status_with(&app, "GET", "/info", None).await,
             StatusCode::NOT_FOUND
@@ -2493,13 +1781,11 @@ mod tests {
         ticket: &str,
         claimed_creator: Option<Uuid>,
     ) -> serde_json::Value {
-        let (content_type, mut body) = multipart("room", &zip_bytes());
-        if let Some(creator) = claimed_creator {
-            let field = format!(
-                "--dm-test-boundary\r\nContent-Disposition: form-data; name=\"creatorId\"\r\n\r\n{creator}\r\n"
-            );
-            body.splice(0..0, field.into_bytes());
-        }
+        let mut keys = crate::tickets::TicketKeys::default();
+        keys.add(test_key().verifying_key());
+        let creator = keys.verify(ticket, tickets::AUDIENCE_API, None).unwrap().id;
+        let content_type = "application/octet-stream";
+        let body = initial("room", claimed_creator.unwrap_or(creator));
         let request = Request::builder()
             .method("POST")
             .uri("/hosts")
@@ -2541,8 +1827,8 @@ mod tests {
     }
 
     async fn gateway_ready(state: &AppState) {
-        state.presence.heartbeat().await;
-        state.presence.sync(vec![]).await.unwrap();
+        state.presence.heartbeat(GW, None).await.unwrap();
+        state.presence.sync(GW, vec![]).await.unwrap();
     }
 
     async fn host_online(state: &AppState, host_id: Uuid) -> Uuid {
@@ -2550,6 +1836,7 @@ mod tests {
         state
             .presence
             .online(
+                GW,
                 host_id,
                 SessionRequest {
                     host_id,
@@ -2666,7 +1953,7 @@ mod tests {
         let leaving = player_call(&app, "DELETE", &uri, &ticket).await;
         assert_eq!(leaving["msg"], "房间还在运行，房主退出后才能删除");
 
-        state.presence.offline(room, session).await;
+        state.presence.offline(GW, room, session).await.unwrap();
         let candidate = Uuid::now_v7();
         state
             .takeovers
@@ -2697,6 +1984,7 @@ mod tests {
                 header::AUTHORIZATION,
                 format!("Bearer {TEST_GATEWAY_TOKEN}"),
             )
+            .header(GATEWAY_INSTANCE_HEADER, GW.to_string())
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::json!({ "sessionId": Uuid::now_v7(), "gamePort": 25565 }).to_string(),
@@ -2722,12 +2010,8 @@ mod tests {
         let app = router(state.clone());
         let ticket = valid_ticket(tickets::AUDIENCE_API, TEST_PLAYER, None);
         let created = create_room(&app, &ticket, Some(Uuid::now_v7())).await;
-        assert_eq!(created["code"], 0, "{created}");
-        let id = Uuid::parse_str(created["data"]["id"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            state.repo.get(id).await.unwrap().unwrap().creator_id,
-            TEST_PLAYER
-        );
+        assert_eq!(created["code"], -1);
+        assert!(state.repo.checkpoint_hosts().await.unwrap().is_empty());
     }
 
     #[sqlx::test(migrations = false)]
@@ -2925,11 +2209,12 @@ mod tests {
         let host_id = room_with_creator(&state, TEST_PLAYER).await;
         let session_id = Uuid::now_v7();
         let player_id = TEST_PLAYER;
-        state.presence.heartbeat().await;
-        state.presence.sync(vec![]).await.unwrap();
+        state.presence.heartbeat(GW, None).await.unwrap();
+        state.presence.sync(GW, vec![]).await.unwrap();
         state
             .presence
             .online(
+                GW,
                 host_id,
                 SessionRequest {
                     host_id,
@@ -3037,11 +2322,12 @@ mod tests {
         let state = pg_state(config, pool).await;
         let host_id = room_with_creator(&state, TEST_PLAYER).await;
         let session_id = Uuid::now_v7();
-        state.presence.heartbeat().await;
-        state.presence.sync(vec![]).await.unwrap();
+        state.presence.heartbeat(GW, None).await.unwrap();
+        state.presence.sync(GW, vec![]).await.unwrap();
         state
             .presence
             .online(
+                GW,
                 host_id,
                 SessionRequest {
                     host_id,
@@ -3055,6 +2341,7 @@ mod tests {
         let candidate = Uuid::now_v7();
         let metrics = serde_json::json!({
             "startupMs": 40000,
+            "registryFingerprint":crate::mods::tests::part(&[("minecraft","a")]).overall,
             "maxMemoryBytes": 8u64 << 30,
             "cpuCores": 8,
             "rttMs": 30,
@@ -3089,8 +2376,8 @@ mod tests {
         assert_eq!(online["data"]["reason"], "HostOnline");
 
         let host = call(&app, "GET", format!("/hosts/{host_id}"), None).await;
-        assert_eq!(host["data"]["checkpointSequence"], 0);
-        assert!(host["data"].get("checkpointCycleId").is_none());
+        assert_eq!(host["data"]["checkpointSequence"], 1);
+        assert!(host["data"].get("checkpointCycleId").is_some());
         assert!(host["data"].get("takeover").is_none());
 
         assert!(state.presence.leaving(host_id, session_id).await);
@@ -3106,7 +2393,11 @@ mod tests {
         assert_eq!(host["data"]["state"], "Leaving");
         assert!(host["data"].get("gamePort").is_none());
 
-        state.presence.offline(host_id, session_id).await;
+        state
+            .presence
+            .offline(GW, host_id, session_id)
+            .await
+            .unwrap();
         let pending = call(
             &app,
             "POST",
@@ -3133,6 +2424,7 @@ mod tests {
             "POST",
             format!("/gateway/hosts/{host_id}/registration"),
             Some(serde_json::json!({
+                "base":test_version(&app,host_id).await,
                 "claimId": null,
                 "ticket": valid_ticket(tickets::AUDIENCE_TUNNEL, TEST_PLAYER, Some(host_id)),
             })),
@@ -3181,131 +2473,6 @@ mod tests {
         assert_eq!(missing["msg"], NO_HOST_ACCESS);
     }
 
-    /// A room with an active session and a staged checkpoint ready to commit.
-    async fn checkpoint_fixture(
-        dir: &std::path::Path,
-        pool: sqlx::PgPool,
-    ) -> (AppState, Uuid, Uuid, Uuid, std::path::PathBuf, String, u64) {
-        let state = pg_state(test_config(dir), pool).await;
-        let host_id = room_with_creator(&state, TEST_PLAYER).await;
-        let session_id = Uuid::now_v7();
-        state.presence.heartbeat().await;
-        state.presence.sync(vec![]).await.unwrap();
-        state
-            .presence
-            .online(
-                host_id,
-                SessionRequest {
-                    host_id,
-                    session_id,
-                    game_port: 25565,
-                },
-            )
-            .await
-            .unwrap();
-        let cycle = Uuid::now_v7();
-        let world = b"level";
-        let metadata = serde_json::json!({
-            "formatVersion": world_checkpoints::FORMAT_VERSION,
-            "kind": "world-checkpoint",
-            "hostId": host_id,
-            "sessionId": session_id,
-            "cycleId": cycle,
-            "sequence": 1,
-            "capturedAt": "2026-11-01T00:00:00Z",
-            "baselineComplete": true,
-            "hostPlayerId": TEST_PLAYER,
-            "modFingerprint": crate::mods::tests::fingerprint(&[("minecraft", "a")]),
-            "files": [{"path": "level.dat", "bytes": world.len(), "sha1": hex_sha1(world)}],
-            "removedFiles": [],
-            "directories": [],
-            "chunks": [],
-            "clears": [],
-        });
-        let staged = dir.join("staged.zip");
-        let mut output = std::fs::File::create(&staged).unwrap();
-        let mut zip = zip::ZipWriter::new(&mut output);
-        let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("metadata.json", options).unwrap();
-        zip.write_all(&serde_json::to_vec(&metadata).unwrap())
-            .unwrap();
-        zip.start_file("world/level.dat", options).unwrap();
-        zip.write_all(world).unwrap();
-        zip.finish().unwrap();
-        drop(output);
-        let bytes = std::fs::read(&staged).unwrap();
-        (
-            state,
-            host_id,
-            session_id,
-            cycle,
-            staged,
-            hex_sha1(&bytes),
-            bytes.len() as u64,
-        )
-    }
-
-    fn hex_sha1(bytes: &[u8]) -> String {
-        Sha1::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-
-    #[sqlx::test(migrations = false)]
-    #[ignore = "requires an isolated local PostgreSQL test server"]
-    async fn checkpoint_retains_the_fingerprint_across_each_commit_boundary(pool: sqlx::PgPool) {
-        let dir = tempdir().unwrap();
-        let (state, host, session, cycle, staged, hash, bytes) =
-            checkpoint_fixture(dir.path(), pool).await;
-        let metadata = state
-            .world_checkpoints
-            .validate_upload(host, &staged, session, 1, cycle)
-            .unwrap();
-        state
-            .world_checkpoints
-            .accept(host, &staged, &metadata, &hash, bytes)
-            .unwrap();
-        state.world_checkpoints.apply_pending(host).unwrap();
-        let journal = state
-            .store
-            .host_root(host)
-            .join("world-checkpoint/journal/1.zip");
-        assert!(journal.is_file());
-        assert_eq!(
-            state
-                .repo
-                .get(host)
-                .await
-                .unwrap()
-                .unwrap()
-                .checkpoint_sequence,
-            0
-        );
-        let restarted =
-            WorldCheckpointStore::new(state.store.clone(), state.config.world_checkpoint);
-        let pending = restarted.commit_summaries(host).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].metadata.mod_fingerprint.is_some());
-        // Simulate process exit after PG acknowledged commit but before the journal was removed.
-        state
-            .repo
-            .commit_checkpoint(host, &pending[0])
-            .await
-            .unwrap();
-        assert!(journal.is_file());
-        state.flush_checkpoint(host).await.unwrap();
-        assert!(!journal.exists());
-        let record = state.repo.get(host).await.unwrap().unwrap();
-        assert_eq!(
-            (record.checkpoint_sequence, record.checkpoint_cycle_id),
-            (1, Some(cycle))
-        );
-        let mods = state.repo.mods(host).await.unwrap().unwrap();
-        assert_eq!(mods.updated_by, TEST_PLAYER);
-        assert_eq!(Some(mods.fingerprint), metadata.mod_fingerprint);
-    }
-
     #[sqlx::test(migrations = false)]
     #[ignore = "requires an isolated local PostgreSQL test server"]
     async fn creation_recovery_keeps_committed_worlds_and_removes_only_uncommitted_worlds(
@@ -3315,19 +2482,14 @@ mod tests {
         let committed = test_host(TEST_PLAYER);
         let rolled_back = test_host(TEST_PLAYER);
         for record in [&committed, &rolled_back] {
-            let path = state
-                .store
-                .staging_path()
-                .join(format!("upload-{}", record.id));
-            std::fs::write(&path, zip_bytes()).unwrap();
             state
                 .store
-                .publish_world_init(record.id, record.creator_id, &path)
+                .begin_creation(record.id, record.creator_id)
                 .unwrap();
         }
         state.repo.create(&committed, None, 5).await.unwrap();
         state.recover_creations().await.unwrap();
-        assert!(state.store.world_init(committed.id).is_file());
+        assert!(state.store.host_root(committed.id).is_dir());
         assert!(!state.store.host_root(rolled_back.id).exists());
         assert!(state.store.pending_creations().unwrap().is_empty());
     }
@@ -3405,7 +2567,7 @@ mod tests {
             player_call(&app, "DELETE", &remove, &owner_ticket).await["msg"],
             "该玩家正在托管房间，请等对方保存退出后再移除"
         );
-        state.presence.offline(host, session).await;
+        state.presence.offline(GW, host, session).await.unwrap();
         assert_eq!(
             player_call(&app, "DELETE", &remove, &owner_ticket).await["code"],
             0
@@ -3416,60 +2578,6 @@ mod tests {
             membership(host_online(&state, host).await).await["data"],
             false
         );
-    }
-
-    #[sqlx::test(migrations = false)]
-    #[ignore = "requires an isolated local PostgreSQL test server"]
-    async fn a_checkpoint_from_the_active_session_is_applied(pool: sqlx::PgPool) {
-        let dir = tempdir().unwrap();
-        let (state, host, session, cycle, staged, sha1, bytes) =
-            checkpoint_fixture(dir.path(), pool).await;
-        let receipt = commit_world_checkpoint(&state, host, session, staged, 1, cycle, sha1, bytes)
-            .await
-            .unwrap();
-        assert_eq!(receipt.applied_sequence, 1);
-        assert_eq!(
-            state
-                .world_checkpoints
-                .status(host)
-                .unwrap()
-                .applied_sequence,
-            1
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
-    #[ignore = "requires an isolated local PostgreSQL test server"]
-    async fn an_upload_finishing_after_the_host_was_replaced_changes_nothing(pool: sqlx::PgPool) {
-        let dir = tempdir().unwrap();
-        let (state, host, session, cycle, staged, sha1, bytes) =
-            checkpoint_fixture(dir.path(), pool).await;
-        // The upload passed the entry check; the host then went away and a new one came online.
-        state.presence.offline(host, session).await;
-        state
-            .presence
-            .online(
-                host,
-                SessionRequest {
-                    host_id: host,
-                    session_id: Uuid::now_v7(),
-                    game_port: 25566,
-                },
-            )
-            .await
-            .unwrap();
-        let (reason, _) =
-            commit_world_checkpoint(&state, host, session, staged, 1, cycle, sha1, bytes)
-                .await
-                .unwrap_err();
-        assert!(matches!(
-            reason,
-            world_checkpoints::ErrorReason::SessionUnavailable
-        ));
-        let status = state.world_checkpoints.status(host).unwrap();
-        assert_eq!(status.applied_sequence, 0);
-        assert!(status.last_upload.is_none());
-        assert!(state.world_checkpoints.download(host).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3520,5 +2628,428 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["code"], -1);
+    }
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated local PostgreSQL test server"]
+    async fn partial_entries_request_does_not_block_host_publication(pool: sqlx::PgPool) {
+        let (_dir, state) = auth_state(pool).await;
+        let id = room_with_creator(&state, TEST_PLAYER).await;
+        let app = authed_router(state.clone());
+        let revision = state.worlds.latest(id).unwrap();
+        let entries = crate::v3::Entries {
+            target: revision.id,
+            indices: vec![0],
+        };
+        let bytes = entries.encode().unwrap();
+        let (mut client, server) = tokio::io::duplex(128);
+        let first_frame = Arc::new(tokio::sync::Notify::new());
+        let signal = first_frame.clone();
+        let body = Body::from_stream(ReaderStream::new(server)).map_frame(move |frame| {
+            signal.notify_one();
+            frame
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/hosts/{id}/world-checkpoint/entries"))
+            .body(Body::new(body))
+            .unwrap();
+        let response = tokio::spawn(app.oneshot(request));
+        client.write_all(&bytes[..1]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first_frame.notified())
+            .await
+            .unwrap();
+        // Publication and gateway reconciliation must both be possible while
+        // the guest is still sending the rest of the request.
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), state.host_gate(id))
+                .await
+                .expect("waiting for a request body held the host gate"),
+        );
+        assert!(state.gateway_sync_gate.try_write().is_ok());
+        client.write_all(&bytes[1..]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let reply = response.await.unwrap().unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let data = reply.into_body().collect().await.unwrap().to_bytes();
+        entries
+            .receive(&mut data.as_ref(), &revision.manifest, |_, raw| {
+                assert_eq!(raw, b"init");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated local PostgreSQL test server"]
+    async fn publish_retry_recover_and_reject_stale_session(pool: sqlx::PgPool) {
+        use crate::v3::*;
+        let (_dir, state) = auth_state(pool).await;
+        gateway_ready(&state).await;
+        let app = authed_router(state.clone());
+        let bytes = initial("v3", TEST_PLAYER);
+        let create = || {
+            Request::builder()
+                .method("POST")
+                .uri("/hosts")
+                .body(Body::from(bytes.clone()))
+                .unwrap()
+        };
+        let mut results = vec![];
+        for _ in 0..2 {
+            let reply = app.clone().oneshot(create()).await.unwrap();
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            results.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+        }
+        assert_eq!(results[0], results[1]);
+        let Envelope::Initial { mut meta, manifest } =
+            Envelope::read_header(&mut bytes.as_slice(), StreamType::Initial).unwrap()
+        else {
+            unreachable!()
+        };
+        let mut metadata: serde_json::Value = serde_json::from_slice(&meta).unwrap();
+        metadata["name"] = "changed".into();
+        meta = serde_json::to_vec(&metadata).unwrap();
+        let mut conflict = Vec::new();
+        Envelope::Initial { meta, manifest }
+            .encode(&mut conflict, None, |_| Ok(b"init".to_vec()))
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/hosts")
+                    .body(Body::from(conflict))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let id: Uuid = serde_json::from_value(results[0]["data"]["id"].clone()).unwrap();
+        let base = state.worlds.latest(id).unwrap();
+        let session = host_online(&state, id).await;
+        let ask = |mode, cache| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/hosts/{id}/world-checkpoint/sync"))
+                .body(Body::from(
+                    SyncRequest {
+                        mode,
+                        cache,
+                        candidate: Uuid::now_v7(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(ask(Mode::Takeover, Cache::Empty))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let mut ahead = base.id;
+        ahead.sequence += 1;
+        assert_eq!(
+            app.clone()
+                .oneshot(ask(Mode::Prefetch, Cache::Ready(ahead)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        // Keep the response open across a publication and consume it only afterwards.
+        let reader = app
+            .clone()
+            .oneshot(ask(Mode::Prefetch, Cache::Empty))
+            .await
+            .unwrap();
+        assert_eq!(reader.status(), StatusCode::OK);
+        let build = |m: &Manifest, content: &[u8]| {
+            let mut records = Records::default();
+            records
+                .files
+                .insert("level.dat".into(), File::Raw(Object::of(content).unwrap()));
+            let target = Manifest {
+                host: id,
+                cycle: Uuid::now_v7(),
+                sequence: m.sequence + 1,
+                records: records.clone(),
+            };
+            let delta = Delta {
+                host: id,
+                base: m.version().unwrap(),
+                target: target.version().unwrap(),
+                records,
+            };
+            let mut body = vec![];
+            let mods =
+                serde_json::to_vec(&crate::mods::tests::fingerprint(&[("updated", "b")])).unwrap();
+            let sha = Envelope::Upload(
+                Upload {
+                    session,
+                    player: TEST_PLAYER,
+                    captured_at: 12,
+                    mods,
+                },
+                delta,
+            )
+            .encode(&mut body, Some(m), |_| Ok(content.to_vec()))
+            .unwrap();
+            (body, hex::encode(sha), target)
+        };
+        let (body, sha, target) = build(&base.manifest, b"next");
+        let upload = |sid: Uuid| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/hosts/{id}/world-checkpoint/upload"))
+                .header("X-DM-Session", sid.to_string())
+                .header("X-DM-Upload-Sha1", &sha)
+                .body(Body::from(body.clone()))
+                .unwrap()
+        };
+        let root = state.store.host_root(id);
+        let dir = root.join("journal");
+        let pool = storage::ObjectStore::open(&root).unwrap();
+        let k = Key(Kind::Raw, Object::of(b"next").unwrap());
+        let collision = pool.0.join(storage::name(k));
+        std::fs::write(&collision, b"bad!").unwrap();
+        let res = app.clone().oneshot(upload(session)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(!dir.join("2.bin").exists());
+        std::fs::remove_file(collision).unwrap();
+        for _ in 0..2 {
+            let res = app.clone().oneshot(upload(session)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                state.repo.receipt(id).await.unwrap().version().unwrap(),
+                target.version().unwrap()
+            );
+        }
+        assert!(
+            state
+                .repo
+                .mods(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .fingerprint
+                .registries
+                .namespaces
+                .contains_key("updated")
+        );
+        let data = reader.into_body().collect().await.unwrap().to_bytes();
+        let mut wire = data.as_ref();
+        assert!(matches!(Reply::read(&mut wire).unwrap(),(Reply::World(id),_) if id==base.id));
+        assert_eq!(
+            read_world(wire, base.id, |_, raw| {
+                assert_eq!(raw, b"init");
+                Ok(())
+            })
+            .unwrap(),
+            base.manifest
+        );
+        let (raw, hash, latest) = build(&target, b"after restart");
+        // Crash immediately after journal publication. No DB mutation yet.
+        let simulate = || {
+            std::fs::write(dir.join("3.sha1"), &hash).unwrap();
+            std::fs::write(dir.join("3.bin"), &raw).unwrap();
+        };
+        simulate();
+        state.worlds.forget(id);
+        state.flush_checkpoint(id).await.unwrap();
+        assert_eq!(
+            state.repo.receipt(id).await.unwrap().version().unwrap(),
+            latest.version().unwrap()
+        );
+        // Crash after DB commit but before cleanup must not replay the same delta twice.
+        simulate();
+        state.worlds.forget(id);
+        state.flush_checkpoint(id).await.unwrap();
+        assert!(!dir.join("3.bin").exists());
+        assert_eq!(state.worlds.latest(id).unwrap().manifest, latest);
+        let replacement = host_online(&state, id).await;
+        assert_eq!(
+            app.clone().oneshot(upload(session)).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_ne!(
+            app.clone()
+                .oneshot(upload(replacement))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        state.presence.offline(GW, id, replacement).await.unwrap();
+        let ticket = valid_ticket(tickets::AUDIENCE_TUNNEL, TEST_PLAYER, Some(id));
+        let res = call(
+            &app,
+            "POST",
+            format!("/gateway/hosts/{id}/registration"),
+            Some(serde_json::json!({"ticket":ticket,"base":results[0]["data"]["version"]})),
+        )
+        .await;
+        assert_eq!(res["data"]["refusal"], "versionOutdated");
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires an isolated local PostgreSQL test server"]
+    async fn gateway_restart_clears_orphaned_registering_and_fences_stale_instance(
+        pool: sqlx::PgPool,
+    ) {
+        let (_dir, state) = auth_state(pool).await;
+        let owner = TEST_PLAYER;
+        let room = room_with_creator(&state, owner).await;
+        let app = authed_router(state.clone());
+        let owner_tunnel = valid_ticket(tickets::AUDIENCE_TUNNEL, owner, Some(room));
+        let g1 = Uuid::now_v7();
+        let g2 = Uuid::now_v7();
+
+        let gw_call = |inst: Uuid, method: &str, uri: String, body: Option<serde_json::Value>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(GATEWAY_INSTANCE_HEADER, inst.to_string());
+            if body.is_some() {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+            }
+            let req = b
+                .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+
+        // G1 boots and syncs.
+        let (st, hb1) = gw_call(g1, "POST", "/gateway/heartbeat".into(), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hb1["data"]["syncRequired"], true);
+        let (st, _) = gw_call(
+            g1,
+            "PUT",
+            "/gateway/sessions".into(),
+            Some(serde_json::json!({"sessions": []})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // G1 approves registration (sets registering[room] owned by G1), then dies BEFORE PUT online!
+        let base = test_version(&app, room).await;
+        let (st, reg1) = gw_call(
+            g1,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"claimId": null, "ticket": owner_tunnel, "base": base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reg1["data"]["allowed"], true);
+        assert!(state.registration_pending(room));
+
+        let (st, observed) = gw_call(g2, "POST", "/gateway/heartbeat".into(), None).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(observed, g1.to_string());
+        assert!(state.registration_pending(room));
+        let confirm = Request::builder()
+            .method("POST")
+            .uri("/gateway/heartbeat")
+            .header(GATEWAY_INSTANCE_HEADER, g2.to_string())
+            .header("x-dm-previous-instance", observed.as_str().unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(confirm).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // During reconciliation the old session must not cause a terminal refusal.
+        let (st, _) = gw_call(
+            g2,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"claimId": null, "ticket": owner_tunnel, "base": base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // G2 sends empty snapshot -> orphaned G1 registering entry is IMMEDIATELY cleared!
+        let (st, _) = gw_call(
+            g2,
+            "PUT",
+            "/gateway/sessions".into(),
+            Some(serde_json::json!({"sessions": []})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!state.registration_pending(room));
+
+        // Late PUT online / PUT sessions / registration from retired G1 are rejected!
+        let (st, late_on) = gw_call(
+            g1,
+            "PUT",
+            format!("/gateway/hosts/{room}"),
+            Some(serde_json::json!({"sessionId": Uuid::now_v7(), "gamePort": 1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(late_on["code"], -1);
+        let (st, _) = gw_call(
+            g1,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"claimId": null, "ticket": owner_tunnel, "base": base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Busy upload slot returns 503 (retryable MASTER_UNAVAILABLE), NOT permanent refusal="claim"!
+        let upload_guard = state.host_upload_slot(room).try_acquire_owned().unwrap();
+        let (st, _) = gw_call(
+            g2,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"claimId": null, "ticket": owner_tunnel, "base": base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        drop(upload_guard);
+
+        // Once upload slot is free, owner registration on G2 succeeds immediately!
+        let (st, reg2) = gw_call(
+            g2,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"claimId": null, "ticket": owner_tunnel, "base": base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reg2["data"]["allowed"], true);
+        let session = Uuid::now_v7();
+        let (_, online) = gw_call(
+            g2,
+            "PUT",
+            format!("/gateway/hosts/{room}"),
+            Some(serde_json::json!({"sessionId":session,"gamePort":1})),
+        )
+        .await;
+        assert_eq!(online["code"], 0);
+        assert!(state.presence.leaving(room, session).await);
+        let (st, _) = gw_call(
+            g2,
+            "POST",
+            format!("/gateway/hosts/{room}/registration"),
+            Some(serde_json::json!({"ticket":owner_tunnel,"base":base})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

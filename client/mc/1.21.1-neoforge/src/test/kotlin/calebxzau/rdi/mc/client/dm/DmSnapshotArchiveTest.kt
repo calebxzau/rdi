@@ -14,10 +14,149 @@ import java.util.zip.ZipInputStream
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DmSnapshotArchiveTest {
+    @Test
+    fun checkpointSkipsOnlySyntheticEmptyPoiAndKeepsModData() {
+        val collector = DmCapturedRegions()
+        val plan = DmSnapshotMemoryCapture.Plan(
+            column = DmSnapshotArchive.Column("minecraft:overworld", 0, 0),
+            terrain = null, terrainRead = null, entities = null, entitiesRead = null, entitiesAbsent = true,
+            poiOverlays = emptyList(), poiRead = null, poiDataVersion = 42,
+            terrainStored = false, entityStored = false, poiStored = false,
+        )
+        assertEquals(null, collector.checkpointPoi(plan, null))
+        val clear = DmSnapshotPoiOverlay(3, null, knownEmpty = true)
+        val mixed = plan.copy(poiStored = true, poiOverlays = listOf(clear))
+        assertEquals(null, collector.checkpointPoi(mixed, null))
+        val section = CompoundTag().apply { putInt("value", 7) }
+        val disk = CompoundTag().apply {
+            putInt("DataVersion", 42)
+            putString("mod:note", "keep")
+            put("Sections", CompoundTag().apply { put("3", section) })
+        }
+        val merged = collector.checkpointPoi(mixed, disk)!!
+        assertTrue(merged.getCompound("Sections").isEmpty)
+        assertEquals("keep", merged.getString("mod:note"))
+        val populated = plan.copy(poiOverlays = listOf(DmSnapshotPoiOverlay(3, section, knownEmpty = false)))
+        assertEquals(section, collector.checkpointPoi(populated, null)!!.getCompound("Sections").get("3"))
+    }
+
+    @Test
+    fun unusedVanillaRegionCannotClearOrReplaceKnownSlots() {
+        val root = Files.createTempDirectory("dm-unused-region-")
+        try {
+            val keep = setOf(SyncChunkKey("minecraft:the_nether", -14, -51))
+            val region = "DIM-1/entities/r.-1.-2.mca"
+            val key = DmRegionChunkKey(region, 18 + 13 * 32)
+            val file = root.resolve(region)
+            Files.createDirectories(file.parent)
+            Files.createFile(file)
+            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(0, if (it == key.index) 1 else 0) }))
+            fun capture(known: Map<DmRegionChunkKey, Long>, tables: Map<String, DmRegionTable>) = DmCapturedRegions().apply {
+                collect(root, keep, null, known, tables, System.nanoTime() + 5_000_000_000L) {}
+            }
+
+            assertTrue(capture(emptyMap(), emptyMap()).changes.isEmpty())
+            assertEquals(0L, Files.size(file))
+            assertFailsWith<IllegalStateException> { capture(emptyMap(), remote) }
+            assertFailsWith<IllegalStateException> { capture(mapOf(key to 1L), emptyMap()) }
+            // A complete header with a zero offset is positive evidence of an empty slot.
+            Files.write(file, ByteArray(8192))
+            val clear = capture(mapOf(key to 1L), remote).changes.single()
+            assertEquals(key, clear.key)
+            assertEquals(null, clear.bytes)
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
+        }
+    }
+
+    @Test
+    fun queuedEmptyReadRemembersItsSlotAndRejectsPartialHeadersAndOrphanSidecars() {
+        val directory = Files.createTempDirectory("dm-empty-read-")
+        try {
+            val file = Files.createFile(directory.resolve("r.0.0.mca"))
+            val key = DmRegionChunkKey("poi/r.0.0.mca", 1)
+            val reads = DmCheckpointReads()
+            assertTrue(ChunkReadResult.read(directory, 1, 0) is ChunkReadResult.Corrupt)
+            assertEquals(null, reads.read(directory, key, 1, 0))
+            Files.write(file, ByteArray(8192))
+            reads.verify(key, false, emptyMap())
+            reads.verify(key.copy(index = 2), true, emptyMap())
+            assertFailsWith<IllegalStateException> { reads.verify(key, true, emptyMap()) }
+            assertFailsWith<IllegalStateException> { reads.verify(key, false, mapOf(key to 1L)) }
+            for (size in listOf(1, 4096, 8191)) {
+                Files.write(file, ByteArray(size))
+                assertFailsWith<IllegalStateException> { DmCheckpointReads().read(directory, key, 1, 0) }
+            }
+            Files.write(file, ByteArray(0))
+            Files.write(directory.resolve("c.1.0.mcc"), byteArrayOf(1))
+            assertFailsWith<IllegalStateException> { DmCheckpointReads().read(directory, key, 1, 0) }
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.removeTree(directory).getOrThrow()
+        }
+    }
+
+    @Test
+    fun finalEmptyEntityStoreRemovesPreviousMemoryEntityWithoutWeakeningCorruptionChecks() {
+        val root = Files.createTempDirectory("dm-entity-unload-")
+        try {
+            val keep = setOf(SyncChunkKey("minecraft:overworld", 0, 0))
+            val region = "entities/r.0.0.mca"
+            val key = DmRegionChunkKey(region, 0)
+            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(1, if (it == 0) 1 else 0) }))
+            Files.createDirectories(root.resolve("entities"))
+            Files.createFile(root.resolve(region))
+            val health = DmSaveHealthTracker()
+            fun capture() = DmCapturedRegions().apply {
+                collect(root, keep, null, mapOf(key to 5L), remote, System.nanoTime() + 1_000_000_000, health) {}
+            }
+            assertFailsWith<IllegalStateException> { capture() }
+            health.entityEmpty(SaveKey.Chunk(region, 0))
+            assertEquals(listOf(DmCapturedRegions.Change(key, null)), capture().changes)
+            Files.write(root.resolve(region), ByteArray(4096))
+            assertFailsWith<IllegalStateException> { capture() }
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.deleteTree(root)
+        }
+    }
+
+    @Test
+    fun finalCaptureReusesConfirmedTerrainButPreservesRealMachineChanges() {
+        val root = Files.createTempDirectory("dm-final-")
+        try {
+            val keep = setOf(SyncChunkKey("minecraft:overworld", 0, 0))
+            val region = "region/r.0.0.mca"
+            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(1, if (it == 0) 1 else 0) }))
+            fun capture(confirmed: Map<DmRegionChunkKey, Long>) = DmCapturedRegions().apply {
+                collect(root, keep, null, confirmed, remote, System.nanoTime() + 1_000_000_000) {}
+            }
+            val tag = CompoundTag().apply {
+                putInt("xPos", 0)
+                putInt("zPos", 0)
+                putLong("LastUpdate", 1)
+                putInt("BurnTime", 99)
+            }
+            fun save() = writeAnvilRecord(root.resolve("region"), 0, 0, 2, compress(tag))
+            save()
+            val first = capture(emptyMap())
+            assertEquals(1, first.changes.size)
+            tag.putLong("LastUpdate", 123)
+            save()
+            assertTrue(capture(first.hashes).changes.isEmpty())
+            tag.putInt("BurnTime", 98)
+            save()
+            assertEquals(1, capture(first.hashes).changes.size)
+            Files.write(root.resolve(region), ByteArray(150))
+            kotlin.test.assertFails { capture(first.hashes) }
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
+        }
+    }
+
     @Test
     fun columnsDeduplicateChunkKeysAndSortDeterministically(): Unit {
         val columns = DmSnapshotArchive.columns(
@@ -79,7 +218,7 @@ class DmSnapshotArchiveTest {
             assertContentEquals(externalRegionBytes, Files.readAllBytes(externalRoot.resolve("r.-1.0.mca")))
             assertContentEquals(sidecarBytes, Files.readAllBytes(externalRoot.resolve("c.-2.3.mcc")))
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -105,7 +244,7 @@ class DmSnapshotArchiveTest {
             assertContentEquals(externalRegionBytes, Files.readAllBytes(externalRegion))
             assertContentEquals(externalSidecarBytes, Files.readAllBytes(externalSidecar))
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -144,7 +283,7 @@ class DmSnapshotArchiveTest {
             assertTrue(invalidLength.isFailure)
             assertTrue(invalidLength.exceptionOrNull()?.message?.contains("Invalid Anvil record length") == true)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -171,7 +310,7 @@ class DmSnapshotArchiveTest {
             assertTrue(missingSidecar.isFailure)
             assertTrue(missingSidecar.exceptionOrNull()?.message?.contains("(2,2)") == true)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -242,7 +381,7 @@ class DmSnapshotArchiveTest {
             assertTrue(names.contains("metadata.json"))
             assertTrue(names.any { it.endsWith("/terrain/-1.2.nbt") })
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -277,7 +416,7 @@ class DmSnapshotArchiveTest {
             assertTrue(result.isFailure)
             assertFalse(Files.exists(invalidStaging))
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -291,7 +430,7 @@ class DmSnapshotArchiveTest {
             val result = DmSnapshotArchive.writeRecord(staging, column, "terrain", tag, maxBytesRemaining = 1)
             assertTrue(result.isFailure)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 
@@ -320,7 +459,7 @@ class DmSnapshotArchiveTest {
             }
             assertEquals(listOf(firstPath, "metadata.json").sorted(), entries)
         } finally {
-            DmWorldInitArchive.deleteRecursively(root).getOrThrow()
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }
     }
 

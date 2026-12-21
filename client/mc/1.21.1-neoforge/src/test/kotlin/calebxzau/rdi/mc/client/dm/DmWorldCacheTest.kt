@@ -25,14 +25,6 @@ class DmWorldCacheTest {
         NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap()).getCompound("Data")
 
     @Test
-    fun onlyTheMastersNoCheckpointAnswerAllowsFallingBackToTheInitialWorld(): Unit {
-        assertTrue(DmWorldCache.isNoCheckpoint(SyncChunkRequestError("NoCheckpoint", "world checkpoint is not ready")))
-        assertFalse(DmWorldCache.isNoCheckpoint(SyncChunkRequestError("StorageError", "checkpoint is not applied")))
-        assertFalse(DmWorldCache.isNoCheckpoint(SyncChunkRequestError("Http502", "bad gateway")))
-        assertFalse(DmWorldCache.isNoCheckpoint(IOException("connection reset")))
-    }
-
-    @Test
     fun removesPreviousHostPlayerFromBothLevelFiles(): Unit {
         val world = Files.createTempDirectory("dm-world-cache-")
         try {
@@ -45,7 +37,7 @@ class DmWorldCacheTest {
                 assertEquals("room", data.getString("LevelName"))
             }
         } finally {
-            DmWorldInitArchive.deleteRecursively(world)
+            calebxzau.rdi.mc.client.dm.v3.removeTree(world)
         }
     }
 
@@ -60,7 +52,7 @@ class DmWorldCacheTest {
             assertEquals(before.toList(), Files.readAllBytes(level).toList())
             assertFalse(Files.exists(world.resolve("level.dat_old")))
         } finally {
-            DmWorldInitArchive.deleteRecursively(world)
+            calebxzau.rdi.mc.client.dm.v3.removeTree(world)
         }
     }
 }
