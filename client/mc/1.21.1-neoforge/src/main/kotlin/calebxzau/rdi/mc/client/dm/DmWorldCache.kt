@@ -79,7 +79,7 @@ internal class DmWorldCache(
         var repair = base == null && pool.repairing()
         fun receive(route: String, data: ByteArray, block: (java.io.DataInputStream) -> Unit) {
             pool.active()
-            client.transfer(hostId, route, data, block)?.let { speed = it }
+            client.transfer(hostId, route, data, cancelled, block)?.let { speed = it }
         }
         fun complete(m: Manifest) {
             require(m.host == hostId && (base?.sequence ?: 0u) <= m.sequence)

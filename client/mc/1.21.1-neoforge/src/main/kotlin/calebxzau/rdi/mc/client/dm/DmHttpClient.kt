@@ -180,9 +180,8 @@ internal fun validateWorldSnapshotPublishedSession(
 }
 
 class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSource = DmTickets) {
-    private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
 
-    fun info(): Result<DmGatewayInfo> = getJson(request("info")).mapCatching { json ->
+    fun info(): Result<DmGatewayInfo> = getJson(request("info").timeout(Duration.ofSeconds(5))).mapCatching { json ->
         DmGatewayInfo(
             json.stringOrNull("publicHost"),
             json.get("tunnelPort").asInt,
@@ -225,13 +224,13 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
         data.getAsJsonObject("version").asVersion() to data.stringOrNull("uploadSha1")
     }
 
-    internal fun transfer(id: UUID, route: String, bytes: ByteArray, receive: (java.io.DataInputStream) -> Unit): Long? {
+    internal fun transfer(id: UUID, route: String, bytes: ByteArray, cancelled: () -> Boolean = { false }, receive: (java.io.DataInputStream) -> Unit): Long? {
         val started = System.nanoTime()
         val response = client.send(playerRequest("hosts/$id/world-checkpoint/$route")
             .header("Content-Type", "application/octet-stream")
             .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build(), HttpResponse.BodyHandlers.ofInputStream())
         var total = 0L
-        response.body().use { input ->
+        DmDownloadStream(response.body(), cancelled).use { input ->
             if (response.statusCode() != 200) {
                 parseCheckpointResponse(input.readNBytes(8192).decodeToString(), response.statusCode())
                 error("存档服务器响应无效")
@@ -266,7 +265,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             metrics.uploadBps?.let { addProperty("uploadBps", it) }
             metrics.registryFingerprint?.let { addProperty("registryFingerprint", it) }
         }
-        sendCheckpointJson(playerRequest("hosts/$hostId/candidates/$candidateId").timeout(Duration.ofSeconds(30))
+        sendCheckpointJson(playerRequest("hosts/$hostId/candidates/$candidateId").timeout(Duration.ofSeconds(10))
             .header("Content-Type", "application/json")
             .PUT(HttpRequest.BodyPublishers.ofString(body.toString())))
     }
@@ -278,7 +277,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             completed?.let { add("completed", it.json()) }
         }
         val data = try {
-            sendCheckpointJson(playerRequest("hosts/$hostId/takeover").timeout(Duration.ofSeconds(30))
+            sendCheckpointJson(playerRequest("hosts/$hostId/takeover").timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString())))
         } catch (error: SyncChunkRequestError) {
@@ -300,7 +299,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     fun releaseTakeover(hostId: UUID, claimId: UUID): Result<Unit> = runCatching {
-        sendCheckpointJson(playerRequest("hosts/$hostId/takeover/$claimId").timeout(Duration.ofSeconds(30)).DELETE())
+        sendCheckpointJson(playerRequest("hosts/$hostId/takeover/$claimId").timeout(Duration.ofSeconds(10)).DELETE())
     }
 
     /** Tells the master this host is shutting down, so its guests wait for the final checkpoint. */
@@ -317,7 +316,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     fun measureRttMillis(): Result<Int> = runCatching {
         (1..3).minOf {
             val started = System.nanoTime()
-            getJson(request("info")).getOrThrow()
+            getJson(request("info").timeout(Duration.ofSeconds(5))).getOrThrow()
             ((System.nanoTime() - started) / 1_000_000L).toInt()
         }
     }
@@ -499,7 +498,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             throw SyncChunkRequestError("InvalidResponse", "DM服务器没有返回世界快照ZIP")
         }
         destination.parent?.let(Files::createDirectories)
-        response.body().use { input ->
+        DmDownloadStream(response.body()).use { input ->
             BufferedInputStream(input).use { source ->
                 Files.newOutputStream(destination).use { output ->
                     BufferedOutputStream(output).use { target -> source.copyTo(target) }
@@ -657,7 +656,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
 
     private fun request(path: String): HttpRequest.Builder = HttpRequest.newBuilder(
         config.baseUri.resolve(path.trimStart('/')),
-    ).timeout(Duration.ofMinutes(10))
+    ).timeout(Duration.ofSeconds(10))
 
     /** For routes any logged-in player may use; session routes prove themselves with their session id instead. */
     private fun playerRequest(path: String): HttpRequest.Builder =
@@ -1053,6 +1052,8 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     private companion object {
+        // Credentials and endpoints belong to each request, only the transport is shared.
+        val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
         const val SPEED_TEST_UPLOAD_BYTES = 2 * 1024 * 1024
         val SIGNED_INTEGER_PATTERN = Regex("-?(0|[1-9][0-9]*)")
         val SHA1_PATTERN = Regex("[0-9a-f]{40}")

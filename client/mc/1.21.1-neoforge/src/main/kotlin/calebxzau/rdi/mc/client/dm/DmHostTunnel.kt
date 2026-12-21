@@ -100,7 +100,7 @@ class DmHostTunnel internal constructor(
                         listener.onTerminal(afterRefusal(error.failure, wasReady))
                         break
                     }
-                    retry++
+                    retry = if (attempt.session != null) 1 else retry + 1
                     logger.warn("DM host connection failed for host {} (attempt {})", hostId, retry, error)
                     listener.onRetry(retry, error.message ?: error.javaClass.simpleName)
                 } else {
@@ -112,7 +112,7 @@ class DmHostTunnel internal constructor(
             }
             if (closed.get()) break
             try {
-                Thread.sleep(2000)
+                Thread.sleep(reconnectDelay(retry, claimId != null))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 break
@@ -417,6 +417,12 @@ class DmHostTunnel internal constructor(
     }
 
     companion object {
+        internal fun reconnectDelay(attempt: Int, claiming: Boolean, jitter: Double = kotlin.random.Random.nextDouble(0.9, 1.1)): Long {
+            val cap = if (claiming) 5_000L else 30_000L
+            val base = 2_000L shl (attempt - 1).coerceIn(0, 4)
+            return (base * jitter).toLong().coerceAtMost(cap)
+        }
+
         private val ROOM_REFUSALS = setOf(TerminalFailure.Busy, TerminalFailure.ClaimRefused, TerminalFailure.NotOwner)
 
         /**

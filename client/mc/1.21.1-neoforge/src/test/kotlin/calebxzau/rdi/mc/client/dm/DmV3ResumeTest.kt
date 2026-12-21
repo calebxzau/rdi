@@ -10,6 +10,24 @@ import kotlin.test.*
 
 class DmV3ResumeTest {
     @Test
+    fun stalledDownloadIsClosedAndCancelledReadDoesNotWait() {
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val blocked = object : java.io.InputStream() {
+            override fun read(): Int {
+                assertTrue(closed.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                return -1
+            }
+            override fun close() = closed.countDown()
+        }
+        DmDownloadStream(blocked, idleNanos = 1).use {
+            assertFailsWith<java.net.SocketTimeoutException> { it.read() }
+        }
+        DmDownloadStream(blocked, { true }).use {
+            assertFailsWith<java.util.concurrent.CancellationException> { it.read() }
+        }
+    }
+
+    @Test
     fun multiBufferTransfersReportSpeedAndCompleteUploadProgress() {
         val host = newCycle()
         val version = Version(1u, newCycle(), ByteArray(20))

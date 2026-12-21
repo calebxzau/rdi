@@ -6,6 +6,13 @@ import kotlin.test.assertEquals
 
 class DmHostTunnelTest {
     @Test
+    fun retryDelayIsBoundedWhileHoldingAClaim() {
+        assertEquals(listOf(2000L, 4000L, 8000L, 16000L, 30000L, 30000L),
+            (1..6).map { DmHostTunnel.reconnectDelay(it, false, 1.0) })
+        assertEquals(5000L, DmHostTunnel.reconnectDelay(10, true, 1.0))
+    }
+
+    @Test
     fun aHostRefusedOnReconnectingIsToldTheRoomWasTakenOver(): Unit {
         for (failure in listOf(TerminalFailure.Busy, TerminalFailure.ClaimRefused, TerminalFailure.NotOwner)) {
             assertEquals(TerminalFailure.TakenOver, DmHostTunnel.afterRefusal(failure, wasReady = true), failure.name)
