@@ -65,6 +65,9 @@ fun Route.modpackRoutes() {
         post("/missing") {
             response(data = ModpackQueryService.findMissingIds(call.receive<List<ObjectId>>()))
         }
+        post("/mod-sides") {
+            response(data = ModpackSideQueryService.query(call.receive<ModSideQuery>()))
+        }
         post("/preflight") {
             call.receive<ModpackUploadPreflightDto>().preflight(call.player())
             ok()

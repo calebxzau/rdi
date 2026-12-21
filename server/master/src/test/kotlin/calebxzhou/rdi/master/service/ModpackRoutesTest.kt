@@ -84,6 +84,33 @@ class ModpackRoutesTest {
     }
 
     @Test
+    fun `side query preserves misses and duplicates in one aggregate`() = testApplication {
+        val flow = mockk<com.mongodb.kotlin.client.coroutine.AggregateFlow<org.bson.Document>>()
+        every { collection.aggregate(any<List<Bson>>(), org.bson.Document::class.java) } returns flow
+        coEvery { flow.collect(any()) } coAnswers {
+            val row = org.bson.Document.parse("""{"platform":"mr","projectId":"P","fileId":"F","side":"BOTH"}""")
+            firstArg<FlowCollector<org.bson.Document>>().emit(org.bson.Document("matches", listOf(listOf(row))))
+        }
+        application {
+            install(ContentNegotiation) { json(serdesJson) }
+            routing { modpackRoutes() }
+        }
+        val key = """{"platform":"mr","projectId":"P","fileId":"F"}"""
+        val response = client.post("/modpack/mod-sides") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"mcVer":"V201","modLoader":"forge","mods":[$key,{"platform":"mr","slug":"absent"},$key]}""")
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = serdesJson.parseToJsonElement(response.bodyAsText()) as kotlinx.serialization.json.JsonObject
+        val data = serdesJson.decodeFromString<List<calebxzhou.rdi.common.model.ModSideResult?>>(body.getValue("data").toString())
+        assertEquals(3, data.size)
+        assertEquals(1, data.first()?.file?.both)
+        assertEquals(null, data[1])
+        assertEquals(data.first(), data.last())
+        io.mockk.verify(exactly = 1) { collection.aggregate(any<List<Bson>>(), org.bson.Document::class.java) }
+    }
+
+    @Test
     fun `legacy new modpack multipart upload route is unavailable`() = testApplication {
         application { routing { modpackRoutes() } }
 
