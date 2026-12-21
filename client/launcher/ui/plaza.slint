@@ -341,6 +341,7 @@ export component ModpackDetails inherits Rectangle {
     in property <int> mod-count;
     in property <bool> mods-hydrating;
     in-out property <string> mod-query;
+    private property <bool> show-mod-details: false;
     // 0 hidden, 1 安装, 2 安装中 (opens the task), 3 重新安装.
     in property <int> install-state;
     callback action(string, string);
@@ -469,6 +470,14 @@ export component ModpackDetails inherits Rectangle {
                         Text { color: Theme.ink; font-size: 18px; font-weight: 600; vertical-alignment: center;
                             text: !PlazaEdit.manage ? "当前版本Mod(" + root.mod-count + ")"
                                 : PlazaEdit.selected == 0 ? "模组列表(" + root.mod-count + ")" : "已选中" + PlazaEdit.selected + "个Mod"; }
+                        if root.mod-count > 0: VerticalLayout { alignment: center;
+                            CircleIconButton {
+                                glyph: root.show-mod-details ? "\u{f00a}" : "\u{f03a}";
+                                hint: root.show-mod-details ? "仅显示图标" : "显示图标和文字";
+                                accessible-label: self.hint;
+                                clicked => { root.show-mod-details = !root.show-mod-details; }
+                            }
+                        }
                         // Click cards to select them, then 编辑选中 or 删除选中 (Compose's managers' row).
                         if PlazaEdit.manage: VerticalLayout { alignment: center;
                             CircleIconButton { glyph: "\u{f021}"; accessible-label: "刷新"; hint: "刷新"; enabled: PlazaEdit.matching == "";
@@ -498,7 +507,7 @@ export component ModpackDetails inherits Rectangle {
                 }
                 mod-grid := ModGrid {
                     x: 0px; y: version-flick.grid-y; width: parent.width;
-                    items: root.mods; selectable: PlazaEdit.manage;
+                    items: root.mods; selectable: PlazaEdit.manage; icons-only: !root.show-mod-details;
                     view-top: -version-flick.content-y - self.y; view-height: version-flick.height;
                     clicked(key) => { root.action("mod-click", key); }
                 }
