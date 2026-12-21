@@ -157,7 +157,14 @@ object HostInstallService {
         return candidates.random()
     }
 
+    private fun requireHostCreationVersion(modpack: Modpack) {
+        if (modpack.mcVer.protocolVer < McVersion.V201.protocolVer) {
+            throw RequestError("只能使用mc20及以上版本的整合包创建房间")
+        }
+    }
+
     internal fun resolveHostCreateVersion(modpack: Modpack, packVer: String): Modpack.Version {
+        requireHostCreationVersion(modpack)
         return if (packVer == "latest") {
             modpack.versions.lastOrNull() ?: throw RequestError("此整合包没有可用版本")
         } else {
@@ -191,6 +198,7 @@ object HostInstallService {
         }
         val admission = ModpackVersionMutationLock.withLock(host.modpackId, pinnedVersionName) {
             val freshPack = ModpackQueryService.getById(host.modpackId) ?: throw RequestError("无此包")
+            requireHostCreationVersion(freshPack)
             val freshVersion = freshPack.versions.firstOrNull { it.name == pinnedVersionName }
                 ?: throw RequestError("无此版本")
             if (freshVersion.status != Modpack.Status.OK) {

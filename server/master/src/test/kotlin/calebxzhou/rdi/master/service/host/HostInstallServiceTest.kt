@@ -19,6 +19,30 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class HostInstallServiceTest {
+    @Test
+    fun createHostRequiresMc20ForBothLatestAndExplicitVersion() {
+        for (mc in listOf(McVersion.V071, McVersion.V201, McVersion.V211)) {
+            val pack = Modpack(
+                name = "test",
+                authorId = ObjectId(),
+                mcVer = mc,
+                modloader = if (mc == McVersion.V211) ModLoader.neoforge else ModLoader.forge,
+            )
+            val version = Modpack.Version(1L, pack._id, "1.0", "", status = Modpack.Status.OK)
+            pack.versions.add(version)
+            for (requested in listOf("latest", "1.0")) {
+                if (mc == McVersion.V071) {
+                    val error = assertFailsWith<RequestError> {
+                        HostInstallService.resolveHostCreateVersion(pack, requested)
+                    }
+                    assertEquals("只能使用mc20及以上版本的整合包创建房间", error.message)
+                } else {
+                    assertEquals(version, HostInstallService.resolveHostCreateVersion(pack, requested))
+                }
+            }
+        }
+    }
+
     private fun testHost(): Host = Host(
         _id = ObjectId("696312b0e61232912c744968"),
         name = "TestHost",
