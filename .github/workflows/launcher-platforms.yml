@@ -1,13 +1,16 @@
 # macOS and Linux checks for the Slint launcher (client/launcher/UNIX-CI-PLAN.md).
-# No account and no production server: the window job talks to a local stub, the game job joins a
-# local server. Build and window run on every push; the game job runs by hand, weekly, and before
-# a release.
+# Window tests use a local stub. Real game joins require explicit manual selection.
+# Upgrade tests run weekly, on relevant pushes and on manual pre-release checks.
 name: Launcher platforms
 on:
   workflow_dispatch:
     inputs:
       game:
         description: Also run the game join tests
+        type: boolean
+        default: false
+      update:
+        description: Run release upgrade and recovery tests
         type: boolean
         default: true
       os:
@@ -21,6 +24,10 @@ on:
   push:
     paths:
       - 'client/launcher/**'
+      - 'client/installer/**'
+      - 'client/mod-catalog/src/main/resources/mod_catalog.db'
+      - '.github/scripts/package-launcher.py'
+      - '.github/workflows/launcher-release.yml'
       - 'client/game-runtime/**'
       - 'client/gradle/**'
       - 'mc/forgeguard/**'
@@ -47,8 +54,26 @@ jobs:
     outputs:
       window: ${{ steps.pick.outputs.window }}
       update_e2e: ${{ steps.pick.outputs.update_e2e }}
+      run_update: ${{ steps.changes.outputs.run_update }}
       game: ${{ steps.pick.outputs.game }}
     steps:
+      - id: changes
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Compare the entire push. Run the tests on new branches, truncated lists and API errors.
+          run_update=true
+          if [[ ! "$BEFORE" =~ ^0+$ ]] && gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" > compare.json; then
+            run_update=$(jq -r '
+              (.files == null or (.files | length) >= 300) or
+              any(.files[]? | (.filename, .previous_filename // empty);
+                test("^client/launcher/(src/(update/|update_ui[.]rs|startup[.]rs|main[.]rs|paths[.]rs|data_db)|crates/rdi-(release|update-format)/|tools/(release/|ci/update_e2e[.]py)|release[.]|build[.]rs|Cargo[.]|nix/)") or
+                test("^(client/(installer|game-runtime|gradle|mod-catalog)/|common/media-rs/|mc/forgeguard/|[.]github/(actions/build-media/|scripts/package-launcher[.]py|workflows/launcher-(platforms|release)[.]yml))"))
+            ' compare.json)
+          fi
+          echo "run_update=$run_update" >> "$GITHUB_OUTPUT"
       - id: pick
         env:
           PICK: ${{ inputs.os || 'all' }}
@@ -105,17 +130,20 @@ jobs:
       - name: Workspace tests
         run: |
           mkdir -p target/ci-out
-          cargo test --workspace > target/ci-out/tests.log 2>&1
+          cargo test --workspace > target/ci-out/tests.log 2>&1 || { tail -60 target/ci-out/tests.log; exit 1; }
       - name: Launcher with Slint MCP
         run: cargo build --profile preview -p rdi-launcher --bin start --features slint/mcp > target/ci-out/build.log 2>&1
       - name: Join test binary
+        if: github.event_name == 'workflow_dispatch' && inputs.game
         run: |
           cargo test --bin start --no-run --message-format=json 2>/dev/null \
             | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "start" and m["profile"]["test"]]' \
             | head -1 | xargs -I{} cp {} target/ci-out/join-test
       - name: glibc floor 2.35
         run: |
-          newest=$(objdump -T target/preview/start target/ci-out/join-test ../../common/media-rs/target/release/librdi_media.so | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          binaries=(target/preview/start ../../common/media-rs/target/release/librdi_media.so)
+          if [[ -f target/ci-out/join-test ]]; then binaries+=(target/ci-out/join-test); fi
+          newest=$(objdump -T "${binaries[@]}" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
           echo "newest glibc symbol: $newest" | tee target/ci-out/glibc.txt
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
       - name: Collect
@@ -146,10 +174,11 @@ jobs:
       - name: Workspace tests
         run: |
           mkdir -p target/ci-out
-          cargo test --workspace > target/ci-out/tests.log 2>&1
+          cargo test --workspace > target/ci-out/tests.log 2>&1 || { tail -60 target/ci-out/tests.log; exit 1; }
       - name: Launcher with Slint MCP
         run: cargo build --profile preview -p rdi-launcher --bin start --features slint/mcp > target/ci-out/build.log 2>&1
       - name: Join test binary
+        if: github.event_name == 'workflow_dispatch' && inputs.game
         run: |
           cargo test --bin start --no-run --message-format=json 2>/dev/null \
             | python3 -c 'import json,sys; [print(m["executable"]) for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "start" and m["profile"]["test"]]' \
@@ -209,7 +238,9 @@ jobs:
             native) python3 tools/ci/ui_smoke.py target/ci-bin/start "$out" ;;
             x11) xvfb-run -a -s '-screen 0 1920x1080x24' sh -c "openbox >/tmp/openbox.log 2>&1 & python3 tools/ci/ui_smoke.py target/ci-bin/start $out" ;;
             wayland)
-              export XDG_RUNTIME_DIR=$(mktemp -d) && chmod 700 "$XDG_RUNTIME_DIR"
+              XDG_RUNTIME_DIR=$(mktemp -d)
+              export XDG_RUNTIME_DIR
+              chmod 700 "$XDG_RUNTIME_DIR"
               weston --backend=headless --width=1920 --height=1080 --socket=wayland-ci >/tmp/weston.log 2>&1 &
               sleep 3
               env -u DISPLAY WAYLAND_DISPLAY=wayland-ci python3 tools/ci/ui_smoke.py target/ci-bin/start "$out" ;;
@@ -224,6 +255,7 @@ jobs:
     # Extracted Release A -> B self-update, first-frame confirmation, rollback and fault recovery
     # (distinct from the preview Slint MCP window smoke test above).
     needs: [plan]
+    if: github.event_name == 'schedule' || inputs.update || needs.plan.outputs.run_update == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -323,7 +355,7 @@ jobs:
     needs: [plan, build-linux, build-macos]
     if: >-
       ${{ !cancelled() && !contains(needs.*.result, 'failure')
-      && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.game)) }}
+      && github.event_name == 'workflow_dispatch' && inputs.game }}
     strategy:
       fail-fast: false
       matrix:

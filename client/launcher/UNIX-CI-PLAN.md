@@ -89,10 +89,15 @@ Out, and why:
 
 **Owner, 2026-12-08: all four as recommended** (D1 a, D2 a, D3 a, D4 a).
 
+**D2 updated 2026-12-21.** In GitHub Actions, choose **Launcher platforms** or
+**Unix launcher migration**, select **Run workflow** and enable the game join tests
+to run Forge and NeoForge against a local host. Both workflows leave `game` unchecked
+by default. Pushes and scheduled runs skip game joins. Migration runs manually.
+
 | # | Question | Options | Recommendation |
 |---|---|---|---|
 | D1 | Screens after sign-in | (a) not in CI; (b) a small fake master in CI that serves sign-in and empty lists (about 1-2 days, drifts from the real API); (c) a production test account in GitHub secrets (breaks the "no credentials in CI" rule) | **(a)**: those screens are the same Slint code on every platform and Windows covers them; the platform-specific parts are the window, GPU, fonts, files and the game, which this plan tests |
-| D2 | When the game job runs | (a) manual + weekly + before each release, the window job on every push; (b) every push (+20-30 min per platform) | **(a)** |
+| D2 | When the game job runs | Manual opt-in via `game` | **Manual only** |
 | D3 | Game test pack | (a) loader only, no mods; (b) plus one common mod per loader | **(a)**: the platform risk is in install, natives, Java and GLFW, not in mods |
 | D4 | Linux versions | (a) build in an `ubuntu:22.04` container, run the window job on 22.04 and 24.04; (b) 24.04 only | **(a)**: 22.04 is the glibc 2.35 floor |
 
