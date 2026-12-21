@@ -119,6 +119,12 @@ The protocol caps uploads at 512MiB and expanded worlds at 8192MiB. Operators
 can lower these with `master.max_upload_mib` and `master.max_world_mib`.
 A single pending upload must also fit `master.max_journal_mib` (default 1024).
 
+Host creation and checkpoint uploads share 128 receive slots and 32 processing
+slots per dm-master process. A completed upload keeps its receive slot while
+waiting for processing capacity, then releases it before decoding and committing.
+When all receive slots are occupied, new uploads receive HTTP 503 `Busy`.
+Each host still allows only one checkpoint writer at a time.
+
 Player routes need `Authorization: Bearer <api ticket>` from the
 RDI master's `POST /player/dm-ticket`. dm-master holds only the Ed25519 public key
 (`auth.ticket_public_keys`, base64 of the raw 32 bytes, as an array during a key

@@ -51,7 +51,8 @@ pub struct AppState {
     creation_gate: Arc<Mutex<()>>,
     registering: Arc<StdMutex<HashMap<Uuid, (Instant, Uuid)>>>,
     pub presence: Presence,
-    upload_slots: Arc<Semaphore>,
+    upload_receive_slots: Arc<Semaphore>,
+    upload_processing_slots: Arc<Semaphore>,
     host_upload_slots: Arc<StdMutex<HashMap<Uuid, Arc<Semaphore>>>>,
     pub worlds: Registry,
     // Full gateway reconciliation replaces all sessions. Other mutations only
@@ -115,7 +116,8 @@ impl AppState {
             creation_gate: Arc::default(),
             registering: Arc::default(),
             presence: Presence::default(),
-            upload_slots: Arc::new(Semaphore::new(2)),
+            upload_receive_slots: Arc::new(Semaphore::new(128)),
+            upload_processing_slots: Arc::new(Semaphore::new(32)),
             host_upload_slots: Arc::default(),
             gateway_sync_gate: Arc::default(),
             host_gates: Arc::default(),
@@ -1426,6 +1428,81 @@ mod tests {
         .await;
         let h = &data["data"];
         serde_json::json!({"sequence":h["checkpointSequence"],"cycleId":h["checkpointCycleId"],"manifestSha1":h["checkpointManifestSha1"]})
+    }
+
+    #[tokio::test]
+    async fn upload_receivers_are_shared_and_slow_bodies_do_not_use_processing_slots() {
+        let dir = tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.max_upload_bytes = 2;
+        let state = unit_state(config);
+        gateway_ready(&state).await;
+        let id = Uuid::now_v7();
+        let session = host_online(&state, id).await;
+        let app = authed_router(state.clone());
+        let _other_receivers = state.upload_receive_slots.try_acquire_many(127).unwrap();
+        let (mut client, server) = tokio::io::duplex(1);
+        let request = Request::post("/hosts")
+            .body(Body::from_stream(ReaderStream::new(server)))
+            .unwrap();
+        let upload = tokio::spawn(app.clone().oneshot(request));
+        // The second byte cannot be sent until the handler has read the first.
+        tokio::time::timeout(Duration::from_secs(3), client.write_all(b"ab"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.upload_receive_slots.available_permits(), 0);
+        assert_eq!(state.upload_processing_slots.available_permits(), 32);
+        let checkpoint = Request::post(format!("/hosts/{id}/world-checkpoint/upload"))
+            .header("X-DM-Session", session.to_string())
+            .header("X-DM-Upload-Sha1", hex::encode(Sha1::digest(b"")))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(checkpoint).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "3");
+
+        client.write_all(b"c").await.unwrap();
+        drop(client);
+        assert_eq!(
+            upload.await.unwrap().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(state.upload_receive_slots.available_permits(), 1);
+        assert_eq!(state.upload_processing_slots.available_permits(), 32);
+        assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_processing_is_bounded_and_releases_the_receive_slot_on_handoff() {
+        let dir = tempdir().unwrap();
+        let state = unit_state(test_config(dir.path()));
+        let request = || Request::new(Body::from("staged"));
+        let mut writers = Vec::new();
+        for _ in 0..32 {
+            writers.push(receive_upload(&state, request()).await.unwrap());
+        }
+        assert_eq!(state.upload_processing_slots.available_permits(), 0);
+        assert_eq!(state.upload_receive_slots.available_permits(), 128);
+
+        let waiting = receive_upload(&state, request());
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.upload_receive_slots.available_permits(), 127);
+        drop(writers.pop());
+        let next = tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.upload_receive_slots.available_permits(), 128);
+        assert_eq!(state.upload_processing_slots.available_permits(), 0);
+        drop((writers, next));
+        assert_eq!(state.upload_processing_slots.available_permits(), 32);
+        assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
     }
 
     #[tokio::test]

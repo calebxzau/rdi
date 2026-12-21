@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{fs, io::BufReader, path::PathBuf};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::io::SyncIoBridge;
 
 fn fail(code: StatusCode, reason: &str) -> HttpResponse {
@@ -30,7 +31,27 @@ fn invalid(err: impl std::fmt::Display) -> HttpResponse {
     tracing::warn!(%err,"invalid DM upload");
     fail(StatusCode::BAD_REQUEST, "InvalidWorld")
 }
-async fn receive(state: &AppState, mut request: Request) -> Result<(TempFile, [u8; 20])> {
+pub(super) async fn receive_upload(
+    state: &AppState,
+    request: Request,
+) -> Result<(TempFile, [u8; 20], OwnedSemaphorePermit), HttpResponse> {
+    let _receiving = state
+        .upload_receive_slots
+        .try_acquire()
+        .map_err(|_| busy())?;
+    let (file, digest) = receive_body(state, request).await.map_err(invalid)?;
+    // Keep the receive slot while waiting so staged uploads cannot pile up without bound.
+    // Only the processing permit follows the writer into its independent commit task.
+    let processing = state
+        .upload_processing_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| busy())?;
+    Ok((file, digest, processing))
+}
+
+async fn receive_body(state: &AppState, mut request: Request) -> Result<(TempFile, [u8; 20])> {
     let temp = TempFile::new(
         state
             .store
@@ -72,12 +93,9 @@ pub(super) async fn create_host(
     Extension(player): Extension<TicketPlayer>,
     request: Request,
 ) -> HttpResponse {
-    let Ok(permit) = state.upload_slots.clone().try_acquire_owned() else {
-        return busy();
-    };
-    let (temp, _) = match receive(&state, request).await {
+    let (temp, _, permit) = match receive_upload(&state, request).await {
         Ok(v) => v,
-        Err(e) => return invalid(e),
+        Err(response) => return response,
     };
     tokio::spawn(create_received(state, player, temp, permit))
         .await
@@ -88,7 +106,7 @@ async fn create_received(
     state: AppState,
     player: TicketPlayer,
     temp: TempFile,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
 ) -> HttpResponse {
     let host = Uuid::now_v7();
     let root = state.store.host_root(host);
@@ -352,12 +370,9 @@ pub(super) async fn upload_world_checkpoint(
     else {
         return invalid("sha1 required");
     };
-    let Ok(permit) = state.upload_slots.clone().try_acquire_owned() else {
-        return busy();
-    };
-    let (file, digest) = match receive(&state, request).await {
+    let (file, digest, permit) = match receive_upload(&state, request).await {
         Ok(v) => v,
-        Err(e) => return invalid(e),
+        Err(response) => return response,
     };
     if !matches!(tokio::fs::metadata(file.path()).await,Ok(m) if m.len()<=state.config.world_checkpoint.max_journal_bytes)
     {
