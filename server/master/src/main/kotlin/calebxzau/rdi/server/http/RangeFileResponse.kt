@@ -27,6 +27,7 @@ internal suspend fun ApplicationCall.respondRangeFile(
     open: suspend () -> RandomAccessFile,
     sha1: String,
     immutable: Boolean = false,
+    chargeSingleByte: Boolean = false,
     reserve: suspend (Long) -> Unit,
 ) {
     val etag = "\"$sha1\""
@@ -43,7 +44,8 @@ internal suspend fun ApplicationCall.respondRangeFile(
     }
     val start = range?.first ?: 0L
     val count = range?.let { it.last - start + 1 } ?: length
-    if (!head && count > 1) reserve(count)
+    val probe = range == 0L..0L && request.headers[HttpHeaders.Range]?.trim() == "bytes=0-0"
+    if (!head && (count > 1 || (count == 1L && chargeSingleByte && !probe))) reserve(count)
     if (immutable) response.header(HttpHeaders.CacheControl, "private, max-age=31536000, immutable")
     if (range != null) response.header(HttpHeaders.ContentRange, "bytes $start-${range.last}/$length")
     if (head) {
