@@ -206,7 +206,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
             .POST(HttpRequest.BodyPublishers.ofInputStream {
                 ProgressInputStream(Files.newInputStream(archive)) { onProgress(it, size) }
             }))
-        val result = DmUploadRetry.run(cancelled) { send() }
+        val result = DmTransferRetry.run(cancelled) { send() }
         UUID.fromString(result.get("id").asString) to result.getAsJsonObject("version").asVersion()
     }
 
@@ -226,9 +226,11 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
 
     internal fun transfer(id: UUID, route: String, bytes: ByteArray, cancelled: () -> Boolean = { false }, receive: (java.io.DataInputStream) -> Unit): Long? {
         val started = System.nanoTime()
-        val response = client.send(playerRequest("hosts/$id/world-checkpoint/$route")
+        val request = playerRequest("hosts/$id/world-checkpoint/$route")
+            .timeout(Duration.ofSeconds(30))
             .header("Content-Type", "application/octet-stream")
-            .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build(), HttpResponse.BodyHandlers.ofInputStream())
+            .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
+        val response = DmTransferRetry.send { client.send(request, HttpResponse.BodyHandlers.ofInputStream()) }
         var total = 0L
         DmDownloadStream(response.body(), cancelled).use { input ->
             if (response.statusCode() != 200) {
@@ -342,7 +344,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     private fun sendUploadJson(builder: HttpRequest.Builder): JsonObject {
-        val response = DmUploadRetry.send { client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
+        val response = DmTransferRetry.send { client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
 
@@ -670,7 +672,7 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     private fun checkpointJson(path: String, sessionId: UUID): JsonObject {
-        val response = DmUploadRetry.send {
+        val response = DmTransferRetry.send {
             client.send(
                 request(path).header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(10)).GET().build(),
                 HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),

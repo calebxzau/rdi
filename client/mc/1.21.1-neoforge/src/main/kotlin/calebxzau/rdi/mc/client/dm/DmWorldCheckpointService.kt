@@ -364,7 +364,7 @@ object DmWorldCheckpointService {
                     val final = job.tick == null
                     session.stage(archive, builder.target.version(), sha, final)
                     check(!current.paused) { "连接中断，已保留完整退出存档，重新开房时可恢复" }
-                    DmUploadRetry.run({ job.cancelled.get() || binding !== current }) { retry ->
+                    DmTransferRetry.run({ job.cancelled.get() || binding !== current }) { retry ->
                         checkActive(job)
                         session.submit(pool, client, current.sessionId, retry = retry, clean = final)
                     }

@@ -73,13 +73,27 @@ internal class DmWorldCache(
     }
 
     fun sync(client: DmHttpClient, candidate: UUID, mode: Mode, cancelled: () -> Boolean,
-             ready: (WorldPool, Manifest) -> Unit = { _, _ -> }): Sample = access(mode == Mode.Takeover, cancelled) { pool ->
+             ready: (WorldPool, Manifest) -> Unit = { _, _ -> }): Sample {
+        if (mode == Mode.Prefetch) return syncOnce(client, candidate, mode, cancelled, ready)
+        // Re-enter through resume so verified objects survive a broken connection.
+        // Never replay materialization or a recovery decision on local I/O errors.
+        return DmTransferRetry.run(cancelled) {
+            syncOnce(client, candidate, mode, cancelled, ready)
+        }
+    }
+
+    private fun syncOnce(client: DmHttpClient, candidate: UUID, mode: Mode, cancelled: () -> Boolean,
+                         ready: (WorldPool, Manifest) -> Unit): Sample = access(mode == Mode.Takeover, cancelled) { pool ->
         var speed: Long? = null
         var base = pool.current(mode == Mode.Takeover)
         var repair = base == null && pool.repairing()
         fun receive(route: String, data: ByteArray, block: (java.io.DataInputStream) -> Unit) {
             pool.active()
-            client.transfer(hostId, route, data, cancelled, block)?.let { speed = it }
+            try {
+                client.transfer(hostId, route, data, cancelled, block)?.let { speed = it }
+            } catch (e: java.net.SocketTimeoutException) {
+                throw DmTransferRetry.Temporary("存档下载超时", cause = e)
+            }
         }
         fun complete(m: Manifest) {
             require(m.host == hostId && (base?.sequence ?: 0u) <= m.sequence)

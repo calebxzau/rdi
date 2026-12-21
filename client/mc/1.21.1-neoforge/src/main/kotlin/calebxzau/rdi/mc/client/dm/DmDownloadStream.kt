@@ -36,6 +36,8 @@ internal class DmDownloadStream(
         readingSince = System.nanoTime()
         try {
             return block()
+        } catch (e: java.io.IOException) {
+            throw DmTransferRetry.Temporary("存档下载中断", cause = e)
         } finally {
             readingSince = null
             if (timedOut) {
