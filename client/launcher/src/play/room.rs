@@ -146,14 +146,8 @@ pub fn active_base_mods(version_mods: &[Mod], disabled: &[Mod]) -> Vec<Mod> {
         .collect()
 }
 
-pub fn dm_master_base(server_base: &str) -> Result<String> {
-    let url = reqwest::Url::parse(server_base)?;
-    let host = url.host_str().context("RDI服务器地址缺少主机名")?;
-    Ok(format!("{}://{host}:15566", url.scheme()))
-}
-
-fn dm_jvm_arg(server_base: &str) -> Result<String> {
-    Ok(format!("-Drdi.dm.server={}", dm_master_base(server_base)?))
+fn dm_jvm_arg(server: &crate::api::server::ServerApi) -> Result<String> {
+    Ok(format!("-Drdi.dm.server={}", server.dm_base()?))
 }
 
 pub fn supports_forgeguard(pack_name: &str) -> bool {
@@ -804,7 +798,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.push(dm_jvm_arg(&deps.install.server.base())?);
+    jvm.push(dm_jvm_arg(&deps.install.server)?);
     if p.room.is_none() && (p.mc_version, p.loader) == ("1.21.1", "neoforge") && p.overrides.account.is_none() {
         let context = serde_json::json!({
             "modpackId": uuid_of(&p.pack.id)?,
@@ -895,8 +889,12 @@ mod tests {
         assert_eq!(arg, "https://rdi.example:65331\n127.0.0.1:55667\n我的房间\n20001\nu\n玩家甲");
         assert_eq!(with_game_addr(&arg, "127.0.0.1:61234").unwrap().lines().nth(1), Some("127.0.0.1:61234"));
         assert_eq!(with_game_addr("one line", "x").unwrap_err().to_string(), "RDI参数错误，请重新启动房间");
-        assert_eq!(dm_jvm_arg("https://backup.example:443").unwrap(), "-Drdi.dm.server=https://backup.example:15566");
-        assert_eq!(dm_jvm_arg("http://127.0.0.1:65231").unwrap(), "-Drdi.dm.server=http://127.0.0.1:15566");
+        let api = crate::api::server::ServerApi::with_token("https://primary.example:65331", "test");
+        api.clone().switch_base("https://backup.example:443");
+        assert_eq!(api.dm_base().unwrap(), "https://primary.example:15566");
+        assert_eq!(dm_jvm_arg(&api).unwrap(), "-Drdi.dm.server=https://primary.example:15566");
+        let local = crate::api::server::ServerApi::with_token("http://127.0.0.1:65231", "test");
+        assert_eq!(dm_jvm_arg(&local).unwrap(), "-Drdi.dm.server=http://127.0.0.1:15566");
         assert!(supports_forgeguard("某某GTO") && !supports_forgeguard("GTO包"));
         assert!(has_game_tools("1.21.1") && has_game_tools("1.20.1") && !has_game_tools("1.7.10"));
         assert_eq!(forgeguard_jvm_arg(Path::new("C:/rdi/lib/forgeguard.jar")), "-javaagent:C:/rdi/lib/forgeguard.jar");

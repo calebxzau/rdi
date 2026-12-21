@@ -89,7 +89,7 @@ impl Client {
     }
 
     async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
-        let base = crate::play::room::dm_master_base(&self.server().base())?;
+        let base = self.server().dm_base()?;
         let request = self.http.request(method, format!("{base}{path}")).timeout(Duration::from_secs(10));
         let request = if let Some(body) = body { request.json(&body) } else { request };
         let ticket = self.dm_ticket(None).await?;

@@ -29,8 +29,12 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
 
     fun read(): Meta {
         val json = JsonParser.parseString(Files.readString(metadata)).asJsonObject
+        // Only the official HTTPS backup node used by older launchers is an alias.
+        // Keep the original metadata until normal recovery confirms the world.
+        val origin = json["origin"].asString
+        val legacy = origin == "https://bkrdi.calebxzhou.cn:15566/" && cache.origin == "https://rdi.calebxzhou.cn:15566/"
         require(json["hostId"].asString == cache.hostId.toString() && json["accountId"].asString == cache.account.toString()
-            && json["origin"].asString == cache.origin) { "本地房间属于其他账号或服务器" }
+            && (origin == cache.origin || legacy)) { "本地房间属于其他账号或服务器" }
         return Meta(json["openedBase"].asJsonObject.asVersion(), json["lastConfirmed"].asJsonObject.asVersion(),
             State.valueOf(json["state"].asString), json.getAsJsonObject("pendingUpload")?.let {
                 Pending(it["target"].asJsonObject.asVersion(), it["sha1"].asString, it["final"].asBoolean)

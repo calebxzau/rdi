@@ -145,6 +145,12 @@ impl ServerApi {
     pub fn base(&self) -> String {
         self.base.to_string()
     }
+    /// DM storage and local world identity must survive game node switches.
+    pub fn dm_base(&self) -> Result<String> {
+        let url = reqwest::Url::parse(&self.primary)?;
+        let host = url.host_str().context("RDI服务器地址缺少主机名")?;
+        Ok(format!("{}://{host}:15566", url.scheme()))
+    }
     /// Moves every clone of this API to another address; requests already sent keep theirs.
     pub fn switch_base(&self, base: &str) {
         let base = base.trim_end_matches('/');

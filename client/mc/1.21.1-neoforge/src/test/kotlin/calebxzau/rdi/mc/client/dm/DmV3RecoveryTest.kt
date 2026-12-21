@@ -31,6 +31,16 @@ class DmV3RecoveryTest {
         assertFalse(allowed(Mode.Takeover, 829, 600, 3000))
     }
 
+    @Test
+    fun onlyOfficialPrimaryCanRecoverBackupNodeMetadata() = withWorld { cache, _, base, _, _ ->
+        fun at(name: String, player: java.util.UUID = account) =
+            DmWorldCache(cache.dm.parent.parent, host, DmConfig(URI("https://$name:15566/")), player)
+        at("bkrdi.calebxzhou.cn").session.open(base.version())
+        assertEquals(base.version(), at("rdi.calebxzhou.cn").session.read().confirmed)
+        assertFailsWith<IllegalArgumentException> { at("other.example").session.read() }
+        assertFailsWith<IllegalArgumentException> { at("rdi.calebxzhou.cn", newCycle()).session.read() }
+    }
+
     private fun withWorld(run: (DmWorldCache, WorldPool, Manifest, Manifest, Path) -> Unit) {
         val root = Files.createTempDirectory("dm-v3-recovery")
         try {
