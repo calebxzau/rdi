@@ -202,23 +202,17 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
 
     internal fun createWorld(archive: Path, cancelled: () -> Boolean = { false }, onProgress: (Long, Long) -> Unit): Result<Pair<UUID, Version>> = runCatching {
         val size = Files.size(archive)
-        fun send(): JsonObject = sendCheckpointJson(playerRequest("hosts")
+        fun send(): JsonObject = sendUploadJson(playerRequest("hosts").timeout(Duration.ofMinutes(10))
             .header("Content-Type", "application/octet-stream")
             .POST(HttpRequest.BodyPublishers.ofInputStream {
                 ProgressInputStream(Files.newInputStream(archive)) { onProgress(it, size) }
             }))
-        val result = try {
-            send()
-        } catch (e: java.io.IOException) {
-            if (cancelled() || Thread.currentThread().isInterrupted || generateSequence<Throwable>(e) { it.cause }
-                    .any { it is java.util.concurrent.CancellationException || it is InterruptedException }) throw e
-            send()
-        }
+        val result = DmUploadRetry.run(cancelled) { send() }
         UUID.fromString(result.get("id").asString) to result.getAsJsonObject("version").asVersion()
     }
 
     internal fun worldUpload(id: UUID, session: UUID, archive: Path, sha: String) = runCatching {
-        sendCheckpointJson(request("hosts/$id/world-checkpoint/upload")
+        sendUploadJson(request("hosts/$id/world-checkpoint/upload")
             .timeout(Duration.ofSeconds(DmWorldSyncTiming.UPLOAD_TIMEOUT_SECONDS))
             .header("Content-Type", "application/octet-stream")
             .header("X-DM-Session", session.toString())
@@ -346,6 +340,11 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     private fun bytesPerSecond(bytes: Long, elapsedNanos: Long): Long {
         require(bytes > 0) { "测速没有传输数据" }
         return maxOf(1L, (bytes * 1_000_000_000.0 / maxOf(1L, elapsedNanos)).toLong())
+    }
+
+    private fun sendUploadJson(builder: HttpRequest.Builder): JsonObject {
+        val response = DmUploadRetry.send { client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
+        return parseCheckpointResponse(response.body(), response.statusCode())
     }
 
     private fun sendCheckpointJson(builder: HttpRequest.Builder): JsonObject {
@@ -672,10 +671,12 @@ class DmHttpClient(private val config: DmConfig, private val tickets: DmTicketSo
     }
 
     private fun checkpointJson(path: String, sessionId: UUID): JsonObject {
-        val response = client.send(
-            request(path).header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(30)).GET().build(),
-            HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
-        )
+        val response = DmUploadRetry.send {
+            client.send(
+                request(path).header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(10)).GET().build(),
+                HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
+            )
+        }
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
 

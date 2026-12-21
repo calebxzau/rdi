@@ -120,7 +120,9 @@ can lower these with `master.max_upload_mib` and `master.max_world_mib`.
 A single pending upload must also fit `master.max_journal_mib` (default 1024).
 
 Host creation and checkpoint uploads share 128 receive slots and 32 processing
-slots per dm-master process. A completed upload keeps its receive slot while
+slots per dm-master process. Creation is limited to 32 receivers and 8 processors
+within these totals. Uploads time out after 30 seconds without progress or 10
+minutes overall. Processing admission waits at most 15 seconds. A completed upload keeps its receive slot while
 waiting for processing capacity, then releases it before decoding and committing.
 When all receive slots are occupied, new uploads receive HTTP 503 `Busy`.
 Each host still allows only one checkpoint writer at a time.

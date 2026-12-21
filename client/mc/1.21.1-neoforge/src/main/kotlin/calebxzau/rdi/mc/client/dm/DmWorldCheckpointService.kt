@@ -364,18 +364,9 @@ object DmWorldCheckpointService {
                     val final = job.tick == null
                     session.stage(archive, builder.target.version(), sha, final)
                     check(!current.paused) { "连接中断，已保留完整退出存档，重新开房时可恢复" }
-                    var attempt = 0
-                    while (true) {
+                    DmUploadRetry.run({ job.cancelled.get() || binding !== current }) { retry ->
                         checkActive(job)
-                        try {
-                            session.submit(pool, client, current.sessionId, retry = attempt > 0, clean = final)
-                            break
-                        } catch (e: Exception) {
-                            checkActive(job)
-                            if (++attempt >= DmWorldSyncTiming.MAX_UPLOAD_ATTEMPTS) throw e
-                            logger.warn("Retrying DM upload after lost acknowledgement", e)
-                            Thread.sleep(attempt * 500L)
-                        }
+                        session.submit(pool, client, current.sessionId, retry = retry, clean = final)
                     }
                     current.confirmed = DmConfirmedColumns(job.tick?.cutoff ?: 0L, builder.hashes, job.tick?.disk.orEmpty())
                     current.lastSuccess = "版本${builder.target.sequence}，${bytes}字节"

@@ -31,48 +31,114 @@ fn invalid(err: impl std::fmt::Display) -> HttpResponse {
     tracing::warn!(%err,"invalid DM upload");
     fail(StatusCode::BAD_REQUEST, "InvalidWorld")
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum UploadKind {
+    Create,
+    Checkpoint,
+}
+
+pub(super) struct Processing {
+    _create: Option<OwnedSemaphorePermit>,
+    _global: OwnedSemaphorePermit,
+}
+
 pub(super) async fn receive_upload(
     state: &AppState,
     request: Request,
-) -> Result<(TempFile, [u8; 20], OwnedSemaphorePermit), HttpResponse> {
+    kind: UploadKind,
+) -> Result<(TempFile, [u8; 20], Processing), HttpResponse> {
+    let creating = kind == UploadKind::Create;
+    let _creation = creating
+        .then(|| state.create_receive_slots.try_acquire())
+        .transpose()
+        .map_err(|_| busy())?;
     let _receiving = state
         .upload_receive_slots
         .try_acquire()
         .map_err(|_| busy())?;
-    let (file, digest) = receive_body(state, request).await.map_err(invalid)?;
-    // Keep the receive slot while waiting so staged uploads cannot pile up without bound.
-    // Only the processing permit follows the writer into its independent commit task.
-    let processing = state
-        .upload_processing_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| busy())?;
+    let (file, digest) =
+        tokio::time::timeout(Duration::from_secs(600), receive_body(state, request))
+            .await
+            .map_err(|_| upload_timeout())??;
+    // Keep both receive slots until handoff. Never hold a global processor while
+    // waiting for the smaller creation pool.
+    let processing = tokio::time::timeout(Duration::from_secs(15), async {
+        let create = if creating {
+            Some(
+                state
+                    .create_processing_slots
+                    .clone()
+                    .acquire_owned()
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let global = state
+            .upload_processing_slots
+            .clone()
+            .acquire_owned()
+            .await?;
+        Ok::<_, tokio::sync::AcquireError>(Processing {
+            _create: create,
+            _global: global,
+        })
+    })
+    .await
+    .map_err(|_| busy())?
+    .map_err(|_| busy())?;
     Ok((file, digest, processing))
 }
 
-async fn receive_body(state: &AppState, mut request: Request) -> Result<(TempFile, [u8; 20])> {
+fn upload_timeout() -> HttpResponse {
+    fail(StatusCode::REQUEST_TIMEOUT, "UploadTimeout")
+}
+
+async fn receive_body(
+    state: &AppState,
+    mut request: Request,
+) -> Result<(TempFile, [u8; 20]), HttpResponse> {
+    let limit = state.config.max_upload_bytes.min(512 << 20);
+    let oversized = || fail(StatusCode::PAYLOAD_TOO_LARGE, "UploadTooLarge");
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|n| n > limit)
+    {
+        return Err(oversized());
+    }
     let temp = TempFile::new(
         state
             .store
             .staging_path()
             .join(format!("{}.upload", Uuid::now_v7())),
     );
-    let mut file = tokio::fs::File::create_new(temp.path()).await?;
+    let mut file = tokio::fs::File::create_new(temp.path())
+        .await
+        .map_err(recovering)?;
     let mut hash = Sha1::new();
     let mut total = 0u64;
-    while let Some(frame) = request.body_mut().frame().await {
-        if let Ok(bytes) = frame?.into_data() {
+    let idle = Duration::from_secs(30);
+    let mut deadline = tokio::time::Instant::now() + idle;
+    while let Some(frame) = tokio::time::timeout_at(deadline, request.body_mut().frame())
+        .await
+        .map_err(|_| upload_timeout())?
+    {
+        if let Ok(bytes) = frame.map_err(invalid)?.into_data() {
+            if bytes.is_empty() {
+                continue;
+            }
             total += bytes.len() as u64;
-            ensure!(
-                total <= state.config.max_upload_bytes.min(512 << 20),
-                "upload too large"
-            );
+            if total > limit {
+                return Err(oversized());
+            }
             hash.update(&bytes);
-            file.write_all(&bytes).await?;
+            file.write_all(&bytes).await.map_err(recovering)?;
+            deadline = tokio::time::Instant::now() + idle;
         }
     }
-    file.flush().await?;
+    file.flush().await.map_err(recovering)?;
     Ok((temp, hash.finalize().into()))
 }
 fn validate_size(prepared: &Prepared, limit: u64) -> Result<()> {
@@ -93,7 +159,7 @@ pub(super) async fn create_host(
     Extension(player): Extension<TicketPlayer>,
     request: Request,
 ) -> HttpResponse {
-    let (temp, _, permit) = match receive_upload(&state, request).await {
+    let (temp, _, permit) = match receive_upload(&state, request, UploadKind::Create).await {
         Ok(v) => v,
         Err(response) => return response,
     };
@@ -106,7 +172,7 @@ async fn create_received(
     state: AppState,
     player: TicketPlayer,
     temp: TempFile,
-    _permit: OwnedSemaphorePermit,
+    _permit: Processing,
 ) -> HttpResponse {
     let host = Uuid::now_v7();
     let root = state.store.host_root(host);
@@ -370,7 +436,8 @@ pub(super) async fn upload_world_checkpoint(
     else {
         return invalid("sha1 required");
     };
-    let (file, digest, permit) = match receive_upload(&state, request).await {
+    let (file, digest, permit) = match receive_upload(&state, request, UploadKind::Checkpoint).await
+    {
         Ok(v) => v,
         Err(response) => return response,
     };

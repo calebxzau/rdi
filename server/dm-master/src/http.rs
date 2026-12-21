@@ -51,6 +51,8 @@ pub struct AppState {
     creation_gate: Arc<Mutex<()>>,
     registering: Arc<StdMutex<HashMap<Uuid, (Instant, Uuid)>>>,
     pub presence: Presence,
+    create_receive_slots: Arc<Semaphore>,
+    create_processing_slots: Arc<Semaphore>,
     upload_receive_slots: Arc<Semaphore>,
     upload_processing_slots: Arc<Semaphore>,
     host_upload_slots: Arc<StdMutex<HashMap<Uuid, Arc<Semaphore>>>>,
@@ -116,6 +118,8 @@ impl AppState {
             creation_gate: Arc::default(),
             registering: Arc::default(),
             presence: Presence::default(),
+            create_receive_slots: Arc::new(Semaphore::new(32)),
+            create_processing_slots: Arc::new(Semaphore::new(8)),
             upload_receive_slots: Arc::new(Semaphore::new(128)),
             upload_processing_slots: Arc::new(Semaphore::new(32)),
             host_upload_slots: Arc::default(),
@@ -1466,11 +1470,50 @@ mod tests {
         drop(client);
         assert_eq!(
             upload.await.unwrap().unwrap().status(),
-            StatusCode::BAD_REQUEST
+            StatusCode::PAYLOAD_TOO_LARGE
         );
         assert_eq!(state.upload_receive_slots.available_permits(), 1);
         assert_eq!(state.upload_processing_slots.available_permits(), 32);
         assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn creation_cannot_exhaust_checkpoint_capacity() {
+        let dir = tempdir().unwrap();
+        let state = unit_state(test_config(dir.path()));
+        let request = || Request::new(Body::from("staged"));
+        let full = state.create_receive_slots.try_acquire_many(32).unwrap();
+        assert!(
+            matches!(receive_upload(&state, request(), UploadKind::Create).await, Err(r) if r.status()==503)
+        );
+        let checkpoint = receive_upload(&state, request(), UploadKind::Checkpoint)
+            .await
+            .unwrap();
+        drop((full, checkpoint));
+        let mut creates = Vec::new();
+        for _ in 0..8 {
+            creates.push(
+                receive_upload(&state, request(), UploadKind::Create)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let waiting = receive_upload(&state, request(), UploadKind::Create);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.upload_processing_slots.available_permits(), 24);
+        let checkpoint = receive_upload(&state, request(), UploadKind::Checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(state.upload_processing_slots.available_permits(), 23);
+        drop((checkpoint, creates));
+        waiting.await.unwrap();
+        assert_eq!(state.create_processing_slots.available_permits(), 8);
+        assert_eq!(state.create_receive_slots.available_permits(), 32);
     }
 
     #[tokio::test]
@@ -1480,12 +1523,16 @@ mod tests {
         let request = || Request::new(Body::from("staged"));
         let mut writers = Vec::new();
         for _ in 0..32 {
-            writers.push(receive_upload(&state, request()).await.unwrap());
+            writers.push(
+                receive_upload(&state, request(), UploadKind::Checkpoint)
+                    .await
+                    .unwrap(),
+            );
         }
         assert_eq!(state.upload_processing_slots.available_permits(), 0);
         assert_eq!(state.upload_receive_slots.available_permits(), 128);
 
-        let waiting = receive_upload(&state, request());
+        let waiting = receive_upload(&state, request(), UploadKind::Checkpoint);
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut waiting)
