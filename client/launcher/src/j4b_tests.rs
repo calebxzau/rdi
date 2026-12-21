@@ -244,6 +244,9 @@ impl Server {
                             let bad = request.lines().next().unwrap().contains("/bad");
                             let lower = request.to_ascii_lowercase();
                             let raw = lower.lines().find_map(|l| l.strip_prefix("range: bytes="));
+                            if request.contains("/slow") {
+                                std::thread::sleep(std::time::Duration::from_secs(6));
+                            }
                             if request.contains("/quota") && !head && raw != Some("0-0") {
                                 let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nX-RDI-Error-Code: DOWNLOAD_QUOTA_EXCEEDED\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                                 return;
@@ -260,7 +263,7 @@ impl Server {
                                 z = if y.is_empty() {
                                     data.len() - 1
                                 } else {
-                                    y.parse().unwrap()
+                                    y.parse::<usize>().unwrap().min(data.len() - 1)
                                 };
                                 status = "206 Partial Content";
                                 extra = format!("Content-Range: bytes {a}-{z}/{}\r\n", data.len());
@@ -358,6 +361,49 @@ async fn downloads_ranges_fallback_and_existing_target() {
     );
     assert!(!root.join("download.downloading").exists());
 }
+#[tokio::test]
+async fn mod_rows_follow_actual_http_transfers() -> anyhow::Result<()> {
+    use crate::tasks::{Manager, mods::Batch};
+    let large = 4 * 1024 * 1024 + 1;
+    for (length, size, mode) in [
+        (4096, None, "单连接"),
+        (large, None, "2/2段"),
+        (large, Some(large as u64), "5/5段"),
+    ] {
+        let server = Server::new(vec![5; length], true);
+        let tasks = Manager::default();
+        let ctx = tasks.begin("下载1个Mod".into(), "fixture".into()).unwrap();
+        let id = tasks.active("fixture").unwrap();
+        let dir = temp();
+        let store = Store { root: dir.join("cache"), downloader: Downloader { http: client() } };
+        let request = Request {
+            id: "fixture".into(),
+            relative_path: "sample_mod_mr_42.jar".into(),
+            size,
+            digests: vec![Digest::new(Algorithm::Sha1, &rdi_update_format::sha1_hex(&vec![5; length]))?],
+            sources: vec![server.source("/ok?secret=hidden")],
+        };
+        let batch = Batch::new(1);
+        let progress = |_| batch.show(&ctx, false);
+        let transfer = store.fetch(&request, &ctx.cancel, &progress);
+        batch.track(0, &request, transfer).await?;
+        let snapshot = tasks.snapshot(&id).unwrap();
+        let row = &snapshot["rows"][0];
+        assert_eq!(row["title"], "sample_mod · 127.0.0.1");
+        assert!(!snapshot.to_string().contains("hidden"));
+        assert!(row["detail"].as_str().unwrap().contains(mode), "{row}");
+        assert_eq!(row["fraction"], 1.);
+        let cached = Batch::new(1);
+        let files = [request];
+        let mods = dir.join("mods");
+        let work = store.materialize_batch(&files, &mods, &ctx.cancel, &|_| {}, Some(&cached));
+        cached.watch(&ctx, work).await?;
+        ctx.complete(Ok(()));
+        assert!(tasks.snapshot(&id).unwrap()["message"].as_str().unwrap().contains("平均0B/s"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cache_singleflight_aliases_reuse_and_conflict() {
     let server = Server::new(b"abc".to_vec(), false);
@@ -985,4 +1031,101 @@ async fn store_under_a_linked_ancestor_downloads() {
     store.materialize(&[request], &link.join("pack"), &Cancellation::default(), &|_| {}).await.unwrap();
     assert_eq!(std::fs::read(real.join("pack/mods/a.jar")).unwrap(), b"abc");
     assert!(real.join("cache/a9993e364706816aba3e25717850c26c9cd0d89d.sha1").is_file());
+}
+
+#[tokio::test]
+async fn first_get_is_reused_and_only_missing_bytes_are_fetched() {
+    const MIB: usize = 1024 * 1024;
+    for (size, known, ranges, expected) in [
+        (123, Some(123), true, vec![""]),
+        (123, None, true, vec!["bytes=0-4194303"]),
+        (5 * MIB, None, false, vec!["bytes=0-4194303"]),
+        (5 * MIB, Some(5242880), false, vec!["bytes=0-0"]),
+        (
+            5 * MIB,
+            None,
+            true,
+            vec!["bytes=0-4194303", "bytes=4194304-5242879"],
+        ),
+    ] {
+        let bytes = vec![71; size];
+        let server = Server::new(bytes.clone(), ranges);
+        let path = temp().join("download");
+        Downloader { http: client() }
+            .download(
+                &[server.source("/ok")],
+                &path,
+                known,
+                &Cancellation::default(),
+                &|_| Ok(()),
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let requests = server.requests.lock().unwrap();
+        let actual: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                assert!(request.starts_with("GET "));
+                request
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: "))
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn slow_probe_does_not_block_ready_mirror() {
+    let size = 5 * 1024 * 1024;
+    let server = Server::new(vec![12; size], true);
+    let path = temp().join("download");
+    let downloader = Downloader { http: client() };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        downloader.download(
+            &[server.source("/slow"), server.source("/ok")],
+            &path,
+            Some(size as u64),
+            &Cancellation::default(),
+            &|_| Ok(()),
+            &|_| {},
+        ),
+    )
+    .await
+    .expect("waited for slow probe")
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), vec![12; size]);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.iter().filter(|r| r.contains("/slow")).count(), 1);
+    assert_eq!(requests.iter().filter(|r| r.contains("/ok")).count(), 6);
+}
+
+#[tokio::test]
+async fn small_download_switches_source_without_probing() {
+    let server = Server::new(vec![1; 42], true);
+    let path = temp().join("download");
+    Downloader { http: client() }
+        .download(
+            &[server.source("/bad"), server.source("/ok")],
+            &path,
+            Some(42),
+            &Cancellation::default(),
+            &|_| Ok(()),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.starts_with("GET ") && !r.to_lowercase().contains("range:"))
+    );
 }

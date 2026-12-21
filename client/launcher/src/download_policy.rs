@@ -90,6 +90,7 @@ pub fn failure(url: &str, host_failure: bool, retry_after: Option<u64>) {
     }
 }
 struct Stats {
+    ready: bool,
     url: String,
     speed: f64,
     active: u32,
@@ -104,6 +105,7 @@ impl Scheduler {
             urls.map(|url| {
                 let cached = speed(&url);
                 Stats {
+                    ready: false,
                     url,
                     speed: cached.unwrap_or(INITIAL),
                     active: 0,
@@ -115,13 +117,19 @@ impl Scheduler {
             .collect(),
         ))
     }
+    pub fn enable(&self, index: usize) {
+        self.0.lock().unwrap()[index].ready = true;
+    }
+    pub fn started(&self, index: usize) {
+        self.0.lock().unwrap()[index].active += 1;
+    }
     pub fn acquire(&self, excluded: &BTreeSet<usize>) -> usize {
         let now = Instant::now();
         let mut stats = self.0.lock().unwrap();
         let available: Vec<_> = stats
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.until <= now && !cooling(&s.url))
+            .filter(|(_, s)| s.ready && s.until <= now && !cooling(&s.url))
             .map(|(i, _)| i)
             .collect();
         let fresh: Vec<_> = available
@@ -134,7 +142,11 @@ impl Scheduler {
         } else if !available.is_empty() {
             available
         } else {
-            (0..stats.len()).collect()
+            stats
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.ready.then_some(i))
+                .collect()
         };
         let chosen = eligible
             .into_iter()
@@ -179,10 +191,28 @@ impl Scheduler {
 mod tests {
     use super::*;
     #[test]
+    fn only_ready_sources_participate_even_when_all_are_cooling() {
+        let s = Scheduler::new(
+            [
+                "https://late.invalid/a".into(),
+                "https://first.invalid/b".into(),
+            ]
+            .into_iter(),
+        );
+        s.enable(1);
+        assert_eq!(s.acquire(&Default::default()), 1);
+        s.failure(1, false, None);
+        assert_eq!(s.acquire(&Default::default()), 1);
+        s.enable(0);
+        assert_eq!(s.acquire(&Default::default()), 0);
+    }
+    #[test]
     fn active_chunks_and_failures_reduce_score() {
         let s = Scheduler::new(
             ["https://a.invalid/a".into(), "https://b.invalid/b".into()].into_iter(),
         );
+        s.enable(0);
+        s.enable(1);
         let a = s.acquire(&Default::default());
         assert_eq!(a, 0);
         assert_eq!(s.acquire(&Default::default()), 1);

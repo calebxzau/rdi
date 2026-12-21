@@ -206,6 +206,17 @@ impl Store {
         cancel: &Cancellation,
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<()> {
+        self.materialize_batch(requests, root, cancel, progress, None).await
+    }
+
+    pub(crate) async fn materialize_batch(
+        &self,
+        requests: &[Request],
+        root: &Path,
+        cancel: &Cancellation,
+        progress: &(dyn Fn(Progress) + Sync),
+        batch: Option<&crate::tasks::mods::Batch>,
+    ) -> Result<()> {
         let requests: Vec<Request> = requests
             .iter()
             .map(|r| {
@@ -275,6 +286,10 @@ impl Store {
                                 speed: states.iter().map(|s| s.speed).sum(),
                             });
                         };
+                        if let Some(batch) = batch {
+                            batch.track(*index, r, self.one(r, root, cancel, &|_| {})).await?;
+                            return Ok(());
+                        }
                         self.one(r, root, cancel, &emit).await?;
                         let bytes = r
                             .size
@@ -358,7 +373,10 @@ impl Store {
                     &tmp.0,
                     r.size,
                     c,
-                    &|path| verify(path, r, c),
+                    &|path| {
+                        crate::tasks::mods::verifying();
+                        verify(path, r, c)
+                    },
                     progress,
                 )
                 .await?;

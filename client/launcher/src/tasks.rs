@@ -1,5 +1,6 @@
 //! Launcher-lifetime task history. Blocking workers publish state; the UI samples it at 34ms.
 mod events;
+pub(crate) mod mods;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::sync::{
@@ -50,6 +51,8 @@ struct Entry {
     fraction: Option<f32>,
     error: String,
     rows: Vec<Row>,
+    mod_rows: Vec<Value>,
+    mod_summary: Option<String>,
     /// Shown instead of 安装完成 once the task succeeds (`Context::finish`).
     done_message: Option<String>,
     /// The row that `Context::progress` updates; 0 for single-leaf tasks.
@@ -58,12 +61,22 @@ struct Entry {
 }
 impl Entry {
     fn snapshot(&self) -> Value {
-        json!({"createdAt":self.created_at,"runId":self.id,"title":self.title,"message":self.message,
+        let mut snapshot = json!({"createdAt":self.created_at,"runId":self.id,"title":self.title,"message":self.message,
             "fraction":self.fraction.unwrap_or(-1.),"error":self.error,"terminal":self.status>=2,"status":self.status,
             "rows":self.rows.iter().map(|r| json!({"key":r.key,"title":r.title,"depth":r.depth,
                 "group":r.group,"expanded":r.expanded,"detail":r.fraction.map(|f|format!("{}%",(f.clamp(0.,1.)*100.) as u32)).unwrap_or_else(||r.message.clone()),
                 "fraction":if r.done {1.} else {r.fraction.unwrap_or(-1.)},
-                "status":if r.done {2} else if self.status>=2 {self.status} else if !r.message.is_empty() {1} else {0}})).collect::<Vec<_>>()})
+                "status":if r.done {2} else if self.status>=2 {self.status} else if !r.message.is_empty() {1} else {0}})).collect::<Vec<_>>()});
+        if !self.mod_rows.is_empty() {
+            let rows = snapshot["rows"].as_array_mut().unwrap();
+            if rows.len() == 1 {
+                rows.clear();
+            }
+            rows.splice(0..0, self.mod_rows.iter().cloned());
+        } else if let Some(summary) = &self.mod_summary {
+            snapshot["rows"][0]["detail"] = json!(summary);
+        }
+        snapshot
     }
 }
 #[derive(Clone, Default)]
@@ -129,6 +142,7 @@ impl Context {
         let Some(e) = entries.iter_mut().find(|e| e.id == self.id) else {
             return;
         };
+        e.mod_rows.clear();
         e.events.record("The task ended.".into());
         match result {
             Ok(()) => {
@@ -256,6 +270,8 @@ impl Manager {
                 done: false,
             }))
             .collect(),
+            mod_rows: vec![],
+            mod_summary: None,
             done_message: None,
             current: 0,
             cancel: cancel.clone(),
@@ -354,6 +370,8 @@ mod tests {
             fraction: Some(0.4),
             error: String::new(),
             cancel: Cancellation::default(),
+            mod_rows: vec![],
+            mod_summary: None,
             done_message: None,
             current: 0,
             rows: vec![

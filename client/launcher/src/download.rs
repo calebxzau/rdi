@@ -1,5 +1,8 @@
 //! FileDownloader contract: invocation-owned partials, ordered sources, validated range queue.
-use crate::{download_policy, tasks::Cancellation};
+use crate::{
+    download_policy,
+    tasks::{Cancellation, mods},
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     Client, Response,
@@ -56,13 +59,19 @@ pub struct Progress {
 pub struct Downloader {
     pub http: Client,
 }
-#[derive(Clone)]
-struct Probe {
-    source: Source,
-    size: Option<u64>,
-    ranges: bool,
-    identity: Option<String>,
+const THRESHOLD: u64 = 4 * PIECE;
+enum Probe {
+    Range(usize),
+    Full(usize, LimitedResponse),
+    Throttled(usize, u64),
+    Unavailable,
 }
+type Probes = tokio::task::JoinSet<Result<Probe>>;
+
+fn supports_probe(source: &Source) -> bool {
+    !source.url.contains("://bmclapi2.bangbang93.com/")
+}
+
 #[derive(Default)]
 struct Resume {
     url: String,
@@ -201,7 +210,10 @@ impl Downloader {
             std::io::Error::other("下载连接失败")
         })?;
         if response.status() == 403
-            && response.headers().get("X-RDI-Error-Code").is_some_and(|v| v == "DOWNLOAD_QUOTA_EXCEEDED")
+            && response
+                .headers()
+                .get("X-RDI-Error-Code")
+                .is_some_and(|v| v == "DOWNLOAD_QUOTA_EXCEEDED")
         {
             return Err(FatalError.into());
         }
@@ -222,71 +234,56 @@ impl Downloader {
             _global,
         })
     }
-    async fn probe(
+    fn probes(
         &self,
-        source: &Source,
-        known: Option<u64>,
-        partial: u64,
+        sources: &[&Source],
+        total: u64,
+        skip: Option<usize>,
         timeout: Duration,
-    ) -> Result<Probe> {
-        let mut size = known;
-        let mut id = None;
-        if !(known.is_some_and(|s| s > 0 && s < 4 * PIECE) && partial == 0) {
-            match self
-                .send(source, reqwest::Method::HEAD, None, None, timeout)
-                .await
-            {
-                Ok(r) if r.status().is_success() => {
-                    let actual = r.content_length().filter(|n| *n > 0);
-                    ensure!(
-                        known.is_none() || actual.is_none() || known == actual,
-                        "下载源文件大小不匹配"
-                    );
-                    size = known.or(actual);
-                    id = identity(&r);
-                }
-                Ok(_) => {}
-                Err(error) if error.is::<FatalError>() => return Err(error),
-                Err(error) => tracing::debug!(%error,"下载大小探测失败"),
+    ) -> Probes {
+        let mut probes = Probes::new();
+        for (index, &source) in sources.iter().enumerate() {
+            if Some(index) == skip || !supports_probe(source) {
+                continue;
             }
-        }
-        let mut ranges = false;
-        if (size.is_none_or(|n| n >= 4 * PIECE) || partial > 0)
-            && !source.url.contains("://bmclapi2.bangbang93.com/")
-        {
-            match self
-                .send(
-                    source,
+            let downloader = self.clone();
+            let source = source.clone();
+            probes.spawn(async move {
+                // Bound only time to headers. A server ignoring Range may send a usable full body.
+                let request = downloader.send(
+                    &source,
                     reqwest::Method::GET,
                     Some((0, Some(0))),
                     None,
                     timeout,
-                )
-                .await
-            {
-                Ok(r) if r.status() == 206 => {
-                    if let Some((0, 0, n)) = response_range(&r) {
-                        ensure!(known.is_none_or(|k| k == n), "下载源文件大小不匹配");
-                        size = Some(n);
-                        ranges = true;
-                        id = identity(&r).or(id);
+                );
+                match tokio::time::timeout(Duration::from_secs(5), request).await {
+                    Ok(Ok(r)) if r.status() == 206 && response_range(&r) == Some((0, 0, total)) => {
+                        Ok(Probe::Range(index))
                     }
+                    Ok(Ok(r))
+                        if skip.is_none()
+                            && r.status() == 200
+                            && r.content_length() == Some(total) =>
+                    {
+                        Ok(Probe::Full(index, r))
+                    }
+                    Ok(Err(error)) if error.is::<FatalError>() => Err(error),
+                    Ok(Err(error)) => match error.downcast_ref::<RetryAfter>() {
+                        Some(retry) => Ok(Probe::Throttled(index, retry.0)),
+                        None => Ok(Probe::Unavailable),
+                    },
+                    _ => Ok(Probe::Unavailable),
                 }
-                Ok(_) => {}
-                Err(error) if error.is::<FatalError>() => return Err(error),
-                Err(error) => tracing::debug!(%error,"下载分段探测失败"),
-            }
+            });
         }
-        Ok(Probe {
-            source: source.clone(),
-            size,
-            ranges,
-            identity: id,
-        })
+        probes
     }
     async fn stream(
         &self,
-        p: &Probe,
+        source: &Source,
+        known: Option<u64>,
+        mut first: Option<LimitedResponse>,
         path: &Path,
         resume: &mut Resume,
         cancel: &Cancellation,
@@ -295,34 +292,45 @@ impl Downloader {
     ) -> Result<()> {
         let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let mut offset = if existing > 0
-            && p.ranges
-            && resume.url == p.source.url
+            && first.is_none()
+            && supports_probe(source)
+            && resume.url == source.url
             && resume.identity.is_some()
-            && resume.identity == p.identity
-            && resume.total == p.size
+            && resume
+                .total
+                .is_some_and(|n| existing < n && known.is_none_or(|k| k == n))
         {
             existing
         } else {
             0
         };
         for clean in 0..2 {
-            let mut response = self
-                .send(
-                    &p.source,
-                    reqwest::Method::GET,
-                    (offset > 0).then_some((offset, None)),
-                    if offset > 0 {
-                        resume.identity.as_deref()
-                    } else {
-                        None
-                    },
-                    timeout,
-                )
-                .await?;
+            mods::begin(known, 0, offset);
+            let initial_request = first.is_some();
+            let mut response = match first.take() {
+                Some(r) => r,
+                None => {
+                    self.send(
+                        source,
+                        reqwest::Method::GET,
+                        (offset > 0).then_some((offset, None)),
+                        if offset > 0 {
+                            resume.identity.as_deref()
+                        } else {
+                            None
+                        },
+                        timeout,
+                    )
+                    .await?
+                }
+            };
             let response_id = identity(&response);
-            if offset > 0
+            if offset > 0 && response.status() == 200 {
+                // A failed If-Range already returns the replacement file.
+                offset = 0;
+            } else if offset > 0
                 && (response.status() != 206
-                    || response_range(&response) != p.size.map(|n| (offset, n - 1, n))
+                    || response_range(&response) != resume.total.map(|n| (offset, n - 1, n))
                     || response_id != resume.identity)
             {
                 ensure!(clean == 0, "下载续传内容已变化");
@@ -331,10 +339,12 @@ impl Downloader {
                 *resume = Resume::default();
                 continue;
             }
-            if !response.status().is_success() || (offset == 0 && response.status() == 206) {
+            if !response.status().is_success()
+                || (offset == 0 && response.status() == 206 && !initial_request)
+            {
                 let status = response.status().as_u16();
                 let host_failure = status >= 500;
-                download_policy::failure(&p.source.url, host_failure, None);
+                download_policy::failure(&source.url, host_failure, None);
                 return Err(
                     std::io::Error::other(format!("下载服务器返回错误状态{status}")).into(),
                 );
@@ -349,16 +359,19 @@ impl Downloader {
                 "下载地址返回了JSON"
             );
             let total = if offset > 0 {
-                p.size
+                resume.total
+            } else if response.status() == 206 {
+                let (a, b, n) = response_range(&response).context("下载分段响应无效")?;
+                ensure!(a == 0 && b + 1 == n && n <= THRESHOLD, "下载分段不完整");
+                Some(n)
             } else {
-                response.content_length().or(p.size)
+                response.content_length().or(known)
             };
-            ensure!(
-                p.size.is_none() || total.is_none() || p.size == total,
-                "下载源文件大小不匹配"
-            );
+            ensure!(known.is_none() || known == total, "下载源文件大小不匹配");
+            mods::begin(total, 0, offset);
+            mods::source(response.url());
             *resume = Resume {
-                url: p.source.url.clone(),
+                url: source.url.clone(),
                 identity: response_id,
                 total,
             };
@@ -376,6 +389,7 @@ impl Downloader {
                 .map_err(|_| anyhow::anyhow!("下载连接中断"))?
             {
                 cancel.check()?;
+                mods::received(bytes.len());
                 offset += bytes.len() as u64;
                 ensure!(total.is_none_or(|n| offset <= n), "下载内容超过预期大小");
                 output.write_all(&bytes)?;
@@ -398,54 +412,80 @@ impl Downloader {
     }
     async fn ranges(
         &self,
-        sources: &[Probe],
+        sources: &[&Source],
+        ready: usize,
+        mut probes: Probes,
+        mut prefix: Option<LimitedResponse>,
         path: &Path,
         total: u64,
         cancel: &Cancellation,
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<()> {
+        let prefix_len = if prefix.is_some() { THRESHOLD } else { 0 };
+        let pieces = u64::from(prefix.is_some()) + (total - prefix_len).div_ceil(PIECE);
+        mods::begin(Some(total), pieces, 0);
         let file = Mutex::new(std::fs::File::create(path)?);
         file.lock().unwrap().set_len(total)?;
-        let next = std::sync::atomic::AtomicU64::new(0);
+        let next = std::sync::atomic::AtomicU64::new(prefix_len);
         let completed = std::sync::atomic::AtomicU64::new(0);
         let start = Instant::now();
-        let scheduler =
-            download_policy::Scheduler::new(sources.iter().map(|s| s.source.url.clone()));
+        let scheduler = download_policy::Scheduler::new(sources.iter().map(|s| s.url.clone()));
+        scheduler.enable(ready);
+        if prefix.is_some() {
+            scheduler.started(ready);
+        }
         let mut workers = Vec::new();
         for _ in 0..16 {
             let (file, next, completed, scheduler) = (&file, &next, &completed, &scheduler);
+            let mut first = prefix.take();
             workers.push(async move {
                 loop {
                     cancel.check()?;
-                    let a = next.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed);
+                    let (a, length) = if first.is_some() {
+                        (0, THRESHOLD)
+                    } else {
+                        (
+                            next.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed),
+                            PIECE,
+                        )
+                    };
                     if a >= total {
                         break;
                     }
-                    let b = (a + PIECE).min(total) - 1;
+                    let b = (a + length).min(total) - 1;
                     let mut success = false;
                     let mut excluded = std::collections::BTreeSet::new();
                     let attempts = 5.max(sources.len());
                     for attempt in 0..attempts {
-                        let selected = scheduler.acquire(&excluded);
+                        let selected = if first.is_some() {
+                            ready
+                        } else {
+                            scheduler.acquire(&excluded)
+                        };
                         excluded.insert(selected);
-                        let p = &sources[selected];
+                        let source = sources[selected];
                         let started = Instant::now();
                         let result = async {
-                            let mut r = self
-                                .send(
-                                    &p.source,
-                                    reqwest::Method::GET,
-                                    Some((a, Some(b))),
-                                    None,
-                                    Duration::from_secs(
-                                        (60. * 1.5_f64.powi(attempt as i32)).min(180.) as u64,
-                                    ),
-                                )
-                                .await?;
+                            let mut r = match first.take() {
+                                Some(r) => r,
+                                None => {
+                                    self.send(
+                                        source,
+                                        reqwest::Method::GET,
+                                        Some((a, Some(b))),
+                                        None,
+                                        Duration::from_secs(
+                                            (60. * 1.5_f64.powi(attempt as i32)).min(180.) as u64,
+                                        ),
+                                    )
+                                    .await?
+                                }
+                            };
                             ensure!(
                                 r.status() == 206 && response_range(&r) == Some((a, b, total)),
                                 "服务器分段响应无效"
                             );
+                            mods::source(r.url());
                             let mut bytes = Vec::new();
                             while let Some(chunk) = r
                                 .chunk()
@@ -457,6 +497,7 @@ impl Downloader {
                                     bytes.len() + chunk.len() <= (b - a + 1) as usize,
                                     "下载分段过大"
                                 );
+                                mods::received(chunk.len());
                                 bytes.extend_from_slice(&chunk);
                             }
                             ensure!(bytes.len() as u64 == b - a + 1, "下载分段不完整");
@@ -481,6 +522,7 @@ impl Downloader {
                                         || error.downcast_ref::<RetryAfter>().is_some(),
                                     error.downcast_ref::<RetryAfter>().map(|e| e.0),
                                 );
+                                mods::retry("分段重试");
                                 tracing::debug!(%error,"下载分段重试");
                                 if excluded.len() >= sources.len() {
                                     excluded.clear();
@@ -499,6 +541,7 @@ impl Downloader {
                         }
                     }
                     ensure!(success, "下载分段失败");
+                    mods::piece(b - a + 1);
                     let bytes =
                         completed.fetch_add(b - a + 1, std::sync::atomic::Ordering::Relaxed) + b
                             - a
@@ -512,10 +555,15 @@ impl Downloader {
                 Ok::<_, anyhow::Error>(())
             });
         }
-        // Futures share a work queue and bounded 1MiB buffers; a failure drops sibling requests.
+        // Workers share a queue. Only the initial bounded GET may exceed one piece.
         // Join without spawning: futures borrow the file, cancellation and callback.
         let mut pending: Vec<_> = workers.into_iter().map(Box::pin).collect();
         std::future::poll_fn(|cx| {
+            while let std::task::Poll::Ready(Some(result)) = probes.poll_join_next(cx) {
+                if let Probe::Range(index) = result?? {
+                    scheduler.enable(index);
+                }
+            }
             let mut i = 0;
             while i < pending.len() {
                 use std::future::Future;
@@ -564,29 +612,107 @@ impl Downloader {
             let timeout = Duration::from_secs((60. * 1.5_f64.powi(attempt)).min(180.) as u64);
             let result = cancellable(cancel, async {
                 let partial = std::fs::metadata(&temp.0).map(|m| m.len()).unwrap_or(0);
-                let mut probed = vec![];
-                let any_available = sources.iter().any(|s| !download_policy::cooling(&s.url));
-                for source in sources {
-                    if any_available && download_policy::cooling(&source.url) {
-                        continue;
-                    }
-                    match self.probe(source, known, partial, timeout).await {
-                        Ok(p) => probed.push(p),
-                        Err(error) if error.is::<FatalError>() => return Err(error),
-                        Err(error) => tracing::debug!(%error,"跳过不可用下载源"),
-                    }
+                let mut available: Vec<_> = sources
+                    .iter()
+                    .filter(|s| !download_policy::cooling(&s.url))
+                    .collect();
+                if available.is_empty() {
+                    available.extend(sources);
                 }
-                ensure!(!probed.is_empty(), "没有可用下载源");
-                let total = known.or_else(|| probed.iter().find_map(|p| p.size));
-                if !disable_ranges && partial == 0 && total.is_some_and(|n| n >= 4 * PIECE) {
-                    let ranged: Vec<_> = probed
-                        .iter()
-                        .filter(|p| p.ranges && p.size == total)
-                        .cloned()
-                        .collect();
-                    if !ranged.is_empty() {
+                available.sort_by_cached_key(|s| {
+                    (
+                        s.url != resume.url,
+                        std::cmp::Reverse(
+                            download_policy::speed(&s.url).unwrap_or(1024. * 1024.) as u64
+                        ),
+                    )
+                });
+                let mut errors = vec![];
+                let mut retry_after = None;
+                let mut validation_failed = false;
+                let mut throttled = std::collections::BTreeSet::new();
+                for i in 0..available.len() {
+                    let mut source = available[i];
+                    if i > 0 {
+                        mods::retry("切换下载源");
+                    }
+                    let started = Instant::now();
+                    let mut first = None;
+                    let mut ranged = None;
+                    if !disable_ranges && partial == 0 {
+                        if let Some(total) = known.filter(|n| *n >= THRESHOLD) {
+                            mods::probe(&source.url);
+                            let mut probes = self.probes(&available, total, None, timeout);
+                            while let Some(result) = probes.join_next().await {
+                                match result?? {
+                                    Probe::Range(index) => {
+                                        ranged = Some((total, index, probes));
+                                        break;
+                                    }
+                                    Probe::Full(index, r) => {
+                                        available.swap(i, index);
+                                        source = available[i];
+                                        first = Some(r);
+                                        break;
+                                    }
+                                    Probe::Throttled(index, delay) => {
+                                        throttled.insert(available[index].url.clone());
+                                        retry_after = Some(delay);
+                                    }
+                                    Probe::Unavailable => {}
+                                }
+                            }
+                            disable_ranges = true;
+                        } else if known.is_none() && supports_probe(source) {
+                            // Keep the first response even when the server ignores Range.
+                            mods::begin(None, 0, 0);
+                            match self
+                                .send(
+                                    source,
+                                    reqwest::Method::GET,
+                                    Some((0, Some(THRESHOLD - 1))),
+                                    None,
+                                    timeout,
+                                )
+                                .await
+                            {
+                                Ok(r) => {
+                                    if r.status() == 206
+                                        && let Some((0, end, total)) = response_range(&r)
+                                        && end == THRESHOLD - 1
+                                        && total > THRESHOLD
+                                    {
+                                        ranged = Some((
+                                            total,
+                                            i,
+                                            self.probes(&available, total, Some(i), timeout),
+                                        ));
+                                    }
+                                    first = Some(r);
+                                }
+                                Err(e) if e.is::<FatalError>() => return Err(e),
+                                Err(e) => {
+                                    if let Some(retry) = e.downcast_ref::<RetryAfter>() {
+                                        retry_after = Some(retry.0);
+                                    }
+                                    errors.push(e.to_string());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((total, index, probes)) = ranged {
                         match self
-                            .ranges(&ranged, &temp.0, total.unwrap(), cancel, progress)
+                            .ranges(
+                                &available,
+                                index,
+                                probes,
+                                first.take(),
+                                &temp.0,
+                                total,
+                                cancel,
+                                progress,
+                            )
                             .await
                             .and_then(|()| validate(&temp.0))
                         {
@@ -595,36 +721,33 @@ impl Downloader {
                             Err(error) => {
                                 cancel.check()?;
                                 tracing::warn!(%error,"分段下载失败，回退单连接");
+                                mods::retry("回退单连接");
                                 disable_ranges = true;
                                 remove_temp(&temp.0);
                                 resume = Resume::default();
                             }
                         }
                     }
-                }
-                let mut errors = vec![];
-                let mut retry_after = None;
-                let mut validation_failed = false;
-                probed.sort_by(|a, b| {
-                    let owner = |p: &Probe| u8::from(p.source.url != resume.url);
-                    owner(a).cmp(&owner(b)).then_with(|| {
-                        download_policy::speed(&b.source.url)
-                            .unwrap_or(1024. * 1024.)
-                            .total_cmp(
-                                &download_policy::speed(&a.source.url).unwrap_or(1024. * 1024.),
-                            )
-                    })
-                });
-                for p in &probed {
-                    let started = Instant::now();
+                    if throttled.contains(source.url.as_str()) {
+                        continue;
+                    }
                     match self
-                        .stream(p, &temp.0, &mut resume, cancel, progress, timeout)
+                        .stream(
+                            source,
+                            known,
+                            first,
+                            &temp.0,
+                            &mut resume,
+                            cancel,
+                            progress,
+                            timeout,
+                        )
                         .await
                     {
                         Ok(()) => match validate(&temp.0) {
                             Ok(()) => {
                                 download_policy::success(
-                                    &p.source.url,
+                                    &source.url,
                                     std::fs::metadata(&temp.0)?.len(),
                                     started.elapsed(),
                                 );
@@ -632,7 +755,7 @@ impl Downloader {
                             }
                             Err(e) => {
                                 validation_failed = true;
-                                download_policy::failure(&p.source.url, false, None);
+                                download_policy::failure(&source.url, false, None);
                                 remove_temp(&temp.0);
                                 resume = Resume::default();
                                 errors.push(e.to_string());
@@ -641,7 +764,11 @@ impl Downloader {
                         Err(e) if e.is::<FatalError>() => return Err(e),
                         Err(e) => {
                             cancel.check()?;
-                            if probed.len() > 1 || resume.identity.is_none() {
+                            // A host may reject bounded GETs but accept plain GETs.
+                            if known.is_none() {
+                                disable_ranges = true;
+                            }
+                            if available.len() > 1 || resume.identity.is_none() {
                                 remove_temp(&temp.0);
                                 resume = Resume::default();
                             }
@@ -676,6 +803,7 @@ impl Downloader {
                 }
             }
             if attempt < 4 {
+                mods::retry("等待重试");
                 cancellable(cancel, async {
                     let jitter = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?

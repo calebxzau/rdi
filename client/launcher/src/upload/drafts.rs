@@ -626,29 +626,25 @@ pub(super) fn read<T>(deps: &Deps, ctx: &crate::tasks::Context, work_dir: &Path,
 
 /// `createUploadClientModDownloadTask2`: the jars into the content store, eight at a time.
 pub(super) fn download(deps: &Deps, ctx: &crate::tasks::Context, mods: Vec<Mod>) -> Result<()> {
-    ctx.progress(format!("开始下载剩余Mod，共{}个", mods.len()), Some(0.));
+    ctx.progress(format!("正在获取{}个Mod的下载地址", mods.len()), Some(0.));
     let requests = crate::pack_install::mod_download_requests(deps, &mods)?;
-    let total = requests.len();
-    deps.runtime.block_on(async {
+    let batch = crate::tasks::mods::Batch::new(requests.len());
+    deps.runtime.block_on(batch.watch(ctx, async {
         let gate = Arc::new(tokio::sync::Semaphore::new(8));
         let mut set = tokio::task::JoinSet::new();
-        for request in requests {
-            let (store, cancel, gate) = (deps.store.clone(), ctx.cancel.clone(), gate.clone());
+        for (index, request) in requests.into_iter().enumerate() {
+            let (store, cancel, gate, batch) = (deps.store.clone(), ctx.cancel.clone(), gate.clone(), batch.clone());
             set.spawn(async move {
                 let _permit = gate.acquire_owned().await?;
-                store.fetch(&request, &cancel, &|_| {}).await.map(drop).map_err(|error| error.context(format!("下载{}失败", request.id)))
+                batch.track(index, &request, store.fetch(&request, &cancel, &|_| {})).await
+                    .map(drop).map_err(|error| error.context(format!("下载{}失败", request.relative_path)))
             });
         }
-        let mut done = 0;
         while let Some(joined) = set.join_next().await {
             joined.map_err(|error| anyhow::anyhow!("下载任务意外中断: {error}"))??;
-            done += 1;
-            ctx.progress(format!("已下载{done}/{total}个Mod"), Some(done as f32 / total.max(1) as f32));
         }
-        anyhow::Ok(())
-    })?;
-    ctx.finish(format!("{total}个Mod已下载"));
-    Ok(())
+        Ok(())
+    }))
 }
 
 #[cfg(test)]

@@ -660,13 +660,11 @@ fn install_into(deps: &Deps, plan: &Plan, ctx: &Context, version_id: &str, stagi
         }
         requests_for(deps, &missing, &headers)?
     };
-    deps.runtime.block_on(cancellable(
-        cancel,
-        deps.store.materialize(&requests, &mods_dir, cancel, &|p| {
-            let (message, fraction) = bytes_message(&p);
-            ctx.progress(message, fraction);
-        }),
-    ))?;
+    if !requests.is_empty() {
+        let batch = tasks::mods::Batch::new(requests.len());
+        let work = deps.store.materialize_batch(&requests, &mods_dir, cancel, &|_| {}, Some(&batch));
+        deps.runtime.block_on(cancellable(cancel, batch.watch(ctx, work)))?;
+    }
     ctx.progress("完成", Some(1.));
 
     begin(ctx, plan, version_id, 5)?;
@@ -889,6 +887,7 @@ fn requests_for(deps: &Deps, list: &[mods::Mod], headers: &Headers) -> Result<Ve
     };
     list.iter()
         .map(|m| {
+            let mut size = None;
             let real = if m.trusted_curse_forge() {
                 m.download_urls.iter().find(|u| !u.trim().is_empty()).cloned()
             } else if m.platform.eq_ignore_ascii_case("cf") {
@@ -897,7 +896,10 @@ fn requests_for(deps: &Deps, list: &[mods::Mod], headers: &Headers) -> Result<Ve
                     id: m.file_id.trim().to_owned(),
                 };
                 match found.get(&key) {
-                    Some(file) => file.url.clone(),
+                    Some(file) => {
+                        size = (file.size > 0).then_some(file.size);
+                        file.url.clone()
+                    }
                     None if lookups.contains(&key) => {
                         anyhow::bail!("未找到文件信息: {}", m.slug)
                     }
@@ -906,7 +908,9 @@ fn requests_for(deps: &Deps, list: &[mods::Mod], headers: &Headers) -> Result<Ve
             } else {
                 None
             };
-            mods::request(m, mods::sources(m, real.as_deref(), deps.prefer_mirror, headers)?)
+            let mut request = mods::request(m, mods::sources(m, real.as_deref(), deps.prefer_mirror, headers)?)?;
+            request.size = size;
+            Ok(request)
         })
         .collect()
 }
