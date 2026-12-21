@@ -1,5 +1,5 @@
 # Builds dm-master and dm-gateway as static Linux x86_64 (musl) binaries with cargo-zigbuild and
-# puts them, with the start scripts and the env example, into one folder to copy to the server.
+# puts them, with the start scripts and the TOML configuration example, into one folder to copy to the server.
 # Each crate uses its own target\zig-musl, so normal Windows builds keep their cache.
 param(
     [string]$Out = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'rdi-release\dm')
@@ -19,7 +19,7 @@ foreach ($crate in @('dm-master', 'dm-gateway')) {
         Pop-Location
     }
 }
-foreach ($file in @('start-dm-master.sh', 'start-dm-gateway.sh', 'dm.env.example', 'README.md')) {
+foreach ($file in @('start-dm-master.sh', 'start-dm-gateway.sh', 'config.example.toml', 'README.md')) {
     Copy-Item (Join-Path $here $file) (Join-Path $Out $file) -Force
 }
 Get-ChildItem $Out | ForEach-Object {
