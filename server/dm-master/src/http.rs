@@ -67,7 +67,18 @@ pub struct AppState {
     pub takeovers: Takeovers,
 }
 
+const PROCESSING_SLOTS: u32 = 32;
+
 impl AppState {
+    /// Called only after both listeners have drained. A disconnected request can
+    /// leave an independent creation or checkpoint task holding its permit.
+    pub async fn drain_uploads(&self) {
+        let _all = self
+            .upload_processing_slots
+            .acquire_many(PROCESSING_SLOTS)
+            .await;
+    }
+
     pub async fn new(mut config: Config) -> anyhow::Result<Self> {
         let repo = PgHostRepo::connect(
             config
@@ -125,7 +136,7 @@ impl AppState {
             create_receive_slots: Arc::new(Semaphore::new(32)),
             create_processing_slots: Arc::new(Semaphore::new(8)),
             upload_receive_slots: Arc::new(Semaphore::new(128)),
-            upload_processing_slots: Arc::new(Semaphore::new(32)),
+            upload_processing_slots: Arc::new(Semaphore::new(PROCESSING_SLOTS as usize)),
             host_upload_slots: Arc::default(),
             gateway_sync_gate: Arc::default(),
             host_gates: Arc::default(),
@@ -1560,6 +1571,28 @@ mod tests {
         assert_eq!(state.upload_receive_slots.available_permits(), 1);
         assert_eq!(state.upload_processing_slots.available_permits(), 32);
         assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_detached_uploads() {
+        let dir = tempdir().unwrap();
+        let state = unit_state(test_config(dir.path()));
+        let staged = receive_upload(
+            &state,
+            Request::new(Body::from("staged")),
+            UploadKind::Create,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), state.drain_uploads())
+                .await
+                .is_err()
+        );
+        drop(staged);
+        tokio::time::timeout(Duration::from_secs(1), state.drain_uploads())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

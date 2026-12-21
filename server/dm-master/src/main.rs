@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use dm_master::{
@@ -11,9 +11,20 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 const LOG_FILES_KEPT: usize = 14;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+fn main() -> Result<()> {
     let _log_guard = init_logging()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // A blocked filesystem operation must not hold service shutdown indefinitely.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
+}
+
+async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|a| a == "migrate").is_some() {
         anyhow::ensure!(args.next().is_none(), "migrate uses DM_MIGRATION_URL only");
@@ -44,37 +55,66 @@ async fn main() -> Result<()> {
     };
     let state = AppState::new(config).await?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    if let Some(tls) = tls {
-        let local = tokio::net::TcpListener::bind(dm_config::LOCAL_GATEWAY)
-            .await
-            .context("bind local gateway HTTP on 127.0.0.1:15568")?;
-        let handle = axum_server::Handle::new();
-        let signal = handle.clone();
-        tokio::spawn(async move {
-            shutdown().await;
-            signal.graceful_shutdown(None);
-        });
-        let internal =
-            axum::serve(local, gateway_router(state.clone())).with_graceful_shutdown(shutdown());
-        tracing::info!(%listen, gateway_http = %dm_config::LOCAL_GATEWAY, "dm-master listening on HTTPS and local gateway HTTP");
-        let public = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
-            .handle(handle)
-            .serve(router(state).into_make_service_with_connect_info::<std::net::SocketAddr>());
-        tokio::try_join!(public, async { internal.await })?;
-    } else {
-        tracing::info!(%listen, "dm-master listening on HTTP");
-        axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = term.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result,
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
+    let (stop, mut closing) = tokio::sync::watch::channel(false);
+    let handle = axum_server::Handle::new();
+    let public_handle = handle.clone();
+    let draining = state.clone();
+    let serve = async move {
+        let stopped = async move {
+            let _ = closing.changed().await;
+        };
+        let app =
+            router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Some(tls) = tls {
+            let local = tokio::net::TcpListener::bind(dm_config::LOCAL_GATEWAY)
+                .await
+                .context("bind local gateway HTTP on 127.0.0.1:15568")?;
+            let internal =
+                axum::serve(local, gateway_router(state)).with_graceful_shutdown(stopped);
+            tracing::info!(%listen, gateway_http = %dm_config::LOCAL_GATEWAY, "dm-master listening on HTTPS and local gateway HTTP");
+            let public = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
+                .handle(public_handle)
+                .serve(app);
+            tokio::try_join!(public, async { internal.await })?;
+        } else {
+            tracing::info!(%listen, "dm-master listening on HTTP");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stopped)
+                .await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => return result,
+        result = shutdown => result?,
     }
-    Ok(())
-}
-
-async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("stopping DM listeners and draining uploads");
+    stop.send_replace(true);
+    handle.graceful_shutdown(Some(DRAIN_LIMIT));
+    let drain = async {
+        serve.await?;
+        draining.drain_uploads().await;
+        Ok(())
+    };
+    match tokio::time::timeout(DRAIN_LIMIT, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("shutdown timed out; pending journals will be reconciled on restart");
+            Ok(())
+        }
+    }
 }
 
 /// Logs to the console and to a daily file under `DM_LOG_DIR` (default `logs`); keep the guard until exit.
