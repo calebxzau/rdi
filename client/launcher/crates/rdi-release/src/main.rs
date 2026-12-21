@@ -4,6 +4,7 @@
 //! master's `client-libs/launcher/` (J6b/N3b); with `--updater` (Windows only), also updates
 //! `client-libs/updaters/` for Compose migration.
 //! `rdi-release verify ...` / `extract ...`: verifies and unpacks a standard `client.tar.zst`.
+mod core;
 mod installer;
 mod pack;
 mod publish;
@@ -28,6 +29,7 @@ const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-a
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some(cmd @ ("core-pack" | "core-zst" | "core-status" | "core-rollback")) => core::run(cmd, args.collect()),
         // SSH receiver. The installer stays on the Windows publisher and is checked there.
         #[cfg(target_os = "linux")]
         Some("receive") => run_server("receive", args),

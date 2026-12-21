@@ -8,13 +8,51 @@ import calebxzhou.rdi.master.service.UpdateService.mcCoreModFile
 import io.ktor.http.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import calebxzau.rdi.server.http.respondRangeFile
+import java.io.RandomAccessFile
 import java.io.File
 
 private val CLIENT_LIBS_DIR = File("client-libs").also { it.mkdirs() }
 
 private val mcCoreFilePrefix = "rdi-5-mc-client"
 
+internal val coreVersions = setOf("1.7.10-forge", "1.20.1-forge", "1.20.1-fabric", "1.21.1-neoforge")
+private val legacyCoreVersions = setOf("1.19.2-forge", "1.18.2-forge", "1.16.5-forge", "1.12.2-cleanroom")
+private val managedCorePaths = (coreVersions + legacyCoreVersions).map { "mods/$mcCoreFilePrefix-$it.jar" }.toSet() + "mods/rdi-core.jar"
+
+internal fun isClientCore(path: String) = path.lowercase() in managedCorePaths
+
+private fun Route.coreRoutes(root: File) {
+    get("/mc/{ver}/manifest") {
+        call.response.header(HttpHeaders.CacheControl, "no-store")
+        val version = call.parameters["ver"].orEmpty()
+        if (version !in coreVersions) return@get call.respond(HttpStatusCode.NotFound)
+        val manifest = root.resolve("$version.json")
+        if (!manifest.isFile) return@get call.respond(HttpStatusCode.NotFound)
+        val json = try {
+            manifest.readText()
+        } catch (error: java.io.IOException) {
+            call.application.environment.log.error("读取Core清单失败", error)
+            return@get call.respond(HttpStatusCode.InternalServerError)
+        }
+        call.respondText(json, ContentType.Application.Json)
+    }
+    route("/mc/blob/{digest}") {
+        suspend fun RoutingContext.download() {
+            val digest = call.parameters["digest"].orEmpty()
+            if (!LauncherReleaseStore.isSha1(digest)) return call.respond(HttpStatusCode.BadRequest)
+            val file = root.resolve("blobs/$digest.jar.zst")
+            if (!file.isFile) return call.respond(HttpStatusCode.NotFound)
+            call.response.header(HttpHeaders.CacheControl, "public, max-age=31536000, immutable")
+            call.respondRangeFile(file.length(), { RandomAccessFile(file, "r") }, digest) {}
+        }
+        get { download() }
+        head { download() }
+    }
+}
+
 fun Route.updateRoutes(clientLibs: File = CLIENT_LIBS_DIR) = route("/update") {
+    coreRoutes(clientLibs.resolve("mc-core"))
     val updatersDir = clientLibs.resolve("updaters")
     val updaterWin = updatersDir.resolve("updater.exe.zst")
     val updaterWinHash = updatersDir.resolve("updater.exe.sha1")
@@ -70,7 +108,7 @@ object UpdateService {
     suspend fun RoutingContext.mcCoreModFile(clientLibs: File): File {
         var ver = param("ver")
         //rdi 5.1x compatible
-        if (ver=="1.19.2-forge" || ver=="1.18.2-forge" || ver=="1.16.5-forge" || ver=="1.12.2-cleanroom") ver = "1.20.1-forge"
+        if (ver in legacyCoreVersions) ver = "1.20.1-forge"
         val jarFile = clientLibs.resolve("$mcCoreFilePrefix-$ver.jar")
         if (!jarFile.exists()) throw RequestError("无此版本的MC核心库")
         return jarFile

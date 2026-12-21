@@ -480,38 +480,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn core_hash_uses_backup_and_authenticated_download_uses_primary() -> Result<()> {
+    async fn core_manifest_and_authenticated_download_use_primary() -> Result<()> {
         use crate::{content_store::Store, download::Downloader, play::core, test_dir::TestDir};
         let root = TestDir::new("core-routes");
         let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", primary.local_addr()?);
         let api = ServerApi::with_token(&base, "fake-token");
-        let hash = rdi_update_format::sha1_hex(b"core");
-        let (backup, text) = mock("200 OK", Some("application/json"), &json!({"code":0,"data":hash}).to_string(), None).await;
-        api.clone().switch_base(&backup.base());
-        assert!(api.auth_headers(&backup.file_url("/x"))?.is_empty());
+        let raw = b"core";
+        let blob = zstd::encode_all(&raw[..], 1)?;
+        let digest = rdi_update_format::sha1_hex(&blob);
+        let slug = "1.21.1-neoforge";
+        let manifest = json!({"schema":1,"slug":slug,"encoding":"zstd","file":"rdi-core.jar",
+            "sha1":rdi_update_format::sha1_hex(raw),"size":raw.len(),"compressedSha1":digest,"compressedSize":blob.len()}).to_string();
+        api.clone().switch_base("http://127.0.0.1:1");
         assert!(api.auth_headers(&format!("{base}.example/x"))?.is_empty());
         let files = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = primary.accept().await.unwrap();
                 let request = read_request(&mut socket).await.to_lowercase();
-                assert!(request.contains(" /update/mc/test "));
                 assert!(request.contains("authorization: bearer fake-token"));
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await.unwrap();
+                let is_manifest = request.contains(&format!(" /update/mc/{slug}/manifest "));
+                assert!(is_manifest || request.contains(&format!(" /update/mc/blob/{digest} ")));
+                let body = if is_manifest { manifest.as_bytes() } else { &blob };
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
                 if request.starts_with("get ") {
-                    socket.write_all(b"core").await.unwrap();
-                    if !request.contains("range:") {
-                        break;
-                    }
+                    socket.write_all(body).await.unwrap();
+                    if !is_manifest && !request.contains("range:") { break; }
                 }
             }
         });
         let store = Store { root: root.join("cache"), downloader: Downloader { http: api.http.clone() } };
         let mods = root.join("mods");
-        core::prepare(&api, &store, &mods, "test", &Default::default(), &|_| {}, &|_| {}).await?;
-        assert!(text.await?.starts_with("GET /update/mc/test/hash "));
+        core::prepare(&api, &store, &mods, slug, &Default::default(), &|| false, &|_| {}, &|_| {}).await?;
         files.await?;
-        assert_eq!(std::fs::read(mods.join(core::file_name("test")))?, b"core");
+        assert_eq!(std::fs::read(mods.join("rdi-core.jar"))?, raw);
         let (events, stream) = mock("200 OK", Some("text/event-stream"), "data: done\n\n", None).await;
         api.switch_base(&events.base());
         assert!(api.sse("/events", Duration::from_secs(2), |_| false).await?);

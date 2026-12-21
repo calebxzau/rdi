@@ -254,6 +254,7 @@ fn collect_embedded(root: &Path) -> Result<Vec<PathBuf>> {
         .filter(|f| extension_is(f, "jar"))
         .filter_map(|f| {
             let mapped = client_entry_path(&relative(root, &f), true)?;
+            if rdi_update_format::core::managed_path(&mapped.relative) { return None; }
             mapped.relative.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("mods/")).then_some((f, mapped))
         })
         .collect();

@@ -14,7 +14,9 @@ jar="$master/ihq.jar"
     echo "Expected a regular Master JAR with one link: $jar" >&2
     exit 1
 }
-for dir in "$libs/launcher" "$libs/updaters"; do
+test ! -L "$libs/mc-core"
+mkdir -p "$libs/mc-core"
+for dir in "$libs/launcher" "$libs/updaters" "$libs/mc-core"; do
     test -d "$dir"
     test "$(realpath "$dir")" = "$dir"
     test -z "$(find -P "$dir" -type l -print -quit)"
@@ -38,7 +40,7 @@ put() {
 put rdi-release /usr/local/libexec/rdi-release 755
 put master-release /usr/local/libexec/rdi-master-release 755
 put launcher-release /usr/local/libexec/rdi-launcher-release 755
-for dir in "$libs/launcher" "$libs/updaters"; do
+for dir in "$libs/launcher" "$libs/updaters" "$libs/mc-core"; do
     find -P "$dir" -type d -exec setfacl -m u:rdi-deploy:rwx -- {} +
     find -P "$dir" -type f -exec setfacl -m u:rdi-deploy:r-- -- {} +
 done

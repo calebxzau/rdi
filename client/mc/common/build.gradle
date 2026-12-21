@@ -1,6 +1,5 @@
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 
 plugins {
     id('java')
@@ -19,59 +18,57 @@ dependencies {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = "UTF-8"
 }
-/**
- * Copies the built jar to the local master and launcher run folders. With [release] it is then
- * published to rdi6 through the rdi-deploy SSH account (server/deploy/README.md), which checks
- * its sha1 and swaps it in atomically. All the work is inside doLast and uses only local values,
- * as the configuration cache requires.
- */
-static void registerClientCopyTask(String taskName, Project project, boolean release) {
-    project.tasks.register(taskName) {
-        dependsOn project.tasks.named('build')
-        def artifact = project.layout.buildDirectory.file("libs/rdi-${project.version}.jar")
-        def mcVersionSlug = project.version.toString().replace("5-mc-client-", "")
-        def destinationDirs = [
-                project.layout.projectDirectory.dir('..\\..\\..\\server\\master\\run\\client-libs'),
-                project.layout.projectDirectory.dir('..\\..\\ui\\run\\dl-mods')
-        ]
 
+// Keep build/libs intact for tooling. Only packCore produces distribution artifacts.
+ext.registerClientCopyTask = { Project target ->
+    def slug = target.version.toString().replace("5-mc-client-", "")
+    def jar = target.layout.buildDirectory.file("libs/rdi-${target.version}.jar")
+    def output = target.layout.buildDirectory.dir("core-release")
+    def launcher = target.layout.projectDirectory.dir("../../launcher").asFile
+    def libs = target.layout.projectDirectory.dir("../../../server/master/run/client-libs").asFile
+    def legacy = target.layout.projectDirectory.dir("../../ui/run/dl-mods").asFile
+
+    def pack = target.tasks.register("packCore") {
+        dependsOn target.tasks.named("build")
         doLast {
-            def jarFile = artifact.get().asFile
-            if (!jarFile.exists()) {
-                throw new GradleException("未找到构建产物: ${jarFile}")
-            }
-            destinationDirs.forEach { target ->
-                def targetDir = target.asFile
-                targetDir.mkdirs()
-                def destFile = new File(targetDir, jarFile.name)
-                Files.copy(
-                        jarFile.toPath(),
-                        destFile.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-            if (release) {
-                def digest = MessageDigest.getInstance("SHA-1")
-                jarFile.eachByte(65536) { byte[] buffer, int length -> digest.update(buffer, 0, length) }
-                def sha1 = digest.digest().encodeHex().toString()
-                def key = System.getenv("RDI_DEPLOY_KEY") ?: new File(System.getProperty("user.home"), ".ssh/rdi-deploy").path
-                def host = System.getenv("RDI_DEPLOY_HOST") ?: "rdi-deploy@rdi6"
-                def ssh = new ProcessBuilder("ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-                        "-o", "ConnectTimeout=15", host, "core", mcVersionSlug, sha1)
-                        .redirectInput(jarFile)
-                        .redirectErrorStream(true)
-                        .start()
-                def output = ssh.inputStream.getText("UTF-8").trim()
-                def exit = ssh.waitFor()
-                println(output)
-                if (exit != 0 || !output.readLines().any { it.startsWith("OK ") || it.startsWith("UNCHANGED ") }) {
-                    throw new GradleException("发布到rdi6失败（ssh退出码${exit}）")
+            def process = new ProcessBuilder("cargo", "run", "--locked", "-p", "rdi-release", "--",
+                    "core-pack", output.get().asFile.path, slug, jar.get().asFile.path)
+                    .directory(launcher).inheritIO().start()
+            if (process.waitFor() != 0) throw new GradleException("Core打包失败")
+        }
+    }
+
+    [false, true].each { release ->
+        target.tasks.register(release ? "出core-release" : "出core-local") {
+            dependsOn pack
+            doLast {
+                def dir = output.get().asFile
+                def manifest = new groovy.json.JsonSlurper().parse(new File(dir, "${slug}.json"))
+                def blob = new File(dir, "rdi-core-${slug}.jar.zst")
+                def args = [slug, manifest.compressedSha1, manifest.sha1, manifest.size.toString()]
+                def local = new ProcessBuilder(["cargo", "run", "--locked", "-p", "rdi-release", "--",
+                        "core-zst", new File(libs, "mc-core").path] + args)
+                        .directory(launcher).inheritIO().redirectInput(blob).start()
+                if (local.waitFor() != 0) throw new GradleException("本地Core校验失败")
+                [libs, legacy].each { dest ->
+                    dest.mkdirs()
+                    def source = jar.get().asFile
+                    Files.copy(source.toPath(), new File(dest, source.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                if (release) {
+                    def key = System.getenv("RDI_DEPLOY_KEY") ?: new File(System.getProperty("user.home"), ".ssh/rdi-deploy").path
+                    def host = System.getenv("RDI_DEPLOY_HOST") ?: "rdi-deploy@rdi6"
+                    if (!host.startsWith("rdi-deploy@")) throw new GradleException("发布仅允许rdi-deploy账号")
+                    def ssh = new ProcessBuilder(["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                            "-o", "ConnectTimeout=15", host, "core-zst"] + args)
+                            .redirectInput(blob).redirectErrorStream(true).start()
+                    def message = ssh.inputStream.getText("UTF-8").trim()
+                    if (ssh.waitFor() != 0 || !message.readLines().contains("OK ${slug} ${manifest.compressedSha1}".toString())) {
+                        throw new GradleException("发布Core失败：${message}")
+                    }
+                    println(message)
                 }
             }
         }
     }
-}
-ext.registerClientCopyTask = { Project targetProject ->
-    registerClientCopyTask("出core-local", targetProject, false)
-    registerClientCopyTask("出core-release", targetProject, true)
 }

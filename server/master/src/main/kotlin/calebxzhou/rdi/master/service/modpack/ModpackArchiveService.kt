@@ -1,5 +1,6 @@
 package calebxzhou.rdi.master.service.modpack
 
+import calebxzhou.rdi.master.service.isClientCore
 import calebxzhou.rdi.common.archive.*
 import calebxzau.rdi.common.logging.Loggers
 import calebxzhou.rdi.common.DL_MOD_DIR
@@ -60,7 +61,7 @@ object ModpackArchiveService {
             if (!includeClientOnlyMarkedMods && isClientOnlyMarkedModPath(relativePath)) {
                 return@forEachArchiveEntryStreaming
             }
-            if (shouldSkipHostClientOnlyJar(relativePath)) {
+            if (isClientCore(relativePath) || shouldSkipHostClientOnlyJar(relativePath)) {
                 return@forEachArchiveEntryStreaming
             }
             if (skipHostAssetFiles && shouldSkipHostAssetFile(relativePath)) {
@@ -160,7 +161,7 @@ object ModpackArchiveService {
         data class SelectedEntry(val archivePath: String, val priority: Int, val isDirectory: Boolean)
         val selectedEntries = mutableMapOf<String, SelectedEntry>()
         forEachArchiveEntryStreaming(sourceArchive, MODPACK_ARCHIVE_READ_LIMITS) { entry, _ ->
-            val path = resolveClientPackEntryPath(entry.path) ?: return@forEachArchiveEntryStreaming
+            val path = clientEntry(entry.path) ?: return@forEachArchiveEntryStreaming
             val relativeLower = path.relativePath.lowercase(Locale.ROOT)
             val previous = selectedEntries[relativeLower]
             if (previous == null || path.priority > previous.priority) {
@@ -187,7 +188,7 @@ object ModpackArchiveService {
             TarZstArchiveWriter(tempClientArchive).use { output ->
                 val addedDirs = mutableSetOf<String>()
                 forEachArchiveEntryStreaming(sourceArchive, MODPACK_ARCHIVE_READ_LIMITS) { entry, input ->
-                    val clientPath = resolveClientPackEntryPath(entry.path) ?: return@forEachArchiveEntryStreaming
+                    val clientPath = clientEntry(entry.path) ?: return@forEachArchiveEntryStreaming
                     val relative = clientPath.relativePath
                     val relativeLower = relative.lowercase(Locale.ROOT)
                     val selected = selectedEntries[relativeLower]
@@ -398,8 +399,10 @@ object ModpackArchiveService {
         return relativeSegments.joinToString("/")
     }
 
+    private fun clientEntry(path: String) = resolveClientPackEntryPath(path)?.takeUnless { isClientCore(it.relativePath) }
+
     private fun extractClientPackRelativePath(entryName: String): String? {
-        return resolveClientPackEntryPath(entryName)?.relativePath
+        return clientEntry(entryName)?.relativePath
     }
 
     internal fun extractClientPackRelativePathForTest(entryName: String): String? =
@@ -427,7 +430,8 @@ object ModpackArchiveService {
 
     /** Whether a host install copies this server-relative path, with the filters [ModpackInstallService] always applies. */
     internal fun isInstalledOnHost(relativePath: String): Boolean =
-        !isClientOnlyMarkedModPath(relativePath) &&
+        !isClientCore(relativePath) &&
+            !isClientOnlyMarkedModPath(relativePath) &&
             !shouldSkipHostClientOnlyJar(relativePath) &&
             !shouldSkipHostAssetFile(relativePath)
 

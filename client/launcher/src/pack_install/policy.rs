@@ -44,7 +44,7 @@ pub fn classify(path: &str, official: bool) -> Option<Ownership> {
         ) || p.ends_with(".log")
             || p.ends_with(".log.gz")
             || p.starts_with("mods/x$_")
-            || (p.starts_with("mods/rdi-5-mc-client-") && p.ends_with(".jar")))
+            || (root == "mods" && rdi_update_format::core::managed(rest)))
     {
         return None;
     }

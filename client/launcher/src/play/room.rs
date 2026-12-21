@@ -743,7 +743,8 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let status = |line: String| sessions.append(session, format!("[RDI] {line}"));
     let core_progress = progress_lines(sessions, session, "下载RDI核心");
     let slug = super::core::slug(p.mc_version, p.loader);
-    super::core::prepare(&deps.install.server, &deps.install.store, &mods_dir, &slug, &cancel, &status, &core_progress).await?;
+    let running = || sessions.0.lock().unwrap().list.iter().any(|s| s.version_id == p.version_id && s.child.is_some());
+    super::core::prepare(&deps.install.server, &deps.install.store, &mods_dir, &slug, &cancel, &running, &status, &core_progress).await?;
     sessions.append(session, "[RDI] RDI核心Mod已同步");
     if stopped() {
         return Ok(());

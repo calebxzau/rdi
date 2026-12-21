@@ -118,6 +118,8 @@ fn archive_holds_the_pack_with_the_upload_rules_applied() {
             ("overrides/kubejs/assets/b.mp3", b"mp3"),
             ("overrides/kubejs/assets/intro.mp4", b"video"),
             ("overrides/mods/unknown.jar", &mod_jar),
+            ("overrides/mods/rdi-core.jar", b"unreadable"),
+            ("overrides/mods/rdi-5-mc-client-1.7.10-forge.jar", b"unreadable"),
             ("overrides/mods/off.jar.disabled", b"off"),
             ("overrides/data.zip", &data_zip),
             ("overrides/resourcepacks/pack.zip", &pack_zip),
@@ -136,7 +138,7 @@ fn archive_holds_the_pack_with_the_upload_rules_applied() {
     let server_dir = dir.join("server");
     let server_zip = zip_bytes(&[("world/level.dat", b"level"), ("world/region/r.0.0.mca", b"region"), ("big.png", &big_png)]);
     write(&server_dir, &[("config/s.toml", b"s = 1"), ("world/level.dat", b"level"), ("world/region/r.0.0.mca", b"region"), ("backup.zip", &server_zip), ("config/x.disabled", b"off"), ("datacache/y.toml", b"cache")]);
-    let server: Vec<ServerExtra> = ["config/s.toml", "world/level.dat", "world/region/r.0.0.mca", "backup.zip", "config/x.disabled", "datacache/y.toml"]
+    let server: Vec<ServerExtra> = ["mods/rdi-core.jar", "config/s.toml", "world/level.dat", "world/region/r.0.0.mca", "backup.zip", "config/x.disabled", "datacache/y.toml"]
         .iter()
         .map(|r| ServerExtra { source: server_dir.join(r), relative: (*r).to_owned() })
         .collect();

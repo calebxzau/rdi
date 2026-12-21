@@ -4,14 +4,17 @@ rdi6上发布RDI jar的SSH入口，取代原来通过SMB（`\\rdi6\rdi\master\..
 
 - `rdi-deploy`用户的key只能运行`/usr/local/bin/rdi-deploy`（`authorized_keys`里的强制命令，加`restrict`）。
 - 脚本只接受白名单命令。Master、Launcher和Updater的命令见文末。
-- 客户端core和房间服务端mod先核对SHA-1、大小（64MiB以内）和JAR文件头，再在目标目录内原子替换。
-- core和房间服务端mod的旧版本留在`/var/lib/rdi-deploy/archive/<类型>/<版本>/`，每个JAR保留最近10个，可以回滚。
+- 旧版客户端core和房间服务端mod先核对SHA-1、大小（64MiB以内）和JAR文件头，再在目标目录内原子替换。
+- 旧版core和房间服务端mod的旧版本留在`/var/lib/rdi-deploy/archive/<类型>/<版本>/`，每个JAR保留最近10个，可以回滚。
 - 每次操作（包括被拒绝的）写进`/var/lib/rdi-deploy/deploy.log`。
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
+| `core-zst <版本> <压缩sha1> <原始sha1> <原始字节数>` | 从stdin接收Zstd包，校验后切换清单 |
+| `core-status <版本>` | 查看当前清单和历史压缩摘要 |
+| `core-rollback <版本> <压缩sha1>` | 验证对应历史文件并切回该清单 |
 | `core <版本> <sha1>` | 从stdin读入客户端core，发布到`/opt/rdi/master/client-libs/rdi-5-mc-client-<版本>.jar` |
 | `server-mod <版本> <sha1>` | 从stdin读入房间服务端mod，发布到`/opt/rdi/master/game-libs/<版本>/mods/rdi-5-mc-server-<版本>.jar`。已经在运行的房间下次启动才会用上 |
 | `dm-release <四个sha1>` | 发布已暂存的DM程序与启动脚本 |
@@ -23,6 +26,16 @@ rdi6上发布RDI jar的SSH入口，取代原来通过SMB（`\\rdi6\rdi\master\..
 版本：`1.7.10-forge`、`1.20.1-forge`、`1.20.1-fabric`、`1.21.1-neoforge`。
 
 输出以`OK`、`UNCHANGED`（内容和线上相同，什么都没改）或`ERROR`开头。
+
+## 客户端Core
+
+在`client/mc/<版本>`通过Windows PowerShell运行`.\gradlew.bat packCore`。原始JAR留在`build/libs`，`build/core-release`包含Stored JAR、Zstd Lv22压缩包和清单。已签名的内嵌依赖保留原始字节。运行`出core-local`可同步到本地Master。
+
+首次上线先安装新版受限发布工具，更新Master，再分别发布上述四个版本。确认每个`/update/mc/<版本>/manifest`和`/update/mc/blob/<压缩sha1>`都可读后再发布启动器。旧客户端继续读取原来的裸JAR，`core-zst`不会更新旧接口。新启动器需要新清单，安装到各整合包的`mods/rdi-core.jar`。
+
+服务端在`client-libs/mc-core`下保存当前清单`<版本>.json`、历史清单`history/<版本>/<压缩sha1>.json`和压缩文件`blobs/<压缩sha1>.jar.zst`。按摘要复用文件，历史暂不自动删除。回滚使用完整的40位压缩摘要。
+
+本地验证可从仓库根执行`python3 server/deploy/core-zst-test.py <Linux版rdi-release路径> client/mc/*/build/core-release`。测试在临时目录验证包内容、发布、错误拦截和回滚。
 
 ## 发布
 
@@ -37,8 +50,8 @@ key默认是`%USERPROFILE%\.ssh\rdi-deploy`，可用环境变量`RDI_DEPLOY_KEY`
 
 ```powershell
 ssh -i $HOME\.ssh\rdi-deploy rdi-deploy@rdi6 list
-ssh -i $HOME\.ssh\rdi-deploy rdi-deploy@rdi6 history core 1.21.1-neoforge
-ssh -i $HOME\.ssh\rdi-deploy rdi-deploy@rdi6 rollback core 1.21.1-neoforge
+ssh -i $HOME\.ssh\rdi-deploy rdi-deploy@rdi6 core-status 1.21.1-neoforge
+ssh -i $HOME\.ssh\rdi-deploy rdi-deploy@rdi6 core-rollback 1.21.1-neoforge $compressedSha1
 ```
 
 ## 服务器配置（2026-12-09已完成）

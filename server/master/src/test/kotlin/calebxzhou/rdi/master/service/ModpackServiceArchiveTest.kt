@@ -24,6 +24,8 @@ import kotlin.test.assertTrue
 class ModpackServiceArchiveTest {
     @Test
     fun `client relative path accepts overrides and gtnh only`() {
+        assertFalse(ModpackService.extractClientPackRelativePathForTest("overrides/mods/RDI-CORE.jar") != null)
+        assertFalse(ModpackService.extractClientPackRelativePathForTest("client-overrides/mods/rdi-5-mc-client-1.7.10-forge.jar") != null)
         assertEqualsPath("config/a", ModpackService.extractClientPackRelativePathForTest("overrides/config/a"))
         assertEqualsPath("gtnh/config/a", ModpackService.extractClientPackRelativePathForTest("gtnh/config/a"))
         assertEqualsPath("resourcepacks/a.zip", ModpackService.extractClientPackRelativePathForTest("resourcepacks/a.zip"))

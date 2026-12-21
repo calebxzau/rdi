@@ -6,6 +6,7 @@
 //! - `<platform>/<version>.json` ([`Manifest`]): every file of a release, with its patches.
 //! - `blobs/<sha1>.zst`: a whole file. `patches/<from>-<to>.zst`: file `to` as zstd
 //!   `--patch-from` against file `from`.
+pub mod core;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};

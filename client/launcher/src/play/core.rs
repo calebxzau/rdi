@@ -1,145 +1,315 @@
-//! J5b: the RDI core mod of a room game (`UpdateService.prepareMcCore`, `McCoreUpdater`).
-//! The server names the current SHA-1; the fixed file in `mods` is replaced only when it differs,
-//! through the shared content cache, with the same staging and checks as Kotlin.
+//! The installed name is stable. Only release metadata depends on the loader.
 use crate::api::server::ServerApi;
 use crate::content_store::{Request, Store};
 use crate::digests::{Algorithm, Digest};
 use crate::download::{Progress, Source};
 use crate::tasks::Cancellation;
 use anyhow::{Context, Result, ensure};
+use rdi_update_format::core::{FILE, Manifest, SLUGS, managed};
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// `McCoreUpdater.slug`: `1.20.1-forge`, `1.21.1-neoforge`.
 pub fn slug(mc_version: &str, loader: &str) -> String {
     format!("{mc_version}-{}", loader.to_lowercase())
 }
 
-pub fn file_name(slug: &str) -> String {
-    format!("rdi-5-mc-client-{slug}.jar")
-}
-
-fn valid_sha1(value: &str) -> Option<String> {
-    let value = value.trim();
-    (value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())).then(|| value.to_lowercase())
-}
-
-/// One check per slug at a time; a second start of the same version waits for the first.
 fn slug_lock(slug: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(Default::default).lock().unwrap().entry(slug.to_owned()).or_default().clone()
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(slug.to_owned())
+        .or_default()
+        .clone()
 }
 
-/// Checks and, if needed, replaces `mods/rdi-5-mc-client-<slug>.jar` (`slug` from [`slug`]). `status` gets the Kotlin
-/// status lines; returns whether the file was replaced.
+fn candidates(dir: &Path) -> Result<Vec<PathBuf>> {
+    if !dir.try_exists()? {
+        return Ok(vec![]);
+    }
+    let mut files = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if managed(&entry.file_name().to_string_lossy()) {
+            ensure!(
+                entry.file_type()?.is_file(),
+                "RDI核心路径不是普通文件：{}",
+                entry.path().display()
+            );
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
+}
+
+pub fn check_offline(dir: &Path) -> Result<()> {
+    ensure!(
+        candidates(dir)?.len() <= 1,
+        "检测到多个RDI核心，请先联网启动一次以完成迁移"
+    );
+    Ok(())
+}
+
+struct Installed {
+    current: Option<PathBuf>,
+    obsolete: Vec<PathBuf>,
+}
+
+fn inspect(dir: &Path, manifest: &Manifest) -> Result<Installed> {
+    let target = dir.join(FILE);
+    let mut current = None;
+    let mut obsolete = Vec::new();
+    for path in candidates(dir)? {
+        let matches = fs::metadata(&path)?.len() == manifest.size
+            && crate::mc_install::sha1_file(&path)? == manifest.sha1;
+        if !matches {
+            let id = crate::upload::jar_meta::read(&path).and_then(|meta| meta.mod_id);
+            ensure!(
+                id.as_deref() == Some("rdi"),
+                "无法确认文件属于RDI核心，请先移出：{}",
+                path.display()
+            );
+        }
+        if matches && (current.is_none() || path == target) {
+            if let Some(old) = current.replace(path) {
+                obsolete.push(old);
+            }
+        } else if path != target {
+            obsolete.push(path);
+        }
+    }
+    Ok(Installed { current, obsolete })
+}
+
+fn install(
+    dir: &Path,
+    installed: Installed,
+    blob: Option<&Path>,
+    manifest: &Manifest,
+    cancel: &Cancellation,
+) -> Result<()> {
+    let target = dir.join(FILE);
+    cancel.check()?;
+    if let Some(source) = installed.current {
+        if source != target {
+            fs::rename(source, &target)?;
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".rdi-core-{}.tmp", uuid::Uuid::now_v7()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| -> Result<()> {
+            let input = fs::File::open(blob.context("缺少RDI核心压缩包")?)?;
+            manifest.decode(std::io::BufReader::new(input), &mut file, || cancel.check())?;
+            file.sync_all()?;
+            drop(file);
+            cancel.check()?;
+            fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+    }
+    // A restart after rename observes a valid target and repeats only this cleanup.
+    // On case-insensitive volumes a case-only variant can already be gone after rename.
+    let remaining = candidates(dir)?;
+    ensure!(remaining.contains(&target), "RDI核心安装失败");
+    for old in remaining.into_iter().filter(|path| path != &target) {
+        ensure!(
+            installed.obsolete.contains(&old),
+            "RDI核心文件已变化，请重新启动"
+        );
+        fs::remove_file(&old)
+            .with_context(|| format!("无法清理旧核心，请关闭游戏后重试：{}", old.display()))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     server: &ServerApi,
     store: &Store,
     mods_dir: &Path,
     slug: &str,
     cancel: &Cancellation,
+    running: &(dyn Fn() -> bool + Sync),
     status: &(dyn Fn(String) + Sync),
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<bool> {
+    ensure!(SLUGS.contains(&slug), "不支持的RDI核心版本：{slug}");
     let lock = slug_lock(slug);
-    let _guard = match lock.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            status("等待相同RDI核心检查...".into());
-            lock.lock().await
-        }
-    };
+    let _guard = lock.lock().await;
+    cancel.check()?;
     status("检查RDI核心版本...".into());
-    let hash: String = server
-        .get(&format!("/update/mc/{slug}/hash"))
-        .await
-        .with_context(|| format!("获取MC核心版本信息失败: {slug}"))?;
-    let expected = valid_sha1(&hash).with_context(|| format!("获取MC核心版本信息失败: {slug}"))?;
-    let name = file_name(slug);
-    status(format!("准备下载{name}..."));
-    let target = mods_dir.join(&name);
-    if is_current(&target, &expected) {
+    let url = server.file_url(&format!("/update/mc/{slug}/manifest"));
+    let manifest: Manifest = server
+        .http
+        .get(&url)
+        .headers(server.auth_headers(&url)?)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    manifest.validate(slug)?;
+    let dir = mods_dir.to_owned();
+    let m = manifest.clone();
+    let installed = tokio::task::spawn_blocking(move || inspect(&dir, &m)).await??;
+    if installed.current.as_ref() == Some(&mods_dir.join(FILE)) && installed.obsolete.is_empty() {
         return Ok(false);
     }
-    let url = server.file_url(&format!("/update/mc/{slug}"));
-    let request = Request {
-        id: format!("rdi-mc-core:{slug}"),
-        relative_path: name.clone(),
-        size: None,
-        digests: vec![Digest::new(Algorithm::Sha1, &expected)?],
-        sources: vec![Source { headers: server.auth_headers(&url)?, url }],
+    ensure!(!running(), "请关闭正在运行的同一整合包，再更新RDI核心");
+    let fetched = if installed.current.is_none() {
+        status("下载RDI核心...".into());
+        let url = server.file_url(&format!("/update/mc/blob/{}", manifest.compressed_sha1));
+        let request = Request {
+            id: format!("rdi-mc-core:{slug}"),
+            relative_path: format!("{FILE}.zst"),
+            size: Some(manifest.compressed_size),
+            digests: vec![Digest::new(Algorithm::Sha1, &manifest.compressed_sha1)?],
+            sources: vec![Source {
+                headers: server.auth_headers(&url)?,
+                url,
+            }],
+        };
+        Some(store.fetch(&request, cancel, progress).await?)
+    } else {
+        None
     };
-    let fetched = store.fetch(&request, cancel, progress).await?;
-    let (source, target_path) = (fetched.path.clone(), target.clone());
-    let expected_sha1 = expected.clone();
-    tokio::task::spawn_blocking(move || replace(&source, &target_path, &expected_sha1)).await??;
-    drop(fetched);
-    status(format!("{name}已同步"));
+    ensure!(!running(), "请关闭正在运行的同一整合包，再更新RDI核心");
+    let dir = mods_dir.to_owned();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        install(
+            &dir,
+            installed,
+            fetched.as_ref().map(|f| f.path.as_path()),
+            &manifest,
+            &cancel,
+        )
+    })
+    .await??;
+    status("RDI核心已同步".into());
     Ok(true)
-}
-
-fn is_current(target: &Path, expected: &str) -> bool {
-    std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file())
-        && crate::mc_install::sha1_file(target).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
-}
-
-/// `McCoreUpdater.replaceInstalledCore`: link or copy into a staging file beside the target,
-/// check it, then move it over the target.
-pub fn replace(source: &Path, target: &Path, expected: &str) -> Result<()> {
-    ensure!(std::fs::symlink_metadata(source).is_ok_and(|m| m.is_file()), "核心源文件不存在: {}", source.display());
-    ensure!(crate::mc_install::sha1_file(source)?.eq_ignore_ascii_case(expected), "核心源文件校验失败");
-    let parent = target.parent().with_context(|| format!("核心目标目录缺失: {}", target.display()))?;
-    std::fs::create_dir_all(parent)?;
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let staging = parent.join(format!("{name}.install-{}.tmp", uuid::Uuid::now_v7()));
-    let result = (|| -> Result<()> {
-        if std::fs::hard_link(source, &staging).is_err() {
-            std::fs::copy(source, &staging)?;
-        }
-        ensure!(crate::mc_install::sha1_file(&staging)?.eq_ignore_ascii_case(expected), "核心暂存文件校验失败");
-        std::fs::rename(&staging, target)?;
-        ensure!(std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()), "核心目标文件不存在");
-        ensure!(crate::mc_install::sha1_file(target)?.eq_ignore_ascii_case(expected), "核心文件替换后校验失败");
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&staging);
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
+    use rdi_update_format::sha1_hex;
+    use std::io::Write;
 
-    fn temp() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rdi-j5b-core-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn fixture() -> (Manifest, Vec<u8>) {
+        let bytes = zstd::encode_all(&b"current"[..], 1).unwrap();
+        (
+            Manifest {
+                schema: 1,
+                file: FILE.into(),
+                slug: SLUGS[0].into(),
+                encoding: "zstd".into(),
+                size: 7,
+                sha1: sha1_hex(b"current"),
+                compressed_size: bytes.len() as u64,
+                compressed_sha1: sha1_hex(&bytes),
+            },
+            bytes,
+        )
+    }
+
+    fn legacy(path: &Path) -> Result<()> {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+        zip.start_file("mcmod.info", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(br#"{"modList":[{"modid":"rdi"}]}"#)?;
+        zip.finish()?;
+        Ok(())
     }
 
     #[test]
-    fn names_follow_kotlin() {
-        assert_eq!(slug("1.21.1", "neoforge"), "1.21.1-neoforge");
-        assert_eq!(file_name(&slug("1.20.1", "forge")), "rdi-5-mc-client-1.20.1-forge.jar");
-        assert_eq!(valid_sha1(" ABCDEF0123456789abcdef0123456789ABCDEF01 ").unwrap(), "abcdef0123456789abcdef0123456789abcdef01");
-        assert!(valid_sha1("abc").is_none() && valid_sha1(&"g".repeat(40)).is_none());
+    fn migrate_without_download_and_resume_cleanup() -> Result<()> {
+        let dir = TestDir::new("core-migration");
+        let (m, _) = fixture();
+        let old = dir.join("RDI-5-MC-CLIENT-1.7.10-FORGE.jar");
+        fs::write(&old, b"current")?;
+        check_offline(&dir)?;
+        install(&dir, inspect(&dir, &m)?, None, &m, &Cancellation::default())?;
+        assert!(!old.exists());
+        legacy(&old)?;
+        assert!(check_offline(&dir).is_err());
+        install(&dir, inspect(&dir, &m)?, None, &m, &Cancellation::default())?;
+        assert_eq!(fs::read(dir.join(FILE))?, b"current");
+        assert!(!old.exists());
+        fs::write(&old, b"unrelated")?;
+        assert!(inspect(&dir, &m).is_err());
+        assert_eq!(fs::read(old)?, b"unrelated");
+        Ok(())
     }
 
     #[test]
-    fn replace_checks_the_hash_and_leaves_no_staging_file() {
-        let dir = temp();
-        let source = dir.join("cache.jar");
-        std::fs::write(&source, b"new core").unwrap();
-        let sha = crate::mc_install::sha1_file(&source).unwrap();
-        let target = dir.join("mods/rdi-5-mc-client-1.21.1-neoforge.jar");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"old core").unwrap();
-        assert!(!is_current(&target, &sha));
-        replace(&source, &target, &sha).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new core");
-        assert!(is_current(&target, &sha));
-        assert_eq!(replace(&source, &target, &"0".repeat(40)).unwrap_err().to_string(), "核心源文件校验失败");
-        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1, "no staging file left");
-        std::fs::remove_dir_all(dir).unwrap();
+    #[ignore = "requires packCore output from all four Minecraft builds"]
+    fn migrate_packaged_jars() -> Result<()> {
+        for slug in SLUGS {
+            let build = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../mc")
+                .join(slug)
+                .join("build");
+            let release = build.join("core-release");
+            let dir = TestDir::new("core-real");
+            let name = format!("rdi-5-mc-client-{slug}.jar");
+            fs::copy(build.join("libs").join(&name), dir.join(&name))?;
+            let m: Manifest =
+                serde_json::from_slice(&fs::read(release.join(format!("{slug}.json")))?)?;
+            m.validate(slug)?;
+            let blob = release.join(format!("rdi-core-{slug}.jar.zst"));
+            let state = inspect(&dir, &m)?;
+            assert!(state.current.is_none());
+            install(&dir, state, Some(&blob), &m, &Cancellation::default())?;
+            assert_eq!(candidates(&dir)?, vec![dir.join(FILE)]);
+            assert_eq!(inspect(&dir, &m)?.current, Some(dir.join(FILE)));
+            assert_eq!(
+                fs::read(dir.join(FILE))?,
+                fs::read(release.join(format!("rdi-core-{slug}.jar")))?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_installed_core_on_bad_download() -> Result<()> {
+        let dir = TestDir::new("core-install");
+        let target = dir.join(FILE);
+        legacy(&target)?;
+        let before = fs::read(&target)?;
+        let (m, bytes) = fixture();
+        let blob = dir.join("cache");
+        fs::write(&blob, &bytes[..bytes.len() - 1])?;
+        assert!(
+            install(
+                &dir,
+                inspect(&dir, &m)?,
+                Some(&blob),
+                &m,
+                &Cancellation::default()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&target)?, before);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        fs::write(&blob, bytes)?;
+        install(
+            &dir,
+            inspect(&dir, &m)?,
+            Some(&blob),
+            &m,
+            &Cancellation::default(),
+        )?;
+        assert_eq!(fs::read(target)?, b"current");
+        Ok(())
     }
 }

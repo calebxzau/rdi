@@ -49,6 +49,9 @@ fail() {
 usage() {
     cat >&2 <<'EOF'
 用法:
+  core-zst <版本> <压缩sha1> <原始sha1> <原始字节数>
+  core-status <版本>
+  core-rollback <版本> <压缩sha1>
   core <版本> <sha1>              从stdin读入客户端core jar并发布
   server-mod <版本> <sha1>        从stdin读入房间服务端mod jar并发布
   dm-release <四个sha1>            发布已上传的DM文件
@@ -265,6 +268,10 @@ else
 fi
 
 case "${ARGS[0]:-}" in
+    core-zst|core-status|core-rollback)
+        lock
+        "$ROOT/usr/local/libexec/rdi-release" "${ARGS[0]}" "$MASTER_DIR/client-libs/mc-core" "${ARGS[@]:1}" || fail "Core操作失败"
+        log "OK $COMMAND_TEXT" ;;
     master-status|master-stage|master-release|master-rollback)
         lock
         /usr/local/libexec/rdi-master-release "${ARGS[@]}" || fail "Master操作失败"

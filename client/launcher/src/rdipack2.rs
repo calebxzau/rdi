@@ -99,6 +99,7 @@ fn managed(path: &str) -> bool {
     let lower = path.to_lowercase();
     let mut parts = lower.split('/').map(|s| s.trim_end_matches([' ', '.']));
     match parts.next() {
+        Some("mods") => parts.next().is_some_and(rdi_update_format::core::managed) && parts.next().is_none(),
         Some("rdi-save-import-staging") => true,
         Some(".rdi") => parts.next().is_some_and(|p| {
             p.starts_with("repair-")
@@ -133,18 +134,12 @@ enum Platform {
     CurseForge,
     Modrinth,
     Github,
-    RdiCore,
 }
 
-/// `parseLegacyContentName`: `name_cf_<murmur2>.jar`, `_mr_<sha1>`, `_github_<sha1|sha256>`,
-/// or the RDI core jar.
+/// `parseLegacyContentName`: `name_cf_<murmur2>.jar`, `_mr_<sha1>`, `_github_<sha1|sha256>`.
 fn legacy_name(file_name: &str) -> Option<(Platform, String)> {
     let lower = file_name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".jar").map(|s| &file_name[..s.len()])?;
-    let prefix = "rdi-5-mc-client-";
-    if stem.len() > prefix.len() && lower.starts_with(prefix) {
-        return Some((Platform::RdiCore, String::new()));
-    }
     let stem_lower = stem.to_ascii_lowercase();
     let (index, marker) = ["cf", "mr", "github"]
         .iter()
@@ -197,7 +192,6 @@ fn verified_digests(path: &Path, platform: Platform, embedded: &str, ctx: &Conte
             40 | 64 => return Ok(None),
             _ => bail!("GitHub文件名摘要无效"),
         },
-        Platform::RdiCore => vec![],
     };
     // The cache keeps a SHA-1 entry for every file, as `Store::materialize` does.
     if !out.iter().any(|d| d.algorithm == Algorithm::Sha1) {
@@ -535,7 +529,9 @@ mod tests {
         assert!(!excluded("saves", false) && !excluded("config", true) && !excluded("mods/a.jar", false));
         assert_eq!(legacy_name("jei_cf_123.jar"), Some((Platform::CurseForge, "123".into())));
         assert_eq!(legacy_name("a_mr_x_github_abc.JAR"), Some((Platform::Github, "abc".into())));
-        assert_eq!(legacy_name("rdi-5-mc-client-1.20.1-forge.jar"), Some((Platform::RdiCore, String::new())));
+        assert!(excluded("mods/rdi-5-mc-client-1.20.1-forge.jar", false));
+        assert!(excluded("mods/RDI-CORE.jar", false));
+        assert!(!excluded("mods/other/rdi-core.jar", false));
         assert_eq!(legacy_name("_cf_1.jar"), None);
         assert_eq!(legacy_name("plain.jar"), None);
         assert!(cache_candidate("mods/a_cf_1.jar").is_some() && cache_candidate("mods/sub/a_cf_1.jar").is_none());

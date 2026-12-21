@@ -137,7 +137,7 @@ fn jar_ids(
     for name in names {
         let p = format!("mods/{name}");
         let key = p.to_lowercase();
-        if !is_jar(&key) || official.contains(&key) || removed.iter().any(|r| r.eq_ignore_ascii_case(&p)) {
+        if rdi_update_format::core::managed(&name) || !is_jar(&key) || official.contains(&key) || removed.iter().any(|r| r.eq_ignore_ascii_case(&p)) {
             continue;
         }
         let path = safe(root, &p)?;

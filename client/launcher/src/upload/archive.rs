@@ -570,6 +570,7 @@ fn write(ctx: &Context, media: &dyn Media, input: &Input, target: &Path) -> Resu
     for extra in input.server_extras {
         ctx.cancel.check()?;
         let relative = format!("server/{}", extra.relative.trim_start_matches('/'));
+        if rdi_update_format::core::managed_path(extra.relative.trim_start_matches('/')) { continue; }
         ensure!(extra.source.is_file(), "服务端额外文件不存在: {}", extra.source.display());
         let source_name = extra.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if policy::is_disabled(&relative, false) || policy::is_disabled(&source_name, false) {
@@ -625,6 +626,11 @@ fn entry(
         return out.file(relative, &[], time);
     }
     let effective = client_entry_path(relative, true).map(|p| p.relative).unwrap_or_else(|| relative.to_owned());
+    if rdi_update_format::core::managed_path(&effective)
+        || lower.strip_prefix("server/").or_else(|| lower.strip_prefix("server-overrides/")).is_some_and(rdi_update_format::core::managed_path)
+    {
+        return Ok(());
+    }
     let effective_lower = effective.to_lowercase();
     let nested = lower.ends_with(".zip") || lower.ends_with(".jar");
     let read = || -> Result<Vec<u8>> { Ok(std::fs::read(path)?) };

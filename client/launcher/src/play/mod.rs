@@ -1056,6 +1056,7 @@ async fn run(deps: &Deps, session: &str, request: &LocalStart, account: &Account
         jvm.push(jdwp.clone());
     }
     let dirs = install.directories();
+    core::check_offline(&request.version_dir.join("mods"))?;
     check_launch(&launch, &request.version_dir, &dirs, &install.host).await?;
     let java = jdk.java().to_string_lossy().into_owned();
     let free = || free_memory_mb();

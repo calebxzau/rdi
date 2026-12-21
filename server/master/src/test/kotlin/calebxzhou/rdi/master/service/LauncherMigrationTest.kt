@@ -3,6 +3,8 @@ package calebxzhou.rdi.master.service
 import calebxzhou.rdi.common.exception.RequestError
 import calebxzhou.rdi.common.util.sha1
 import io.ktor.client.request.get
+import io.ktor.client.request.head
+import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
@@ -28,6 +30,29 @@ class LauncherMigrationTest {
     @AfterTest
     fun cleanUp() {
         libs.deleteRecursively()
+    }
+
+    @Test
+    fun coreManifestAndRange() = testApplication {
+        val root = libs.resolve("mc-core")
+        val digest = "a".repeat(40)
+        val blob = "/update/mc/blob/$digest"
+        root.resolve("blobs").mkdirs()
+        root.resolve("blobs/$digest.jar.zst").writeText("abcdef")
+        root.resolve("1.7.10-forge.json").writeText("{}")
+        application { routing { updateRoutes(libs) } }
+        val manifest = client.get("/update/mc/1.7.10-forge/manifest")
+        assertEquals("{}", manifest.bodyAsText())
+        assertEquals("no-store", manifest.headers["Cache-Control"])
+        assertEquals(HttpStatusCode.NotFound, client.get("/update/mc/1.20.1-forge/manifest").status)
+        assertEquals(HttpStatusCode.NotFound, client.get(blob.replace(digest, "b".repeat(40))).status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/update/mc/blob/bad").status)
+        assertEquals("6", client.head(blob).headers["Content-Length"])
+        val range = client.get(blob) { header("Range", "bytes=1-3") }
+        assertEquals(HttpStatusCode.PartialContent, range.status)
+        assertEquals("bcd", range.bodyAsText())
+        assertEquals("public, max-age=31536000, immutable", range.headers["Cache-Control"])
+        assertEquals(HttpStatusCode.RequestedRangeNotSatisfiable, client.get(blob) { header("Range", "bytes=7-") }.status)
     }
 
     @Test
