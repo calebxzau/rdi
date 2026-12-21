@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -35,7 +35,45 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const GATEWAY_INSTANCE_HEADER: &str = "x-dm-gateway-instance";
 
-pub enum GatewayEvent {
+const AUTH_CAPACITY: usize = 64;
+type PendingAuth = Arc<StdMutex<HashSet<Uuid>>>;
+
+// Hold the reservation until the main loop consumes the result, even if the
+// event channel stalls. Task cancellation also releases it.
+struct Authorization {
+    host: Uuid,
+    pending: PendingAuth,
+    synced: watch::Receiver<bool>,
+}
+impl Authorization {
+    fn begin(host: Uuid, pending: &PendingAuth, mut synced: watch::Receiver<bool>) -> Option<Self> {
+        let mut hosts = pending.lock().unwrap();
+        if !*synced.borrow_and_update() || hosts.len() >= AUTH_CAPACITY || !hosts.insert(host) {
+            return None;
+        }
+        Some(Self {
+            host,
+            pending: pending.clone(),
+            synced,
+        })
+    }
+    fn current(&self) -> bool {
+        matches!(self.synced.has_changed(), Ok(false))
+    }
+}
+impl Drop for Authorization {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.host);
+    }
+}
+
+enum GatewayEvent {
+    Authorized {
+        authorization: Authorization,
+        claim: Option<Uuid>,
+        stream: TcpStream,
+        result: Result<Registration>,
+    },
     Register {
         host: Uuid,
         claim: Option<Uuid>,
@@ -155,6 +193,7 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (synced_tx, synced_rx) = watch::channel(false);
     let pending_offline_hosts: PendingOffline = Arc::default();
+    let pending_auth = PendingAuth::default();
     let handshake_slots = Arc::new(Semaphore::new(EVENT_CAPACITY));
     let mut tasks = JoinSet::new();
     let mut master_auth =
@@ -245,8 +284,8 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                     &shutdown_rx,
                     &synced_rx,
                     &pending_offline_hosts,
-                )
-                .await;
+                    &pending_auth,
+                );
             }
             GatewayWake::ChildCompleted(completed) => {
                 if let Some(Err(error)) = completed {
@@ -332,7 +371,7 @@ async fn tunnel_handshake(
     }
 }
 
-async fn handle_event(
+fn handle_event(
     event: GatewayEvent,
     config: &crate::config::ServeConfig,
     http: &Client,
@@ -346,6 +385,7 @@ async fn handle_event(
     shutdown_rx: &watch::Receiver<bool>,
     synced_rx: &watch::Receiver<bool>,
     pending_offline_hosts: &PendingOffline,
+    pending_auth: &PendingAuth,
 ) {
     match event {
         GatewayEvent::Register {
@@ -370,8 +410,42 @@ async fn handle_event(
                 send_status(tasks, stream, protocol::BUSY);
                 return;
             }
-            match authorize_registration(http, &config.master_url, host, claim, &ticket, base).await
+            let Some(authorization) = Authorization::begin(host, pending_auth, synced_rx.clone())
+            else {
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            };
+            let http = http.clone();
+            let master = config.master_url.clone();
+            let tx = gateway_tx.clone();
+            tasks.spawn(async move {
+                let result =
+                    authorize_registration(&http, &master, host, claim, &ticket, base).await;
+                let _ = tx
+                    .send(GatewayEvent::Authorized {
+                        authorization,
+                        claim,
+                        stream,
+                        result,
+                    })
+                    .await;
+            });
+        }
+        GatewayEvent::Authorized {
+            authorization,
+            claim,
+            stream,
+            result,
+        } => {
+            let host = authorization.host;
+            if !authorization.current()
+                || rooms.contains_key(&host)
+                || pending_offline_hosts.lock().unwrap().contains_key(&host)
             {
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            }
+            match result {
                 Ok(Registration::Allowed) => {}
                 Ok(Registration::HostNotFound) => {
                     tracing::info!(%host, "rejected registration for unknown host");
@@ -403,6 +477,10 @@ async fn handle_event(
                     return;
                 }
             }
+            let Ok(online) = presence_tx.try_reserve() else {
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            };
             let Some(port) = allocate_port(routes, next_port) else {
                 send_status(tasks, stream, protocol::NO_PORT);
                 return;
@@ -426,20 +504,14 @@ async fn handle_event(
                 gateway_tx.clone(),
                 shutdown_rx.clone(),
             ));
-            if presence_tx
-                .send(PresenceCommand::Online(
-                    PresenceSession {
-                        host,
-                        session,
-                        game_port: port,
-                    },
-                    ack,
-                ))
-                .await
-                .is_err()
-            {
-                tracing::debug!(%host, %session, "presence reporter stopped");
-            }
+            online.send(PresenceCommand::Online(
+                PresenceSession {
+                    host,
+                    session,
+                    game_port: port,
+                },
+                ack,
+            ));
         }
         GatewayEvent::Guest {
             port,
@@ -485,13 +557,17 @@ async fn handle_event(
                     routes.remove(&room.port);
                 }
                 pending_offline_hosts.lock().unwrap().insert(host, session);
-                if presence_tx
-                    .send(PresenceCommand::Offline { host, session })
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!(%host, %session, "presence reporter stopped");
-                }
+                // The per-host gate above prevents a later Online overtaking this report.
+                let tx = presence_tx.clone();
+                tasks.spawn(async move {
+                    if tx
+                        .send(PresenceCommand::Offline { host, session })
+                        .await
+                        .is_err()
+                    {
+                        tracing::debug!(%host, %session, "presence reporter stopped");
+                    }
+                });
             }
             tracing::info!(%host, %session, "host session ended");
         }
@@ -995,6 +1071,26 @@ async fn write_outbound<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn authorization_is_bounded_and_invalidated_by_resync() {
+        let (tx, rx) = watch::channel(true);
+        let pending = PendingAuth::default();
+        let host = Uuid::now_v7();
+        let auth = Authorization::begin(host, &pending, rx.clone()).unwrap();
+        assert!(Authorization::begin(host, &pending, rx.clone()).is_none());
+        let others: Vec<_> = (1..AUTH_CAPACITY)
+            .map(|_| Authorization::begin(Uuid::now_v7(), &pending, rx.clone()).unwrap())
+            .collect();
+        assert!(Authorization::begin(Uuid::now_v7(), &pending, rx.clone()).is_none());
+        assert!(auth.current());
+        tx.send(false).unwrap();
+        tx.send(true).unwrap();
+        assert!(!auth.current());
+        drop((auth, others));
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(Authorization::begin(host, &pending, rx).unwrap().current());
+    }
 
     #[tokio::test]
     async fn ready_requires_master_ack() {
