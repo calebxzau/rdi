@@ -451,10 +451,13 @@ mod tests {
 
     #[tokio::test]
     async fn failed_mirror_starts_official_without_waiting_for_the_hedge() {
+        // A closed port may silently drop connections and outlast the hedge delay.
+        let (mirror, mirror_hits) = server("mirror", 503, Duration::ZERO).await;
         let (official, _) = server("official", 200, Duration::ZERO).await;
-        let t = transport("http://127.0.0.1:1".into(), official, Duration::from_secs(30));
+        let t = transport(mirror, official, Duration::from_secs(30));
         let start = Instant::now();
         assert_eq!(ask(&t).await.unwrap(), "official");
+        assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
