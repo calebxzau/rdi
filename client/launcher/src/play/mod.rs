@@ -665,16 +665,19 @@ impl Sessions {
             ),
             Some(Proc::Recovered { pid, started_at }) => {
                 let mut gone = false;
-                for _ in 0..25 {
-                    match recovery::strict_identity(pid)? {
-                        None => {
+                for attempt in 0..25 {
+                    match recovery::strict_identity(pid) {
+                        Ok(None) => {
                             gone = true;
                             break;
                         }
-                        Some((start, _)) if start != 0 && start != started_at => {
+                        Ok(Some((start, _))) if start != 0 && start != started_at => {
                             gone = true;
                             break;
                         }
+                        // On Unix a process can lose its image before its parent reaps it.
+                        // Retry within the existing deadline, keeping the lease on uncertainty.
+                        Err(error) if attempt == 24 => return Err(error),
                         _ => std::thread::sleep(std::time::Duration::from_millis(10)),
                     }
                 }

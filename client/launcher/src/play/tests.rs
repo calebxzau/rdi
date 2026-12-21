@@ -124,13 +124,17 @@ fn running_games_are_recorded_recovered_and_stopped() {
         "a recovered game counts as running"
     );
 
-    second.stop(&room, true).unwrap();
-    assert!(child.lock().unwrap().wait().is_ok());
+    // Both launchers run in the test process. Unlike a real orphan, the child still
+    // needs this parent to reap it while the recovered session waits for its PID to go.
+    let stop = |id: &str, child: Arc<Mutex<std::process::Child>>| {
+        let reaper = std::thread::spawn(move || child.lock().unwrap().wait());
+        second.stop(id, true).unwrap();
+        assert!(reaper.join().unwrap().is_ok());
+    };
+    stop(&room, child);
     assert_eq!(recovery::read(&journal).unwrap().len(), 1);
     assert_eq!(second.recovered_room_port(), None);
-    second.stop(&local, true).unwrap();
-    // Reap it, or on Unix it stays a zombie with the same pid and start time and still matches.
-    assert!(local_child.lock().unwrap().wait().is_ok());
+    stop(&local, local_child);
     assert!(recovery::read(&journal).unwrap().is_empty());
     first.stop_all(true);
 
