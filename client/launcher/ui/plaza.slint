@@ -360,18 +360,18 @@ export component ModpackDetails inherits Rectangle {
             }
             // The managers' 删除版本 and 重构 (`ModpackVersionInfoScreen`).
             if root.version-page && !root.loading && root.error == "" && PlazaEdit.manage: VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除版本"; hint: "删除版本"; destructive: true; enabled: PlazaEdit.version-actions;
+                CircleIconButton { glyph: "\u{ea81}"; accessible-label: "删除版本"; tint: #ac3732; hint: "删除版本"; destructive: true; enabled: PlazaEdit.version-actions;
                     clicked => { root.action("version-delete", ""); } } }
             if root.version-page && !root.loading && root.error == "" && PlazaEdit.manage: VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f0ad}"; accessible-label: "重构"; hint: "重构"; enabled: PlazaEdit.version-actions;
+                CircleIconButton { glyph: "\u{f0ad}"; accessible-label: "重构"; tint: #90560f; hint: "重构"; enabled: PlazaEdit.version-actions;
                     clicked => { root.action("version-rebuild", ""); } } }
             // U4c1 D1(b): a room is created from a built version.
             if root.version-page && !root.loading && root.error == "": GlassButton {
-                label: "创建房间"; glyph: "\u{f0c0}"; enabled: root.version.available; clicked => { root.action("create-room", ""); }
+                label: "创建房间"; tint: Theme.accent; glyph: "\u{f0c0}"; enabled: root.version.available; clicked => { root.action("create-room", ""); }
             }
             if root.version-page && root.install-state > 0 && !root.loading && root.error == "": GlassButton {
                 label: root.install-state == 2 ? "安装中" : root.install-state == 3 ? "重新安装" : "安装";
-                glyph: "\u{f019}"; filled: root.install-state == 1; clicked => { root.action("install", ""); }
+                glyph: "\u{f019}"; filled: root.install-state == 1; tint: #28629a; clicked => { root.action("install", ""); }
             }
             if !root.version-page && root.pack.code != "": Text {
                 text: root.pack.code; color: #9aa197; font-size: 15px; vertical-alignment: center;
@@ -459,7 +459,7 @@ export component ModpackDetails inherits Rectangle {
                     if root.base-world-manage: HorizontalLayout { spacing: 10px; height: 40px;
                         Text { text: root.base-world; color: #526050; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
                         VerticalLayout { alignment: center;
-                            GlassButton { label: "配置初始地图"; glyph: "\u{ee69}"; clicked => { root.action("base-world-manage", ""); } }
+                            GlassButton { label: "配置初始地图"; tint: #126c68; glyph: "\u{ee69}"; clicked => { root.action("base-world-manage", ""); } }
                         }
                     }
                     if PlazaEdit.manage && PlazaEdit.error != "": Text { text: PlazaEdit.error; color: #ba3434; font-size: 14px; wrap: word-wrap; }
