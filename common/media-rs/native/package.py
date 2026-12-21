@@ -2,7 +2,7 @@
 from pathlib import Path
 import os
 import subprocess
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo, ZIP_STORED
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
@@ -23,7 +23,8 @@ def main():
         raise RuntimeError("Run python native/build.py first")
     with ZipFile(output.with_suffix(".tmp"), "w") as archive:
         def add(name, path):
-            archive.writestr(ZipInfo(name), path.read_bytes(), compress_type=ZIP_DEFLATED)
+            # Keep unchanged byte ranges visible to the launcher's outer Zstd patches.
+            archive.writestr(ZipInfo(name), path.read_bytes(), compress_type=ZIP_STORED)
         add(f"media/{platform}/{filename}", library)
         for path in sorted(licenses.glob("*.txt")):
             add("META-INF/licenses/" + path.name, path)
