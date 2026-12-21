@@ -14,6 +14,7 @@ use std::{
 use uuid::Uuid;
 
 pub const ELECTION_WINDOW: Duration = Duration::from_secs(3);
+const ELECTION_EXPIRY: Duration = Duration::from_secs(15);
 pub const CLAIM_LEASE: Duration = Duration::from_secs(30);
 pub const CANDIDATE_EXPIRY: Duration = Duration::from_secs(15 * 60);
 pub const MAX_CANDIDATES_PER_HOST: usize = 64;
@@ -199,11 +200,14 @@ impl HostTakeover {
     fn expire(&mut self, now: Instant) {
         self.candidates
             .retain(|_, candidate| now.duration_since(candidate.updated_at) < CANDIDATE_EXPIRY);
+        // A pending claimant can disconnect before anyone returns to select a winner.
         if self
             .election
             .as_ref()
-            .and_then(|election| election.winner.as_ref())
-            .is_some_and(|winner| now >= winner.expires_at)
+            .is_some_and(|election| match &election.winner {
+                Some(winner) => now >= winner.expires_at,
+                None => now.duration_since(election.opened_at) >= ELECTION_EXPIRY,
+            })
         {
             self.election = None;
         }
@@ -473,6 +477,33 @@ mod tests {
 
     const PLAYER: Uuid = Uuid::from_u128(1);
     const OTHER_PLAYER: Uuid = Uuid::from_u128(2);
+
+    #[test]
+    fn abandoned_election_expires_without_a_followup_claim() {
+        let t = Takeovers::default();
+        let host = Uuid::now_v7();
+        let start = Instant::now();
+        t.claim(host, PLAYER, PLAYER, 0, None, start);
+        assert_eq!(
+            t.state(host, start + ELECTION_WINDOW),
+            Some(TakeoverState::Electing)
+        );
+        let next = start + ELECTION_EXPIRY;
+        assert_eq!(t.state(host, next), None);
+        t.claim(host, OTHER_PLAYER, OTHER_PLAYER, 0, None, next);
+        granted(t.claim(
+            host,
+            OTHER_PLAYER,
+            OTHER_PLAYER,
+            0,
+            None,
+            next + ELECTION_WINDOW,
+        ));
+        assert_eq!(
+            t.state(host, next + ELECTION_EXPIRY),
+            Some(TakeoverState::Claimed)
+        );
+    }
 
     fn metrics(startup_ms: u64, download_bps: u64, upload_bps: u64) -> CandidateMetrics {
         CandidateMetrics {
