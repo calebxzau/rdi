@@ -525,10 +525,11 @@ fn handle_event(
             let Some(handle) = sessions.get(&session) else {
                 return;
             };
-            if handle
-                .tx
-                .try_send(SessionCommand::Guest(stream, handshake))
-                .is_err()
+            if handle.tx.capacity() <= 4
+                || handle
+                    .tx
+                    .try_send(SessionCommand::Guest(stream, handshake))
+                    .is_err()
             {
                 tracing::warn!(port, %session, "dropping guest because host queue is full");
             }
@@ -596,6 +597,22 @@ fn send_status(tasks: &mut JoinSet<()>, mut stream: TcpStream, status: u8) {
     });
 }
 
+// Only the actor produces outbound messages. Leave space for heartbeats even
+// while a burst of guest handshakes is queued.
+fn queue_open(tx: &mpsc::Sender<OutboundControl>, connection: u64) -> Result<bool, ()> {
+    if tx.is_closed() {
+        return Err(());
+    }
+    if tx.capacity() <= 4 {
+        return Ok(false);
+    }
+    match tx.try_send(OutboundControl::Open(connection)) {
+        Ok(()) => Ok(true),
+        Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+    }
+}
+
 async fn session_actor(
     registered: oneshot::Receiver<()>,
     host: Uuid,
@@ -646,7 +663,8 @@ async fn session_actor(
             match protocol::read_host_message(&mut reader).await {
                 Ok(message) => {
                     if reader_io
-                        .try_send(SessionCommand::Control(message))
+                        .send(SessionCommand::Control(message))
+                        .await
                         .is_err()
                     {
                         break;
@@ -689,10 +707,10 @@ async fn session_actor(
                     } else {
                         let connection = next_connection;
                         next_connection = next_connection.wrapping_add(1);
-                        pending.insert(connection, (guest, handshake, Instant::now() + PAIRING_TIMEOUT));
-                        if out_tx.try_send(OutboundControl::Open(connection)).is_err() {
-                            reason = "control queue saturated".to_string();
-                            break 'actor;
+                        match queue_open(&out_tx, connection) {
+                            Ok(true) => { pending.insert(connection, (guest, handshake, Instant::now() + PAIRING_TIMEOUT)); }
+                            Ok(false) => tracing::debug!(%host, %session, "dropping new guest to preserve control capacity"),
+                            Err(()) => { reason = "control writer closed".to_string(); break 'actor; }
                         }
                     }
                 }
@@ -729,7 +747,10 @@ async fn session_actor(
             }
             _ = ping.tick() => {
                 if last_pong.elapsed() >= PONG_TIMEOUT { reason = "host heartbeat timed out".to_string(); break 'actor; }
-                if out_tx.try_send(OutboundControl::Ping).is_err() { reason = "control queue saturated".to_string(); break 'actor; }
+                if let Err(mpsc::error::TrySendError::Closed(_)) = out_tx.try_send(OutboundControl::Ping) {
+                    reason = "control writer closed".to_string();
+                    break 'actor;
+                }
             }
             io_result = io_tasks.join_next() => {
                 if let Some(result) = io_result {
@@ -1090,6 +1111,23 @@ mod registration_tests {
         drop((auth, others));
         assert!(pending.lock().unwrap().is_empty());
         assert!(Authorization::begin(host, &pending, rx).unwrap().current());
+    }
+
+    #[test]
+    fn guest_bursts_leave_room_for_heartbeat_and_recover_after_drain() {
+        let (tx, mut rx) = mpsc::channel(CONTROL_CAPACITY);
+        for id in 0..(CONTROL_CAPACITY - 4) as u64 {
+            assert_eq!(queue_open(&tx, id), Ok(true));
+        }
+        assert_eq!(queue_open(&tx, 999), Ok(false));
+        for _ in 0..4 {
+            assert!(tx.try_send(OutboundControl::Ping).is_ok());
+        }
+        assert_eq!(queue_open(&tx, 999), Ok(false));
+        while rx.try_recv().is_ok() {}
+        assert_eq!(queue_open(&tx, 1000), Ok(true));
+        drop(rx);
+        assert_eq!(queue_open(&tx, 1001), Err(()));
     }
 
     #[tokio::test]
