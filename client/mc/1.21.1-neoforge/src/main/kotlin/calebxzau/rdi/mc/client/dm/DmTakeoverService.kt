@@ -198,12 +198,12 @@ object DmTakeoverService {
         val participant = current.participant
         val mc = Minecraft.getInstance()
         val cache = DmWorldCache(mc.gameDirectory.toPath(), participant.hostId, participant.config, mc.user.profileId)
-        val completed = runCatching {
+        fun completed() = runCatching {
             cache.access(replace = true, cancelled = { !isCurrent(current) }) { it.current()?.version() }
         }.getOrElse { logger.warn("Cache progress unavailable", it); null }
         var failures = 0
         while (isCurrent(current)) {
-            val claim = client.claimTakeover(participant.hostId, participant.candidateId, completed).getOrElse { error ->
+            val claim = client.claimTakeover(participant.hostId, participant.candidateId, completed()).getOrElse { error ->
                 failures++
                 logger.warn("DM takeover claim failed ({}/{})", failures, MAX_CLAIM_FAILURES, error)
                 if (failures >= MAX_CLAIM_FAILURES) {
@@ -231,6 +231,7 @@ object DmTakeoverService {
                 is DmTakeoverClaim.Granted -> {
                     if (!becomeHost(current, client, claim.claimId)) return
                     status = "接管资格已失效，正在重新申请…"
+                    if (!waitForNewHost(current, client)) return
                 }
                 DmTakeoverClaim.Incompatible -> {
                     finish(current, "你的Mod和房间不一致，不能接管房间。${modDifference(client, participant.hostId)}")
@@ -272,13 +273,13 @@ object DmTakeoverService {
             val mc = Minecraft.getInstance()
             val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.user.profileId)
             val host = client.getHost(hostId).getOrThrow()
-            check(host.state == "Offline")
+            if (host.state != "Offline") return onClaimLost(current, hostId)
             val cancelled = { !isCurrent(current) || attempt.claimLost }
             cache.session.prepareWithPrompt(
                 acquire = { prepare ->
                     cache.sync(client, current.participant.candidateId, calebxzau.rdi.mc.client.dm.v3.Mode.Takeover,
                         cancelled) { pool, latest ->
-                        require(latest.version() == host.version()) { "房间存档已更新，请重新申请接管" }
+                        if (latest.version() != host.version()) throw VersionChanged()
                         prepare(pool, latest)
                     }
                 },
@@ -288,6 +289,7 @@ object DmTakeoverService {
             if (!isCurrent(current)) return false
             status = "正在打开世界…"
             onClient(current) {
+                if (current.attempt !== attempt) return@onClient
                 // A claim lost up to here stops the takeover; a later loss is settled by the gateway.
                 attempt.opening = true
                 if (attempt.claimLost) {
@@ -322,11 +324,27 @@ object DmTakeoverService {
             }
             return false
         } catch (error: Throwable) {
+            renewer.cancel(true)
+            if (!isCurrent(current) || current.attempt !== attempt) return false
+            if (!attempt.opening && shouldReclaim(error, attempt.claimLost)) {
+                if (error is VersionChanged) release(current, client, claimId)
+                return onClaimLost(current, hostId)
+            }
             release(current, client, claimId)
             throw error
         } finally {
             renewer.cancel(true)
         }
+    }
+
+    private class VersionChanged : IllegalStateException("房间存档已更新")
+
+    internal fun shouldReclaim(error: Throwable, lost: Boolean): Boolean = when (error) {
+        is VersionChanged -> true
+        is java.util.concurrent.CancellationException -> lost
+        is SyncChunkRequestError -> error.reason in setOf("ClaimLost", "ClaimRequired", "HostOnline")
+        is java.io.IOException -> lost && error !is java.nio.file.FileSystemException
+        else -> false
     }
 
     private fun chooseRecovery(current: Flow, choice: DmWorldSession.Choice, cancelled: () -> Boolean): Boolean {
@@ -373,6 +391,7 @@ object DmTakeoverService {
     private fun leaveWorld(current: Flow, attempt: Attempt) {
         status = "接管资格已失效，正在退出世界…"
         onClient(current) {
+            if (current.attempt !== attempt) return@onClient
             val minecraft = Minecraft.getInstance()
             minecraft.level?.let { level ->
                 level.disconnect()

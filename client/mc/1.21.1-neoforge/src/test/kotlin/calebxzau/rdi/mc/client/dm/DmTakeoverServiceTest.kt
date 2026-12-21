@@ -9,6 +9,16 @@ import kotlin.test.assertTrue
 class DmTakeoverServiceTest {
     private val id = UUID.fromString("0199a000-0000-7000-8000-000000000001")
 
+    @Test
+    fun onlyLostClaimsRestartCancelledDownloads() {
+        val cancelled = java.util.concurrent.CancellationException()
+        assertTrue(DmTakeoverService.shouldReclaim(cancelled, true))
+        assertFalse(DmTakeoverService.shouldReclaim(cancelled, false))
+        assertFalse(DmTakeoverService.shouldReclaim(java.nio.file.FileSystemException("disk"), true))
+        assertTrue(DmTakeoverService.shouldReclaim(
+            calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError("ClaimRequired", "expired"), false))
+    }
+
     private fun host(state: String?, gamePort: Int? = null, takeover: String? = null) =
         DmHostInfo(id, "room", state, gamePort, takeover = takeover)
 
