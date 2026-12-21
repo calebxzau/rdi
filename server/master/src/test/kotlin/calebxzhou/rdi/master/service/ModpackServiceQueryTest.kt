@@ -6,6 +6,7 @@ import calebxzhou.rdi.common.util.deleteRecursivelyNoSymlink
 import calebxzhou.rdi.master.service.modpack.ModpackManifestService
 import calebxzhou.rdi.common.serdesJson
 import calebxzau.rdi.common.model.ModpackInstallSnapshot
+import com.mongodb.kotlin.client.coroutine.AggregateFlow
 import com.auth0.jwt.JWT
 import com.auth0.jwt.algorithms.Algorithm
 import io.ktor.client.request.bearerAuth
@@ -32,6 +33,7 @@ import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import calebxzhou.rdi.master.quotaErrors
+import org.bson.BsonDocument
 import com.mongodb.kotlin.client.coroutine.MongoCollection
 import com.mongodb.kotlin.client.coroutine.DistinctFlow
 import com.mongodb.kotlin.client.coroutine.FindFlow
@@ -349,6 +351,29 @@ class ModpackServiceQueryTest {
     }
 
     @Test
+    fun `summaries follow last upload even after a larger old version is edited`() = runTest {
+        val pack = ModpackServiceTestFixtures.modpack()
+        val old = ModpackServiceTestFixtures.version(pack, "1.0", mods = mutableListOf(
+            ModpackServiceTestFixtures.mod("one"), ModpackServiceTestFixtures.mod("two")
+        )).copy(time = 300L, totalSize = 3000L)
+        val latest = ModpackServiceTestFixtures.version(pack, "2.0").copy(time = 200L, totalSize = 500L)
+        pack.versions.addAll(listOf(old, latest))
+        coEvery { PlayerService.getName(pack.authorId) } returns "owner"
+        coEvery { PlayerService.run { listOf(pack.authorId).getPlayerNames() } } returns mapOf(pack.authorId to "owner")
+
+        val brief = pack.toBriefVo()
+        assertEquals(200L, brief.lastUpdatedTime)
+        assertEquals(500L, brief.fileSize)
+        assertEquals(0, brief.modCount)
+        assertEquals(brief, ModpackQueryService.toModpackVoList(listOf(pack)).single())
+        val detail = pack.toDetailVo()
+        assertEquals(0, detail.modCount)
+        assertEquals(listOf(old, latest), detail.versions)
+        pack.versions += latest.copy(name = "3.0", status = Modpack.Status.BUILDING)
+        assertEquals("2.0", pack.toBriefVo().latestVersion)
+    }
+
+    @Test
     fun `list by ids returns empty without querying for empty input`() = runTest {
         assertEquals(emptyList(), ModpackService.listByIds(emptyList()))
         coVerify(exactly = 0) { collection.find(any<Bson>()).toList() }
@@ -416,13 +441,7 @@ class ModpackServiceQueryTest {
             append("limit", "2")
             append("offset", "3")
         }
-        val flow = mockk<FindFlow<Modpack>>()
-        val filter = slot<Bson>()
-        every { collection.find(capture(filter)) } returns flow
-        every { flow.sort(any()) } returns flow
-        every { flow.skip(any()) } returns flow
-        every { flow.limit(any()) } returns flow
-        coEvery { flow.collect(any()) } coAnswers { }
+        val pipeline = stubListing()
         coEvery { collection.countDocuments(any<Bson>(), any<CountOptions>()) } returns 5L
 
         val result = ModpackService.search(call)
@@ -430,8 +449,29 @@ class ModpackServiceQueryTest {
         assertEquals(3, result.offset)
         assertEquals(2, result.limit)
         assertTrue(result.items.isEmpty())
-        assertTrue(filter.captured.toString().contains("TECH"))
-        assertTrue(filter.captured.toString().contains("V211"))
+        val stages = pipeline.captured
+        assertTrue(stages.first().toString().contains("TECH"))
+        assertTrue(stages.first().toString().contains("V211"))
+        assertEquals(BsonDocument.parse("{\$sort: {playCount:-1, _id:1}}"), stages[2].toBsonDocument())
+        assertEquals(BsonDocument.parse("{\$skip:3}"), stages[3].toBsonDocument())
+        assertEquals(BsonDocument.parse("{\$limit:2}"), stages[4].toBsonDocument())
+    }
+
+    @Test
+    fun `recent searches and simple lists slice versions before sorting and pagination`() = runTest {
+        val pipeline = stubListing()
+        val call = mockk<ApplicationCall>(relaxed = true)
+        every { call.parameters } returns Parameters.build { append("sort", "UPDATED") }
+        coEvery { collection.countDocuments(any<Bson>(), any<CountOptions>()) } returns 0L
+        ModpackService.search(call)
+        val stages = pipeline.captured.drop(1).map { it.toBsonDocument() }
+        val projection = stages[0].getDocument("\$set")
+        assertTrue(projection.getDocument("versions").containsKey("\$concatArrays"))
+        assertEquals(BsonDocument.parse("{\$arrayElemAt:['\$versions.time',-1]}"), projection["lastUploadTime"])
+        assertEquals(BsonDocument.parse("{\$sort:{lastUploadTime:-1,_id:1}}"), stages[1])
+        assertEquals(listOf("\$set", "\$sort", "\$skip", "\$limit"), stages.map { it.firstKey })
+        ModpackService.listSimple()
+        assertEquals(stages.take(2), pipeline.captured.drop(1).map { it.toBsonDocument() })
     }
 
     @Test
@@ -444,12 +484,17 @@ class ModpackServiceQueryTest {
 
     @Test
     fun `list all and simple use empty results without author lookups`() = runTest {
-        val flow = mockk<FindFlow<Modpack>>()
-        every { collection.find(any<Bson>()) } returns flow
-        every { flow.sort(any()) } returns flow
-        coEvery { flow.collect(any()) } coAnswers { }
+        stubListing()
         assertTrue(ModpackService.listAll().isEmpty())
         assertTrue(ModpackService.listSimple(hasIconOnly = true).isEmpty())
+    }
+
+    private fun stubListing(): io.mockk.CapturingSlot<List<Bson>> {
+        val pipeline = slot<List<Bson>>()
+        val flow = mockk<AggregateFlow<Modpack>>()
+        every { collection.aggregate(capture(pipeline), Modpack::class.java) } returns flow
+        coEvery { flow.collect(any()) } coAnswers { }
+        return pipeline
     }
 
     private fun stubFind(items: List<Modpack>) {

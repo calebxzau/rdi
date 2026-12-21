@@ -2,6 +2,7 @@ package calebxzhou.rdi.master.service
 
 import calebxzhou.rdi.master.service.modpack.KotlinModBackup
 import calebxzhou.rdi.master.service.modpack.KotlinModChange
+import calebxzhou.rdi.master.service.modpack.migrateKotlinProvider
 import org.bson.BsonArray
 import org.bson.BsonDocument
 import org.bson.BsonInt64
@@ -22,6 +23,17 @@ class ModpackServiceKotlinBackupTest {
         .append("extraMods", BsonArray(listOf(BsonDocument("fileId", BsonString("old")))))
     private val after = before.clone().append("extraMods", BsonArray())
     private val change = KotlinModChange("host", before, after)
+
+    @Test
+    fun migrationPreservesVersionTimeAndMetadata() {
+        val version = BsonDocument("name", BsonString("1.0"))
+            .append("time", BsonInt64(1699999999123L))
+            .append("changelog", BsonString("原始更新说明"))
+        val provider = BsonDocument("slug", BsonString("kotlin-for-forge"))
+        val expected = version.clone().append("mods", BsonArray(listOf(provider)))
+        version.migrateKotlinProvider(provider)
+        assertEquals(expected, version)
+    }
 
     @Test
     fun roundTripGuardsIdentityAndLegacyBson(@TempDir dir: Path) {

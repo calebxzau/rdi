@@ -7,6 +7,7 @@ import calebxzhou.rdi.master.exception.ParamError
 import calebxzhou.rdi.master.net.*
 import calebxzhou.rdi.master.service.*
 import calebxzhou.rdi.master.service.PlayerService.getPlayerNames
+import com.mongodb.client.model.Aggregates
 import com.mongodb.client.model.Filters.*
 import com.mongodb.client.model.Projections
 import com.mongodb.client.model.Sorts
@@ -14,6 +15,7 @@ import com.mongodb.client.model.Updates
 import io.ktor.server.application.ApplicationCall
 import org.bson.types.ObjectId
 import org.bson.Document
+import org.bson.conversions.Bson
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.toList
@@ -139,28 +141,10 @@ object ModpackQueryService {
             else -> and(filters)
         }
 
-        val sortDef = when (sort) {
-            Modpack.SearchSort.RELEVANCE -> when {
-                keyword.isNotBlank() -> Sorts.orderBy(
-                    Sorts.descending(Modpack::playCount.name),
-                    Sorts.descending("${Modpack::versions.name}.${Modpack.Version::time.name}"),
-                    Sorts.ascending(Modpack::name.name)
-                )
-
-                else -> Sorts.descending("${Modpack::versions.name}.${Modpack.Version::time.name}")
-            }
-
-            Modpack.SearchSort.UPDATED -> Sorts.descending("${Modpack::versions.name}.${Modpack.Version::time.name}")
-            Modpack.SearchSort.POPULAR -> Sorts.descending(Modpack::playCount.name)
-            //Modpack.SearchSort.NAME -> Sorts.ascending(Modpack::name.name)
-        }
-
         val total = dbcl.countDocuments(filter).toInt()
-        val modpacks = dbcl.find(filter)
-            .sort(sortDef)
-            .skip(offset)
-            .limit(limit)
-            .toList()
+        val pipeline = listingPipeline(filter, sort, keyword.isNotBlank()) +
+            listOf(Aggregates.skip(offset), Aggregates.limit(limit))
+        val modpacks = dbcl.aggregate<Modpack>(pipeline).toList()
         val items = toModpackVoList(modpacks)
 
         return Modpack.SearchResultVo(
@@ -172,8 +156,40 @@ object ModpackQueryService {
         )
     }
 
+    // Uploads append to versions. Only the last upload should affect summary ordering,
+    // even if an older version was edited more recently. Never use this for detail queries.
+    private fun listingPipeline(
+        filter: Bson,
+        sort: Modpack.SearchSort = Modpack.SearchSort.UPDATED,
+        hasKeyword: Boolean = false,
+    ): List<Bson> {
+        val versions = Modpack::versions.name
+        val array = Document("\$ifNull", listOf("\$$versions", emptyList<Any>()))
+        val lastVersion = Document("\$slice", listOf(array, -1))
+        // Keep the most recent playable version too, but sort only by the last upload.
+        val playable = Document("\$filter", Document("input", array)
+            .append("cond", Document("\$eq", listOf("\$\$this.status", Modpack.Status.OK.name))))
+        val lastOk = Document("\$slice", listOf(playable, -1))
+        val summary = Document("\$concatArrays", listOf(lastOk, lastVersion))
+        val updated = Sorts.descending("lastUploadTime")
+        val popular = Sorts.descending(Modpack::playCount.name)
+        val tie = Sorts.ascending(Modpack::_id.name)
+        val order = when {
+            sort == Modpack.SearchSort.POPULAR -> Sorts.orderBy(popular, tie)
+            sort == Modpack.SearchSort.RELEVANCE && hasKeyword ->
+                Sorts.orderBy(popular, updated, Sorts.ascending(Modpack::name.name), tie)
+            else -> Sorts.orderBy(updated, tie)
+        }
+        return listOf(
+            Aggregates.match(filter),
+            Document("\$set", Document(versions, summary)
+                .append("lastUploadTime", Document("\$arrayElemAt", listOf("\$versions.time", -1)))),
+            Aggregates.sort(order)
+        )
+    }
+
     suspend fun listAll(): List<Modpack.BriefVo> {
-        val modpacks = dbcl.find(modernListingFilter()).toList()
+        val modpacks = dbcl.aggregate<Modpack>(listingPipeline(modernListingFilter())).toList()
         return toModpackVoList(modpacks)
     }
 
@@ -183,8 +199,7 @@ object ModpackQueryService {
         } else {
             Document()
         }
-        return dbcl.find(filter)
-            .sort(Sorts.descending("${Modpack::versions.name}.${Modpack.Version::time.name}"))
+        return dbcl.aggregate<Modpack>(listingPipeline(filter))
             .toList()
             .map { modpack ->
                 Modpack.ListSimpleVo(
@@ -248,38 +263,23 @@ object ModpackQueryService {
 
         val authorNames = modpacks.map { it.authorId }.getPlayerNames()
 
-        return modpacks.map { pack ->
-            Modpack.BriefVo(
-                pack._id,
-                name = pack.name,
-                authorId = pack.authorId,
-                authorName = authorNames[pack.authorId] ?: "未知作者",
-                modCount = pack.versions.maxOfOrNull { it.mods.size } ?: 0,
-                fileSize = pack.versions.lastOrNull()?.totalSize ?: 0L,
-                playCount = pack.playCount,
-                lastUpdatedTime = pack.versions.lastOrNull()?.time ?: 0L,
-                icon = pack.iconUrl,
-                mcVer = pack.mcVer,
-                modloader = pack.modloader,
-                info = pack.info,
-                categories = pack.categories,
-                latestVersion = pack.versions.lastOrNull { it.status == Modpack.Status.OK }?.name
-            )
-        }
+        return modpacks.map { pack -> pack.brief(authorNames[pack.authorId]) }
     }
 
-    suspend fun Modpack.toBriefVo(): Modpack.BriefVo {
-        val authorName = PlayerService.getName(authorId) ?: "未知作者"
+    suspend fun Modpack.toBriefVo(): Modpack.BriefVo = brief(PlayerService.getName(authorId))
+
+    private fun Modpack.brief(authorName: String?): Modpack.BriefVo {
+        val latest = versions.lastOrNull()
         return Modpack.BriefVo(
             _id,
             name = name,
             authorId = authorId,
-            authorName = authorName,
+            authorName = authorName ?: "未知作者",
             mcVer = mcVer,
-            modCount = versions.maxOfOrNull { it.mods.size } ?: 0,
-            fileSize = versions.lastOrNull()?.totalSize ?: 0L,
+            modCount = latest?.mods?.size ?: 0,
+            fileSize = latest?.totalSize ?: 0L,
             playCount = playCount,
-            lastUpdatedTime = versions.lastOrNull()?.time ?: 0L,
+            lastUpdatedTime = latest?.time ?: 0L,
             icon = iconUrl,
             modloader = modloader,
             info = info,
@@ -296,7 +296,7 @@ object ModpackQueryService {
             name = name,
             authorId = authorId,
             authorName = authorName,
-            modCount = versions.maxOfOrNull { it.mods.size } ?: 0,
+            modCount = versions.lastOrNull()?.mods?.size ?: 0,
             playCount = playCount,
             sourceUrl = sourceUrl,
             icon = iconUrl,

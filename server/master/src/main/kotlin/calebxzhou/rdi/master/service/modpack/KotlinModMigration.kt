@@ -8,7 +8,6 @@ import com.mongodb.client.model.Updates.set
 import org.bson.BsonArray
 import org.bson.BsonDocument
 import org.bson.BsonDocumentReader
-import org.bson.BsonInt64
 import org.bson.codecs.DecoderContext
 import java.nio.file.Path
 
@@ -21,6 +20,13 @@ private inline fun <reified T> BsonDocument.decode(): T =
 
 // Retain the original BSON for other mods, including fields unknown to this Master.
 private fun BsonArray.withoutKotlin() = BsonArray(filterNot { ManagedKotlin.matches(it.asDocument().decode<Mod>()) })
+
+// Runtime maintenance must preserve the author's version timestamp and other metadata.
+internal fun BsonDocument.migrateKotlinProvider(managed: BsonDocument) {
+    val mods = getArray("mods", BsonArray()).withoutKotlin()
+    mods.add(managed)
+    this["mods"] = BsonArray(mods.sortedBy { it.asDocument().getString("slug").value.lowercase() })
+}
 
 /** Offline maintenance only. Finish and verify the backup before updating any document. */
 internal suspend fun migrateKotlinMods(backup: Path?) {
@@ -40,11 +46,7 @@ internal suspend fun migrateKotlinMods(backup: Path?) {
         pack.versions.forEachIndexed { index, version ->
             val old = version.mods.filter(ManagedKotlin::matches)
             if (old == listOf(target)) return@forEachIndexed
-            val v = after.getArray("versions")[index].asDocument()
-            val mods = v.getArray("mods", BsonArray()).withoutKotlin()
-            mods.add(managed)
-            v["mods"] = BsonArray(mods.sortedBy { it.asDocument().getString("slug").value.lowercase() })
-            v["time"] = BsonInt64(System.currentTimeMillis())
+            after.getArray("versions")[index].asDocument().migrateKotlinProvider(managed)
             versions++
             println("整合包 ${pack._id} ${pack.name} ${version.name} -> ${target.fileId} ${if (old.isEmpty()) "添加" else "替换"}")
         }
