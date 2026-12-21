@@ -382,7 +382,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; run the join test with modpack_upload_draft_test right away, without inspecting the jars first; when it fails, find the mod in the error and the logs, fix its side with modpack_upload_draft_edit and test again until it passes; check the client mods it then asks about; modpack_upload_draft_submit once the player agreed.";
+const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; before the first join test, use modpack_upload_draft_exec with read_only=true to scan the draft configuration for custom startup videos, loading animations and loading screen replacements. Use a writable call to disable only the relevant options in the draft wherever supported to restore Forge's default loading screen. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher handles media optimization automatically. Run the join test with modpack_upload_draft_test without inspecting the jars first; when it fails, find the mod in the error and the logs, fix its side with modpack_upload_draft_edit and test again until it passes; check the client mods it then asks about; modpack_upload_draft_submit once the player agreed.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];

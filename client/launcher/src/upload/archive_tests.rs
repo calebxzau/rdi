@@ -411,3 +411,113 @@ fn server_file_changes_are_private_and_reach_server_test_and_archive() {
     assert!(entries.contains(&("server/config/b.toml".into(), b"ok".to_vec())));
     assert!(entries.contains(&("overrides/config/a.toml".into(), b"base".to_vec())));
 }
+
+#[test]
+fn wav_upload_only_silences_audio_over_nine_seconds() {
+    let dir = TestDir::new("rdi-upload-wav");
+    let root = dir.join("pack");
+    let silence = include_bytes!("../../assets/empty.wav");
+    let mut exact = silence[..44].to_vec();
+    exact.resize(44 + 9 * 32000, 7);
+    exact[4..8].copy_from_slice(&288036u32.to_le_bytes());
+    exact[40..44].copy_from_slice(&288000u32.to_le_bytes());
+    let mut long = exact.clone();
+    long.extend_from_slice(&[7, 7]);
+    long[4..8].copy_from_slice(&288038u32.to_le_bytes());
+    long[40..44].copy_from_slice(&288002u32.to_le_bytes());
+    let mut streamed = long.clone();
+    streamed.splice(36..36, *b"JUNK\x01\0\0\0x\0");
+    streamed[4..8].fill(255);
+    streamed[50..54].fill(255);
+    let nested = zip_bytes(&[("assets/music.wav", &long), ("assets/short.wav", &exact)]);
+    write(&root, &[
+        ("overrides/config/menu.WAV", &streamed),
+        ("overrides/config/broken.wav", b"RIFF"),
+        ("overrides/config/short.wav", silence),
+        ("overrides/mods/music.jar", &nested),
+        ("overrides/resourcepacks/music.zip", &nested),
+        ("overrides/resourcepacks/loose/music.wav", &long),
+    ]);
+    let (built, _) = build(&dir, &Input { root: &root, base_name: "wav", server_extras: &[], excluded: &[], client_extras: &[] });
+    let files: BTreeMap<_, _> = read_archive(&built.unwrap()).into_iter().collect();
+    for path in ["overrides/config/menu.WAV", "overrides/resourcepacks/loose/music.wav"] {
+        assert_eq!(files[path].as_slice(), silence);
+    }
+    assert_eq!(files["overrides/config/broken.wav"], b"RIFF");
+    assert_eq!(files["overrides/config/short.wav"].as_slice(), silence);
+    for path in ["overrides/mods/music.jar", "overrides/resourcepacks/music.zip"] {
+        let entries: BTreeMap<_, _> = read_zip(&files[path]).into_iter().collect();
+        assert_eq!(entries["assets/music.wav"].as_slice(), silence);
+        assert_eq!(entries["assets/short.wav"], exact);
+    }
+}
+
+#[test]
+fn animation_upload_keeps_paths_and_skips_encoding_replaced_frames() {
+    let dir = TestDir::new("rdi-upload-animation");
+    let root = dir.join("pack");
+    let png = include_bytes!("../../assets/blank.png");
+    let jpeg = include_bytes!("../../assets/blank.jpg");
+    let mut image = png.to_vec();
+    image.resize(70_000, 42);
+    let mut photo = jpeg.to_vec();
+    photo.resize(70_000, 42);
+    let names: Vec<_> = (1..=30).map(|i| format!("{i:05}.jpg")).collect();
+    let mut photos: Vec<_> = names.iter().map(|name| (name.as_str(), photo.as_slice())).collect();
+    photos.push(("film.json", b"metadata"));
+    let frames = zip_bytes(&photos);
+    let mut assets: Vec<_> = names.iter().enumerate().map(|(i, _)| format!("gui/background/anima_{i}.PNG")).collect();
+    assets.reverse();
+    let mut inner: Vec<_> = assets.iter().map(|name| (name.as_str(), image.as_slice())).collect();
+    inner.extend([
+        ("assets/startup/frames.zip", frames.as_slice()),
+        ("assets/video/movie.bin", b"DMCV\0\0\0\x01video"),
+        ("assets/video/other.dqvideo", b"not DMCV"),
+        ("assets/video/movie-poster.jpg", b"poster"),
+    ]);
+    let jar = zip_bytes(&inner);
+    write(&root, &[
+        ("overrides/mods/test.jar", &jar),
+        ("overrides/resourcepacks/pack.zip", &jar),
+        ("overrides/config/splash.dmcvideo", b"DMCVdata"),
+        ("overrides/config/renamed.mov", b"DMCVdata"),
+        ("overrides/config/normal.mov", b"movie"),
+    ]);
+    for name in &assets {
+        write(&root, &[(name, &image)]);
+    }
+    let (built, _) = build(&dir, &Input { root: &root, base_name: "animation", server_extras: &[], excluded: &[], client_extras: &[] });
+    let files: BTreeMap<_, _> = read_archive(&built.unwrap()).into_iter().collect();
+    assert!(files["overrides/config/splash.dmcvideo"].is_empty());
+    assert!(files["overrides/config/renamed.mov"].is_empty());
+    assert!(!files.contains_key("overrides/config/normal.mov"));
+    for name in &assets {
+        assert_eq!(files[name].as_slice(), png);
+    }
+    for path in ["overrides/mods/test.jar", "overrides/resourcepacks/pack.zip"] {
+        let entries: BTreeMap<_, _> = read_zip(&files[path]).into_iter().collect();
+        assert!(entries["assets/video/movie.bin"].is_empty());
+        assert_eq!(entries["assets/video/other.dqvideo"], b"not DMCV");
+        assert_eq!(entries["assets/video/movie-poster.jpg"], b"poster");
+        for name in &assets {
+            assert_eq!(entries[name].as_slice(), png);
+        }
+        let frames: BTreeMap<_, _> = read_zip(&entries["assets/startup/frames.zip"]).into_iter().collect();
+        assert_eq!(frames["film.json"], b"metadata");
+        for name in &names {
+            assert_eq!(frames[name].as_slice(), jpeg);
+        }
+    }
+    assert!(std::fs::read(root.join("overrides/mods/test.jar")).unwrap() == jar);
+}
+
+#[test]
+#[ignore = "Local media fixtures only. RDI_UPLOAD_MEDIA_DIR must contain a copy of the pack's unrecognised files."]
+fn local_upload_media_archive() {
+    let root = PathBuf::from(std::env::var_os("RDI_UPLOAD_MEDIA_DIR").unwrap());
+    let dir = TestDir::new("rdi-upload-media");
+    let input = Input { root: &root, base_name: "media", server_extras: &[], excluded: &[], client_extras: &[] };
+    let (built, _, _) = with_ctx(&dir.join("work"), |_, _, _| panic!("unexpected network request"), |ctx| archive::build(ctx, &archive::Unprocessed, &input));
+    let mut output = std::fs::File::create_new(std::env::var_os("RDI_UPLOAD_MEDIA_OUT").unwrap()).unwrap();
+    std::io::copy(&mut std::fs::File::open(built.unwrap()).unwrap(), &mut output).unwrap();
+}

@@ -3,6 +3,7 @@
 //! `readResourcepackFile`, `readResourcepackEntry`, `verifyMatchedExtraSources` and
 //! `findOversizedUnpackedResourcepacks`. The two encoders (PNG to AVIF, OGG to Opus) are behind
 //! `Media`; stage A4 supplies them. Blocking, like `reader`.
+use super::animation;
 use super::mods::client_entry_path;
 use super::policy::{self, SaveRegions};
 use super::reader::{self, Context, EmbeddedExtra, Progress};
@@ -239,7 +240,7 @@ fn resourcepack_bytes(media: &dyn Media, lower: &str, name: &str, size: u64, pre
     if lower.ends_with(".mp3") {
         return Ok(Some(EMPTY_MP3.to_vec()));
     }
-    if !ogg && size > RESOURCEPACK_MAX {
+    if !ogg && !lower.ends_with(".wav") && size > RESOURCEPACK_MAX {
         return Ok(None);
     }
     let processed = match preprocessed {
@@ -251,6 +252,8 @@ fn resourcepack_bytes(media: &dyn Media, lower: &str, name: &str, size: u64, pre
             let raw = read()?;
             if ogg {
                 media.ogg(raw, name)?
+            } else if lower.ends_with(".wav") {
+                super::wav::process(raw)
             } else if lower.ends_with(".png") {
                 media.png(raw, name)
             } else {
@@ -271,6 +274,8 @@ fn plain_bytes(media: &dyn Media, lower: &str, name: &str, preprocessed: Option<
         Ok(media.png(read()?, name))
     } else if lower.ends_with(".ogg") {
         media.ogg(read()?, name)
+    } else if lower.ends_with(".wav") {
+        Ok(super::wav::process(read()?))
     } else if lower.ends_with(".mp3") {
         Ok(EMPTY_MP3.to_vec())
     } else {
@@ -279,9 +284,9 @@ fn plain_bytes(media: &dyn Media, lower: &str, name: &str, preprocessed: Option<
 }
 
 /// `processNestedZip`: a zip or jar of the pack rewritten entry by entry. `preserve` keeps a
-/// resource pack's entries (only MP3 files are emptied); `mca_only` keeps everything but the
-/// region files of saves, which become empty.
-fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, preserve: bool, mca_only: bool) -> Result<Vec<u8>> {
+/// resource pack's entries except filtered media. Attached server archives retain
+/// their contents except for save regions, DMCV files and animation sequences.
+fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, relative_path: &str, preserve: bool, server_archive: bool) -> Result<Vec<u8>> {
     let label = file.display().to_string();
     let source = Mutex::new(zip::ZipArchive::new(std::fs::File::open(file)?).with_context(|| format!("无法读取{label}"))?);
     struct Entry {
@@ -311,14 +316,21 @@ fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, preserve: bool, mca
         zip.by_index(index)?.read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    let processed = if preserve || mca_only {
+    let replacements = {
+        let mut zip = source.lock().unwrap();
+        animation::scan(ctx, relative_path, entries.iter().filter(|e| !e.directory).map(|e| (e.index, e.relative.as_str(), e.size)), |i, limit, buf| {
+            zip.by_index(i)?.take(limit).read_to_end(buf)?;
+            Ok(())
+        })?
+    };
+    let processed = if preserve || server_archive {
         BTreeMap::new()
     } else {
         let inputs: Vec<&Entry> = entries
             .iter()
             .filter(|e| !e.directory && !e.relative.trim().is_empty())
             .filter(|e| jar || !policy::contains_cache_directory(&e.relative, false))
-            .filter(|e| is_asset(&e.relative.to_lowercase()))
+            .filter(|e| !replacements.contains_key(&e.index) && is_asset(&e.relative.to_lowercase()))
             .collect();
         let names: Vec<String> = inputs.iter().map(|e| e.relative.clone()).collect();
         preprocess(ctx, media, &names, &|i| read(inputs[i].index), &|_, _, _| {})?
@@ -332,7 +344,7 @@ fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, preserve: bool, mca
         }
         let lower = relative.to_lowercase();
         let logged = format!("{label}!/{relative}");
-        if !preserve && !mca_only && !jar && policy::contains_cache_directory(relative, entry.directory) {
+        if !preserve && !server_archive && !jar && policy::contains_cache_directory(relative, entry.directory) {
             log_skip(&logged, entry.directory, "目录名包含cache");
             continue;
         }
@@ -341,11 +353,8 @@ fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, preserve: bool, mca
             out.file(relative, &[], entry.time)?;
             continue;
         }
-        if mca_only {
-            if entry.directory { out.directory(relative)? } else { out.file(relative, &read(entry.index)?, entry.time)? }
-            continue;
-        }
-        if !preserve && policy::skip_entry(&lower, entry.directory, !jar, &[]) {
+        let replacement = replacements.get(&entry.index);
+        if !server_archive && !preserve && policy::skip_upload_entry(&lower, entry.directory, !jar, &[], replacement.is_some_and(|b| b.is_empty())) {
             log_skip(&logged, entry.directory, "压缩包内容过滤规则");
             continue;
         }
@@ -353,9 +362,23 @@ fn nested_zip(ctx: &Context, media: &dyn Media, file: &Path, preserve: bool, mca
             out.directory(relative)?;
             continue;
         }
+        if let Some(bytes) = replacement {
+            out.file(relative, bytes, entry.time)?;
+            continue;
+        }
         let raw = || read(entry.index);
-        let bytes = if preserve {
-            if lower.ends_with(".mp3") { EMPTY_MP3.to_vec() } else { raw()? }
+        let bytes = if lower.ends_with(".zip") || lower.ends_with(".jar") {
+            animation::embedded(ctx, raw()?, &format!("{relative_path}/{relative}"))?
+        } else if server_archive {
+            raw()?
+        } else if preserve {
+            if lower.ends_with(".mp3") {
+                EMPTY_MP3.to_vec()
+            } else if lower.ends_with(".wav") {
+                super::wav::process(raw()?)
+            } else {
+                raw()?
+            }
         } else if relative.split('/').next() == Some("resourcepacks") {
             match resourcepack_bytes(media, &lower, relative, entry.size, processed.get(relative), &raw)? {
                 Some(bytes) => bytes,
@@ -517,9 +540,24 @@ fn write(ctx: &Context, media: &dyn Media, input: &Input, target: &Path) -> Resu
     }
 
     ctx.phase("正在预处理整合包资源文件");
+    let mut candidates = Vec::new();
+    for (index, (path, relative, is_dir)) in entries.iter().enumerate() {
+        ctx.cancel.check()?;
+        if *is_dir || under(relative, &excluded_sources) || under(relative, &oversized) || policy::contains_cache_directory(relative, false) {
+            continue;
+        }
+        candidates.push((index, relative.as_str(), std::fs::metadata(path)?.len()));
+    }
+    let replacements = animation::scan(ctx, "", candidates.into_iter(), |index, limit, buf| {
+        std::fs::File::open(&entries[index].0)?.take(limit).read_to_end(buf)?;
+        Ok(())
+    })?;
     // `isExcludedBeforePreprocess`: what the archive leaves out is not encoded either.
     let assets: Vec<&(PathBuf, String, bool)> = entries
         .iter()
+        .enumerate()
+        .filter(|(index, _)| !replacements.contains_key(index))
+        .map(|(_, entry)| entry)
         .filter(|(_, relative, is_dir)| {
             if *is_dir || relative.trim().is_empty() || !is_asset(&relative.to_lowercase()) {
                 return false;
@@ -545,7 +583,7 @@ fn write(ctx: &Context, media: &dyn Media, input: &Input, target: &Path) -> Resu
         let fraction = written as f32 / total as f32;
         (ctx.progress)(Progress::Percent(format!("正在写入整合包文件{}({written}/{total}) {}", file_name(relative), percent(fraction)), 0.5 + fraction * 0.5));
     };
-    for (path, relative, is_dir) in &entries {
+    for (index, (path, relative, is_dir)) in entries.iter().enumerate() {
         ctx.cancel.check()?;
         let (relative, is_dir) = (relative.as_str(), *is_dir);
         if relative.trim().is_empty() {
@@ -563,7 +601,7 @@ fn write(ctx: &Context, media: &dyn Media, input: &Input, target: &Path) -> Resu
             log_skip(relative, is_dir, "资源包超过大小限制");
             continue;
         }
-        entry(ctx, media, &mut out, path, relative, is_dir, &processed, &retained, &regions)?;
+        entry(ctx, media, &mut out, path, relative, is_dir, &processed, &retained, &regions, replacements.get(&index).copied())?;
         written += 1;
         wrote(written, relative);
     }
@@ -587,7 +625,17 @@ fn write(ctx: &Context, media: &dyn Media, input: &Input, target: &Path) -> Resu
             continue;
         }
         let archive = extra.source.extension().is_some_and(|e| ["zip", "jar"].iter().any(|x| e.to_string_lossy().eq_ignore_ascii_case(x)));
-        let bytes = if archive { nested_zip(ctx, media, &extra.source, false, true)? } else { std::fs::read(&extra.source)? };
+        let bytes = if archive {
+            nested_zip(ctx, media, &extra.source, &relative, false, true)?
+        } else {
+            let bytes = std::fs::read(&extra.source)?;
+            if bytes.starts_with(b"DMCV") {
+                tracing::info!(name = relative, size = bytes.len(), "上传时清空启动视频");
+                Vec::new()
+            } else {
+                bytes
+            }
+        };
         out.file(&relative, &bytes, time)?;
         written += 1;
         wrote(written, &relative);
@@ -608,13 +656,14 @@ fn entry(
     processed: &BTreeMap<String, Vec<u8>>,
     retained: &[String],
     regions: &SaveRegions,
+    replacement: Option<&[u8]>,
 ) -> Result<()> {
     let lower = relative.to_lowercase();
     if policy::is_disabled(relative, is_dir) {
         log_skip(relative, is_dir, "文件已禁用（.disabled）");
         return Ok(());
     }
-    if policy::skip_entry(&lower, is_dir, true, retained) {
+    if policy::skip_upload_entry(&lower, is_dir, true, retained, replacement.is_some_and(|b| b.is_empty())) {
         log_skip(relative, is_dir, "上传过滤规则");
         return Ok(());
     }
@@ -631,12 +680,15 @@ fn entry(
     {
         return Ok(());
     }
+    if let Some(bytes) = replacement {
+        return out.file(relative, bytes, time);
+    }
     let effective_lower = effective.to_lowercase();
     let nested = lower.ends_with(".zip") || lower.ends_with(".jar");
     let read = || -> Result<Vec<u8>> { Ok(std::fs::read(path)?) };
     if effective_lower == "resourcepacks" || effective_lower.starts_with("resourcepacks/") {
         let bytes = if nested {
-            Some(nested_zip(ctx, media, path, starts_with_ignore_case(&effective, "resourcepacks/"), false)?).filter(|b| b.len() as u64 <= RESOURCEPACK_MAX)
+            Some(nested_zip(ctx, media, path, relative, starts_with_ignore_case(&effective, "resourcepacks/"), false)?).filter(|b| b.len() as u64 <= RESOURCEPACK_MAX)
         } else {
             resourcepack_bytes(media, &lower, relative, std::fs::metadata(path)?.len(), processed.get(relative), &read)?
         };
@@ -648,7 +700,7 @@ fn entry(
             }
         };
     }
-    let bytes = if nested { nested_zip(ctx, media, path, false, false)? } else { plain_bytes(media, &lower, relative, processed.get(relative), &read)? };
+    let bytes = if nested { nested_zip(ctx, media, path, relative, false, false)? } else { plain_bytes(media, &lower, relative, processed.get(relative), &read)? };
     out.file(relative, &bytes, time)
 }
 

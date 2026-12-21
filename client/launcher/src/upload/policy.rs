@@ -46,6 +46,12 @@ pub fn quest_lang_disallowed(lower: &str, directory: bool) -> bool {
 
 /// `shouldSkipEntry`. `raw_lower` is the lower case path inside the pack.
 pub fn skip_entry(raw_lower: &str, directory: bool, skip_cache: bool, retained_shader_configs: &[String]) -> bool {
+    skip_upload_entry(raw_lower, directory, skip_cache, retained_shader_configs, false)
+}
+
+/// A DMCV placeholder keeps its path even under a conventional movie extension.
+/// All other exclusions (including disabled content and shader packs) still apply.
+pub(super) fn skip_upload_entry(raw_lower: &str, directory: bool, skip_cache: bool, retained_shader_configs: &[String], dmcv: bool) -> bool {
     let lower = game_path_lower(raw_lower);
     let retained = retained_shader_configs.iter().any(|p| lower == p.to_lowercase().replace('\\', "/"));
     if DISALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p)) && !retained {
@@ -57,7 +63,9 @@ pub fn skip_entry(raw_lower: &str, directory: bool, skip_cache: bool, retained_s
     if lower.strip_prefix("config/").is_some_and(excluded_config) {
         return true;
     }
-    DISALLOWED_KEYWORDS.iter().any(|k| lower.contains(k)) || lower.ends_with(".mp4") || lower.ends_with(".mov") || quest_lang_disallowed(&lower, directory)
+    DISALLOWED_KEYWORDS.iter().any(|k| lower.contains(k))
+        || (!dmcv && (lower.ends_with(".mp4") || lower.ends_with(".mov")))
+        || quest_lang_disallowed(&lower, directory)
 }
 
 /// `isDisabledFile`: a file whose last extension is `disabled`.

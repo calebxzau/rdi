@@ -176,6 +176,9 @@ fn a_draft_still_reading_has_no_mod_lines() {
     let checked = text("modpack_upload_draft_create", reading.clone());
     assert!(checked.starts_with("Created upload draft draft_id=d9: reading the modpack (task_id=t50). Nothing is uploaded yet."), "{checked}");
     assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: follow task_id=t50 with task_get, then call modpack_upload_draft_get."), "{checked}");
+    let scan = checked.find("modpack_upload_draft_exec").unwrap();
+    assert!(scan < checked.find("modpack_upload_draft_test").unwrap());
+    assert!(checked.contains("Preserve gameplay settings") && checked.contains("Do not modify jars"));
     assert!(!checked.contains("Mods:"));
     let rows = render("modpack_upload_draft_get", &json!({"mods": "all"}), &reading);
     assert!(rows.ends_with("\nThe mod rows come once the pack is read."), "{rows}");

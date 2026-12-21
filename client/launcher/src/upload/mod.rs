@@ -32,6 +32,8 @@ pub mod source;
 pub mod submit;
 pub mod tester;
 pub mod testrun;
+mod animation;
+mod wav;
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]

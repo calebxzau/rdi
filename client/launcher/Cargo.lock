@@ -4594,6 +4594,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "imagesize",
  "libloading",
  "lru",
  "md-5 0.10.6",
