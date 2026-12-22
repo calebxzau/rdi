@@ -194,6 +194,11 @@ fn initialize_list_unknown_tool_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
     assert_eq!(init["result"]["serverInfo"]["version"], "9.9.9");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    let status_first = instructions.find("Call launcher_status_get first.").unwrap();
+    let upload_entry = instructions.find("For uploads, reuse a matching draft").unwrap();
+    assert!(status_first < upload_entry, "{instructions}");
+    assert!(instructions.contains("modpack_upload_draft_create with the supplied path, without repacking the export"));
     let newest = live.rpc(json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2099-01-01"}}));
     assert_eq!(newest["id"], "a");
     assert_eq!(newest["result"]["protocolVersion"], protocol::PROTOCOL_VERSION);
@@ -209,12 +214,9 @@ fn initialize_list_unknown_tool_and_notifications() {
         let description = tool["description"].as_str().unwrap();
         assert!(!description.is_empty());
         let name = tool["name"].as_str().unwrap();
-        if name.starts_with("modpack_upload_") {
-            assert!(description.contains("all file changes in the current draft"), "{name}");
-            assert!(description.contains("Never rebuild the ZIP"), "{name}");
-            assert!(description.contains("modpack_upload_draft_exec"), "{name}");
-            assert!(description.contains("modpack_upload_draft_edit"), "{name}");
-        }
+        let edits_draft = matches!(name, "modpack_upload_draft_create" | "modpack_upload_draft_exec" | "modpack_upload_draft_edit");
+        assert_eq!(description.contains("preserve the original export and shared cache"), edits_draft, "{name}");
+        assert_eq!(description.contains("Never rebuild the ZIP or recreate the draft to apply changes"), edits_draft, "{name}");
     }
 
     let unknown = live.rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_host","arguments":{}}}));
@@ -226,6 +228,45 @@ fn initialize_list_unknown_tool_and_notifications() {
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], protocol::PARSE_ERROR);
     let batch = live.rpc(json!([{"jsonrpc":"2.0","id":5,"method":"ping"}]));
     assert_eq!(batch["error"]["code"], protocol::INVALID_REQUEST);
+}
+
+#[test]
+fn upload_tool_descriptions_guide_evidence_based_testing() {
+    let list = tools::list();
+    let tools = list["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+    let description = |name: &str| tool(name)["description"].as_str().unwrap();
+
+    let analyze = description("modpack_upload_draft_analyze");
+    assert!(analyze.contains("review loading_configs candidates and the related mods"), "{analyze}");
+    assert!(analyze.contains("Only when they give a lead, use modpack_upload_draft_exec with read_only=true"), "{analyze}");
+    assert!(analyze.contains("only supported startup-video or loading-animation settings"), "{analyze}");
+    assert!(analyze.contains("Preserve gameplay settings, other visuals and JARs"), "{analyze}");
+    assert!(!analyze.contains("Forge"), "{analyze}");
+
+    let test = description("modpack_upload_draft_test");
+    let sample = test.find("modpack_upload_test_diagnose with target=client and thread_dump=true").unwrap();
+    let cancel = test.find("task_cancel if active").unwrap();
+    let terminal = test.find("terminal task_get result").unwrap();
+    let record = test.find("Retry the unchanged join once with diagnostics=exceptions").unwrap();
+    let inspect = test.find("modpack_upload_test_diagnose with target=client before editing").unwrap();
+    assert!(sample < cancel && cancel < terminal && terminal < record && record < inspect, "{test}");
+    assert!(test.contains("client appears stalled after the server is ready and has yet to connect"), "{test}");
+    assert!(test.contains("background image alone does not implicate a menu mod"), "{test}");
+    assert!(test.contains("Wait while loading progresses."), "{test}");
+    assert!(test.contains("Resolve a blocking dialog or investigate a confirmed JVM blockage before retrying."), "{test}");
+    assert!(test.contains("two ineffective fixes for the same symptom"), "{test}");
+
+    let diagnose = tool("modpack_upload_test_diagnose");
+    assert!(diagnose["inputSchema"]["properties"].get("diagnostics").is_none());
+    assert_eq!(tool("modpack_upload_draft_test")["inputSchema"]["properties"]["diagnostics"]["enum"], json!(["exceptions"]));
+    let evidence = description("modpack_upload_test_diagnose");
+    assert!(evidence.contains("specific JAR, class or call path for bytecode_inspect or mod_file_inspect"), "{evidence}");
+
+    let submit = description("modpack_upload_draft_submit");
+    assert!(submit.contains("after the player approves the form and mod sides"), "{submit}");
+    assert!(submit.contains("only if no join test has started"), "{submit}");
+    assert!(submit.contains("Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list"), "{submit}");
 }
 
 #[test]

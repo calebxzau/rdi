@@ -184,7 +184,7 @@ fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
         "reviewed_risks":{"type":"boolean","description":"Set true after reviewing this draft's current high-risk evidence to proceed despite advisory findings. No extra player confirmation is needed for review."},
-        "diagnostics":{"type":"string","enum":["exceptions"],"description":"Join only. Record JFR exception stacks from client startup. Omit for a normal test. Inspect with modpack_upload_test_diagnose before retrying."},
+        "diagnostics":{"type":"string","enum":["exceptions"],"description":"Join only. Record JFR exception stacks from client startup. Omit for a normal test."},
         "reuse_server":{"type":"boolean","default":false,"description":"Opt in on both runs. Keep a ready local test server for up to 3 minutes after a client startup failure. Only unchanged server mods and draft files may reuse it."},
         "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
         "required": ["draft_id"], "additionalProperties": false})
@@ -263,7 +263,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "task_get",
-        description: "Wait up to 25 seconds for a task update. Returns early on stage changes, warnings or completion. While it runs, repeat with the returned after_event number. Use wait_seconds=0 to inspect immediately.",
+        description: "Wait for a task update. Returns early on stage changes, warnings or completion. While it runs, repeat with the returned after_event number. Default wait_seconds is 25, max 120. Use wait_seconds=0 for an immediate snapshot. Follow any suggested next action for a draft test.",
         schema: task_get_schema,
     },
     Tool {
@@ -333,7 +333,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_create",
-        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: call first with the path and any player-selected update_modpack_id. Otherwise the tool checks the plaza by name and targets an exact match for a new version. Tell the player the target and version. Ask them to choose among similar names. Request introduction, icon and categories only for a new pack. The tool fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. Downloads and preflight run automatically. Other drafts remain available.",
+        description: "Create a local upload draft (上传草稿) from the supplied path and any player-selected update_modpack_id. Reuse a matching draft if one exists. Otherwise the launcher matches the plaza by name when no ID is supplied. Tell the player the target and version, ask them to choose among similar names, and request an introduction, categories and an icon only for a new pack. Follow the returned reading task with task_get, then inspect the draft. Downloads and preflight begin automatically. No upload starts here.",
         schema: upload_check_schema,
     },
     Tool {
@@ -343,7 +343,10 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_analyze",
-        description: "Review local preflight before starting Java. Default issues sorted by risk. Use view=files or embedded with query and detail=true for bytecode evidence, view=size for large files and saves. Strict predicates, content, dependencies, scripts and history are evidence. Verify guards and versions before editing. A task_id means wait via task_get and query again. Static analysis cannot replace joining.",
+        description: "Review local preflight before starting Java. Use view=files or embedded with query and detail=true for relevant bytecode, view=size for large files and saves. \
+Verify channel predicates, guards, dependencies, versions and content on each side before editing mod sides. If a task_id is returned, wait via task_get and query again. \
+Before the first join, review loading_configs candidates and the related mods. Only when they give a lead, use modpack_upload_draft_exec with read_only=true to check the relevant settings. \
+Disable only supported startup-video or loading-animation settings in the draft. Preserve gameplay settings, other visuals and JARs.",
         schema: super::preflight::schema,
     },
     Tool {
@@ -362,7 +365,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_edit",
-        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Use mod_changes to add, delete, change versions or edit mod fields without rewriting the export. List changes invalidate passed tests. Run draft_analyze after edits to download missing jars and refresh risks. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
+        description: "Change the draft form, recognized mods and their sides, or attach a server pack. Use mod_changes to add, delete, change versions or edit mod fields. Mod changes invalidate passed tests. Review modpack_upload_draft_analyze after edits and retest. Returns updated form problems, server check, mod counts and tests.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -372,17 +375,27 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_test_diagnose",
-        description: "Inspect one draft test process. Returns recent output, CPU time, reports, Windows window titles and JVM thread evidence when available. With diagnostics=exceptions, target=client includes ranked JFR exceptions even without thread_dump. Inspect before cancellation or retry. A stall or handled exception alone does not establish a failure.",
+        description: "Inspect one draft test process. Reads recent output, CPU time, reports and Windows window titles. Use thread_dump=true for a fresh JVM sample while it runs. \
+When the test recorded JFR exceptions, target=client includes ranked exceptions even without thread_dump. Inspect while the process is live when possible. \
+Use logs, JFR or preflight evidence to identify a specific JAR, class or call path for bytecode_inspect or mod_file_inspect. Avoid broad decompilation and repeated thread dumps.",
         schema: diagnose_schema,
     },
     Tool {
         name: "modpack_upload_draft_test",
-        description: "Run a local join (default) or server-only check. Review modpack_upload_draft_analyze first. If result=preflight, wait for that task then call test again. If result=review, resolve the risks or set reviewed_risks=true after checking evidence. Before the first join, use modpack_upload_draft_exec read-only to find custom startup videos, loading animations and loading screens. Disable only supported loading options in the draft. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher optimizes media automatically. Missing jars download automatically. Tell the player a game window will open and to leave it running. A join passes after 30 responsive seconds in the world. Follow task_get with after_event, diagnose warnings or stalls with modpack_upload_test_diagnose and cancel with task_cancel. Correlate logs with channel predicates, guards, dependencies, versions and content before changing sides. A background image or responsive render thread cannot identify a faulty menu mod. If the server is ready but the client never connects and thread dumps are inconclusive, retry unchanged once with diagnostics=exceptions. QuickPlay exceptions in CompletableFuture may never reach the log. Inspect client diagnostics before cancelling. After two failed fixes for the same symptom stop speculative changes. Escalate to exception recording if applicable, then report blockers if there is no new evidence. Do not remove mods or inject diagnostic scripts without evidence. Retest fixes.",
+        description: "Run a local join (default) or server-only check after reviewing modpack_upload_draft_analyze. If result=preflight, wait for that task and call test again. \
+If result=review, address confirmed risks or set reviewed_risks=true after checking evidence. Tell the player to leave the game window open. The join passes after 30 responsive seconds in the world. \
+If the client appears stalled after the server is ready and has yet to connect, call modpack_upload_test_diagnose with target=client and thread_dump=true. A background image alone does not implicate a menu mod. \
+Wait while loading progresses. Resolve a blocking dialog or investigate a confirmed JVM blockage before retrying. \
+If those checks leave the stall unexplained and exception recording has not been tried, use task_cancel if active and wait for a terminal task_get result. \
+Retry the unchanged join once with diagnostics=exceptions on this tool, then read modpack_upload_test_diagnose with target=client before editing. \
+Retest fixes. After two ineffective fixes for the same symptom, stop guessing and report the blocker if there is no new evidence. Require evidence before removing mods or adding diagnostic scripts.",
         schema: upload_test_schema,
     },
     Tool {
         name: "modpack_upload_draft_submit",
-        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. A server pack may skip the join test only if no join test has started on this draft. Otherwise the join test must pass with the current mod sides. After a failure, fix the draft and rerun the join test before submitting. Returns a task id; follow it with task_get. Failures retain the draft. If published, retry installs only. Call it only after the player agreed to the form and the mod sides.",
+        description: "Publish the draft and install it locally after the player approves the form and mod sides. A draft with a server pack may skip the join test only if no join test has started. \
+Otherwise the current draft must pass the join test. Follow task_get. Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list. \
+If the task fails, inspect the retained draft. After publication, retry only local installation.",
         schema: draft_id_schema,
     },
     Tool {
@@ -422,7 +435,7 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
-const DRAFT_EDIT_RULE: &str = "Make all file changes in the current draft. Use modpack_upload_draft_exec for files and modpack_upload_draft_edit for recognized mods and form fields. Keep the original export and shared cache untouched. Never rebuild the ZIP or recreate the draft to apply changes. Submission packages the draft automatically.";
+const DRAFT_EDIT_RULE: &str = "Keep changes in the current draft and preserve the original export and shared cache. Never rebuild the ZIP or recreate the draft to apply changes.";
 
 /// The `tools/list` result.
 pub fn list() -> Value {
@@ -434,7 +447,7 @@ pub fn list() -> Value {
             if t.name == "mod_search" {
                 description.push_str(&format!(" Supported targets: {}.", super::mod_catalog::target_labels()));
             }
-            if t.name.starts_with("modpack_upload_") {
+            if matches!(t.name, "modpack_upload_draft_create" | "modpack_upload_draft_exec" | "modpack_upload_draft_edit") {
                 description.push(' ');
                 description.push_str(DRAFT_EDIT_RULE);
             }
