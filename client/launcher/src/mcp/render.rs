@@ -95,7 +95,11 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
         "modpack_upload_draft_exec" => return command_output(value),
-        "modpack_upload_test_diagnose" => s(value).to_owned(),
+        "modpack_upload_test_diagnose" => {
+            let mut out = s(&value["diagnostic"]).to_owned();
+            test_feedback_lines(&mut out, value, "");
+            out
+        }
         "modpack_upload_draft_edit" => edited(value),
         "modpack_upload_draft_mod_download" => downloads(value),
         "modpack_upload_draft_test" => test_started(value),
@@ -400,7 +404,9 @@ fn task(v: &Value) -> String {
             let _ = write!(out, " About {seconds}s remaining.");
         }
     }
-    if let Some(cursor) = v["event_id"].as_u64() && matches!(s(&v["status"]), "queued" | "running") {
+    if v["next_action"].is_object() {
+        test_feedback_lines(&mut out, v, "");
+    } else if let Some(cursor) = v["event_id"].as_u64() && matches!(s(&v["status"]), "queued" | "running") {
         let _ = write!(out, "\nCall task_get again with id={} and after_event={cursor}.", s(&v["id"]));
     }
     out
@@ -573,6 +579,28 @@ fn mod_counts(v: &Value) -> Option<String> {
     Some(line)
 }
 
+fn test_feedback_lines(out: &mut String, v: &Value, indent: &str) {
+    if let Some(attempts) = v["join_attempts"].as_u64() {
+        let _ = write!(
+            out,
+            "\n{indent}Join attempts {attempts}, stage {}, JFR {}.",
+            s(&v["stage"]),
+            s(&v["jfr_status"])
+        );
+    }
+    let repeat = &v["repeated_failure"];
+    if let Some(count) = repeat["count"].as_u64().filter(|n| *n >= 2) {
+        let _ = write!(
+            out,
+            "\n{indent}Same evidence in {count} consecutive failed join tests through attempt {} at {}. {}",
+            repeat["last_attempt"], s(&repeat["stage"]), s(&repeat["evidence"])
+        );
+    }
+    if let Some(instruction) = present(&v["next_action"]["instruction"]) {
+        let _ = write!(out, "\n{indent}Next: {instruction}");
+    }
+}
+
 /// The tests; with `console`, also the last lines of the ones that did not pass.
 fn tests_lines(out: &mut String, tests: &Value, console: bool) {
     out.push_str("\nTests:");
@@ -611,6 +639,9 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
         }
         if let Some(text) = present(&t["diagnostic"]) {
             let _ = write!(out, "\n    {text}");
+        }
+        if key == "join" {
+            test_feedback_lines(out, t, "    ");
         }
         if key == "server" && status == "not_run" {
             out.push_str(" (optional, the join test covers it)");

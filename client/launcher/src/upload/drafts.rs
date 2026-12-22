@@ -376,7 +376,7 @@ impl Draft {
             "problems": self.problems,
             "preflight": preflight,
             "notice": self.notice,
-            "tests": self.tests.view(),
+            "tests": self.tests.view(&self.id),
         });
         if let Some(pack) = &mut self.pack {
             let mut missing = 0;
@@ -602,7 +602,7 @@ impl Drafts {
     pub fn list(&self) -> Value {
         let rows=self.lock().values().map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
             "status":match d.phase {Phase::Reading{..}=>"reading",Phase::Failed(_)=>"failed",Phase::Ready if d.tests.busy()=>"testing",Phase::Ready=>"ready"},
-            "published":d.published,"test":d.tests.view()["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
+            "published":d.published,"test":d.tests.view(&d.id)["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
         json!({"drafts":rows})
     }
 

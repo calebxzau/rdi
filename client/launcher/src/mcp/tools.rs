@@ -821,6 +821,20 @@ async fn get_task(context: &Context, arguments: &Value) -> Result<Value> {
     for key in ["events", "event_id", "transfer"] {
         summary[key] = task[key].clone();
     }
+    if let Some(details) = task["details"].as_object() {
+        summary.as_object_mut().unwrap().extend(details.clone());
+        if matches!(summary["status"].as_str(), Some("queued" | "running"))
+            && (summary["next_action"]["kind"] == "wait" || summary["next_action"]["kind"] == "retry_exceptions" || task["cancel_requested"] == true)
+        {
+            let cursor = summary["event_id"].as_u64().unwrap_or_default();
+            summary["next_action"] = json!({
+                "kind": "wait",
+                "tool": "task_get",
+                "arguments": {"id": id, "after_event": cursor},
+                "instruction": format!("Call task_get again with id={id} and after_event={cursor}."),
+            });
+        }
+    }
     Ok(summary)
 }
 
@@ -1014,6 +1028,7 @@ async fn draft_view(context: &Context, id: &str) -> Result<Value> {
 
 async fn diagnose(context: &Context, arguments: &Value) -> Result<Value> {
     use crate::upload::testrun::Target;
+    anyhow::ensure!(arguments.get("diagnostics").is_none(), "Pass diagnostics=exceptions to modpack_upload_draft_test when starting a join test.");
     let (target, server) = match optional_string(arguments, "target")?.as_deref().unwrap_or("client") {
         "client" => (Target::Join, false),
         "server" => (Target::Server, true),
@@ -1027,9 +1042,10 @@ async fn diagnose(context: &Context, arguments: &Value) -> Result<Value> {
     let dump = bool_arg(arguments, "thread_dump")?;
     let id = draft_id(arguments)?.to_owned();
     let drafts = context.drafts.clone();
+    let tasks = context.tasks.clone();
     tokio::task::spawn_blocking(move || {
         let tests = drafts.with(&id, |draft| Ok(draft.tests.clone()))?;
-        tests.diagnose(target, server, tail as usize, dump).map(Value::String)
+        tests.diagnose(&id, target, server, tail as usize, dump, &tasks)
     }).await.context("Could not run test diagnostics.")?
 }
 

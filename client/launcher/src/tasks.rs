@@ -92,6 +92,10 @@ pub struct Context {
     pub cancel: Cancellation,
 }
 impl Context {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn progress(&self, message: impl Into<String>, fraction: Option<f32>) {
         let mut entries = self.manager.0.lock().unwrap();
         if let Some(e) = entries.iter_mut().find(|e| e.id == self.id) {

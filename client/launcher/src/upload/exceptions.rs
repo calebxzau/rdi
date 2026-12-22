@@ -5,13 +5,39 @@ use anyhow::{Context, Result, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JfrStatus {
+    Off,
+    Pending,
+    Recording,
+    Available,
+    Unavailable,
+}
+
+impl JfrStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pending => "pending",
+            Self::Recording => "recording",
+            Self::Available => "available",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
 
 pub(super) struct Recording {
     java: PathBuf,
     dir: PathBuf,
     relative: String,
     reading: Mutex<()>,
+    started: AtomicBool,
+    snapshot_ready: AtomicBool,
 }
 
 impl Recording {
@@ -27,7 +53,27 @@ impl Recording {
             dir,
             relative,
             reading: Mutex::new(()),
+            started: AtomicBool::new(false),
+            snapshot_ready: AtomicBool::new(false),
         }))
+    }
+
+    pub fn line(&self, line: &str) {
+        if line.contains("[jfr,startup]") && line.contains("Started recording") {
+            self.started.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn status(&self, active: bool) -> JfrStatus {
+        if self.snapshot_ready.load(Ordering::Acquire) {
+            JfrStatus::Available
+        } else if !active {
+            JfrStatus::Unavailable
+        } else if self.started.load(Ordering::Acquire) {
+            JfrStatus::Recording
+        } else {
+            JfrStatus::Pending
+        }
     }
 
     pub fn jvm_args(&self) -> Vec<String> {
@@ -69,12 +115,16 @@ impl Recording {
     }
 
     pub fn snapshot(&self, client: &Proc) -> Result<()> {
-        if client.alive() {
-            self.dump(client, true)?;
+        let result = if client.alive() {
+            self.dump(client, true).map(|_| ())
         } else {
-            ensure!(has_data(&self.dir.join("exit.jfr")), "The client exited without a JFR recording.");
+            anyhow::ensure!(has_data(&self.dir.join("exit.jfr")), "The client exited without a JFR recording.");
+            Ok(())
+        };
+        if result.is_ok() {
+            self.snapshot_ready.store(true, Ordering::Release);
         }
-        Ok(())
+        result
     }
 
     pub fn report(&self, client: Option<&Proc>) -> Result<String> {
@@ -82,20 +132,33 @@ impl Recording {
             .reading
             .try_lock()
             .map_err(|_| anyhow::anyhow!("A client JFR report is already running."))?;
-        let (file, source) = if let Some(client) = client.filter(|c| c.alive()) {
-            (self.dump(client, false)?, "live snapshot")
-        } else if has_data(&self.dir.join("exit.jfr")) {
-            (self.dir.join("exit.jfr"), "client exit")
-        } else if has_data(&self.dir.join("final.jfr")) {
-            (self.dir.join("final.jfr"), "before client shutdown")
-        } else {
-            let path = self.dir.join("live.jfr");
-            ensure!(has_data(&path), "No client exception snapshot survived shutdown.");
-            (path, "earlier snapshot only")
+        let live = client.filter(|c| c.alive()).map(|client| self.dump(client, false));
+        let saved = [
+            ("exit.jfr", "client exit"),
+            ("final.jfr", "before client shutdown"),
+            ("live.jfr", "earlier snapshot only"),
+        ];
+        let (file, source) = match live {
+            Some(Ok(file)) => (file, "live snapshot"),
+            _ => match saved
+                .into_iter()
+                .map(|(name, source)| (self.dir.join(name), source))
+                .find(|(file, _)| has_data(file))
+            {
+                Some(saved) => saved,
+                None => {
+                    self.snapshot_ready.store(false, Ordering::Release);
+                    return Err(live
+                        .and_then(Result::err)
+                        .unwrap_or_else(|| anyhow::anyhow!("No client exception snapshot survived shutdown.")));
+                }
+            },
         };
-        let report = read_recording(&self.java, &file)?;
+        let report = read_recording(&self.java, &file);
+        self.snapshot_ready.store(report.is_ok(), Ordering::Release);
         Ok(format!(
-            "Client JFR exceptions ({source}). These may be handled. Check the stack and timing against the failed stage.\n{report}"
+            "Client JFR exceptions ({source}). These may be handled. Check the stack and timing against the failed stage.\n{}",
+            report?
         ))
     }
 }
@@ -165,8 +228,10 @@ mod tests {
         assert!(args.contains("jdk.JavaExceptionThrow#stackTrace=true") && args.contains("jdk.JavaErrorThrow#stackTrace=true"));
         assert!(!args.contains("settings=profile"));
         assert_ne!(recording.dir, Recording::new(&root, &java).unwrap().dir);
-        monitor.record_exceptions(recording);
+        assert_eq!(recording.status(true).name(), "pending");
+        monitor.record_exceptions(recording.clone());
         assert!(monitor.diagnose(0, None, false).contains("No client exception snapshot"));
+        assert_eq!(recording.status(false).name(), "unavailable");
         assert!(!monitor.describe(0, None).contains("JFR"));
     }
 
@@ -203,15 +268,21 @@ mod tests {
             .current_dir(&root)
             .stdout(Stdio::piped())
             .spawn()?;
-        let ready = BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .any(|line| line.is_ok_and(|s| s == "ready"));
+        let ready = BufReader::new(child.stdout.take().unwrap()).lines().any(|line| {
+            line.is_ok_and(|s| {
+                monitor.line(&s);
+                s == "ready"
+            })
+        });
+        let started = recording.status(true);
         let client = Arc::new(Proc::new(child, false));
         let live = monitor.diagnose(0, Some(&client), false);
         let saved = recording.snapshot(&client);
         client.stop()?;
         assert!(ready, "{live}");
+        assert_eq!(started.name(), "recording");
         saved?;
+        assert_eq!(recording.status(false).name(), "available");
         let stopped = monitor.diagnose(0, None, false);
         assert!(
             live.contains("live snapshot") && stopped.contains("before client shutdown"),

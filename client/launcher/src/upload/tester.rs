@@ -9,7 +9,7 @@
 //! `mc_install::server`, installed first when it is missing (Kotlin's separate 下载测试服务端 task,
 //! inline here). The join test runs both and lets the client join the server (`upload::join`).
 use super::diagnostics::Monitor;
-use super::exceptions::Recording;
+use super::exceptions::{JfrStatus, Recording};
 use super::join::{self, Action, Join, Peer};
 use super::testrun::{self, Line, State, Status, Target};
 use crate::mc_install::server::{self as test_server, ServerRuntime};
@@ -22,6 +22,10 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+#[path = "test_feedback.rs"]
+mod feedback;
+use feedback::RepeatedFailure;
 
 const FABRIC_STOP_WAIT: Duration = Duration::from_secs(20);
 const FORCE_STOP_WAIT: Duration = Duration::from_secs(5);
@@ -138,6 +142,10 @@ struct Slot {
     cancel: Option<Cancellation>,
     /// The folders of the latest run, the server's first.
     dirs: Vec<PathBuf>,
+    record_exceptions: bool,
+    recording: Option<Arc<Recording>>,
+    failure_evidence: Option<String>,
+    repeated_failure: Option<RepeatedFailure>,
 }
 
 impl Slot {
@@ -236,14 +244,33 @@ impl Tests {
             let slot = inner.slot(target);
             let task = slot.state.task.take();
             slot.monitors.clear();
+            slot.recording = None;
+            slot.repeated_failure = None;
+            slot.failure_evidence = None;
             slot.state = State::default();
             slot.state.task = task;
         }
     }
 
-    pub fn view(&self) -> Value {
+    pub fn view(&self, draft_id: &str) -> Value {
         let inner = self.lock();
-        json!({"join": inner.join.view(), "server": inner.server.view(),"reusable_server":inner.warm.is_some()})
+        let mut join = inner.join.view();
+        feedback::extend(&mut join, inner.join.feedback(draft_id));
+        if join["next_action"]["kind"] == "review_draft" {
+            // The agent already has the draft. Do not send it back to draft_get in a loop.
+            join["next_action"] = json!({
+                "kind": "confirm_submission",
+                "instruction": "Check the form and mod sides with the player. Submit only after approval.",
+            });
+        }
+        json!({"join": join, "server": inner.server.view(),"reusable_server":inner.warm.is_some()})
+    }
+
+    fn publish_feedback(&self, ctx: &Context, draft_id: &str, run: u64) {
+        let inner = self.lock();
+        if inner.join.run == run {
+            ctx.details(inner.join.feedback(draft_id));
+        }
     }
 
     /// `close`: no new run starts, running ones are cancelled and their processes stopped.
@@ -291,9 +318,15 @@ impl Tests {
         slot.signature = signature;
         slot.processes.clear();
         slot.monitors.clear();
+        slot.record_exceptions = false;
+        slot.recording = None;
+        slot.failure_evidence = None;
         slot.cancel = None;
         slot.state = State::default();
         slot.state.status = Status::Running;
+        if target == Target::Join {
+            slot.state.stage = Some("preflight");
+        }
         slot.state.push_line(if target == Target::Join { "[RDI] 启动进服测试..." } else { "[RDI] 启动测试服务器..." });
         Ok(slot.run)
     }
@@ -340,15 +373,53 @@ impl Tests {
         }
     }
 
-    pub fn diagnose(&self, target: Target, server: bool, tail: usize, dump: bool) -> Result<String> {
-        let (monitor, process) = {
+    pub fn diagnose(
+        &self,
+        draft_id: &str,
+        target: Target,
+        server: bool,
+        tail: usize,
+        dump: bool,
+        tasks: &crate::tasks::Manager,
+    ) -> Result<Value> {
+        let (run, monitor, process) = {
             let mut inner = self.lock();
             let slot = inner.slot(target);
             let index = usize::from(!server);
-            let monitor = slot.monitors.get(index).ok_or_else(|| anyhow!("This test process has not started yet."))?;
-            (monitor.clone(), slot.processes.get(index).filter(|_| slot.active).cloned())
+            (slot.run, slot.monitors.get(index).cloned(), slot.processes.get(index).filter(|_| slot.active).cloned())
         };
-        Ok(monitor.diagnose(tail, process.as_ref(), dump))
+        let diagnostic = monitor.as_ref().map(|m| m.diagnose(tail, process.as_ref(), dump));
+        let mut inner = self.lock();
+        let join_attempts = inner.join.run;
+        let slot = inner.slot(target);
+        ensure!(slot.run == run, "The test run changed while reading diagnostics. Check the current draft.");
+        let mut response = json!({
+            "draft_id": draft_id,
+            "target": if !server { "client" } else if target == Target::Join { "join_server" } else { "server" },
+            "status": slot.state.status.name(),
+            "task_id": slot.state.task,
+            "diagnostic": diagnostic.unwrap_or_else(|| "No diagnostics have been captured for this test process yet.".into()),
+        });
+        if target == Target::Join {
+            let feedback = slot.feedback(draft_id);
+            if slot.state.status != Status::NotRun && let Some(task) = &slot.state.task {
+                tasks.update_details(task, feedback.clone());
+            }
+            feedback::extend(&mut response, feedback);
+        } else {
+            response["stage"] = json!(slot.state.stage.unwrap_or(match slot.state.status {
+                Status::NotRun => "not_run",
+                Status::Passed => "complete",
+                _ => "server_start",
+            }));
+            response["join_attempts"] = json!(join_attempts);
+            response["jfr_status"] = json!(JfrStatus::Off.name());
+            response["next_action"] = json!({
+                "kind": "review_draft", "tool": "modpack_upload_draft_get", "arguments": {"draft_id": draft_id},
+                "instruction": format!("Check the server test result with modpack_upload_draft_get draft_id={draft_id}."),
+            });
+        }
+        Ok(response)
     }
 
     /// The target's folders of the run before go.
@@ -388,10 +459,14 @@ impl Tests {
     }
 
     fn set_stage(&self, target: Target, run: u64, stage: join::Stage) {
+        self.set_phase(target, run, stage.name());
+    }
+
+    fn set_phase(&self, target: Target, run: u64, stage: &'static str) {
         let mut inner = self.lock();
         let slot = inner.slot(target);
         if slot.run == run {
-            slot.state.stage = Some(stage.name());
+            slot.state.stage = Some(stage);
         }
     }
 
@@ -513,6 +588,9 @@ impl Tests {
             }
             slot.state.status = if failed { Status::Failed } else { Status::Stopped };
         }
+        if target == Target::Join {
+            slot.update_repeated_failure();
+        }
         if slot.state.status == Status::Passed {
             slot.state.stage = None;
         } else {
@@ -575,12 +653,19 @@ pub fn start(tests: &Tests, input: Input, needs: Needs, drafts: super::drafts::D
     let target = input.target;
     let mods = testrun::run_mods(&input.mods, input.fabric);
     let run = tests.begin(target, testrun::signature(&mods))?;
+    if target == Target::Join {
+        tests.lock().join.record_exceptions = needs.record_exceptions;
+    }
     let title = format!("{} {}", target.label(), input.name);
     let key = task_key(&input.draft_id, target);
     let (tasks, handle) = (needs.room.install.tasks.clone(), needs.room.install.runtime.clone());
     let worker = tests.clone();
     let started = Instant::now();
     let task = tasks.submit_steps(&handle, title, key, steps(target), move |ctx| {
+        if target == Target::Join {
+            worker.set_task(target, run, ctx.id(), ctx.cancel.clone());
+            worker.publish_feedback(&ctx, &input.draft_id, run);
+        }
         let preflight = super::analyze::Input {
             source: input.source.clone(),
             cache: needs.room.install.store.root.clone(),
@@ -621,10 +706,13 @@ pub fn start(tests: &Tests, input: Input, needs: Needs, drafts: super::drafts::D
             Ok(End::Exited(code)) => Some(*code),
             _ => None,
         };
-        if cancelled && result.is_err() {
+        if cancelled {
             worker.request_stop(target, run);
         }
-        let state = worker.end(target, run, exit, failure);
+        let state = worker.end(target, run, exit, if cancelled { None } else { failure });
+        if target == Target::Join {
+            worker.publish_feedback(&ctx, &input.draft_id, run);
+        }
         if let Some(report) = evidence {
             if state.status == Status::Failed && !cancelled {
                 match super::analyze::record_failure(&needs.room.play.database, &preflight, &report, &state) {
@@ -684,6 +772,10 @@ fn prepare_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
     let (deps, cancel) = (&needs.room, &ctx.cancel);
     let handle = &deps.install.runtime;
     let say = |line: String| tests.say(target, run, ctx, line);
+    if target == Target::Join {
+        tests.set_phase(target, run, "download_server");
+        tests.publish_feedback(ctx, &input.draft_id, run);
+    }
     ctx.step(0);
     let runtime = ServerRuntime::resolve(&input.mc_version, &input.loader).ok_or_else(|| anyhow!("不支持{} {}测试服务端", input.mc_version, input.loader))?;
     let (i, r) = (install.clone(), runtime);
@@ -698,6 +790,10 @@ fn prepare_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
         ensure!(handle.block_on(tokio::task::spawn_blocking(move || test_server::installed(&i, &r)))?, "测试服务端下载后仍不完整，请重试");
     }
     tests.check(target, run, cancel)?;
+    if target == Target::Join {
+        tests.set_phase(target, run, "prepare");
+        tests.publish_feedback(ctx, &input.draft_id, run);
+    }
     ctx.step(1);
     let unknown = mods.iter().filter(|m| m.side == crate::pack_install::mods::Side::Unknown).count();
     if unknown > 0 {
@@ -864,6 +960,7 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
     tests.check(target, run, cancel)?;
     // The port may be taken until the server binds it; the server then fails to start.
     let recording = needs.record_exceptions.then(|| Recording::new(&client_dir, &install.java)).transpose()?;
+    tests.lock().join.recording = recording.clone();
     let jvm_args = recording.as_ref().map(|r| r.jvm_args()).unwrap_or_default();
     let client_command = client_command(input, needs, &install, &client_dir, port, cancel, &say, &jvm_args)?;
     let free = crate::play::free_memory_mb();
@@ -880,7 +977,9 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
     if let Some(s) = &mut warm {
         processes.server = s.process.take();
     }
-    let end = run_join(tests, run, target, ctx, &machine, &mut processes, |side| {
+    tests.set_stage(target, run, if warm.is_some() { join::Stage::Client } else { join::Stage::Server });
+    tests.publish_feedback(ctx, &input.draft_id, run);
+    let end = run_join(tests, run, &input.draft_id, ctx, &machine, &mut processes, |side| {
         let (command, dir) = match side {
             Peer::Server => (&server_command, &server_dir),
             Peer::Client => (&client_command, &client_dir),
@@ -905,7 +1004,7 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
                 let monitor = Monitor::new(dir, &command[0], "client");
                 if let Some(recording) = &recording {
                     monitor.record_exceptions(recording.clone());
-                    ctx.event("Recording client JFR exceptions from startup. Inspect modpack_upload_test_diagnose target=client before cancelling or retrying.");
+                    ctx.event("The client was launched with startup JFR exception recording enabled.");
                 }
                 tests.lock().slot(target).monitors.push(monitor.clone());
                 let machine = machine.clone();
@@ -922,6 +1021,9 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
         };
         Ok(Proc::new(started.child, side == Peer::Server && graceful))
     });
+    if let Some(evidence) = machine.lock().unwrap_or_else(PoisonError::into_inner).failure_evidence() {
+        tests.lock().join.failure_evidence = Some(evidence);
+    }
     // The launcher force-stops the client, so dumponexit alone cannot preserve a stalled join.
     if let (Some(recording), Some(client)) = (&recording, &processes.client)
         && let Err(error) = recording.snapshot(client)
@@ -983,12 +1085,13 @@ impl Processes {
 pub(super) fn run_join(
     tests: &Tests,
     run: u64,
-    target: Target,
+    draft_id: &str,
     ctx: &Context,
     machine: &Mutex<Join>,
     processes: &mut Processes,
     spawn: impl Fn(Peer) -> Result<Proc>,
 ) -> Result<End> {
+    let target = Target::Join;
     let lock = || machine.lock().unwrap_or_else(PoisonError::into_inner);
     let start = |side: Peer| -> Result<Arc<Proc>> {
         let process = Arc::new(spawn(side)?);
@@ -1018,7 +1121,8 @@ pub(super) fn run_join(
                 join::Stage::Enter => (3, "已进服，等待客户端加载世界"),
                 join::Stage::Stay => (4, "已进入世界，检查客户端是否正常"),
             };
-            if let Some(monitor) = tests.lock().slot(target).monitors.last() { monitor.stage(); }
+            if let Some(monitor) = tests.lock().slot(target).monitors.get(usize::from(stage != join::Stage::Server)) { monitor.stage(); }
+            tests.publish_feedback(ctx, draft_id, run);
             ctx.step(step);
             tests.say(target, run, ctx, message.into());
             ctx.event(format!("The join test reached {}.", stage.name()));
@@ -1030,10 +1134,12 @@ pub(super) fn run_join(
         }
         let index = usize::from(processes.client.is_some());
         let monitor = tests.lock().slot(target).monitors.get(index).cloned();
-        if let (Some(monitor), Some(process)) = (monitor, processes.client.as_ref().or(processes.server.as_ref()))
-            && let Some(reason) = monitor.tick(process, ctx)
-        {
-            return Ok(End::Failed(reason));
+        if let (Some(monitor), Some(process)) = (monitor, processes.client.as_ref().or(processes.server.as_ref())) {
+            let failure = monitor.tick_join(process, ctx, || tests.publish_feedback(ctx, draft_id, run));
+            if let Some(reason) = failure {
+                tests.lock().join.failure_evidence = monitor.failure_evidence();
+                return Ok(End::Failed(reason));
+            }
         }
         let action = lock().tick(Instant::now());
         match action {
@@ -1202,3 +1308,7 @@ mod reuse_tests {
         assert!(server.ended_within(Duration::from_secs(5)));
     }
 }
+
+#[cfg(test)]
+#[path = "feedback_tests.rs"]
+mod feedback_tests;

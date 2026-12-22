@@ -8,8 +8,9 @@ use tokio::sync::watch;
 
 pub(super) struct Events {
     signal: watch::Sender<u64>,
-    history: VecDeque<(u64, String)>,
+    history: VecDeque<(u64, Option<String>)>,
     transfer: Option<Transfer>,
+    details: Option<Value>,
 }
 impl Default for Events {
     fn default() -> Self {
@@ -17,6 +18,7 @@ impl Default for Events {
             signal: watch::channel(0).0,
             history: VecDeque::new(),
             transfer: None,
+            details: None,
         }
     }
 }
@@ -79,6 +81,9 @@ mod tests {
 }
 impl Events {
     pub(super) fn record(&mut self, message: String) {
+        self.notify(Some(message));
+    }
+    fn notify(&mut self, message: Option<String>) {
         let id = *self.signal.borrow() + 1;
         if self.history.len() == 32 {
             self.history.pop_front();
@@ -142,6 +147,9 @@ impl Context {
     }
     pub fn event(&self, message: impl Into<String>) {
         self.update_events(|e| e.record(message.into()));
+    }
+    pub(crate) fn details(&self, details: Value) {
+        self.manager.update_details(&self.id, details);
     }
     pub fn upload_start(&self, initial: u64, total: u64) {
         let now = Instant::now();
@@ -207,6 +215,16 @@ impl Context {
     }
 }
 impl Manager {
+    pub(crate) fn update_details(&self, id: &str, details: Value) {
+        let mut entries = self.0.lock().unwrap();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id)
+            && entry.events.details.as_ref() != Some(&details)
+        {
+            entry.events.details = Some(details);
+            entry.events.notify(None);
+        }
+    }
+
     pub async fn wait_snapshot(&self, id: &str, after: u64, wait: Duration) -> Result<Value> {
         let until = Instant::now() + wait;
         loop {
@@ -228,8 +246,12 @@ impl Manager {
                     if events.history.front().is_some_and(|(id, _)| *id > after + 1) {
                         messages.push("Earlier events expired. Showing the most recent updates.");
                     }
-                    messages.extend(events.history.iter().filter(|(id, _)| *id > after).map(|(_, text)| text.as_str()));
+                    messages.extend(events.history.iter().filter(|(id, _)| *id > after).filter_map(|(_, text)| text.as_deref()));
                     value["events"] = json!(messages);
+                    if let Some(details) = &events.details {
+                        value["details"] = details.clone();
+                        value["cancel_requested"] = json!(entry.cancel.cancelled());
+                    }
                     if let Some(t) = &events.transfer
                         && entry.status < 2
                     {

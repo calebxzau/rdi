@@ -493,7 +493,7 @@ fn search_target_is_read_only_even_with_expired_neighbors() {
         d.form.name = "unsaved".into();
         d.dirty = true;
     });
-    let snapshot = || (drafts.touched(&id), drafts.inspect(&id, |d| (d.dirty, d.revision, d.tests.view())), std::fs::read(&path).unwrap());
+    let snapshot = || (drafts.touched(&id), drafts.inspect(&id, |d| (d.dirty, d.revision, d.tests.view(&id))), std::fs::read(&path).unwrap());
     let before = snapshot();
     drafts.age(IDLE + Duration::from_secs(1));
     let expected = Some(("V201".to_owned(), "forge".to_owned()));

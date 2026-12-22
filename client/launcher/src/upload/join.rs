@@ -111,6 +111,7 @@ struct Failure {
     message: String,
     cause: Cause,
     at: Instant,
+    specific: bool,
 }
 
 /// The state of one run.
@@ -170,14 +171,24 @@ impl Join {
     }
 
     fn fail(&mut self, message: String, cause: Cause, now: Instant) {
+        self.fail_with_evidence(message, cause, now, false);
+    }
+
+    fn fail_with_evidence(&mut self, message: String, cause: Cause, now: Instant, specific: bool) {
         match &mut self.failure {
             Some(first) if cause > first.cause => {
                 first.message = message;
                 first.cause = cause;
+                first.specific = specific;
             }
             Some(_) => {}
-            None => self.failure = Some(Failure { message, cause, at: now }),
+            None => self.failure = Some(Failure { message, cause, at: now, specific }),
         }
+    }
+
+    pub(super) fn failure_evidence(&self) -> Option<String> {
+        self.failure.as_ref().filter(|failure| failure.specific).map(|failure| super::diagnostics::safe(&failure.message))
+            .filter(|message| message != "[Sensitive line omitted]")
     }
 
     /// One console line of a process.
@@ -234,7 +245,12 @@ impl Join {
     fn channels(&mut self, line: &str, now: Instant) {
         static REJECTED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"Channels \[(.+)\] rejected their \w+ side version number$").unwrap());
         if let Some(found) = REJECTED.captures(line.trim_end()) {
-            self.fail(format!("两端的网络channel不匹配：{}", short(&found[1])), Cause::Reason, now);
+            self.fail_with_evidence(
+                format!("两端的网络channel不匹配：{}", short(&found[1])),
+                Cause::Reason,
+                now,
+                found[1].chars().count() <= REASON_LIMIT,
+            );
         }
     }
 
@@ -257,7 +273,9 @@ impl Join {
         }
         let gave_up = line.contains("Registry remapping failed!") || line.contains("Failed to load registry, closing connection");
         if gave_up && !self.missing.is_empty() {
-            self.fail(format!("客户端缺少服务端的注册项：{}", short(&self.missing.join(", "))), Cause::Reason, now);
+            let entries = self.missing.join(", ");
+            let specific = entries.chars().count() <= REASON_LIMIT;
+            self.fail_with_evidence(format!("客户端缺少服务端的注册项：{}", short(&entries)), Cause::Reason, now, specific);
         }
     }
 

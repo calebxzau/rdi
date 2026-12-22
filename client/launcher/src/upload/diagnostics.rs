@@ -49,6 +49,23 @@ pub(super) fn safe(line: &str) -> String {
 
 #[derive(Clone)]
 pub(super) struct Monitor(Arc<Mutex<State>>);
+
+#[derive(Default)]
+pub(super) struct Observation {
+    pub dialog: bool,
+    pub stalled: bool,
+    pub inconclusive: bool,
+    pub actionable: bool,
+    pub consulted: bool,
+    pub jfr_inspected: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Window {
+    display: String,
+    dialog: bool,
+}
+
 struct State {
     dir: PathBuf,
     jcmd: PathBuf,
@@ -62,7 +79,7 @@ struct State {
     fatal: Option<String>,
     latest_error: Option<String>,
     next: Instant,
-    windows: Vec<String>,
+    windows: Vec<Window>,
     cpu: Option<u64>,
     system: Option<sysinfo::System>,
     warning: bool,
@@ -71,6 +88,10 @@ struct State {
     sample: Option<Sample>,
     pending: bool,
     summary: Option<String>,
+    inspected: bool,
+    sampled_actionable: bool,
+    consulted: bool,
+    jfr_inspected: bool,
     pid: Option<u32>,
     recording: Option<Arc<Recording>>,
 }
@@ -100,6 +121,10 @@ impl Monitor {
             sample: None,
             pending: false,
             summary: None,
+            inspected: false,
+            sampled_actionable: false,
+            consulted: false,
+            jfr_inspected: false,
             pid: None,
             recording: None,
         })))
@@ -109,6 +134,9 @@ impl Monitor {
     }
     pub fn line(&self, line: &str) {
         let mut s = self.lock();
+        if let Some(recording) = &s.recording {
+            recording.line(line);
+        }
         let now = Instant::now();
         s.output = Some(now);
         let text = safe(line);
@@ -130,18 +158,74 @@ impl Monitor {
     }
     pub fn finish(&self) {
         let mut state = self.lock();
-        state.ended.get_or_insert_with(Instant::now);
+        if state.ended.is_none() {
+            state.ended = Some(Instant::now());
+            // A live inspection may precede the logs written during failure and shutdown.
+            state.consulted = false;
+        }
         state.system = None;
     }
     pub fn stage(&self) {
         let mut s = self.lock();
         s.since = Instant::now();
         s.last = s.since;
+        s.warning = false;
+        s.windows.clear();
+        s.sample = None;
+        s.summary = None;
+        s.next_dump = None;
+        s.inspected = false;
+        s.sampled_actionable = false;
+        s.consulted = false;
+        s.jfr_inspected = false;
+    }
+
+    pub fn observation(&self) -> Observation {
+        let s = self.lock();
+        let dialog = s.windows.iter().any(|w| w.dialog) || s.sample.as_ref().is_some_and(|sample| sample.dialog);
+        let actionable = dialog || s.fatal.is_some() || !s.files.is_empty() || s.sampled_actionable
+            || s.sample.as_ref().is_some_and(|sample| sample.deadlock);
+        let now = s.ended.unwrap_or_else(Instant::now);
+        let stalled = s.warning && now.duration_since(s.last) >= Duration::from_secs(60);
+        Observation {
+            dialog: s.ended.is_none() && dialog,
+            stalled: s.ended.is_none() && stalled,
+            inconclusive: stalled && s.inspected && !actionable,
+            actionable,
+            consulted: s.consulted,
+            jfr_inspected: s.jfr_inspected,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_stall(&self) {
+        let mut s = self.lock();
+        s.warning = true;
+        s.last -= Duration::from_secs(70);
+        s.summary = Some("Captured a JVM thread sample.".into());
+    }
+
+    pub fn failure_evidence(&self) -> Option<String> {
+        let s = self.lock();
+        s.lines.iter().rev().chain(&s.latest_error).find_map(|line| {
+            if line.chars().count() >= 500 {
+                return None;
+            }
+            let line = line.split_once("]: ").map_or(line.as_str(), |(_, msg)| msg).trim();
+            line.contains("DLC early runtime dependency is missing:").then(|| line.to_owned())
+        })
     }
     pub fn tick(&self, process: &Arc<Proc>, ctx: &Context) -> Option<String> {
+        self.tick_join(process, ctx, || {})
+    }
+
+    pub fn tick_join(&self, process: &Arc<Proc>, ctx: &Context, publish: impl FnOnce()) -> Option<String> {
+        let mut events = Vec::new();
         let mut s = self.lock();
         let now = Instant::now();
         if now < s.next && s.fatal.is_none() {
+            drop(s);
+            publish();
             return None;
         }
         s.next = now + Duration::from_secs(2);
@@ -165,7 +249,7 @@ impl Monitor {
             let name = path.display().to_string();
             if !s.files.contains(&name) && s.files.len() < 12 {
                 s.files.push(name.clone());
-                ctx.event(format!("The {side} wrote a diagnostic report at {name}."));
+                events.push(format!("The {side} wrote a diagnostic report at {name}."));
             }
             let mut data = Vec::new();
             if let Ok(file) = std::fs::File::open(path)
@@ -191,15 +275,21 @@ impl Monitor {
         }
         s.known = current;
         if let Some(reason) = &s.fatal {
+            let reason = reason.clone();
+            drop(s);
+            publish();
+            for event in events {
+                ctx.event(event);
+            }
             ctx.event(format!("The {side} could not start. {reason}"));
-            return Some(reason.clone());
+            return Some(reason);
         }
         let windows = windows(pid);
-        let dialog = windows.iter().find(|w| w.starts_with("Dialog "));
+        let dialog = windows.iter().find(|w| w.dialog);
         if let Some(window) = dialog
             && !s.windows.contains(window)
         {
-            ctx.event(format!("The {side} may need input. {window}"));
+            events.push(format!("A possible input dialog was detected on the {side}. {}", window.display));
         }
         let stalled = dialog.is_some() || now.duration_since(s.last) >= Duration::from_secs(60);
         s.windows = windows;
@@ -207,32 +297,36 @@ impl Monitor {
             s.warning = stalled;
             s.sample = None;
             s.summary = None;
+            s.inspected = false;
+            s.sampled_actionable = false;
+            s.consulted = false;
+            s.jfr_inspected = false;
             s.next_dump = stalled.then_some(now);
-            ctx.event(if stalled {
-                let hint = if s.recording.is_some() {
-                    " Read the client JFR exceptions before cancelling. If no new evidence emerges, report the blocker."
-                } else if side == "client" {
-                    " If the server is ready but the client never connects, check for a dialog, active loading or blocked threads. A background image alone does not implicate a menu mod. For inconclusive samples retry unchanged once with diagnostics=exceptions."
-                } else {
-                    ""
-                };
-                format!("The {side} may be stuck. Checking JVM threads. Use modpack_upload_test_diagnose for details.{hint}")
+            events.push(if stalled {
+                format!("A possible stall was detected on the {side}. Sampling JVM threads.")
             } else {
                 format!("The {side} is making progress again.")
             });
         }
-        if !s.pending && s.next_dump.is_some_and(|at| at <= now) {
+        let next = if !s.pending && s.next_dump.is_some_and(|at| at <= now) {
             s.pending = true;
             s.next_dump = None;
+            Some((s.jcmd.clone(), s.cpu, s.since, s.last))
+        } else {
+            None
+        };
+        drop(s);
+        publish();
+        for event in events {
+            ctx.event(event);
+        }
+        if let Some((jcmd, cpu, since, last)) = next {
             let (monitor, process, ctx) = (self.clone(), process.clone(), ctx.clone());
-            let jcmd = s.jcmd.clone();
-            let cpu = s.cpu;
-            let since = s.since;
             std::thread::spawn(move || {
                 let sample = sample(&process, &jcmd, cpu);
                 let mut s = monitor.lock();
                 s.pending = false;
-                if s.ended.is_some() || !s.warning || s.since != since {
+                if s.ended.is_some() || !s.warning || s.since != since || s.last != last {
                     return;
                 }
                 let summary = match sample {
@@ -246,8 +340,8 @@ impl Monitor {
                     }
                     Err(error) => format!("Thread sampling unavailable. {error}"),
                 };
+                s.summary = Some(summary.clone());
                 ctx.event(format!("The {side} diagnostic is ready. {summary}"));
-                s.summary = Some(summary);
             });
         }
         None
@@ -259,11 +353,23 @@ impl Monitor {
 
     // Only explicit MCP diagnostics run external tools. Draft views hold the test lock.
     pub fn diagnose(&self, tail: usize, process: Option<&Arc<Proc>>, dump: bool) -> String {
-        let recording = self.lock().recording.clone();
+        let (recording, since, sampled) = {
+            let s = self.lock();
+            (s.recording.clone(), s.since, s.summary.is_some())
+        };
         let report = recording.map(|r| {
             r.report(process.map(Arc::as_ref)).unwrap_or_else(|error| format!("JFR exception diagnostics unavailable. {error:#}"))
         });
-        let details = self.describe(tail, process.filter(|_| dump));
+        let (details, actionable) = self.describe_with_sample(tail, process.filter(|_| dump));
+        let mut s = self.lock();
+        if s.since == since {
+            s.consulted = true;
+            s.jfr_inspected |= report.is_some();
+            if s.warning && (sampled || actionable.is_some()) {
+                s.inspected = true;
+                s.sampled_actionable |= actionable.unwrap_or(false);
+            }
+        }
         match report {
             Some(report) => format!("{report}\n{details}"),
             None => details,
@@ -271,6 +377,10 @@ impl Monitor {
     }
 
     pub fn describe(&self, tail: usize, process: Option<&Arc<Proc>>) -> String {
+        self.describe_with_sample(tail, process).0
+    }
+
+    fn describe_with_sample(&self, tail: usize, process: Option<&Arc<Proc>>) -> (String, Option<bool>) {
         let s = self.lock();
         let now = s.ended.unwrap_or_else(Instant::now);
         let mut out = format!("The {} test process", s.side);
@@ -288,12 +398,15 @@ impl Monitor {
         if let Some(cpu) = s.cpu {
             out.push_str(&format!(" CPU time {cpu} ms."));
         }
-        if s.warning {
+        if s.warning && s.ended.is_none()
+            && (now.duration_since(s.last) >= Duration::from_secs(60) || s.windows.iter().any(|w| w.dialog))
+        {
             out.push_str(" Possible stall.");
         }
         for line in s
             .windows
             .iter()
+            .map(|w| &w.display)
             .chain(&s.files)
             .chain(&s.latest_error)
             .chain(&s.summary)
@@ -317,11 +430,15 @@ impl Monitor {
                     out.push('\n');
                     out.push_str(&sample.describe(None));
                     out.push_str(&sample.frames);
+                    return (out, Some(sample.deadlock || sample.dialog));
                 }
-                Err(e) => out.push_str(&format!("\nThread sampling unavailable. {e}")),
+                Err(e) => {
+                    out.push_str(&format!("\nThread sampling unavailable. {e}"));
+                    return (out, Some(false));
+                }
             }
         }
-        out
+        (out, None)
     }
 }
 
@@ -445,19 +562,19 @@ fn summarize(text: &str, cpu: Option<u64>) -> Sample {
 }
 
 #[cfg(not(windows))]
-fn windows(_: u32) -> Vec<String> {
+fn windows(_: u32) -> Vec<Window> {
     Vec::new()
 }
 
 #[cfg(windows)]
-fn windows(pid: u32) -> Vec<String> {
+fn windows(pid: u32) -> Vec<Window> {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
         UI::WindowsAndMessaging::*,
     };
     struct Search {
         pid: u32,
-        found: Vec<String>,
+        found: Vec<Window>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         // EnumWindows calls synchronously, with the pointer supplied below.
@@ -471,12 +588,9 @@ fn windows(pid: u32) -> Vec<String> {
                 let class = String::from_utf16_lossy(&buf[..len as usize]);
                 let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
-                let kind = if class == "#32770" || class.contains("Dialog") {
-                    "Dialog"
-                } else {
-                    "Window"
-                };
-                search.found.push(format!("{kind} {} ({class})", safe(&title)));
+                let dialog = class == "#32770" || class.contains("Dialog");
+                let kind = if dialog { "Dialog" } else { "Window" };
+                search.found.push(Window { dialog, display: format!("{kind} {} ({class})", safe(&title)) });
             }
         }
         1
@@ -563,6 +677,23 @@ mod tests {
         assert!(sample.deadlock && sample.frames.contains("loading-a") && sample.frames.contains("loading-b"));
         assert!(sample.frames.contains("Registry.wait") && !sample.frames.contains("secret"));
     }
+    #[test]
+    fn dialog_and_deadlock_evidence_prevent_an_inconclusive_stall() {
+        let root = crate::test_dir::TestDir::new("rdi-diagnose-blocked");
+        for (stack, dialog) in [("at javax.swing.JOptionPane.showMessageDialog", true), ("Found one Java-level deadlock:", false)] {
+            let client = Monitor::new(&root, "java", "client");
+            client.simulate_stall();
+            client.lock().sample = Some(summarize(stack, None));
+            client.diagnose(0, None, false);
+            let observed = client.observation();
+            assert_eq!(observed.dialog, dialog);
+            assert!(observed.actionable && !observed.inconclusive);
+            client.stage();
+            let clean = client.observation();
+            assert!(!clean.dialog && !clean.stalled && !clean.consulted && !clean.actionable);
+        }
+    }
+
     #[test]
     fn distinguishes_dialog_and_changing_stacks() {
         let a = summarize("\"Render thread\" #1\n  at Recipe.load()\n", Some(100));

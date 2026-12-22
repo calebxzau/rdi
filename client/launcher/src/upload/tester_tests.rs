@@ -156,7 +156,7 @@ fn join_run(server_is_up: bool, client: fn() -> std::process::Child, cancel: boo
     let task = tasks.submit_steps(runtime.handle(), "进服测试".into(), "join".into(), &steps, move |ctx| {
         let machine = Mutex::new(Join::new(Instant::now()));
         let mut processes = Processes::default();
-        let end = run_join(&worker, run, Target::Join, &ctx, &machine, &mut processes, |side| {
+        let end = run_join(&worker, run, "test-draft", &ctx, &machine, &mut processes, |side| {
             Ok(match side {
                 Peer::Server => {
                     if server_is_up {
@@ -191,7 +191,7 @@ fn a_join_run_whose_client_quits_fails_and_stops_both() {
     assert_eq!(text, "启动客户端阶段失败：测试客户端意外退出，退出代码3");
     assert_eq!(started.len(), 2);
     assert!(started.iter().all(|p| !p.alive()));
-    let view = tests.view();
+    let view = tests.view("test-draft");
     assert_eq!(view["join"]["stage"], "client_start");
 }
 
@@ -448,7 +448,7 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     let run = tests.begin(Target::Join, signature(&mods)).unwrap();
     assert_eq!(gate(true).as_deref(), Some("进服测试进行中"));
     tests.pass(Target::Join, run);
-    assert_eq!(tests.view()["join"]["status"], "running", "the game and the server are still closing");
+    assert_eq!(tests.view("test-draft")["join"]["status"], "running", "the game and the server are still closing");
     assert_eq!(gate(false).as_deref(), Some("进服测试进行中"));
     tests.end(Target::Join, run, None, None);
     assert_eq!(gate(false), None);
@@ -583,7 +583,7 @@ fn real_join_test() {
     let tests = drafts.with(&id, |d| Ok(d.tests.clone())).unwrap();
     let mut stage = String::new();
     while tests.running(Target::Join) {
-        let view = tests.view()["join"].clone();
+        let view = tests.view("test-draft")["join"].clone();
         if view["stage"].as_str().is_some_and(|s| s != stage) {
             stage = view["stage"].as_str().unwrap().to_owned();
             eprintln!("[{:?}] stage {stage}, free {} MB", started.elapsed(), crate::play::free_memory_mb());
