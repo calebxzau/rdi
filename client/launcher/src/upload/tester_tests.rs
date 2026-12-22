@@ -579,7 +579,7 @@ fn real_join_test() {
         uid: "000000000000000000000000".into(),
     };
     let started = Instant::now();
-    let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720), reuse_server: false, reviewed_revision: None }).unwrap();
+    let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720), reuse_server: false, record_exceptions: false, reviewed_revision: None }).unwrap();
     let tests = drafts.with(&id, |d| Ok(d.tests.clone())).unwrap();
     let mut stage = String::new();
     while tests.running(Target::Join) {

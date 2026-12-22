@@ -451,6 +451,14 @@ fn high_risks_are_shown_before_starting_any_java_process()->anyhow::Result<()>{
     assert!(!err,"{result}");
     assert_eq!(result["result"],"review");
     assert_eq!(result["issues"][0]["mod"],"widget");
+    let (err, review) = call(&ctx, &runtime, "modpack_upload_draft_test", json!({"draft_id":id,"diagnostics":"exceptions"}));
+    assert!(!err && review == result, "{review}");
+    for invalid in [json!({"target":"server","diagnostics":"exceptions"}), json!({"diagnostics":"profile"}), json!({"diagnostics":true})] {
+        let mut args = invalid;
+        args["draft_id"] = json!(id);
+        let (err, message) = call(&ctx, &runtime, "modpack_upload_draft_test", args);
+        assert!(err && message.to_string().contains("diagnostics"), "{message}");
+    }
     ctx.drafts.with(&id,|d|{assert!(!d.tests.busy() && !d.attempted_join);Ok(())})
 }
 

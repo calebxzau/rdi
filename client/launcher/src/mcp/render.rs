@@ -508,7 +508,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: wait for automatic downloads and preflight. Review modpack_upload_draft_analyze before launching Java. Confirm strict channel predicates and registration guards, missing dependencies and content on each side. before the first join test, use modpack_upload_draft_exec with read_only=true to scan the draft configuration for custom startup videos, loading animations and loading screen replacements. Use read_only=false to disable only the relevant options in the draft wherever supported to restore Forge's default loading screen. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher handles media optimization automatically. Run modpack_upload_draft_test. Follow task_get with after_event. Diagnose failures with modpack_upload_test_diagnose and logs. Verify versions and dependencies before changing sides. Retest after each fix. Use modpack_upload_draft_submit once the player agrees to the current form and sides. Verify publication and installation separately.";
+const UPLOAD_FLOW: &str = "Steps: wait for automatic downloads and preflight. Review modpack_upload_draft_analyze before launching Java. Confirm strict channel predicates and registration guards, missing dependencies and content on each side. Before the first join test, use modpack_upload_draft_exec with read_only=true to scan the draft configuration for custom startup videos, loading animations and loading screen replacements. Use read_only=false to disable only the relevant options in the draft wherever supported to restore Forge's default loading screen. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher handles media optimization automatically. Run modpack_upload_draft_test. Follow task_get with after_event. Check modpack_upload_test_diagnose and logs. A visible background alone does not implicate a loading mod. For unexplained failure to connect, retest unchanged with diagnostics=exceptions and inspect the client before cancelling. After two unsuccessful fixes for the same symptom stop guessing and report missing evidence. Verify versions and dependencies before changing sides. Retest after each fix. Use modpack_upload_draft_submit once the player agrees to the current form and sides. Verify publication and installation separately.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -833,20 +833,25 @@ fn downloads(v: &Value) -> String {
 fn test_started(v: &Value) -> String {
     if v["result"] == "preflight" {
         return format!(
-            "Preflight started, task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and call test again.",
+            "Preflight started, task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and call test again with the same options.",
             s(&v["task_id"])
         );
     }
     if v["result"] == "review" {
         return format!(
-            "Java has not started. Check these findings, correct confirmed issues or call test with reviewed_risks=true.\n{}",
+            "Java has not started. Check these findings, correct confirmed issues or repeat the same test options with reviewed_risks=true.\n{}",
             super::preflight::describe(v)
         );
     }
     let task = s(&v["task_id"]);
     if v["target"] == "join" {
+        let hint = if v["record_exceptions"] == true {
+            "JFR exception recording is enabled from client startup. Inspect target=client with modpack_upload_test_diagnose before cancellation or retry."
+        } else {
+            "Inspect warnings with modpack_upload_test_diagnose. If the client never connects and thread samples are inconclusive, retry unchanged once with diagnostics=exceptions."
+        };
         format!(
-            "Join test started, task_id={task}. It starts the test server, then a game window that joins it by itself; nobody has to play, and nobody should close the window.\nNext: follow task_get until the test ends. Inspect warnings with modpack_upload_test_diagnose. Then check modpack_upload_draft_get."
+            "Join test started, task_id={task}. It starts the test server, then a game window that joins it by itself; nobody has to play, and nobody should close the window.\nNext: follow task_get until the test ends. {hint} Then check modpack_upload_draft_get."
         )
     } else {
         format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow it with task_get or modpack_upload_draft_get.")

@@ -15,6 +15,7 @@ pub mod api;
 pub mod draft;
 pub mod drafts;
 mod diagnostics;
+mod exceptions;
 pub mod files;
 mod history;
 mod sides;

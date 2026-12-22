@@ -184,6 +184,7 @@ fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
         "reviewed_risks":{"type":"boolean","description":"Set true after reviewing this draft's current high-risk evidence to proceed despite advisory findings. No extra player confirmation is needed for review."},
+        "diagnostics":{"type":"string","enum":["exceptions"],"description":"Join only. Record JFR exception stacks from client startup. Omit for a normal test. Inspect with modpack_upload_test_diagnose before retrying."},
         "reuse_server":{"type":"boolean","default":false,"description":"Opt in on both runs. Keep a ready local test server for up to 3 minutes after a client startup failure. Only unchanged server mods and draft files may reuse it."},
         "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
         "required": ["draft_id"], "additionalProperties": false})
@@ -371,12 +372,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_test_diagnose",
-        description: "Inspect one draft test process. Returns recent output, CPU time, reports, Windows window titles and JVM thread evidence when available. A possible stall alone is not a failure.",
+        description: "Inspect one draft test process. Returns recent output, CPU time, reports, Windows window titles and JVM thread evidence when available. With diagnostics=exceptions, target=client includes ranked JFR exceptions even without thread_dump. Inspect before cancellation or retry. A stall or handled exception alone does not establish a failure.",
         schema: diagnose_schema,
     },
     Tool {
         name: "modpack_upload_draft_test",
-        description: "Run a local join (default) or server-only check. Review modpack_upload_draft_analyze first. If result=preflight, wait for that task then call test again. If result=review, resolve the risks or set reviewed_risks=true after checking evidence. Before the first join, use modpack_upload_draft_exec read-only to find custom startup videos, loading animations and loading screens. Disable only supported loading options in the draft. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher optimizes media automatically. Missing jars download automatically. Tell the player a game window will open and to leave it running. A join passes after 30 responsive seconds in the world. Follow task_get with after_event, diagnose warnings or stalls with modpack_upload_test_diagnose and cancel with task_cancel. Correlate logs with channel predicates, guards, dependencies, versions and content before changing sides. After two failed fixes with the same cause report it. Retest after changes.",
+        description: "Run a local join (default) or server-only check. Review modpack_upload_draft_analyze first. If result=preflight, wait for that task then call test again. If result=review, resolve the risks or set reviewed_risks=true after checking evidence. Before the first join, use modpack_upload_draft_exec read-only to find custom startup videos, loading animations and loading screens. Disable only supported loading options in the draft. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher optimizes media automatically. Missing jars download automatically. Tell the player a game window will open and to leave it running. A join passes after 30 responsive seconds in the world. Follow task_get with after_event, diagnose warnings or stalls with modpack_upload_test_diagnose and cancel with task_cancel. Correlate logs with channel predicates, guards, dependencies, versions and content before changing sides. A background image or responsive render thread cannot identify a faulty menu mod. If the server is ready but the client never connects and thread dumps are inconclusive, retry unchanged once with diagnostics=exceptions. QuickPlay exceptions in CompletableFuture may never reach the log. Inspect client diagnostics before cancelling. After two failed fixes for the same symptom stop speculative changes. Escalate to exception recording if applicable, then report blockers if there is no new evidence. Do not remove mods or inject diagnostic scripts without evidence. Retest fixes.",
         schema: upload_test_schema,
     },
     Tool {
@@ -1169,6 +1170,11 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
         None => crate::upload::testrun::Target::Join,
         Some(_) => crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?,
     };
+    let record_exceptions = match arguments.get("diagnostics") {
+        None => false,
+        Some(mode) if mode == "exceptions" && target == crate::upload::testrun::Target::Join => true,
+        _ => bail!("Use diagnostics=exceptions only for a join test, or omit diagnostics."),
+    };
     let reviewed = bool_arg(arguments, "reviewed_risks")?;
     let scan = context.drafts.with(&id, |d| {
         Ok(d.analysis.as_ref().map(|r| {
@@ -1183,12 +1189,12 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
     if !reviewed && scan["summary"]["high"].as_u64().unwrap_or_default() > 0 {
         return Ok(json!({"result":"review","draft_id":id,"summary":scan["summary"],"issues":scan["risks"]}));
     }
-    let task = start_test_with_options(context, id, target, bool_arg(arguments, "reuse_server")?, scan["revision"].as_u64()).await?;
-    Ok(json!({"result": "started", "task_id": task, "target": target.name()}))
+    let task = start_test_with_options(context, id, target, bool_arg(arguments, "reuse_server")?, record_exceptions, scan["revision"].as_u64()).await?;
+    Ok(json!({"result": "started", "task_id": task, "target": target.name(), "record_exceptions":record_exceptions}))
 }
 
 pub(crate) async fn start_draft_test(context: &Context, id: String, target: crate::upload::testrun::Target) -> Result<String> {
-    start_test_with_options(context, id, target, false, None).await
+    start_test_with_options(context, id, target, false, false, None).await
 }
 
 async fn start_test_with_options(
@@ -1196,6 +1202,7 @@ async fn start_test_with_options(
     id: String,
     target: crate::upload::testrun::Target,
     reuse_server: bool,
+    record_exceptions: bool,
     reviewed_revision: Option<u64>,
 ) -> Result<String> {
     // The draft is checked before asking the UI thread for the deps.
@@ -1204,7 +1211,7 @@ async fn start_test_with_options(
     let window = kit.window;
     let room = tokio::task::spawn_blocking(kit.deps).await.context("准备整合包测试失败")?;
     let drafts = context.drafts.clone();
-    let needs = crate::upload::tester::Needs { room, window, reuse_server, reviewed_revision };
+    let needs = crate::upload::tester::Needs { room, window, reuse_server, record_exceptions, reviewed_revision };
     tokio::task::spawn_blocking(move || drafts.start_test(&id, target, needs)).await.context("开始整合包测试失败")?
 }
 

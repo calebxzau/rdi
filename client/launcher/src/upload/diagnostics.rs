@@ -1,4 +1,5 @@
 //! Evidence for one test JVM. Only the launcher's own test child can be probed.
+use super::exceptions::Recording;
 use super::tester::Proc;
 use crate::tasks::Context;
 use std::collections::{BTreeMap, VecDeque};
@@ -35,7 +36,7 @@ fn reports(dir: &Path) -> Reports {
     found
 }
 
-fn safe(line: &str) -> String {
+pub(super) fn safe(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     if ["accesstoken", "access_token", "authorization", "bearer ", "password", "sessionid"]
         .iter()
@@ -71,6 +72,7 @@ struct State {
     pending: bool,
     summary: Option<String>,
     pid: Option<u32>,
+    recording: Option<Arc<Recording>>,
 }
 
 impl Monitor {
@@ -99,6 +101,7 @@ impl Monitor {
             pending: false,
             summary: None,
             pid: None,
+            recording: None,
         })))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -206,7 +209,14 @@ impl Monitor {
             s.summary = None;
             s.next_dump = stalled.then_some(now);
             ctx.event(if stalled {
-                format!("The {side} may be stuck. Checking JVM threads. Use modpack_upload_test_diagnose for details.")
+                let hint = if s.recording.is_some() {
+                    " Read the client JFR exceptions before cancelling. If no new evidence emerges, report the blocker."
+                } else if side == "client" {
+                    " If the server is ready but the client never connects, check for a dialog, active loading or blocked threads. A background image alone does not implicate a menu mod. For inconclusive samples retry unchanged once with diagnostics=exceptions."
+                } else {
+                    ""
+                };
+                format!("The {side} may be stuck. Checking JVM threads. Use modpack_upload_test_diagnose for details.{hint}")
             } else {
                 format!("The {side} is making progress again.")
             });
@@ -241,6 +251,23 @@ impl Monitor {
             });
         }
         None
+    }
+
+    pub fn record_exceptions(&self, recording: Arc<Recording>) {
+        self.lock().recording = Some(recording);
+    }
+
+    // Only explicit MCP diagnostics run external tools. Draft views hold the test lock.
+    pub fn diagnose(&self, tail: usize, process: Option<&Arc<Proc>>, dump: bool) -> String {
+        let recording = self.lock().recording.clone();
+        let report = recording.map(|r| {
+            r.report(process.map(Arc::as_ref)).unwrap_or_else(|error| format!("JFR exception diagnostics unavailable. {error:#}"))
+        });
+        let details = self.describe(tail, process.filter(|_| dump));
+        match report {
+            Some(report) => format!("{report}\n{details}"),
+            None => details,
+        }
     }
 
     pub fn describe(&self, tail: usize, process: Option<&Arc<Proc>>) -> String {
@@ -329,18 +356,22 @@ impl Sample {
     }
 }
 fn sample(proc: &Proc, jcmd: &Path, cpu: Option<u64>) -> anyhow::Result<Sample> {
-    use std::process::{Command, Stdio};
     anyhow::ensure!(jcmd.is_absolute() && jcmd.is_file(), "This Java installation has no jcmd.");
     anyhow::ensure!(proc.alive(), "The test process has exited.");
-    let mut command = Command::new(jcmd);
+    let mut command = std::process::Command::new(jcmd);
+    command.arg(proc.pid().to_string()).args(["Thread.print", "-l"]);
+    let bytes = run_tool(command, "jcmd", 5, 8 * 1024 * 1024)?;
+    Ok(summarize(&String::from_utf8_lossy(&bytes), cpu))
+}
+
+pub(super) fn run_tool(mut command: std::process::Command, name: &str, seconds: u64, limit: u64) -> anyhow::Result<Vec<u8>> {
+    use std::process::Stdio;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
     let mut child = command
-        .arg(proc.pid().to_string())
-        .args(["Thread.print", "-l"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -348,23 +379,22 @@ fn sample(proc: &Proc, jcmd: &Path, cpu: Option<u64>) -> anyhow::Result<Sample> 
     let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        stdout.take(8 * 1024 * 1024).read_to_end(&mut buf).map(|_| buf)
+        stdout.take(limit).read_to_end(&mut buf).map(|_| buf)
     });
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            anyhow::ensure!(status.success(), "jcmd exited with {status}.");
+            anyhow::ensure!(status.success(), "{name} exited with {status}.");
             break;
         }
-        if started.elapsed() > Duration::from_secs(5) {
+        if started.elapsed() > Duration::from_secs(seconds) {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("jcmd timed out.")
+            anyhow::bail!("{name} timed out.")
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let bytes = reader.join().map_err(|_| anyhow::anyhow!("Could not read jcmd output."))??;
-    Ok(summarize(&String::from_utf8_lossy(&bytes), cpu))
+    Ok(reader.join().map_err(|_| anyhow::anyhow!("Could not read {name} output."))??)
 }
 fn summarize(text: &str, cpu: Option<u64>) -> Sample {
     // The JVM lists the actual lock owners after the regular dump, often outside

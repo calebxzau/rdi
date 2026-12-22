@@ -9,6 +9,7 @@
 //! `mc_install::server`, installed first when it is missing (Kotlin's separate 下载测试服务端 task,
 //! inline here). The join test runs both and lets the client join the server (`upload::join`).
 use super::diagnostics::Monitor;
+use super::exceptions::Recording;
 use super::join::{self, Action, Join, Peer};
 use super::testrun::{self, Line, State, Status, Target};
 use crate::mc_install::server::{self as test_server, ServerRuntime};
@@ -345,9 +346,9 @@ impl Tests {
             let slot = inner.slot(target);
             let index = usize::from(!server);
             let monitor = slot.monitors.get(index).ok_or_else(|| anyhow!("This test process has not started yet."))?;
-            (monitor.clone(), slot.processes.get(index).filter(|_| slot.active && dump).cloned())
+            (monitor.clone(), slot.processes.get(index).filter(|_| slot.active).cloned())
         };
-        Ok(monitor.describe(tail, process.as_ref()))
+        Ok(monitor.diagnose(tail, process.as_ref(), dump))
     }
 
     /// The target's folders of the run before go.
@@ -554,6 +555,7 @@ pub struct Needs {
     pub room: RoomDeps,
     pub window: (u32, u32),
     pub reuse_server: bool,
+    pub record_exceptions: bool,
     pub reviewed_revision: Option<u64>,
 }
 
@@ -861,7 +863,9 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
     join::write_client_settings(&client_dir, &input.loader)?;
     tests.check(target, run, cancel)?;
     // The port may be taken until the server binds it; the server then fails to start.
-    let client_command = client_command(input, needs, &install, &client_dir, port, cancel, &say)?;
+    let recording = needs.record_exceptions.then(|| Recording::new(&client_dir, &install.java)).transpose()?;
+    let jvm_args = recording.as_ref().map(|r| r.jvm_args()).unwrap_or_default();
+    let client_command = client_command(input, needs, &install, &client_dir, port, cancel, &say, &jvm_args)?;
     let free = crate::play::free_memory_mb();
     if free < JOIN_MEMORY_MB {
         say(format!("可用内存只有{:.1}GB，服务端和客户端要同时运行，内存可能不够", free as f64 / 1024.0));
@@ -899,6 +903,10 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
             }
             Peer::Client => {
                 let monitor = Monitor::new(dir, &command[0], "client");
+                if let Some(recording) = &recording {
+                    monitor.record_exceptions(recording.clone());
+                    ctx.event("Recording client JFR exceptions from startup. Inspect modpack_upload_test_diagnose target=client before cancelling or retrying.");
+                }
                 tests.lock().slot(target).monitors.push(monitor.clone());
                 let machine = machine.clone();
                 crate::mc_launch::spawn(command, dir, move |line: String| {
@@ -914,6 +922,12 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
         };
         Ok(Proc::new(started.child, side == Peer::Server && graceful))
     });
+    // The launcher force-stops the client, so dumponexit alone cannot preserve a stalled join.
+    if let (Some(recording), Some(client)) = (&recording, &processes.client)
+        && let Err(error) = recording.snapshot(client)
+    {
+        ctx.event(format!("Could not save final client JFR snapshot. {error}"));
+    }
     if matches!(end, Ok(End::Passed)) {
         tests.pass(target, run);
     }
@@ -1084,7 +1098,7 @@ fn materialize_extras(deps: &RoomDeps, dir: &Path, extras: &[Content], cancel: &
 
 /// `prepareClientLoader` and `prepareClientLaunch`: the install, the game runtime and the
 /// command of a room game without the RDI core, joining the test server on `port` by itself.
-fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync)) -> Result<Vec<String>> {
+fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String]) -> Result<Vec<String>> {
     use crate::mc_launch;
     let deps = &needs.room;
     let handle = &deps.install.runtime;
@@ -1123,7 +1137,7 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
             window: needs.window,
             java_override: None,
             max_memory_override: (deps.play.max_memory_mb <= 0).then_some(CLIENT_MEMORY_MB),
-            extra_jvm_args: &[],
+            extra_jvm_args: jvm_args,
             extra_game_args: &join_args,
             rdi: Some(mc_launch::RdiRuntime { loader: &input.loader, classpath: &classpath, media_natives: natives.as_deref() }),
             gtnh_root: None,

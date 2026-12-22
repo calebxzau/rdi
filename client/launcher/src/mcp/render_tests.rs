@@ -179,6 +179,7 @@ fn a_draft_still_reading_has_no_mod_lines() {
     let scan = checked.find("modpack_upload_draft_exec").unwrap();
     assert!(scan < checked.find("modpack_upload_draft_test").unwrap());
     assert!(checked.contains("Preserve gameplay settings") && checked.contains("Do not modify jars"));
+    assert!(checked.contains("diagnostics=exceptions") && checked.contains("same symptom"));
     assert!(!checked.contains("Mods:"));
     let rows = render("modpack_upload_draft_get", &json!({"mods": "all"}), &reading);
     assert!(rows.ends_with("\nThe mod rows come once the pack is read."), "{rows}");
@@ -214,6 +215,10 @@ fn upload_actions_are_one_sentence_and_a_next_step() {
     assert!(text("modpack_upload_draft_mod_download", json!({"result": "complete"})).starts_with("Every jar is on this computer."));
     let join = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "join"}));
     assert!(join.starts_with("Join test started, task_id=t52.") && join.contains("joins it by itself"), "{join}");
+    assert!(join.contains("retry unchanged once with diagnostics=exceptions"));
+    let recording = text("modpack_upload_draft_test", json!({"result":"started","task_id":"t52","target":"join","record_exceptions":true}));
+    assert!(recording.contains("JFR exception recording is enabled") && recording.contains("target=client"));
+    assert!(!recording.contains("retry unchanged"));
     assert!(text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("Server test started, task_id=t53."));
     assert!(text("modpack_upload_draft_submit", json!({"result": "started", "task_id": "t54"})).starts_with("Upload started, task_id=t54:"));
     assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "The upload is already running, task_id=t54.");
