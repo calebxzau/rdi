@@ -4,7 +4,7 @@
 //! the bodies. Each entry is `<sha256(url)>.img` plus `<sha256(url)>.json`. Images from
 //! forgecdn, mcmod and Modrinth count as fresh for 15 days (D2), other hosts follow the
 //! response headers. A stale image is used when the network fails (D3). The directory is
-//! kept under 1 GiB by deleting the least recently used entries (D1). No Slint types.
+//! kept under 2 GiB by deleting the least recently used entries (D1). No Slint types.
 use anyhow::{Context, Result, bail};
 use http_cache_semantics::{AfterResponse, BeforeRequest, CacheOptions, CachePolicy};
 use reqwest::{StatusCode, header::AUTHORIZATION};
@@ -20,8 +20,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// D1: 1 GiB; eviction goes down to 90% so it does not run on every store.
-pub const CAPACITY: u64 = 1024 * 1024 * 1024;
+/// D1: 2 GiB; eviction goes down to 90% so it does not run on every store.
+pub const CAPACITY: u64 = 2 * 1024 * 1024 * 1024;
 /// D2: pack and mod icons rarely change.
 const PINNED_FRESH: Duration = Duration::from_secs(15 * 24 * 3600);
 /// The same limit `images::download` had before the cache.
@@ -67,13 +67,49 @@ static GLOBAL: LazyLock<Arc<ImageCache>> =
 static GLOBAL: LazyLock<Arc<ImageCache>> =
     LazyLock::new(|| Arc::new(ImageCache::new(std::env::temp_dir().join("rdi-image-cache-test"), CAPACITY)));
 
-/// The launcher's image cache in `<data_dir>/image-cache`.
+/// The launcher's image cache in `<data_dir>/cache/img`.
 pub fn global() -> Arc<ImageCache> {
     GLOBAL.clone()
 }
 
-pub fn dir(data: &Path) -> PathBuf {
-    data.join("image-cache")
+fn image_dir(data: &Path) -> PathBuf {
+    data.join("cache").join("img")
+}
+
+fn dir(data: &Path) -> PathBuf {
+    let target = image_dir(data);
+    if let Err(error) = migrate(&data.join("image-cache"), &target) {
+        tracing::warn!(%error, "迁移图片缓存失败，保留旧缓存");
+    }
+    target
+}
+
+fn migrate(old: &Path, target: &Path) -> std::io::Result<()> {
+    use std::fs;
+    if !old.try_exists()? || !fs::symlink_metadata(old)?.is_dir() {
+        return Ok(());
+    }
+    if target.try_exists()? {
+        if !fs::symlink_metadata(target)?.is_dir() || fs::read_dir(target)?.next().transpose()?.is_some() {
+            return Ok(());
+        }
+        // Windows cannot rename a directory over an existing empty directory.
+        fs::remove_dir(target)?;
+    } else {
+        fs::create_dir_all(target.parent().unwrap())?;
+    }
+    fs::rename(old, target)
+}
+
+// Older launchers may have left unrelated files in cache/img.
+fn cache_file(name: &str) -> bool {
+    let Some((key, suffix)) = name.split_once('.') else { return false };
+    let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    hex(key, 64) && match suffix.split_once(".tmp") {
+        Some(("img" | "json", id)) => hex(id, 32),
+        None => matches!(suffix, "img" | "json"),
+        _ => false,
+    }
 }
 
 fn key(url: &str) -> String {
@@ -364,6 +400,9 @@ pub fn evict(dir: &Path, capacity: u64, now: SystemTime) -> Result<u64> {
     for item in read {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
+        if !cache_file(&name) {
+            continue;
+        }
         let Ok(meta) = item.metadata() else { continue };
         let modified = meta.modified().ok();
         match name.rsplit_once('.') {
@@ -413,12 +452,21 @@ pub fn evict(dir: &Path, capacity: u64, now: SystemTime) -> Result<u64> {
     Ok(total)
 }
 
-/// 清理缓存 (D4): deletes every file in the cache; returns (images, bytes) freed.
-pub fn clear(dir: &Path) -> Result<(usize, u64)> {
+/// Also clear unmigrated entries so a later startup cannot restore cleared images.
+pub fn clear(data: &Path) -> Result<(usize, u64)> {
+    let (old_images, old_bytes) = clear_dir(&data.join("image-cache"))?;
+    let (images, bytes) = clear_dir(&image_dir(data))?;
+    Ok((old_images + images, old_bytes + bytes))
+}
+
+fn clear_dir(dir: &Path) -> Result<(usize, u64)> {
     let Ok(read) = std::fs::read_dir(dir) else { return Ok((0, 0)) };
     let (mut images, mut bytes, mut failed) = (0, 0, 0);
     for item in read {
         let item = item?;
+        if !cache_file(&item.file_name().to_string_lossy()) {
+            continue;
+        }
         let len = item.metadata().map(|m| m.len()).unwrap_or(0);
         match std::fs::remove_file(item.path()) {
             Ok(()) => {

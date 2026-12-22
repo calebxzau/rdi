@@ -239,27 +239,28 @@ fn eviction_removes_least_recently_used_and_orphans() {
     let dir = temp_dir("evict");
     std::fs::create_dir_all(&dir).unwrap();
     let now = SystemTime::now();
-    let entry = |key: &str, size: usize, age_secs: u64| {
-        let body = dir.join(format!("{key}.img"));
+    let file = |name: &str, ext: &str| dir.join(format!("{}.{ext}", key(name)));
+    let entry = |name: &str, size: usize, age_secs: u64| {
+        let body = file(name, "img");
         std::fs::write(&body, vec![0u8; size]).unwrap();
-        std::fs::write(dir.join(format!("{key}.json")), b"{}").unwrap();
+        std::fs::write(file(name, "json"), b"{}").unwrap();
         std::fs::File::options().write(true).open(&body).unwrap().set_modified(now - Duration::from_secs(age_secs)).unwrap();
     };
     entry("old", 400, 300);
     entry("mid", 400, 200);
     entry("new", 400, 100);
     // Orphans: an old body without metadata is deleted, a young temp file is kept.
-    let orphan = dir.join("orphan.img");
+    let orphan = file("orphan", "img");
     std::fs::write(&orphan, b"x").unwrap();
     std::fs::File::options().write(true).open(&orphan).unwrap().set_modified(now - Duration::from_secs(120)).unwrap();
-    let young_temp = dir.join("k.img.tmp0");
+    let young_temp = file("k", &format!("img.tmp{}", uuid::Uuid::now_v7().simple()));
     std::fs::write(&young_temp, b"x").unwrap();
 
     // 3 x 402 bytes = 1206 > 1000; down to 900 removes only the oldest.
     let total = evict(&dir, 1000, now).unwrap();
     assert_eq!(total, 804);
-    assert!(!dir.join("old.img").exists() && !dir.join("old.json").exists());
-    assert!(dir.join("mid.img").exists() && dir.join("new.img").exists());
+    assert!(!file("old", "img").exists() && !file("old", "json").exists());
+    assert!(file("mid", "img").exists() && file("new", "img").exists());
     assert!(!orphan.exists());
     assert!(young_temp.exists());
     // Under the cap nothing more is removed.
@@ -268,13 +269,47 @@ fn eviction_removes_least_recently_used_and_orphans() {
 }
 
 #[test]
-fn clear_counts_images_and_bytes() {
-    let dir = temp_dir("clear");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.img"), [0u8; 10]).unwrap();
-    std::fs::write(dir.join("a.json"), [0u8; 5]).unwrap();
-    assert_eq!(clear(&dir).unwrap(), (1, 15));
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    assert_eq!(clear(&dir.join("missing")).unwrap(), (0, 0));
-    std::fs::remove_dir_all(&dir).ok();
+fn migrates_to_missing_or_empty_image_directory() {
+    assert_eq!(CAPACITY, 2_147_483_648);
+    for empty in [false, true] {
+        let data = temp_dir("migrate");
+        let old = data.join("image-cache");
+        let target = data.join("cache").join("img");
+        std::fs::create_dir_all(&old).unwrap();
+        if empty {
+            std::fs::create_dir_all(&target).unwrap();
+        }
+        let name = key("icon");
+        std::fs::write(old.join(format!("{name}.img")), b"body").unwrap();
+        std::fs::write(old.join(format!("{name}.json")), b"{}").unwrap();
+        assert_eq!(dir(&data), target);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(target.join(format!("{name}.img"))).unwrap(), b"body");
+        assert_eq!(std::fs::read(target.join(format!("{name}.json"))).unwrap(), b"{}");
+        assert_eq!(clear(&data).unwrap(), (1, 6));
+        assert_eq!(clear(&data).unwrap(), (0, 0));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[test]
+fn populated_destination_is_preserved_and_clear_counts_both_caches() {
+    let data = temp_dir("populated");
+    let old = data.join("image-cache");
+    let target = data.join("cache").join("img");
+    let name = key("icon");
+    for (folder, body) in [(&old, b"old"), (&target, b"new")] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.img")), body).unwrap();
+        std::fs::write(folder.join(format!("{name}.json")), b"{}").unwrap();
+    }
+    let unrelated = target.join("other.json");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    assert_eq!(dir(&data), target);
+    assert_eq!(std::fs::read(old.join(format!("{name}.img"))).unwrap(), b"old");
+    assert_eq!(std::fs::read(target.join(format!("{name}.img"))).unwrap(), b"new");
+    assert_eq!(evict(&target, CAPACITY, SystemTime::now()).unwrap(), 5);
+    assert_eq!(clear(&data).unwrap(), (2, 10));
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+    std::fs::remove_dir_all(data).unwrap();
 }

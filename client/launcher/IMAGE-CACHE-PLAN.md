@@ -41,10 +41,11 @@ fallback and 清理缓存 integration anyway. Pin the exact version like other d
 
 New module `src/image_cache.rs` (no Slint types):
 
-- **Location:** `<data_dir>/image-cache/`. Each entry is `<sha256(url)>.img` (body) and
+- **Location:** `<data_dir>/cache/img/`. Each entry is `<sha256(url)>.img` (body) and
   `<sha256(url)>.json` (the serialized `CachePolicy`, URL, size, stored time). Writes go to a
   temp file then rename, body first and metadata last, so a crash never leaves metadata
   pointing at a partial body. An entry without valid metadata is ignored and deleted.
+- **Migration:** On first use, rename `image-cache/` to `cache/img/` if the destination is missing or empty. Leave both directories intact if the destination is populated.
 - **Lookup in `images::download(http, url)`:**
   1. Fresh entry (`CachePolicy::before_request` says fresh): return the body, no network.
   2. Stale entry: send the conditional request the policy builds (`If-None-Match` /
@@ -61,14 +62,14 @@ New module `src/image_cache.rs` (no Slint types):
   Several launcher processes stay safe through atomic renames.
 - **Bad cached bytes:** `images::icon` and the head decoders decode after download. If a
   cached body fails to decode, drop the entry and download once more without the cache.
-- **Size cap and eviction (D1, 1 GiB):** a running byte total in memory. A cache hit touches the
+- **Size cap and eviction (D1, 2 GiB):** a running byte total in memory. A cache hit touches the
   body's modified time (no metadata rewrite). On startup (in `spawn_blocking`, after the
   first frame) and whenever the total passes the cap, delete least recently used entries
   down to 90% of the cap. The existing 16 MiB per-image limit stays.
 - **Privacy:** cached URLs are public image URLs; no auth headers are sent by
   `images::download` today, and requests that carry `Authorization` are never stored
   (guard in code + test).
-- **清理缓存 (D4):** the settings page's cache cleanup also empties `image-cache/` and
+- **清理缓存 (D4):** the settings page's cache cleanup also clears image entries in `cache/img/` and any remaining `image-cache/` and
   reports the freed size in the same message.
 
 ## Steps
@@ -91,7 +92,7 @@ New module `src/image_cache.rs` (no Slint types):
 
 ## Owner decisions (2026-11-23)
 
-- **D1 size cap: 1 GiB.** Evict down to 90% when exceeded.
+- **D1 size cap: 1 GiB originally, raised to 2 GiB on 2026-12-22.** Evict down to 90% when exceeded.
 - **D2 freshness:** images from forgecdn (`*.forgecdn.net`), mcmod (`*.mcmod.cn`) and
   Modrinth (`cdn.modrinth.com`) count as fresh for 15 days after they were stored or last
   revalidated, whatever the headers say, because pack and mod icons rarely change. After
