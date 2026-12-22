@@ -323,15 +323,15 @@ fn a_client_mod_whose_jar_has_content_is_marked() {
 }
 
 #[test]
-fn a_test_needs_every_jar_and_a_test_server_for_its_version() {
+fn tests_can_fetch_missing_jars_but_need_a_supported_server() {
     let dir = TestDir::new("rdi-a6d-input");
     let cache = dir.join("cache");
     let drafts = Drafts::new(dir.join("root"));
     let (a, b) = (mr("alpha", 1, Side::Both), mr("beta", 2, Side::Client));
     let id = drafts.insert_read(loaded("forge", vec![a.clone(), b.clone()]), &cache);
     cache_jar(&cache, &a);
-    let error = drafts.test_input(&id, Target::Join).err().unwrap().to_string();
-    assert_eq!(error, "进服测试需要先下载缺失Mod1个，请先用modpack_upload_draft_mod_download下载");
+    let (pending, _) = drafts.test_input(&id, Target::Join).unwrap();
+    assert_eq!(pending.mods.len(),2);
     cache_jar(&cache, &b);
     let (input, _) = drafts.test_input(&id, Target::Server).unwrap();
     assert_eq!((input.mc_version.as_str(), input.mc_label.as_str(), input.loader.as_str()), ("1.20.1", "V201", "forge"));
@@ -579,7 +579,7 @@ fn real_join_test() {
         uid: "000000000000000000000000".into(),
     };
     let started = Instant::now();
-    let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720) }).unwrap();
+    let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720), reuse_server: false, reviewed_revision: None }).unwrap();
     let tests = drafts.with(&id, |d| Ok(d.tests.clone())).unwrap();
     let mut stage = String::new();
     while tests.running(Target::Join) {

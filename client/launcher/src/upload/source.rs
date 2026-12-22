@@ -11,7 +11,7 @@ const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 const MANIFEST_CF: &str = "manifest.json";
 const MANIFEST_MR: &str = "modrinth.index.json";
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     CurseForge,
     Modrinth,
@@ -27,7 +27,7 @@ impl Kind {
 }
 
 /// What the manifest says.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Summary {
     pub kind: Kind,
     pub name: String,

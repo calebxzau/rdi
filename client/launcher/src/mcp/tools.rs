@@ -164,6 +164,9 @@ fn version_mod_delete_schema() -> Value {
 fn upload_draft_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
+        "query":{"type":"string","description":"Substring of slug, file ID, Mod ID or version. Use with mods."},
+        "offset":{"type":"integer","minimum":0},
+        "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
         "mods": {"type": "string", "enum": super::render::ModFilter::NAMES,
             "description": "Also list these mods, one row each: all, one side (client, server, both, unknown), missing_jar or review (unresolved file history, including conflicts). Leave it out to see the draft only, as when polling a test."}},
         "required": ["draft_id"], "additionalProperties": false})
@@ -178,14 +181,18 @@ fn diagnose_schema() -> Value {
 fn upload_test_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
+        "reviewed_risks":{"type":"boolean","description":"Set true after reviewing this draft's current high-risk evidence to proceed despite advisory findings. No extra player confirmation is needed for review."},
+        "reuse_server":{"type":"boolean","default":false,"description":"Opt in on both runs. Keep a ready local test server for up to 3 minutes after a client startup failure. Only unchanged server mods and draft files may reuse it."},
         "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
 
 fn upload_edit_schema() -> Value {
     let mut fields = mod_fields();
-    fields["op"] = json!({"type":"string","enum":["add","edit","delete"]});
-    fields["jar_path"] = json!({"type":"string","description":"Absolute path of a local Modrinth or CurseForge jar to add or replace a mod. Optional side."});
+    fields["op"] = json!({"type":"string","enum":["add","edit","delete","upgrade","embed"]});
+    fields["version"] = json!({"type":"string","description":"With op=upgrade, exact file ID, filename, version, or latest-compatible for the newest release of this same project. Confirm substitutions with the player."});
+    fields["jar_path"] =
+        json!({"type":"string","description":"Absolute path of a local Modrinth or CurseForge jar to add or replace a mod. Optional side."});
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
@@ -195,7 +202,8 @@ fn upload_edit_schema() -> Value {
         "info": {"type": "string", "description": "Short introduction (简介) of a new pack, 10 to 100 characters."},
         "icon_url": {"type": "string", "description": "Icon image address of a new pack."},
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
-        "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
+        "undo":{"type":"boolean","description":"Undo the previous Mod list or side edit in this session. Use alone."},
+        "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. Use embed alone with mod to move a recognized client or both-side mod into a private draft copy only when required. Never embed for loading screen changes. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
             "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
         "mod_sides": {"type": "array", "description": "Sides to set. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
@@ -291,32 +299,52 @@ const TOOLS: &[Tool] = &[
         schema: no_arguments,
     },
     Tool {
+        name: "mod_search",
+        description: "Search the catalog for this draft's Minecraft and loader. Give query for projects, or platform and project_id for compatible files.",
+        schema: || json!({"type":"object","properties":{"draft_id":{"type":"string"},"query":{"type":"string"},"platform":{"enum":["mr","cf"],"type":"string"},"project_id":{"type":"string"}},"required":["draft_id"],"additionalProperties":false}),
+    },
+    Tool {
+        name: "modpack_edit",
+        description: "Update the published modpack's public information as its author. Only after explicit player approval. Omitted fields are preserved.",
+        schema: || json!({"type":"object","properties":{"modpack_id":{"type":"string"},"name":{"type":"string"},"info":{"type":"string"},"icon_url":{"type":"string"},"source_url":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}}},"required":["modpack_id"],"additionalProperties":false}),
+    },
+    Tool {
         name: "modpack_uploadable_list",
         description: "Modpacks (整合包) on the RDI server that the player may upload a new version to, with their versions newest first.",
         schema: no_arguments,
     },
     Tool {
         name: "modpack_upload_draft_create",
-        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: call first with the path and any player-selected update_modpack_id. Otherwise the tool checks the plaza by name and targets an exact match for a new version. Tell the player the target and version. Ask them to choose among similar names. Request introduction, icon and categories only for a new pack. The tool fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. A new check replaces the previous draft.",
+        description: "Start an upload draft (上传草稿) for a modpack (整合包) on this computer: call first with the path and any player-selected update_modpack_id. Otherwise the tool checks the plaza by name and targets an exact match for a new version. Tell the player the target and version. Ask them to choose among similar names. Request introduction, icon and categories only for a new pack. The tool fills the upload form from the pack, lists every problem in the form, asks the server whether such an upload would be accepted when there is none, and starts a launcher task that reads the whole pack (its mods and their sides, resource and shader packs). Returns draft_id and the reading task; follow the task with task_get, then call modpack_upload_draft_get. Uploads nothing. Downloads and preflight run automatically. Other drafts remain available.",
         schema: upload_check_schema,
     },
     Tool {
+        name: "modpack_upload_draft_list",
+        description: "List active and restored draft IDs, test and publication states. Reuse an existing draft. Packs may prepare concurrently. Run one game test at a time.",
+        schema: no_arguments,
+    },
+    Tool {
+        name: "modpack_upload_draft_analyze",
+        description: "Review local preflight before starting Java. Default issues sorted by risk. Use view=files or embedded with query and detail=true for bytecode evidence, view=size for large files and saves. Strict predicates, content, dependencies, scripts and history are evidence. Verify guards and versions before editing. A task_id means wait via task_get and query again. Static analysis cannot replace joining.",
+        schema: super::preflight::schema,
+    },
+    Tool {
         name: "modpack_upload_draft_get",
-        description: "The upload draft (上传草稿): form, problems, server check, mod counts by side, and the join and server test runs (status not_run, running, passed, failed or stopped; a failed or stopped one with its stage, its error, its log files on this computer and the last 40 console lines). With `mods` it also lists those mods, one row each: the mod (its slug, or its full id when slugs repeat; modpack_upload_draft_edit takes either), its side (client, server, both or unknown), the mod id and version read from its jar, and the jar file on this computer (not downloaded until modpack_upload_draft_mod_download; the file sits in the launcher's cache under a digest name without the .jar extension, which the JDK's jar and javap -cp accept as it is; do not move or change it). The draft reuses unanimous exact file matches from local join tests first, then Master uploads. Project and slug votes are hints. Use mods=review for initial sides without a clear match. Keep the join test even for reused sides, since the join test (modpack_upload_draft_test) finds most wrong ones, so do not inspect every jar. Where a failure does not make the side clear, look into the one jar it names with the JDK (javap, jar) or by reading its class files: whether its code needs client-only classes (net.minecraft.client, rendering, screens) or adds content the server needs. Then set the side with modpack_upload_draft_edit.",
+        description: "Draft form, counts, preflight risks and test state. Use mods=review for unresolved file history, or mods=all with query and pagination. Use the full id for duplicate slugs. Exact local join history precedes Master matches. Project and slug votes are hints. Inspect just the flagged files via modpack_upload_draft_analyze.",
         schema: upload_draft_schema,
     },
     Tool {
         name: "modpack_upload_draft_exec",
-        description: "Run Bashkit directly in the ready upload draft. The working directory is /pack (the unpacked export), /server holds attached server files. Use grep, sed -i, jq, pipes, redirects, mv, rm etc. Writes persist immediately even if the script fails. Writable calls invalidate test passes. Use read_only=true for inspection. No host executables. Use draft_edit for the recognized Mod list and form. Upload filters still apply.",
+        description: "Run Bashkit in /pack with optional /server. Read-only by default. To write, set read_only=false. A nonzero exit rolls back writes. Actual changes invalidate tests. No host executables. Use draft_edit for recognized mods and form fields. Upload filters still apply.",
         schema: || json!({"type":"object","properties":{
             "draft_id":{"type":"string"},
             "command":{"type":"string","description":"Bashkit script. Each call starts a fresh shell in /pack."},
-            "read_only":{"type":"boolean","description":"Mount the draft read-only and preserve test results. Default false."}
+            "read_only":{"type":"boolean","description":"Mount the draft read-only and preserve test results. Default true."}
         },"required":["draft_id","command"],"additionalProperties":false}),
     },
     Tool {
         name: "modpack_upload_draft_edit",
-        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Use mod_changes to add, delete, change versions or edit mod fields without rewriting the export. List changes invalidate passed tests. Download missing jars before testing. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
+        description: "Change an upload draft (上传草稿): form fields, mod sides and an optional server pack. Use mod_changes to add, delete, change versions or edit mod fields without rewriting the export. List changes invalidate passed tests. Run draft_analyze after edits to download missing jars and refresh risks. Form fields are checked again, with the server once the form is complete. Returns the form problems, the server check, the mod counts and the tests; modpack_upload_draft_get lists the mods.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -331,12 +359,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "modpack_upload_draft_test",
-        description: "Start a test of an upload draft as a launcher task; every mod jar must be downloaded first. join (进服测试, the default, needed for the upload): starts the test server with the server mods and, once it is up, the game with the client mods, which joins that server by itself; it passes when the game entered the world and kept responding for 30 seconds without a disconnect or a crash. It needs no player, but opens a game window that nobody should close; tell the player first. server (服务端测试): only starts the server, a quicker check while the mod sides are still being sorted out. The first test installs the local test server (a large download). Follow task_get with after_event until the test ends. Inspect warnings with modpack_upload_test_diagnose and check modpack_upload_draft_get for results; task_cancel stops one. Before the first join test, use modpack_upload_draft_exec to check the draft configuration and disable custom startup videos and loading screens where supported. Preserve gameplay settings. Start the test without inspecting the jars first. A failed test names the stage, the cause and the log files on this computer: read them, find the mod, fix its side with modpack_upload_draft_edit and test again. Usual fixes: the server fails on a client class (net/minecraft/client, class_437 and the like, invalid dist DEDICATED_SERVER): that mod becomes client; a missing mandatory dependency: the missing mod becomes both; a disconnect over registry entries or channels: the mod they belong to becomes both. When the same failure survives two fixes, tell the player instead of trying on. A failure by timeout may be a screen of a mod that waits for a click: ask the player to look at the game window in the next run. Changing mod sides or adding a server pack makes passed tests count no more. Returns the task id.",
+        description: "Run a local join (default) or server-only check. Review modpack_upload_draft_analyze first. If result=preflight, wait for that task then call test again. If result=review, resolve the risks or set reviewed_risks=true after checking evidence. Before the first join, use modpack_upload_draft_exec read-only to find custom startup videos, loading animations and loading screens. Disable only supported loading options in the draft. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher optimizes media automatically. Missing jars download automatically. Tell the player a game window will open and to leave it running. A join passes after 30 responsive seconds in the world. Follow task_get with after_event, diagnose warnings or stalls with modpack_upload_test_diagnose and cancel with task_cancel. Correlate logs with channel predicates, guards, dependencies, versions and content before changing sides. After two failed fixes with the same cause report it. Retest after changes.",
         schema: upload_test_schema,
     },
     Tool {
         name: "modpack_upload_draft_submit",
-        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. A server pack may skip the join test only if no join test has started on this draft. Otherwise the join test must pass with the current mod sides. After a failure, fix the draft and rerun the join test before submitting. Returns a task id; follow it with task_get. Uses the draft up. Call it only after the player agreed to the form and the mod sides.",
+        description: "Upload the draft's modpack (整合包) to the RDI server and install it on this computer: builds the upload archive, uploads it, publishes the new pack or the new version, downloads missing client mods and installs the pack. A server pack may skip the join test only if no join test has started on this draft. Otherwise the join test must pass with the current mod sides. After a failure, fix the draft and rerun the join test before submitting. Returns a task id; follow it with task_get. Failures retain the draft. If published, retry installs only. Call it only after the player agreed to the form and the mod sides.",
         schema: draft_id_schema,
     },
     Tool {
@@ -376,11 +404,21 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+const DRAFT_EDIT_RULE: &str = "Make all file changes in the current draft. Use modpack_upload_draft_exec for files and modpack_upload_draft_edit for recognized mods and form fields. Keep the original export and shared cache untouched. Never rebuild the ZIP or recreate the draft to apply changes. Submission packages the draft automatically.";
+
 /// The `tools/list` result.
 pub fn list() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
-        .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": (t.schema)()}))
+        .filter(|t| t.name != "modpack_upload_draft_mod_download")
+        .map(|t| {
+            let mut description = t.description.to_owned();
+            if t.name.starts_with("modpack_upload_") {
+                description.push(' ');
+                description.push_str(DRAFT_EDIT_RULE);
+            }
+            json!({"name": t.name, "description": description, "inputSchema": (t.schema)()})
+        })
         .collect();
     json!({"tools": tools})
 }
@@ -397,7 +435,13 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
         };
     }
     Ok(match run(context, name, arguments).await? {
-        Ok(value) => protocol::text_result(super::render::render(name, arguments, &value), false),
+        Ok(value) => {
+            let mut result = protocol::text_result(super::render::render(name, arguments, &value), false);
+            if value.is_object() && (name.starts_with("modpack_upload_") || matches!(name, "task_get" | "mod_search" | "modpack_edit")) {
+                result["structuredContent"] = super::preflight::structured(value);
+            }
+            result
+        }
         Err(error) => failed(name, &error),
     })
 }
@@ -434,8 +478,12 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "game_log_get" => get_game_log(context, arguments),
         "game_stop" => stop_game(context, arguments),
         "game_restart" => restart_game(context, arguments).await,
+        "mod_search" => super::mod_catalog::search(context, arguments).await,
+        "modpack_edit" => super::versions::edit_info(context, arguments).await,
         "modpack_uploadable_list" => list_my_modpacks(context).await,
         "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,
+        "modpack_upload_draft_list" => Ok(context.drafts.list()),
+        "modpack_upload_draft_analyze" => super::preflight::analyze(context, arguments).await,
         "modpack_upload_draft_get" => get_upload_draft(context, arguments).await,
         "modpack_upload_test_diagnose" => diagnose(context, arguments).await,
         "modpack_upload_draft_exec" => draft_exec(context, arguments).await,
@@ -900,7 +948,7 @@ async fn upload_modpack_check(context: &Context, arguments: &Value) -> Result<Va
     Ok(view)
 }
 
-async fn install_deps(context: &Context) -> Result<crate::pack_install::Deps> {
+pub(super) async fn install_deps(context: &Context) -> Result<crate::pack_install::Deps> {
     let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
     tokio::task::spawn_blocking(kit.deps).await.context("准备读取整合包失败")
 }
@@ -962,7 +1010,9 @@ async fn get_upload_draft(context: &Context, arguments: &Value) -> Result<Value>
     {
         bail!("参数mods只能是{}", super::render::ModFilter::NAMES.join("、"));
     }
-    draft_view(context, draft_id(arguments)?).await
+    let mut v = draft_view(context, draft_id(arguments)?).await?;
+    super::preflight::filter(&mut v, arguments)?;
+    Ok(v)
 }
 
 fn mod_sides(arguments: &Value) -> Result<Vec<(String, crate::pack_install::mods::Side)>> {
@@ -983,6 +1033,13 @@ fn mod_sides(arguments: &Value) -> Result<Vec<(String, crate::pack_install::mods
 
 async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Value> {
     let id = draft_id(arguments)?.to_owned();
+    if bool_arg(arguments, "undo")? {
+        if arguments.as_object().map_or(0, |v| v.len()) != 2 {
+            bail!("请单独提交undo");
+        }
+        context.drafts.with(&id, |d| d.undo())?;
+        return draft_view(context, &id).await;
+    }
     let change = crate::upload::FormChange {
         name: optional_string(arguments, "name")?.map(str::to_owned),
         version: optional_string(arguments, "version")?.map(str::to_owned),
@@ -1001,11 +1058,8 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
             bail!("请单独提交mod_changes，可在其中同时指定运行端");
         }
         let changes = changes.as_array().context("mod_changes必须是数组")?.clone();
-        let deps = if changes.iter().any(|c| c.get("jar_path").is_some()) {
-            Some(install_deps(context).await?)
-        } else {
-            None
-        };
+        let deps =
+            if changes.iter().any(|c| c.get("jar_path").is_some() || c["op"] == "upgrade") { Some(install_deps(context).await?) } else { None };
         let drafts = context.drafts.clone();
         let key = id.clone();
         let changed = tokio::task::spawn_blocking(move || super::draft_mods::apply(&drafts, &key, &changes, deps.as_ref()))
@@ -1018,6 +1072,10 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     if !change.is_empty() {
         let account = signed_in(context).await?;
         let (form, summary, update) = context.drafts.with(&id, |draft| {
+            if draft.published.is_some() {
+                bail!("整合包已发布");
+            }
+            draft.dirty = true;
             change.apply(&mut draft.form, draft.update.is_some());
             Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone()))
         })?;
@@ -1027,6 +1085,7 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
             if draft.form == form {
                 draft.problems = problems;
                 draft.preflight = preflight;
+                draft.dirty = true;
             }
             Ok(())
         })?;
@@ -1084,18 +1143,42 @@ async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Val
         None => crate::upload::testrun::Target::Join,
         Some(_) => crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?,
     };
-    let task = start_draft_test(context, id, target).await?;
+    let reviewed = bool_arg(arguments, "reviewed_risks")?;
+    let scan = context.drafts.with(&id, |d| {
+        Ok(d.analysis.as_ref().map(|r| {
+            let risks = r["issues"].as_array().into_iter().flatten().filter(|v| v["severity"] == "high").take(8).collect::<Vec<_>>();
+            json!({"summary":r["summary"],"risks":risks,"revision":d.revision})
+        }))
+    })?;
+    let Some(scan) = scan else {
+        let task = context.drafts.start_analysis(install_deps(context).await?, &id)?;
+        return Ok(json!({"result":"preflight","draft_id":id,"task_id":task}));
+    };
+    if !reviewed && scan["summary"]["high"].as_u64().unwrap_or_default() > 0 {
+        return Ok(json!({"result":"review","draft_id":id,"summary":scan["summary"],"issues":scan["risks"]}));
+    }
+    let task = start_test_with_options(context, id, target, bool_arg(arguments, "reuse_server")?, scan["revision"].as_u64()).await?;
     Ok(json!({"result": "started", "task_id": task, "target": target.name()}))
 }
 
 pub(crate) async fn start_draft_test(context: &Context, id: String, target: crate::upload::testrun::Target) -> Result<String> {
+    start_test_with_options(context, id, target, false, None).await
+}
+
+async fn start_test_with_options(
+    context: &Context,
+    id: String,
+    target: crate::upload::testrun::Target,
+    reuse_server: bool,
+    reviewed_revision: Option<u64>,
+) -> Result<String> {
     // The draft is checked before asking the UI thread for the deps.
     context.drafts.with(&id, |_| Ok(()))?;
     let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
     let window = kit.window;
     let room = tokio::task::spawn_blocking(kit.deps).await.context("准备整合包测试失败")?;
     let drafts = context.drafts.clone();
-    let needs = crate::upload::tester::Needs { room, window };
+    let needs = crate::upload::tester::Needs { room, window, reuse_server, reviewed_revision };
     tokio::task::spawn_blocking(move || drafts.start_test(&id, target, needs)).await.context("开始整合包测试失败")?
 }
 

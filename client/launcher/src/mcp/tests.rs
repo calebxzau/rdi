@@ -199,7 +199,15 @@ fn initialize_list_unknown_tool_and_notifications() {
     assert!(names.contains(&"launcher_status_get"), "{names:?}");
     for tool in list["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.is_empty());
+        let name = tool["name"].as_str().unwrap();
+        if name.starts_with("modpack_upload_") {
+            assert!(description.contains("all file changes in the current draft"), "{name}");
+            assert!(description.contains("Never rebuild the ZIP"), "{name}");
+            assert!(description.contains("modpack_upload_draft_exec"), "{name}");
+            assert!(description.contains("modpack_upload_draft_edit"), "{name}");
+        }
     }
 
     let unknown = live.rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_host","arguments":{}}}));

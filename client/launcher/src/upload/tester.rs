@@ -162,6 +162,7 @@ struct Inner {
     join: Slot,
     server: Slot,
     closed: bool,
+    warm: Option<WarmServer>,
 }
 
 impl Inner {
@@ -197,6 +198,7 @@ impl Tests {
             bail!("请先完成进服测试并通过");
         }
         if handoff {
+            inner.warm.take();
             inner.closed = true;
         }
         Ok(())
@@ -209,6 +211,10 @@ impl Tests {
 
     pub fn running(&self, target: Target) -> bool {
         self.lock().slot(target).running()
+    }
+
+    pub(super) fn reopen(&self) {
+        self.lock().closed = false;
     }
 
     pub fn busy(&self) -> bool {
@@ -236,12 +242,13 @@ impl Tests {
 
     pub fn view(&self) -> Value {
         let inner = self.lock();
-        json!({"join": inner.join.view(), "server": inner.server.view()})
+        json!({"join": inner.join.view(), "server": inner.server.view(),"reusable_server":inner.warm.is_some()})
     }
 
     /// `close`: no new run starts, running ones are cancelled and their processes stopped.
     /// Returns once nothing runs or after `limit`; `true` when nothing runs any more.
     pub fn close(&self, limit: Duration) -> bool {
+        self.clear_warm();
         let processes: Vec<Arc<Proc>> = {
             let mut inner = self.lock();
             inner.closed = true;
@@ -520,6 +527,7 @@ pub struct Input {
     pub(super) history: super::history::Snapshot,
     /// The draft, for the task's dedupe key.
     pub draft_id: String,
+    pub revision: u64,
     /// The pack's name, for the task title.
     pub name: String,
     /// `LoadedLocalModpack.sourceDir`.
@@ -545,6 +553,8 @@ pub struct Input {
 pub struct Needs {
     pub room: RoomDeps,
     pub window: (u32, u32),
+    pub reuse_server: bool,
+    pub reviewed_revision: Option<u64>,
 }
 
 pub fn task_key(draft_id: &str, target: Target) -> String {
@@ -559,7 +569,7 @@ fn steps(target: Target) -> &'static [&'static str] {
 }
 
 /// `start`: marks the run running and submits its task; returns the task id.
-pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
+pub fn start(tests: &Tests, input: Input, needs: Needs, drafts: super::drafts::Drafts) -> Result<String> {
     let target = input.target;
     let mods = testrun::run_mods(&input.mods, input.fabric);
     let run = tests.begin(target, testrun::signature(&mods))?;
@@ -569,10 +579,31 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
     let worker = tests.clone();
     let started = Instant::now();
     let task = tasks.submit_steps(&handle, title, key, steps(target), move |ctx| {
-        let result = match target {
-            Target::Join => execute_join(&worker, run, &input, &mods, &needs, &ctx),
-            Target::Server => execute_server(&worker, run, &input, &mods, &needs, &ctx),
+        let preflight = super::analyze::Input {
+            source: input.source.clone(),
+            cache: needs.room.install.store.root.clone(),
+            mods: mods.clone(),
+            server: input.server_files.clone(),
+            mc: input.mc_version.clone(),
+            loader: input.loader.clone(),
         };
+        let scan = super::analyze::prepare(&preflight, &needs.room.install, &ctx, &needs.room.play.database);
+        let mut evidence = None;
+        let result = scan.and_then(|report| {
+            evidence = Some(report);
+            let report = evidence.as_ref().unwrap();
+            ctx.cancel.check()?;
+            for issue in report["issues"].as_array().into_iter().flatten().filter(|i| i["severity"] == "high").take(8) {
+                ctx.event(format!("Preflight: {}: {}", issue["mod"], issue["detail"]));
+            }
+            if input.fabric && drafts.with(&input.draft_id, |d| Ok(d.reconcile_fabric()))? {
+                bail!("下载后的Fabric声明已更正草稿分端，请核对新分端并重新启动测试");
+            }
+            match target {
+                Target::Join => execute_join(&worker, run, &input, &mods, &needs, &ctx),
+                Target::Server => execute_server(&worker, run, &input, &mods, &needs, &ctx),
+            }
+        });
         let cancelled = ctx.cancel.cancelled();
         let failure = match &result {
             Ok(End::Failed(message)) => Some(message.clone()),
@@ -592,6 +623,23 @@ pub fn start(tests: &Tests, input: Input, needs: Needs) -> Result<String> {
             worker.request_stop(target, run);
         }
         let state = worker.end(target, run, exit, failure);
+        if let Some(report) = evidence {
+            if state.status == Status::Failed && !cancelled {
+                match super::analyze::record_failure(&needs.room.play.database, &preflight, &report, &state) {
+                    Ok(n) if n > 0 => ctx.event(format!("Recorded {n} file references from failure diagnostics.")),
+                    Err(error) => tracing::warn!(%error,"无法记录兼容性线索"),
+                    _ => {}
+                }
+            }
+            if let Err(e) = drafts.with(&input.draft_id, |d| {
+                if d.revision == input.revision {
+                    d.analysis = Some(report);
+                }
+                Ok(())
+            }) {
+                tracing::debug!(%e,"测试草稿已关闭");
+            }
+        }
         if state.status == Status::Failed {
             ctx.event(format!("Test draft_id={}, target={}.", input.draft_id, target.name()));
             for file in &state.files {
@@ -724,16 +772,88 @@ fn execute_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
     }
 }
 
-/// The join test: both sides are prepared, then the server starts and the client joins it. Both
-/// processes have been stopped when this returns.
+// A server may survive a client startup failure only with explicit opt-in.
+// The output reader holds a weak session pointer so dropping the draft releases it.
+type ServerOutput = Arc<Mutex<Option<(u64, Monitor, Arc<Mutex<Join>>)>>>;
+struct WarmServer {
+    process: Option<Arc<Proc>>,
+    signature: String,
+    port: u16,
+    dir: PathBuf,
+    command: Vec<String>,
+    route: ServerOutput,
+    parked: Instant,
+}
+const REUSE: Duration = Duration::from_secs(180);
+impl Drop for WarmServer {
+    fn drop(&mut self) {
+        if let Some(server) = self.process.take()
+            && server.alive()
+        {
+            server.kill();
+        }
+    }
+}
+pub(super) fn server_signature(mods: &[Mod]) -> String {
+    use crate::pack_install::mods::Side;
+    testrun::signature(&mods.iter().filter(|m| matches!(m.side, Side::Server | Side::Both)).cloned().collect::<Vec<_>>())
+}
+impl Tests {
+    pub(super) fn clear_warm(&self) {
+        self.lock().warm.take();
+    }
+    fn park(&self, server: WarmServer) -> bool {
+        let mut inner = self.lock();
+        if inner.closed || inner.join.stop_requested {
+            return false;
+        }
+        let parked = server.parked;
+        let weak = Arc::downgrade(&self.0);
+        if std::thread::Builder::new()
+            .name("upload-server-expiry".into())
+            .spawn(move || {
+                std::thread::sleep(REUSE);
+                if let Some(inner) = weak.upgrade() {
+                    let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if inner.warm.as_ref().is_some_and(|s| s.parked == parked) {
+                        inner.warm.take();
+                    }
+                }
+            })
+            .is_err()
+        {
+            return false;
+        }
+        inner.join.processes.retain(|p| !Arc::ptr_eq(p, server.process.as_ref().unwrap()));
+        inner.warm = Some(server);
+        true
+    }
+}
 fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Needs, ctx: &Context) -> Result<End> {
     let target = input.target;
     let (deps, cancel) = (&needs.room, &ctx.cancel);
     let say = |line: String| tests.say(target, run, ctx, line);
     tests.check(target, run, cancel)?;
-    tests.clear_dirs(target);
+    let signature = server_signature(mods);
+    let mut warm =
+        tests.lock().warm.take().filter(|s| {
+            needs.reuse_server && s.signature == signature && s.parked.elapsed() < REUSE && s.process.as_ref().is_some_and(|p| p.alive())
+        });
     let install = install_deps(deps)?;
-    let (server_command, server_dir, graceful) = prepare_server(tests, run, input, mods, needs, &install, ctx)?;
+    let (server_command, server_dir, graceful, port, route) = if let Some(s) = &warm {
+        let old = tests.lock().slot(target).dirs.split_off(1);
+        for dir in old {
+            super::reader::remove_tree(&dir);
+        }
+        say("复用同一草稿中仍在运行的测试服务端，重新验证进服".into());
+        (s.command.clone(), s.dir.clone(), false, s.port, s.route.clone())
+    } else {
+        tests.clear_dirs(target);
+        let (command, dir, graceful) = prepare_server(tests, run, input, mods, needs, &install, ctx)?;
+        let port = join::free_port()?;
+        join::write_server_properties(&dir, port)?;
+        (command, dir, graceful, port, Arc::new(Mutex::new(None)))
+    };
     let client_dir = tests.new_dir(target, run, || testrun::create_client_dir(&input.source, &input.work, &input.mc_label))?;
     materialize_mods(deps, &client_dir, mods, cancel, &say)?;
     testrun::prepare_client_content(&client_dir, &input.source, mods, &input.mc_label)?;
@@ -741,41 +861,82 @@ fn execute_join(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &Ne
     join::write_client_settings(&client_dir, &input.loader)?;
     tests.check(target, run, cancel)?;
     // The port may be taken until the server binds it; the server then fails to start.
-    let port = join::free_port()?;
     let client_command = client_command(input, needs, &install, &client_dir, port, cancel, &say)?;
-    join::write_server_properties(&server_dir, port)?;
     let free = crate::play::free_memory_mb();
     if free < JOIN_MEMORY_MB {
         say(format!("可用内存只有{:.1}GB，服务端和客户端要同时运行，内存可能不够", free as f64 / 1024.0));
     }
     tests.check(target, run, cancel)?;
 
-    let machine = Arc::new(Mutex::new(Join::new(Instant::now())));
+    let machine = Arc::new(Mutex::new(if warm.is_some() { Join::ready_server(Instant::now()) } else { Join::new(Instant::now()) }));
     let mut processes = Processes::default();
+    let monitor = Monitor::new(&server_dir, &server_command[0], "server");
+    tests.lock().slot(target).monitors.push(monitor.clone());
+    *route.lock().unwrap_or_else(PoisonError::into_inner) = Some((run, monitor, machine.clone()));
+    if let Some(s) = &mut warm {
+        processes.server = s.process.take();
+    }
     let end = run_join(tests, run, target, ctx, &machine, &mut processes, |side| {
         let (command, dir) = match side {
             Peer::Server => (&server_command, &server_dir),
             Peer::Client => (&client_command, &client_dir),
         };
         log_command(command);
-        let monitor = Monitor::new(dir, &command[0], if side == Peer::Server { "server" } else { "client" });
-        tests.lock().slot(target).monitors.push(monitor.clone());
-        let (lines, machine) = (tests.clone(), machine.clone());
-        let on_line = move |line: String| {
-            if !line.is_empty() {
-                monitor.line(&line);
-                lines.log(target, run, &format!("{} {line}", side.tag()));
-                machine.lock().unwrap_or_else(PoisonError::into_inner).line(side, &line, Instant::now());
-            }
-        };
+        let weak = Arc::downgrade(&tests.0);
         let started = match side {
-            Peer::Server => crate::mc_launch::spawn_with_input(command, dir, on_line)?,
-            Peer::Client => crate::mc_launch::spawn(command, dir, on_line)?,
+            Peer::Server => {
+                let route = route.clone();
+                crate::mc_launch::spawn_with_input(command, dir, move |line: String| {
+                    if !line.is_empty()
+                        && let Some(inner) = weak.upgrade()
+                        && let Some((id, monitor, machine)) = route.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                    {
+                        monitor.line(&line);
+                        Tests(inner).log(target, id, &format!("{} {line}", side.tag()));
+                        machine.lock().unwrap_or_else(PoisonError::into_inner).line(side, &line, Instant::now());
+                    }
+                })?
+            }
+            Peer::Client => {
+                let monitor = Monitor::new(dir, &command[0], "client");
+                tests.lock().slot(target).monitors.push(monitor.clone());
+                let machine = machine.clone();
+                crate::mc_launch::spawn(command, dir, move |line: String| {
+                    if !line.is_empty()
+                        && let Some(inner) = weak.upgrade()
+                    {
+                        monitor.line(&line);
+                        Tests(inner).log(target, run, &format!("{} {line}", side.tag()));
+                        machine.lock().unwrap_or_else(PoisonError::into_inner).line(side, &line, Instant::now());
+                    }
+                })?
+            }
         };
         Ok(Proc::new(started.child, side == Peer::Server && graceful))
     });
     if matches!(end, Ok(End::Passed)) {
         tests.pass(target, run);
+    }
+    *route.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if needs.reuse_server
+        && matches!(end, Ok(End::Failed(_)))
+        && !cancel.cancelled()
+        && machine.lock().unwrap_or_else(PoisonError::into_inner).stage() == join::Stage::Client
+        && processes.server.as_ref().is_some_and(|p| p.alive())
+        && let Some(client) = &processes.client
+        && client.stop().is_ok()
+        && !client.alive()
+        && tests.park(WarmServer {
+            process: processes.server.take(),
+            signature,
+            dir: server_dir,
+            port,
+            command: server_command,
+            route,
+            parked: Instant::now(),
+        })
+    {
+        ctx.event("Local server reusable for up to 180 seconds with reuse_server=true and the same server files.");
     }
     processes.stop(matches!(end, Ok(End::Passed)));
     end
@@ -824,7 +985,11 @@ pub(super) fn run_join(
         Ok(process)
     };
     let mut shown = None;
-    processes.server = Some(start(Peer::Server)?);
+    if let Some(server) = &processes.server {
+        ensure!(tests.attach(target, run, server.clone()), "整合包测试已取消");
+    } else {
+        processes.server = Some(start(Peer::Server)?);
+    }
     loop {
         if cancel_requested(tests, target, run, ctx) {
             bail!("任务已取消");
@@ -996,4 +1161,30 @@ pub fn server_command(runtime: &ServerRuntime, install: &crate::mc_install::Deps
     }
     std::fs::write(dir.join("eula.txt"), "eula=true")?;
     Ok(command)
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    #[test]
+    fn closing_a_draft_terminates_its_parked_server() {
+        let tests = Tests::default();
+        let server = Arc::new(Proc::new(super::super::tester_tests::sleeper(), false));
+        let run = tests.begin(Target::Join, "run".into()).unwrap();
+        assert!(tests.attach(Target::Join, run, server.clone()));
+        let warm = WarmServer {
+            process: Some(server.clone()),
+            signature: "run".into(),
+            port: 1234,
+            dir: Default::default(),
+            command: vec![],
+            route: Default::default(),
+            parked: Instant::now(),
+        };
+        assert!(tests.park(warm));
+        tests.end(Target::Join, run, None, Some("client failed".into()));
+        assert!(!tests.busy() && server.alive());
+        assert!(tests.close(Duration::ZERO));
+        assert!(server.ended_within(Duration::from_secs(5)));
+    }
 }

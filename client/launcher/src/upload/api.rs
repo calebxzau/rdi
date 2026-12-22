@@ -86,7 +86,7 @@ pub async fn match_plaza(api: &Client, name: &str, confirmed_new: bool) -> Resul
 }
 
 /// The pack a new version goes to (`loadUpdateTarget`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Target {
     pub id: String,
     pub name: String,

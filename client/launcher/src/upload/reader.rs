@@ -51,7 +51,7 @@ impl Context<'_> {
 }
 
 /// `EmbeddedModSource`: a recognised jar of the pack, copied for the content store.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct EmbeddedMod {
     pub m: Mod,
     pub staged: PathBuf,
@@ -59,7 +59,7 @@ pub struct EmbeddedMod {
 }
 
 /// `EmbeddedClientExtraSource`: a recognised resource or shader pack of the pack.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct EmbeddedExtra {
     pub content: Content,
     pub staged: PathBuf,
@@ -69,7 +69,7 @@ pub struct EmbeddedExtra {
 }
 
 /// `LoadedLocalModpack`.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Loaded {
     pub summary: Summary,
     /// The pack copied or extracted into the work folder, without its recognised jars.

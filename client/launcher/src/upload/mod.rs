@@ -9,6 +9,8 @@
 //! (`publish`), the local install (`pack_install::install_local`) and the upload task (`submit`).
 //! A6: the client and server test runs (`testrun` for folders and line rules, `tester` for the
 //! processes), with the test server of `mc_install::server`.
+pub mod analyze;
+mod bytecode;
 pub mod api;
 pub mod draft;
 pub mod drafts;

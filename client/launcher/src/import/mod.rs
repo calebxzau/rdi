@@ -46,7 +46,7 @@ mod tests {
         .unwrap();
         assert_eq!(scanner::scan(&db, &root.join("managed")).len(), 4);
         assert!(scanner::scan(&db, &root).is_empty());
-        conn.execute_batch("PRAGMA user_version=7;").unwrap();
+        conn.pragma_update(None, "user_version", crate::data_db::VERSION + 1).unwrap();
         assert!(scanner::scan(&db, &root.join("managed")).is_empty());
         assert!(scanner::scan(&root.join("missing.db"), &root).is_empty());
         assert!(!root.join("missing.db").exists());

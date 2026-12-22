@@ -30,14 +30,14 @@ impl Counts {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(serde::Serialize, Debug, Deserialize, Default, Clone)]
 struct Matches {
     file: Option<Counts>,
     project: Option<Counts>,
     slug: Option<Counts>,
 }
 
-#[derive(Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 pub(super) struct Evidence {
     local: Option<Counts>,
     master: Matches,

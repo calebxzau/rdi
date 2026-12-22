@@ -348,7 +348,7 @@ fn recreate(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub(super) fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
         return Ok(false);

@@ -10,6 +10,8 @@ pub mod server;
 pub mod tools;
 mod mod_ops;
 mod draft_mods;
+mod mod_catalog;
+mod preflight;
 mod versions;
 #[cfg(test)]
 mod versions_tests;

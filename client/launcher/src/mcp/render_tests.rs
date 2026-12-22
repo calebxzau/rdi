@@ -199,10 +199,10 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
 }
 
 #[test]
-fn client_mods_with_content_are_named_once_the_join_test_passed() {
+fn client_mods_with_content_are_named_before_and_after_join() {
     let mut value = draft();
     value["mods"][0]["client_with_content"] = json!(true);
-    assert!(!text("modpack_upload_draft_get", value.clone()).contains("Marked client"), "the test failed");
+    assert!(text("modpack_upload_draft_get", value.clone()).contains("Marked client"));
     value["tests"]["join"] = json!({"status": "passed", "pass_seconds": "170.9"});
     let out = text("modpack_upload_draft_get", value);
     assert!(out.contains("\nMarked client, but with block drops or recipes in the jar") && out.contains("cannot tell): jei. Look"), "{out}");

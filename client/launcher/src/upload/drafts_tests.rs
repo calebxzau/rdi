@@ -126,15 +126,16 @@ fn forge_jars_are_never_locked_and_the_map_warning_comes_first() {
 }
 
 #[test]
-fn a_new_draft_replaces_the_old_one_and_its_folder() {
+fn drafts_coexist_and_discard_is_scoped() {
     let dir = TestDir::new("rdi-upload-drafts");
     let drafts = Drafts::new(dir.join("root"));
     let first = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
     let first_dir = drafts.work_dir_of(&first);
     assert!(first_dir.is_dir());
     let second = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
-    assert!(!first_dir.exists(), "the replaced draft's folder goes");
-    assert_eq!(drafts.with(&first, |_| Ok(())).unwrap_err().to_string(), GONE);
+    assert!(first_dir.exists());
+    assert!(drafts.with(&first, |_| Ok(())).is_ok());
+    assert_eq!(drafts.list()["drafts"].as_array().unwrap().len(), 2);
 
     // A draft being read leaves its folder to its task, which removes it when it ends.
     drafts.set_phase(Phase::Reading { task: "t1".into(), server: false });
@@ -318,6 +319,153 @@ fn a_short_response_never_shifts_votes_between_mods() -> anyhow::Result<()> {
         runtime.block_on(super::sides::apply(pack, &dir.join("missing.db"), server.client().server()));
         assert!(pack.mods.iter().all(|m| m.side == Side::Both));
         assert_eq!(pack.warnings.len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn restores_ready_draft_without_a_test_pass_and_rejects_foreign_paths() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-resume");
+    let cache = dir.join("cache");
+    let root = dir.join("root");
+    let drafts = Drafts::new(root.clone());
+    let id = drafts.insert_read(loaded("forge", vec![mr("a", 1, Side::Both)], false), &cache);
+    drafts.with(&id, |d| {
+        let p = d.work_dir.join("pack-local");
+        std::fs::create_dir(&p)?;
+        d.pack_mut()?.loaded.source_dir = p;
+        d.set_sides(&[("a".into(), Side::Client)])?;
+        d.undo()?;
+        assert_eq!(d.pack_mut()?.mods[0].side, Side::Both);
+        assert!(d.undo().is_err());
+        Ok(())
+    })?;
+    let restored = Drafts::new(root.clone());
+    restored.restore(&cache);
+    restored.with(&id, |d| {
+        assert!(d.attempted_join && d.analysis.is_none());
+        assert_eq!(d.tests.state(super::testrun::Target::Join).status, super::testrun::Status::NotRun);
+        d.pack_mut()?.loaded.source_dir = dir.to_path_buf();
+        d.dirty = true;
+        Ok(())
+    })?;
+    let reopened = Drafts::new(root);
+    reopened.restore(&cache);
+    assert!(reopened.with(&id, |_| Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn preflight_uses_cached_file_facts_but_rechecks_both_sides_and_exact_failure_history() -> anyhow::Result<()> {
+    use super::{analyze, testrun};
+    let dir = TestDir::new("upload-preflight");
+    let db = dir.join("data.db");
+    crate::data_db::initialize(&db)?;
+    let source = dir.join("pack");
+    std::fs::create_dir_all(source.join("kubejs/server_scripts"))?;
+    std::fs::write(source.join("kubejs/server_scripts/test.js"), "event.remove({output: 'widget:hat'})")?;
+    let cache = dir.join("cache");
+    let a = mr("widget", 1, Side::Client);
+    let b = mr("example", 2, Side::Both);
+    cache_jar(&cache, &a, "META-INF/mods.toml", "[[mods]]\nmodId='widget'\nversion='1.2.0+forge'");
+    cache_jar(
+        &cache,
+        &b,
+        "META-INF/mods.toml",
+        "[[mods]]\nmodId='example'\n[[dependencies.example]]\nmandatory=true\nmodId='widget'\nversionRange='[1.1.0,2.0)'\nside='BOTH'",
+    );
+    let mut input = analyze::Input { source, cache, mods: vec![a, b], loader: "forge".into(), mc: "1.20.1".into(), server: vec![] };
+    let scan = |inp: &analyze::Input| analyze::run(inp, &db, &Default::default(), &|_, _| {});
+    let report = scan(&input)?;
+    assert_eq!(report["summary"]["cached"], 0);
+    let issues = report["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|i| i["check"] == "scripts"));
+    assert!(issues.iter().any(|i| i["check"] == "dependency" && i["detail"].as_str().unwrap().starts_with("server:")));
+    let mut state = testrun::State::default();
+    state.push_line("Channels [widget:main] rejected, password=secret");
+    state.push_line("Mismatched mod channel list: example and widget");
+    assert_eq!(analyze::record_failure(&db, &input, &report, &state)?, 1);
+    input.mods[0].side = Side::Both;
+    let report = scan(&input)?;
+    assert_eq!(report["summary"]["cached"], 2);
+    assert_eq!(report["issues"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["issues"][0]["check"], "history");
+    assert!(!report.to_string().contains("secret"));
+    input.loader = "Fabric".into();
+    assert_eq!(scan(&input)?["issues"].as_array().unwrap().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn server_reuse_key_tracks_only_mods_loaded_by_the_server() {
+    use super::tester::server_signature;
+    let mut mods = vec![mr("widget", 1, Side::Both), mr("renderer", 2, Side::Client)];
+    let initial = server_signature(&mods);
+    mods[1] = mr("renderer", 3, Side::Client);
+    assert_eq!(initial, server_signature(&mods));
+    mods[1].side = Side::Both;
+    assert_ne!(initial, server_signature(&mods));
+}
+
+#[test]
+fn embedding_uses_a_private_copy_and_undo_will_not_remove_edited_files() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-embed");
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(dir.join("root"));
+    let m = mr("widget", 1, Side::Client);
+    let original = cache_jar(&cache, &m, "fabric.mod.json", r#"{"id":"widget"}"#);
+    let bytes = std::fs::read(&original)?;
+    let id = drafts.insert_read(loaded("forge", vec![m.clone()], false), &cache);
+    drafts.with(&id, |d| {
+        let root = d.work_dir.join("pack-local");
+        d.pack_mut()?.loaded.source_dir = root.clone();
+        let list = d.mods_for_edit()?;
+        d.embed(&list, 0)?;
+        let file = root.join("client-overrides/mods").join(m.file_name());
+        assert!(d.mods_for_edit()?.is_empty());
+        std::fs::write(&file, b"local edit")?;
+        assert_eq!(std::fs::read(&original)?, bytes);
+        assert!(d.undo().is_err());
+        std::fs::write(&file, &bytes)?;
+        d.undo()?;
+        assert!(!file.exists());
+        assert_eq!(d.mods_for_edit()?, list);
+        Ok(())
+    })
+}
+
+#[test]
+fn high_risks_are_shown_before_starting_any_java_process()->anyhow::Result<()>{
+    use crate::mcp::tests::{runtime,context_with_ui,call};
+    use serde_json::json;
+    let dir=TestDir::new("upload-review");
+    let runtime=runtime();
+    let (mut ctx,_ui)=context_with_ui();
+    ctx.drafts=Drafts::new(dir.join("root"));
+    let id=ctx.drafts.insert_read(loaded("forge",vec![],false),&dir.join("cache"));
+    ctx.drafts.with(&id,|d|{
+        d.analysis=Some(json!({"summary":{"high":1},"issues":[{"severity":"high","check":"network","mod":"widget"}]}));
+        Ok(())
+    })?;
+    let (err,result)=call(&ctx,&runtime,"modpack_upload_draft_test",json!({"draft_id":id}));
+    assert!(!err,"{result}");
+    assert_eq!(result["result"],"review");
+    assert_eq!(result["issues"][0]["mod"],"widget");
+    ctx.drafts.with(&id,|d|{assert!(!d.tests.busy() && !d.attempted_join);Ok(())})
+}
+
+#[test]
+fn freshly_downloaded_fabric_declarations_take_priority()->anyhow::Result<()>{
+    let dir=TestDir::new("upload-fabric");
+    let drafts=Drafts::new(dir.join("root"));
+    let cache=dir.join("cache");
+    let m=mr("client",1,Side::Both);
+    let id=drafts.insert_read(loaded("Fabric",vec![m.clone()],false),&cache);
+    cache_jar(&cache,&m,"fabric.mod.json",r#"{"id":"client","environment":"client","version":"1"}"#);
+    drafts.with(&id,|d|{
+        assert!(d.reconcile_fabric());
+        assert_eq!(d.mods_for_edit()?[0].side,Side::Client);
+        assert!(d.set_sides(&[("client".into(),Side::Both)]).is_err());
         Ok(())
     })
 }

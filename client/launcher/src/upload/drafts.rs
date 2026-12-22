@@ -1,15 +1,6 @@
-//! Stage A5a: the upload draft of owner decision E6. `modpack_upload_draft_create` makes one and a
-//! launcher task reads the pack into it (Kotlin `loadClientPack` with `prepareClientPack`);
-//! then the agent reads the mods with their jar files, sets sides (`updateModSide`), adds a
-//! server pack (`loadServerPack`) and downloads the jars that are not local yet
-//! (`queueMissingModDownload`).
-//!
-//! Why the draft exists (owner, 2026-11-25): authors' side tags are often wrong, so the agent
-//! checks each jar's bytecode with its own JDK tools to tell client and server mods apart. The
-//! draft therefore names every jar's file in the content store.
-//!
-//! One draft at a time, as the Compose page holds one pack. A draft untouched for `IDLE` goes,
-//! and so does its work folder.
+//! Independent upload drafts. Each has a private working directory, preflight
+//! report and test session. Only ready drafts are checkpointed. Game tests are
+//! serialized, while separate packs can download and analyze concurrently.
 use super::reader::{self, Loaded};
 use super::server_pack::LoadedServer;
 use super::source::Summary;
@@ -18,14 +9,14 @@ use super::testrun::Target;
 use super::{api, draft, jar_meta, manifest, platform, prepare, sides};
 use crate::pack_install::Deps;
 use crate::pack_install::mods::{Mod, Side};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const IDLE: Duration = Duration::from_secs(60 * 60);
+pub const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 const DIR_PREFIX: &str = "upload-draft-";
 pub const GONE: &str = "上传草稿不存在或已过期，请重新调用modpack_upload_draft_create";
 /// `MODPACK_UPLOAD_MCA_WARNING`.
@@ -35,7 +26,7 @@ const READING: &str = "整合包正在读取中，请等读取任务完成后再
 /// (it is kept when they do not exit, as Kotlin `close` keeps the test folder).
 const TEST_EXIT_WAIT: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum Phase {
     /// A launcher task reads the client pack, or the server pack when `server`.
     Reading { task: String, server: bool },
@@ -44,13 +35,13 @@ pub enum Phase {
     Failed(String),
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct ServerPack {
     /// Its extra files go into the archive under `server/`.
     pub loaded: LoadedServer,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Pack {
     pub loaded: Loaded,
     /// The page's `uiMods`: the client pack's mods, merged with the server pack's once one is
@@ -63,8 +54,10 @@ pub struct Pack {
     pub locked: BTreeSet<String>,
     pub(super) evidence: BTreeMap<String, sides::Evidence>,
     /// Jar facts by `stable_key`, read once the jar is in the content store.
+    #[serde(skip)]
     meta: BTreeMap<String, jar_meta::JarMeta>,
     /// `jar_meta::has_content` by `stable_key`, read for client mods only.
+    #[serde(skip)]
     content: BTreeMap<String, bool>,
 }
 
@@ -113,6 +106,13 @@ impl Pack {
     }
 }
 
+struct Undo {
+    mods: Vec<Mod>,
+    evidence: BTreeMap<String, sides::Evidence>,
+    embedded: Option<(PathBuf, String)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub id: String,
     pub path: PathBuf,
@@ -129,8 +129,22 @@ pub struct Draft {
     /// The content store's folder, where the jars are.
     pub cache: PathBuf,
     /// The client and server test runs (stage A6).
+    #[serde(skip)]
     pub tests: Tests,
+    #[serde(skip, default = "Instant::now")]
     touched: Instant,
+    #[serde(skip)]
+    pub analysis: Option<Value>,
+    #[serde(skip)]
+    history: Vec<Undo>,
+    #[serde(skip)]
+    pub revision: u64,
+    #[serde(skip)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
+    pub attempted_join: bool,
 }
 
 /// Side names of the tools.
@@ -154,6 +168,7 @@ pub fn parse_side(text: &str) -> Result<Side> {
 
 impl Draft {
     pub(super) fn pack_mut(&mut self) -> Result<&mut Pack> {
+        ensure!(self.published.is_none(), "整合包已发布，仅可重试安装");
         match &self.phase {
             Phase::Reading { .. } => bail!(READING),
             Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_create"),
@@ -188,6 +203,7 @@ impl Draft {
         for m in &next {
             ensure!(before.contains(m) || processed.contains(m), "{}与启动器的Mod过滤或分端规则冲突", m.slug);
         }
+        let evidence = pack.evidence.clone();
         pack.locked = declared_sides(&cache, &next, pack.fabric);
         let previous: BTreeMap<_, _> = before.iter().map(|m| (prepare::stable_key(m), m.side)).collect();
         for m in &next {
@@ -197,14 +213,18 @@ impl Draft {
             }
         }
         pack.mods = next;
-        self.tests.mods_changed();
+        self.remember(before.to_vec(), evidence);
+        self.invalidate();
         Ok(true)
     }
 
     /// `updateModSide` for each change; all of them are checked before any is applied. A mod is
     /// named by its `id` from the draft, or by its slug when no other mod has it.
     pub fn set_sides(&mut self, changes: &[(String, Side)]) -> Result<usize> {
+        ensure!(!self.tests.busy(), "测试中不可修改运行端");
         let pack = self.pack_mut()?;
+        let old_mods = pack.mods.clone();
+        let evidence = pack.evidence.clone();
         let mut found: Vec<(usize, Side)> = Vec::new();
         let mut problems: Vec<String> = Vec::new();
         for (name, side) in changes {
@@ -234,10 +254,93 @@ impl Draft {
         let touched: BTreeSet<usize> = found.iter().map(|(index, _)| *index).collect();
         let changed = touched.into_iter().filter(|index| pack.mods[*index].side != before[*index]).count();
         if changed > 0 {
-            // `onModsChanged`: a passed test no longer counts.
-            self.tests.mods_changed();
+            self.remember(old_mods, evidence);
+            self.invalidate();
         }
         Ok(changed)
+    }
+
+    fn remember(&mut self, before: Vec<Mod>, evidence: BTreeMap<String, sides::Evidence>) {
+        if self.history.len() >= 10 {
+            self.history.remove(0);
+        }
+        self.history.push(Undo { mods: before, evidence, embedded: None });
+    }
+
+    /// Fabric declarations may only become available after an automatic download.
+    pub(super) fn reconcile_fabric(&mut self) -> bool {
+        let Some(p) = &mut self.pack else { return false };
+        if !p.fabric {
+            return false;
+        }
+        let previous = p.mods.clone();
+        prepare::apply_fabric_sides(&self.cache, &mut p.mods, true);
+        p.locked = declared_sides(&self.cache, &p.mods, true);
+        if p.mods == previous {
+            return false;
+        }
+        self.invalidate();
+        true
+    }
+
+    pub fn invalidate(&mut self) {
+        self.tests.mods_changed();
+        self.analysis = None;
+        self.revision += 1;
+        self.dirty = true;
+    }
+
+    /// Keep a private physical copy. No hard links back to the shared store.
+    pub(crate) fn embed(&mut self, before: &[Mod], index: usize) -> Result<bool> {
+        let mut next = before.to_vec();
+        let m = next.remove(index);
+        ensure!(matches!(m.side, Side::Client | Side::Both) && !m.client_override_replaced && !m.client_only_override, "仅支持普通客户端或双端Mod");
+        let source = prepare::cached(&self.cache, &m).context("请先完成预检下载")?;
+        let base = self.pack_mut()?.loaded.source_dir.clone();
+        ensure!(base.parent() == Some(&self.work_dir), "草稿目录无效");
+        let dir = base.join(if m.side == Side::Client { "client-overrides" } else { "overrides" }).join("mods");
+        let name = m.file_name();
+        ensure!(!name.contains(['/', '\\', ':']), "无效的Mod文件名");
+        let file = dir.join(name);
+        crate::content_store::no_symlink_under(&self.work_dir, &file)?;
+        std::fs::create_dir_all(dir)?;
+        let mut original = std::fs::File::open(source)?;
+        let mut output = std::fs::File::create_new(&file)?;
+        let result = (|| -> Result<()> {
+            std::io::copy(&mut original, &mut output)?;
+            drop(output);
+            let sha = crate::digests::hash(&file, crate::digests::Algorithm::Sha1, &Default::default())?;
+            self.replace_mods(before, next)?;
+            self.tests.clear_warm();
+            self.history.last_mut().unwrap().embedded = Some((file.clone(), sha));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            std::fs::remove_file(file)?;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        ensure!(!self.tests.busy(), "测试中不可修改运行端");
+        self.pack_mut()?;
+        let previous = self.history.last().context("没有可撤销的Mod修改")?;
+        if let Some((file, sha)) = &previous.embedded {
+            crate::content_store::no_symlink_under(&self.work_dir, file)?;
+            ensure!(crate::digests::hash(file, crate::digests::Algorithm::Sha1, &Default::default())? == *sha, "内置副本已更改，无法自动撤销");
+            std::fs::remove_file(file)?;
+            self.tests.clear_warm();
+        }
+        let previous = self.history.pop().unwrap();
+        let cache = self.cache.clone();
+        let pack = self.pack_mut()?;
+        pack.mods = previous.mods;
+        prepare::apply_fabric_sides(&cache, &mut pack.mods, pack.fabric);
+        pack.locked = declared_sides(&cache, &pack.mods, pack.fabric);
+        pack.evidence = previous.evidence;
+        self.invalidate();
+        Ok(())
     }
 
     /// The draft for the agent. Jar facts are read here once per jar that is local.
@@ -257,6 +360,10 @@ impl Draft {
         let s = &self.summary;
         let mut value = json!({
             "draft_id": self.id,
+            "risks": self.analysis.as_ref().and_then(|a|a["issues"].as_array()).map(|issues|issues.iter().filter(|i|i["severity"]!="info").take(8).collect::<Vec<_>>()),
+            "undo_available": self.history.len(),
+            "published": self.published,
+            "analysis": self.analysis.as_ref().map(|a| &a["summary"]),
             "status": status,
             "pack": {"format": s.kind.name(), "name": s.name, "version": s.version,
                 "minecraft": crate::import::scanner::version_label(&s.mc_version), "loader": s.loader, "path": self.path.display().to_string()},
@@ -328,7 +435,7 @@ impl Draft {
 
 #[derive(Clone)]
 pub struct Drafts {
-    slot: Arc<Mutex<Option<Draft>>>,
+    slot: Arc<Mutex<BTreeMap<String, Draft>>>,
     /// Work folders are `upload-draft-<id>` here.
     root: PathBuf,
 }
@@ -364,31 +471,136 @@ fn retire(work_dir: PathBuf, tests: Tests) {
 
 impl Drafts {
     pub fn new(root: PathBuf) -> Self {
-        Self { slot: Arc::new(Mutex::new(None)), root }
+        Self { slot: Arc::new(Mutex::new(BTreeMap::new())), root }
     }
 
-    /// The launcher's drafts, under `pack-proc` as Kotlin's work files. Folders of drafts from
-    /// an earlier run are removed: no task of this run uses them yet.
     pub fn launcher() -> Self {
-        let root = crate::paths::data_dir().join("pack-proc");
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(DIR_PREFIX) {
-                    remove_dir(&entry.path());
+        let drafts = Self::new(crate::paths::data_dir().join("pack-proc"));
+        drafts.restore(&crate::paths::data_dir().join("dlc"));
+        drafts
+    }
+
+    pub(super) fn restore(&self, cache: &Path) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            let Some(id) = folder.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(DIR_PREFIX)) else { continue };
+            let file = folder.join("draft.json");
+            if !file.is_file() {
+                continue;
+            }
+            let read = || -> Result<Draft> {
+                crate::content_store::no_symlink_under(&self.root, &file)?;
+                let meta = file.metadata()?;
+                ensure!(meta.len() < 16 << 20, "草稿文件过大");
+                let mut d: Draft = serde_json::from_slice(&std::fs::read(&file)?)?;
+                ensure!(d.id == id && d.work_dir == folder && d.cache == cache && d.phase == Phase::Ready, "草稿路径不符");
+                let p = d.pack.as_ref().context("缺少整合包")?;
+                let check = |path: &Path| -> Result<()> {
+                    ensure!(path != folder && path.is_dir(), "草稿目录无效");
+                    crate::content_store::no_symlink_under(&folder, path)
+                };
+                check(&p.loaded.source_dir)?;
+                ensure!(
+                    p.loaded.source_dir.parent() == Some(folder.as_path())
+                        && p.loaded.source_dir.file_name().unwrap_or_default().to_string_lossy().starts_with("pack-"),
+                    "草稿源目录无效"
+                );
+                for e in &p.loaded.embedded_extras {
+                    crate::pack_install::archive::normalize_safe_path(&e.source_relative)?;
                 }
+                for name in p.loaded.embedded_names.values() {
+                    crate::pack_install::archive::normalize_safe_path(name)?;
+                }
+                let marker = folder.join("publication.json");
+                if marker.try_exists()? && d.published.is_none() {
+                    crate::content_store::no_symlink_under(&folder, &marker)?;
+                    ensure!(marker.metadata()?.len() < 4096, "发布记录异常");
+                    d.published = Some(serde_json::from_slice(&std::fs::read(marker)?)?);
+                }
+                if let Some(server) = &p.server {
+                    check(&server.loaded.files_root)?;
+                    ensure!(
+                        server.loaded.files_root.parent() == Some(folder.as_path())
+                            && server.loaded.files_root.file_name().unwrap_or_default().to_string_lossy().starts_with("server-files-"),
+                        "服务端目录无效"
+                    );
+                    for e in &server.loaded.extras {
+                        crate::content_store::no_symlink_under(&server.loaded.files_root, &e.source)?;
+                        crate::pack_install::archive::normalize_safe_path(&e.relative)?;
+                    }
+                }
+                for m in &p.mods {
+                    m.digest()?;
+                    for n in m.file_names() {
+                        ensure!(!n.contains(['/', '\\', ':']), "无效的Mod文件名");
+                    }
+                }
+                d.notice = Some(
+                    if d.published.is_some() {
+                        "已恢复提交记录，重试将核实发布结果并继续安装"
+                    } else {
+                        "已恢复草稿，需重新预检和进服测试"
+                    }
+                    .into(),
+                );
+                d.attempted_join = true;
+                Ok(d)
+            };
+            match read() {
+                Ok(d) => {
+                    self.lock().insert(id.to_owned(), d);
+                }
+                Err(e) => tracing::warn!(%id,%e,"无法恢复上传草稿，保留目录"),
             }
         }
-        Self::new(root)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Draft>> {
+    pub(super) fn checkpoint(d: &mut Draft) {
+        if !d.dirty || d.pack.is_none() || d.phase != Phase::Ready {
+            return;
+        }
+        let result = || -> Result<()> {
+            let path = d.work_dir.join("draft.json");
+            let tmp = d.work_dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
+            std::fs::write(&tmp, serde_json::to_vec(d)?)?;
+            std::fs::rename(tmp, path)?;
+            Ok(())
+        };
+        match result() {
+            Ok(()) => d.dirty = false,
+            Err(e) => tracing::warn!(%e,"无法保存上传草稿"),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Draft>> {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let idle = slot.as_ref().is_some_and(|d| d.touched.elapsed() > IDLE && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy());
-        if idle && let Some(draft) = slot.take() {
-            tracing::info!(draft = %draft.id, "上传草稿已过期");
-            retire(draft.work_dir, draft.tests);
+        let expired = slot
+            .iter()
+            .filter(|(_, d)| d.touched.elapsed() > IDLE && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in expired {
+            if let Some(d) = slot.remove(&id) {
+                retire(d.work_dir, d.tests);
+            }
         }
         slot
+    }
+
+    pub fn list(&self) -> Value {
+        let rows=self.lock().values().map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
+            "status":match d.phase {Phase::Reading{..}=>"reading",Phase::Failed(_)=>"failed",Phase::Ready if d.tests.busy()=>"testing",Phase::Ready=>"ready"},
+            "published":d.published,"test":d.tests.view()["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
+        json!({"drafts":rows})
+    }
+
+    pub(super) fn return_draft(&self, mut draft: Draft) {
+        draft.tests.reopen();
+        draft.touched = Instant::now();
+        draft.dirty = true;
+        Self::checkpoint(&mut draft);
+        self.lock().insert(draft.id.clone(), draft);
     }
 
     fn release(draft: Draft) -> Dropped {
@@ -401,7 +613,7 @@ impl Drafts {
         }
     }
 
-    /// A new draft from a check; the one before goes.
+    /// Create an independent draft.
     pub fn create(&self, check: super::Check, path: PathBuf, cache: PathBuf) -> (String, Dropped) {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let draft = Draft {
@@ -418,19 +630,27 @@ impl Drafts {
             notice: None,
             cache,
             tests: Tests::default(),
+            analysis: None,
+            history: Vec::new(),
+            revision: 0,
+            dirty: false,
+            published: None,
+            attempted_join: false,
             touched: Instant::now(),
         };
-        let old = self.lock().replace(draft);
-        (id, old.map(Self::release).unwrap_or(Dropped(None)))
+        self.lock().insert(id.clone(), draft);
+        (id, Dropped(None))
     }
 
     /// Runs `f` on the draft `id`.
     pub fn with<T>(&self, id: &str, f: impl FnOnce(&mut Draft) -> Result<T>) -> Result<T> {
         let mut slot = self.lock();
-        match slot.as_mut() {
+        match slot.get_mut(id) {
             Some(draft) if draft.id == id => {
                 draft.touched = Instant::now();
-                f(draft)
+                let result = f(draft);
+                Self::checkpoint(draft);
+                result
             }
             _ => bail!(GONE),
         }
@@ -440,15 +660,19 @@ impl Drafts {
     /// is the form the caller checked (`isCurrentUploadSubmission`).
     pub fn take(&self, id: &str, form: &draft::Draft, waived: bool) -> Result<Draft> {
         let mut slot = self.lock();
-        match slot.as_mut() {
+        match slot.get_mut(id) {
             Some(draft) if draft.id == id => {
                 if draft.form != *form {
                     bail!("上传信息已更改，请重新提交");
                 }
+                if draft.published.is_some() {
+                    return Ok(slot.remove(id).expect("checked above"));
+                }
                 let tests = draft.tests.clone();
+                let attempted_join = draft.attempted_join;
                 let pack = draft.pack_mut()?;
-                tests.check_upload(pack.server.is_some(), &pack.mods, pack.fabric, waived, true)?;
-                Ok(slot.take().expect("checked above"))
+                tests.check_upload(pack.server.is_some() && !attempted_join, &pack.mods, pack.fabric, waived, true)?;
+                Ok(slot.remove(id).expect("checked above"))
             }
             _ => bail!(GONE),
         }
@@ -456,8 +680,8 @@ impl Drafts {
 
     pub fn discard(&self, id: &str) -> Result<Dropped> {
         let mut slot = self.lock();
-        match slot.as_ref() {
-            Some(draft) if draft.id == id => Ok(Self::release(slot.take().expect("checked above"))),
+        match slot.get(id) {
+            Some(draft) if draft.id == id => Ok(Self::release(slot.remove(id).expect("checked above"))),
             _ => bail!(GONE),
         }
     }
@@ -465,8 +689,13 @@ impl Drafts {
     /// A read task ended. When its draft is gone, so is the work folder.
     fn finish(&self, id: &str, server: bool, apply: impl FnOnce(&mut Draft)) {
         let mut slot = self.lock();
-        match slot.as_mut() {
-            Some(draft) if draft.id == id && matches!(&draft.phase, Phase::Reading { server: s, .. } if *s == server) => apply(draft),
+        match slot.get_mut(id) {
+            Some(draft) if draft.id == id && matches!(&draft.phase, Phase::Reading { server: s, .. } if *s == server) => {
+                apply(draft);
+                draft.dirty = true;
+                draft.touched = Instant::now();
+                Self::checkpoint(draft);
+            }
             Some(draft) if draft.id == id => {}
             _ => remove_dir(&self.root.join(format!("{DIR_PREFIX}{id}"))),
         }
@@ -475,7 +704,7 @@ impl Drafts {
     /// Starts the task that reads the client pack of a new draft.
     pub fn start_read(&self, deps: Deps, id: &str) -> Result<String> {
         let mut slot = self.lock();
-        let draft = match slot.as_mut() {
+        let draft = match slot.get_mut(id) {
             Some(draft) if draft.id == id => draft,
             _ => bail!(GONE),
         };
@@ -496,11 +725,28 @@ impl Drafts {
                 let mut pack = Pack::new(loaded, &cache, warnings);
                 deps.runtime.block_on(sides::apply(&mut pack, &crate::data_db::current_path(), &deps.server));
                 ctx.cancel.check()?;
-                Ok(pack)
+                let summary = &pack.loaded.summary;
+                let input = super::analyze::Input {
+                    source: pack.loaded.source_dir.clone(),
+                    cache: cache.clone(),
+                    mods: super::testrun::run_mods(&pack.mods, pack.fabric),
+                    server: vec![],
+                    mc: crate::import::scanner::version_label(&summary.mc_version).to_owned(),
+                    loader: summary.loader.clone(),
+                };
+                let analysis = super::analyze::prepare(&input, &deps, &ctx, &crate::data_db::current_path());
+                ctx.cancel.check()?;
+                prepare::apply_fabric_sides(&cache, &mut pack.mods, pack.fabric);
+                pack.locked = declared_sides(&cache, &pack.mods, pack.fabric);
+                Ok((pack, analysis))
             });
             let failed = result.as_ref().err().map(|error| format!("{error:#}"));
             this.finish(&draft_id, false, |draft| match result {
-                Ok(pack) => {
+                Ok((pack, analysis)) => {
+                    match analysis {
+                        Ok(v) => draft.analysis = Some(v),
+                        Err(e) => draft.notice = Some(format!("预检未完成，草稿已保留：{e:#}")),
+                    }
                     draft.pack = Some(pack);
                     draft.phase = Phase::Ready;
                 }
@@ -521,7 +767,7 @@ impl Drafts {
     /// Starts the task that reads a server pack into a ready draft (`loadServerPack`).
     pub fn start_server_read(&self, deps: Deps, id: &str, file: PathBuf) -> Result<String> {
         let mut slot = self.lock();
-        let draft = match slot.as_mut() {
+        let draft = match slot.get_mut(id) {
             Some(draft) if draft.id == id => draft,
             _ => bail!(GONE),
         };
@@ -542,10 +788,14 @@ impl Drafts {
                 match result {
                     Ok((loaded, merged)) => {
                         draft.notice = None;
+                        draft.analysis = None;
+                        draft.revision += 1;
+                        draft.history.clear();
                         if let Some(pack) = &mut draft.pack {
                             pack.apply_server(&cache, loaded, merged);
                         }
                         // `replaceTesters`: both tests start over with the merged mods.
+                        draft.tests.clear_warm();
                         draft.tests.reset();
                     }
                     Err(_) => draft.notice = failed.clone(),
@@ -563,13 +813,55 @@ impl Drafts {
         Ok(task)
     }
 
-    /// Starts the join or server test of a read draft as a launcher task. Missing jars are not downloaded here (owner decision E11).
+    pub fn start_analysis(&self, deps: Deps, id: &str) -> Result<String> {
+        self.with(id, |draft| {
+            ensure!(!draft.tests.busy(), "测试进行中，请等待测试结束");
+            let input = super::analyze::Input::from_draft(draft)?;
+            let this = self.clone();
+            let id = id.to_owned();
+            let runtime = deps.runtime.clone();
+            let tasks = deps.tasks.clone();
+            let task = tasks.submit(&runtime, format!("预检整合包 {}", draft.form.name), format!("modpack-analyze:{id}"), move |ctx| {
+                let result = super::analyze::prepare(&input, &deps, &ctx, &crate::data_db::current_path());
+                let failed = result.as_ref().err().map(|e| format!("{e:#}"));
+                this.finish(&id, false, |d| {
+                    d.phase = Phase::Ready;
+                    d.reconcile_fabric();
+                    d.analysis = result.ok();
+                    d.notice = failed.clone();
+                });
+                if let Some(e) = failed {
+                    bail!(e);
+                }
+                ctx.finish("预检完成");
+                Ok(())
+            });
+            draft.analysis = None;
+            draft.phase = Phase::Reading { task: task.clone(), server: false };
+            Ok(task)
+        })
+    }
+
+    /// Starts the join or server test of a read draft as a launcher task. Preparation fetches missing files before starting Java.
     pub fn start_test(&self, id: &str, target: Target, needs: tester::Needs) -> Result<String> {
         // Reserve the test under the same draft lock used by file edits.
-        self.with(id, |draft| {
-            let (input, tests) = Self::input(draft, target)?;
-            tester::start(&tests, input, needs)
-        })
+        let mut slot = self.lock();
+        ensure!(!slot.values().any(|d| d.tests.busy()), "另一个整合包正在测试，请等待任务完成");
+        for (key, d) in slot.iter() {
+            if key != id || target != Target::Join || !needs.reuse_server {
+                d.tests.clear_warm();
+            }
+        }
+        let draft = slot.get_mut(id).context(GONE)?;
+        if let Some(expected) = needs.reviewed_revision {
+            ensure!(draft.revision == expected && draft.analysis.is_some(), "预检后草稿已更改，请重新核对风险");
+        }
+        let (input, tests) = Self::input(draft, target)?;
+        let task = tester::start(&tests, input, needs, self.clone())?;
+        draft.attempted_join |= target == Target::Join;
+        draft.dirty = true;
+        Self::checkpoint(draft);
+        Ok(task)
     }
 
     #[cfg(test)]
@@ -578,14 +870,12 @@ impl Drafts {
     }
 
     fn input(draft: &mut Draft, target: Target) -> Result<(tester::Input, Tests)> {
-        let (summary, work, cache, tests, draft_id) = (draft.summary.clone(), draft.work_dir.join("tests"), draft.cache.clone(), draft.tests.clone(), draft.id.clone());
+        let (summary, work, tests, draft_id) = (draft.summary.clone(), draft.work_dir.join("tests"), draft.tests.clone(), draft.id.clone());
         let name = draft.form.name.clone();
         let version = draft.form.version.clone();
+        let revision = draft.revision;
         let modpack_id = draft.update.as_ref().map(|t| t.id.clone());
         let pack = draft.pack_mut()?;
-        let label = target.label();
-        let missing = prepare::missing_mods(&cache, &pack.mods).len();
-        ensure!(missing == 0, "{label}需要先下载缺失Mod{missing}个，请先用modpack_upload_draft_mod_download下载");
         let mc_version = crate::import::scanner::version_label(&summary.mc_version).to_owned();
         if crate::mc_install::server::ServerRuntime::resolve(&mc_version, &summary.loader).is_none() {
             bail!("不支持{mc_version} {}测试服务端", summary.loader);
@@ -593,6 +883,7 @@ impl Drafts {
         let input = tester::Input {
             target,
             draft_id,
+            revision,
             history: super::history::Snapshot::new(pack, name, version, modpack_id),
             name: summary.name.clone(),
             source: pack.loaded.source_dir.clone(),
@@ -688,13 +979,13 @@ impl Drafts {
     }
 
     pub(super) fn age(&self, by: Duration) {
-        if let Some(draft) = self.slot.lock().unwrap().as_mut() {
+        if let Some(draft) = self.slot.lock().unwrap().values_mut().next_back() {
             draft.touched -= by;
         }
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
-        if let Some(draft) = self.slot.lock().unwrap().as_mut() {
+        if let Some(draft) = self.slot.lock().unwrap().values_mut().next_back() {
             draft.phase = phase;
         }
     }

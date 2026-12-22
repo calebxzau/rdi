@@ -21,14 +21,14 @@ pub(super) const MEDIA_EXTENSIONS: [&str; 31] = [
 ];
 
 /// `ServerExtraFile`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct ServerExtra {
     pub source: PathBuf,
     pub relative: String,
 }
 
 /// `LoadedServerPackResult`.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct LoadedServer {
     pub files_root: PathBuf,
     pub mods: Vec<Mod>,

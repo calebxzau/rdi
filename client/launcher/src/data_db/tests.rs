@@ -10,7 +10,7 @@ fn first_start_and_reopen_use_the_same_schema() -> Result<()> {
     assert!(!file.exists());
     initialize(&file)?;
     let db = open(&file)?;
-    assert_eq!(version(&db)?, 6);
+    assert_eq!(version(&db)?, 7);
     assert!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))?);
     db.execute("INSERT INTO minecraft_scan_state VALUES(1, 123)", [])?;
     drop(db);
@@ -27,13 +27,13 @@ fn first_start_and_reopen_use_the_same_schema() -> Result<()> {
 #[test]
 fn legacy_versions_keep_existing_rows_and_supply_defaults() -> Result<()> {
     let dir = TestDir::new("launcher-legacy");
-    for old in 1..=5 {
+    for old in 1..=6 {
         let file = dir.join(format!("v{old}.db"));
         if old == 5 {
             std::fs::copy("protocol/fixtures/data_v5.db", &file)?;
         }
         let db = Connection::open(&file)?;
-        if old < 5 {
+        if old != 5 {
             for sql in &MIGRATIONS[..old] {
                 db.execute_batch(sql)?;
             }
@@ -110,7 +110,7 @@ fn failed_upgrade_rolls_back_tables_and_version() -> Result<()> {
 #[test]
 fn foreign_damaged_and_unsupported_files_are_not_replaced() -> Result<()> {
     let dir = TestDir::new("launcher-refuse");
-    for (app, v) in [(1, 5), (APPLICATION_ID, 0), (APPLICATION_ID, 7), (APPLICATION_ID, 5)] {
+    for (app, v) in [(1, 5), (APPLICATION_ID, 0), (APPLICATION_ID, VERSION + 1), (APPLICATION_ID, 5)] {
         let file = dir.join(format!("{app}-{v}.db"));
         let db = Connection::open(&file)?;
         db.pragma_update(None, "application_id", app)?;

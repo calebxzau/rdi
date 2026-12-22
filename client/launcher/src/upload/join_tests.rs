@@ -235,3 +235,17 @@ fn the_client_settings_keep_screens_from_waiting() {
         assert_eq!(std::fs::read_to_string(&forge).unwrap(), after);
     }
 }
+
+#[test]
+fn reusing_a_server_still_needs_fresh_client_proofs() {
+    let mut run = Run::new();
+    run.join = Join::ready_server(run.now);
+    assert_eq!(run.after(0), Action::StartClient);
+    run.server(LOGIN);
+    let first = code(run.after(0));
+    run.client(&chat("previous-run"));
+    assert_eq!(run.join.stage(), Stage::Enter);
+    run.client(&chat(&first));
+    assert_eq!(run.join.stage(), Stage::Stay);
+    assert_ne!(run.after(1), Action::Passed);
+}

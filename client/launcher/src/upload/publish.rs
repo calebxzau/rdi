@@ -183,7 +183,7 @@ pub struct Run<'a> {
 }
 
 /// `ModpackChunkedUploader.upload` with the publish of `body(upload_id)`; returns `uploadSummary`.
-pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target, body: impl FnOnce(&str) -> Value) -> Result<String> {
+pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target, body: impl FnOnce(&str) -> Result<Value>) -> Result<String> {
     let started = Instant::now();
     let meta = std::fs::symlink_metadata(file).ok().filter(|m| m.is_file() && m.len() > 0).context("上传文件不存在或为空")?;
     let total = meta.len();
@@ -208,8 +208,8 @@ pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target
         };
         run.cancel.check()?;
         if let Some(ctx) = run.task { ctx.event("The archive is ready. Publishing the modpack."); }
+        let body = body(&completed.id)?;
         publishing = true;
-        let body = body(&completed.id);
         match run.runtime.block_on(cancellable(run.cancel, with_timeout(PUBLISH_TIMEOUT, api.publish(target, &body)))) {
             Ok(()) => Ok(()),
             Err(error) if run.cancel.cancelled() => {

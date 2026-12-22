@@ -197,3 +197,21 @@ fn adding_needs_jar_files_given_by_full_path() {
     assert!(context.tasks.list().is_empty(), "no task starts");
     assert!(server.requests.lock().unwrap().is_empty(), "the paths are checked before the server is asked");
 }
+
+#[test]
+fn public_info_edits_use_author_permissions_and_preserve_missing_fields() {
+    for author in [ME, OTHER] {
+        let runtime = runtime();
+        let (context, ui) = context_with_ui();
+        let mut data = detail(author);
+        data["info"] = json!("保留原简介");
+        let server = FakeServer::new(vec![(format!("/modpack/{PACK}/detail"), data), (format!("/modpack/{PACK}/options"), Value::Null)]);
+        signed_in(&ui, &server);
+        let (error, result) = call(&context, &runtime, "modpack_edit", json!({"modpack_id":PACK,"name":"修改后的整合包"}));
+        assert_eq!(error, author != ME, "{result}");
+        assert_eq!(changes(&server).len(), usize::from(author == ME));
+        if author == ME {
+            assert_eq!(result["updated"]["info"], "保留原简介");
+        }
+    }
+}

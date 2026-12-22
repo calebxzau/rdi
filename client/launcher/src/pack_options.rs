@@ -549,9 +549,9 @@ mod tests {
         assert_eq!(load(&missing, "v").err().unwrap().to_string(), "启动器数据文件不存在");
         assert!(!missing.exists());
         let connection = Connection::open(&db).unwrap();
-        connection.pragma_update(None, "user_version", 7).unwrap();
+        connection.pragma_update(None, "user_version", crate::data_db::VERSION + 1).unwrap();
         assert_eq!(load(&db, "v").err().unwrap().to_string(), "启动器数据版本不兼容，请更新启动器");
-        connection.pragma_update(None, "user_version", 6).unwrap();
+        connection.pragma_update(None, "user_version", crate::data_db::VERSION).unwrap();
         connection.pragma_update(None, "application_id", 1).unwrap();
         assert_eq!(load(&db, "v").err().unwrap().to_string(), "启动器数据文件不属于RDI");
     }

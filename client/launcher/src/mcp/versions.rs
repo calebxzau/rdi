@@ -254,3 +254,30 @@ pub(super) async fn add(context: &Context, arguments: &Value) -> Result<Value> {
     value["jars"] = json!(jars);
     Ok(value)
 }
+
+pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
+    use crate::plaza::author::{InfoDraft, is_author};
+    let id = pack_id(a)?;
+    let api = signed_in(context).await?.api;
+    let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await?;
+    ensure!(is_author(&detail, &api.uid()?, api.is_dav), "无权修改整合包信息");
+    let mut form = InfoDraft::of(&detail);
+    let original = form.clone();
+    for (field, slot) in [("name", &mut form.name), ("icon_url", &mut form.icon_url), ("source_url", &mut form.source_url), ("info", &mut form.info)]
+    {
+        if let Some(value) = optional_string(a, field)? {
+            *slot = value.into();
+        }
+    }
+    if let Some(categories) = a.get("categories") {
+        form.categories = serde_json::from_value(categories.clone())?;
+        ensure!(crate::upload::draft::unknown_categories(&form.categories).is_empty(), "分类无效");
+    }
+    ensure!(form != original, "没有修改整合包信息");
+    form.check().map_err(anyhow::Error::msg)?;
+    if form.icon_url != original.icon_url {
+        crate::upload::draft::icon_is_image(&api.http, &form.icon_url).await?;
+    }
+    api.server().put::<Value>(&format!("/modpack/{id}/options"), Some(&form.body())).await?;
+    Ok(json!({"modpack_id":id,"updated":form.body()}))
+}

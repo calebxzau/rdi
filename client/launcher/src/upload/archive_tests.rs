@@ -317,11 +317,17 @@ fn draft_files_edit_config_in_test_and_published_archive() {
     assert!(exec("rm overrides/config/测试.toml", false).0);
     tests.pass(Target::Join, run);
     tests.end(Target::Join, run, None, None);
+    let (err, output) =
+        call(&context, &runtime, "modpack_upload_draft_exec", json!({"draft_id":id,"command":"echo bad > overrides/config/测试.toml"}));
+    assert!(!err && output["exit_code"] != 0, "{output}");
+    let (_, unchanged) = exec("cat overrides/config/测试.toml", false);
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(tests.state(Target::Join).status, Status::Passed);
     let (err, output) = exec("echo bad > overrides/config/测试.toml", true);
     assert!(!err && output["exit_code"] != 0, "{output}");
     assert_eq!(tests.state(Target::Join).status, Status::Passed);
-    let (err, text) = call_text(&context, &runtime, "modpack_upload_draft_exec",
-        json!({"draft_id":id,"command":"grep 'key =' overrides/config/测试.toml", "read_only":true}));
+    let (err, text) =
+        call_text(&context, &runtime, "modpack_upload_draft_exec", json!({"draft_id":id,"command":"grep 'key =' overrides/config/测试.toml"}));
     assert!(!err && text.contains("key = true"), "{text}");
     let (err, output) = exec("sed -i 's/key = true/key = false/' overrides/config/测试.toml && echo '{\"n\":2}' | jq .n", false);
     assert!(!err && output["exit_code"] == 0, "{output}");
@@ -331,8 +337,8 @@ fn draft_files_edit_config_in_test_and_published_archive() {
     assert!(expected.contains("key = false") && expected.contains("other = true"), "{expected}");
     let (err, output) = exec("echo saved > partial.txt && false", false);
     assert!(!err && output["exit_code"] == 1, "{output}");
-    assert_eq!(std::fs::read_to_string(root.join("partial.txt")).unwrap(), "saved\n");
-    let (err, output) = exec("mv partial.txt renamed.txt && rm renamed.txt", false);
+    assert!(!root.join("partial.txt").exists());
+    let (err, output) = exec("echo saved > partial.txt && mv partial.txt renamed.txt && rm renamed.txt", false);
     assert!(!err && output["exit_code"] == 0, "{output}");
     assert!(!root.join("renamed.txt").exists() && !root.join("partial.txt").exists());
     let sibling = drafts.work_dir_of(&id).join("outside.txt");
@@ -385,7 +391,12 @@ fn server_file_changes_are_private_and_reach_server_test_and_archive() {
         .with(&id, |d| {
             d.pack_mut()?.loaded.source_dir = root.clone();
             d.pack_mut()?.server = Some(ServerPack { loaded });
-            let output = files::exec(d, serde_json::from_value(json!({"command":"printf new > /server/config/a.toml && printf ok > /server/config/b.toml"}))?)?;
+            let output = files::exec(
+                d,
+                serde_json::from_value(
+                    json!({"read_only":false,"command":"printf new > /server/config/a.toml && printf ok > /server/config/b.toml"}),
+                )?,
+            )?;
             assert_eq!(output["exit_code"], 0, "{output}");
             Ok(d.pack_mut()?.server.as_ref().unwrap().loaded.extras.clone())
         })

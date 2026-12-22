@@ -41,11 +41,7 @@ fn changed_mod(old: Option<&Mod>, change: &Value, matched: Option<Mod>) -> Resul
     let name = old.map_or("新增Mod", |m| &m.slug);
     let mut m = if let Some(mut m) = matched {
         ensure!(
-            change
-                .as_object()
-                .unwrap()
-                .keys()
-                .all(|k| matches!(k.as_str(), "op" | "mod" | "jar_path" | "side")),
+            change.as_object().unwrap().keys().all(|k| matches!(k.as_str(), "op" | "mod" | "jar_path" | "side" | "version")),
             "jar_path仅支持同时指定运行端"
         );
         if let Some(side) = change.get("side") {
@@ -110,29 +106,38 @@ fn changed_mod(old: Option<&Mod>, change: &Value, matched: Option<Mod>) -> Resul
 
 pub(super) fn apply(drafts: &Drafts, id: &str, changes: &[Value], deps: Option<&Deps>) -> Result<bool> {
     ensure!(!changes.is_empty(), "mod_changes不能为空");
-    let (before, minecraft) = drafts.with(id, |draft| {
-        Ok((
-            draft.mods_for_edit()?,
-            crate::import::scanner::version_label(&draft.summary.mc_version).to_owned(),
-        ))
+    let (before, minecraft, loader) = drafts.with(id, |draft| {
+        Ok((draft.mods_for_edit()?, crate::import::scanner::version_label(&draft.summary.mc_version).to_owned(), draft.summary.loader.clone()))
     })?;
+    if let [change] = changes
+        && change["op"] == "embed"
+    {
+        ensure!(change.as_object().is_some_and(|o| o.len() == 2), "embed只接受mod");
+        let name = super::tools::string_arg(change, "mod")?.to_owned();
+        let index = resolve(&before, &[name], Mod::request_id)?[0];
+        return drafts.with(id, |d| d.embed(&before, index));
+    }
     let mut targets = Vec::new();
     for change in changes {
         let fields = change.as_object().context("mod_changes的每一项都需要是对象")?;
         ensure!(
             fields.keys().all(|k| matches!(
                 k.as_str(),
-                "op" | "mod" | "side" | "slug" | "platform" | "project_id" | "file_id" | "hash" | "urls" | "jar_path"
+                "op" | "mod" | "side" | "slug" | "platform" | "project_id" | "file_id" | "hash" | "urls" | "jar_path" | "version"
             )),
             "mod_changes包含未知字段"
         );
+        ensure!(change["op"] == "upgrade" || !fields.contains_key("version"), "version仅用于upgrade");
+        if change["op"] == "upgrade" {
+            ensure!(fields.keys().all(|k| matches!(k.as_str(), "op" | "mod" | "version" | "side")), "upgrade只接受mod、version和side");
+        }
         match change["op"].as_str() {
             Some("add") => ensure!(!fields.contains_key("mod"), "新增Mod不需要指定旧mod"),
-            Some(op @ ("edit" | "delete")) => {
+            Some(op @ ("edit" | "delete" | "upgrade")) => {
                 ensure!(op != "delete" || fields.len() == 2, "删除Mod只需要op和mod");
                 targets.push(change["mod"].as_str().context("请指定要修改或删除的mod")?.to_owned());
             }
-            _ => bail!("mod_changes的op必须是add、edit或delete"),
+            _ => bail!("mod_changes的op必须是add、edit、upgrade或delete"),
         }
     }
     let indices = if targets.is_empty() {
@@ -148,13 +153,21 @@ pub(super) fn apply(drafts: &Drafts, id: &str, changes: &[Value], deps: Option<&
             next[index.unwrap()] = None;
             continue;
         }
-        let matched = match change.get("jar_path") {
-            None => None,
-            Some(path) => Some(local_mod(
-                Path::new(path.as_str().context("jar_path必须是字符串")?),
-                deps.context("缺少Mod匹配服务")?,
-                &minecraft,
-            )?),
+        let matched = if change["op"] == "upgrade" {
+            let deps = deps.context("缺少Mod匹配服务")?;
+            Some(deps.runtime.block_on(super::mod_catalog::upgrade(
+                &deps.catalog,
+                &before[index.unwrap()],
+                super::mod_catalog::target(&minecraft, &loader),
+                super::tools::string_arg(change, "version")?,
+            ))?)
+        } else {
+            match change.get("jar_path") {
+                None => None,
+                Some(path) => {
+                    Some(local_mod(Path::new(path.as_str().context("jar_path必须是字符串")?), deps.context("缺少Mod匹配服务")?, &minecraft)?)
+                }
+            }
         };
         let m = changed_mod(index.map(|i| &before[i]), change, matched)?;
         match index {

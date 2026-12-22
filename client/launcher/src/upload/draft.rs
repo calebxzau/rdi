@@ -46,7 +46,7 @@ const ICON_DOMAINS: &[&str] = &[
     "bilibili.com",
 ];
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Draft {
     pub name: String,
     pub version: String,

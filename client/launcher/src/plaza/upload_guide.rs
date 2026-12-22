@@ -29,7 +29,7 @@ pub fn request(target: &Target) -> String {
         "Use the RDI launcher's tools (the ones starting with modpack_upload_) to {goal}.\n\
 First ask me where {location} is on this computer (a CurseForge or Modrinth export .zip, or its unpacked folder). \
 Call modpack_upload_draft_create with the path and any selected pack ID as update_modpack_id. Otherwise let the tool match the plaza by name. Tell me the target and version, ask me to choose if names are similar, and ask for an introduction, categories and an icon only for a new pack. \
-Then follow the tools' instructions step by step: check the pack, run the join test, fix the client and server sides of the mods it fails on, upload. \
+Review modpack_upload_draft_analyze and loading settings before the join test. Make all changes inside this draft. Never rebuild the ZIP. Check evidence before changing sides, retest changes and obtain my approval for the form and sides before uploading. \
 Tell me whenever you need me to do something.\n{}",
         crate::mcp::MANDARIN
     )

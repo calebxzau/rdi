@@ -149,6 +149,13 @@ impl Join {
         }
     }
 
+    /// Reuse only the server process. A new client must complete every proof again.
+    pub(super) fn ready_server(now: Instant) -> Self {
+        let mut join = Self::new(now);
+        join.enter(Stage::Client, now);
+        join
+    }
+
     pub fn stage(&self) -> Stage {
         self.stage
     }

@@ -13,8 +13,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("data_db/launch_options.sql"),
     include_str!("data_db/jvm_options.sql"),
     include_str!("data_db/mod_sides.sql"),
+    include_str!("data_db/mod_scan.sql"),
 ];
-const VERSION: i64 = MIGRATIONS.len() as i64;
+pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 pub fn path(data: &Path) -> PathBuf {
     data.join("data.db")
@@ -62,6 +63,9 @@ fn validate(db: &Connection) -> Result<()> {
         "SELECT player_id, name, is_slim, skin_url, cape_url, updated_at FROM player_info_cache",
         "SELECT version_id, java_path, max_memory_mb, jdwp_enabled, jdwp_param, custom_jvm_params, forgeguard_disabled FROM modpack_launch_options",
         "SELECT id, draft_id, run_number, modpack_name, modpack_id, version, mc_version, loader, mods_signature, tested_at, duration_ms FROM mod_side_test_run",
+        "SELECT digest, bytes, modified, sha1 FROM mod_scan_file",
+        "SELECT sha1, scanner_version, facts FROM mod_bytecode_scan",
+        "SELECT sha1, loader, mc, kind, evidence FROM mod_compatibility",
         "SELECT run_id, platform, project_id, file_id, slug, hash, original_side, tested_side, source, reusable FROM mod_side_history",
     ] {
         db.prepare(sql)?;

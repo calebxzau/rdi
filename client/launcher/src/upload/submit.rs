@@ -58,22 +58,30 @@ pub enum Started {
 /// `submitUpload` from the draft checks on, then `queueUpload`.
 pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     let waived = tests_waived();
-    let (form, summary, update) = drafts.with(id, |draft| {
+    let (form, summary, update, resume) = drafts.with(id, |draft| {
         let update = draft.update.is_some();
         let problems = super::draft::problems(&draft.form, update);
         if let Some(first) = problems.first() {
             bail!("{first}");
         }
+        if draft.published.is_some() {
+            return Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone(), true));
+        }
+        let attempted = draft.attempted_join;
         let tests = draft.tests.clone();
         let pack = draft.pack_mut()?;
-        tests.check_upload(pack.server.is_some(), &pack.mods, pack.fabric, waived, false)?;
-        Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone()))
+        tests.check_upload(pack.server.is_some() && !attempted, &pack.mods, pack.fabric, waived, false)?;
+        Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone(), false))
     })?;
     let key = task_key(update.as_ref().map(|t| t.id.as_str()), &form.name, &form.version);
     if let Some(running) = needs.deps.tasks.active(&key) {
         return Ok(Started::Running(running));
     }
     check_runtime(&summary.mc_version, &summary.loader)?;
+    if resume {
+        let draft = drafts.take(id, &form, waived)?;
+        return Ok(Started::Task(queue(drafts.clone(), draft, needs, None, key)));
+    }
     // `ensureAudioReady` of the page: the encoders must work before anything is sent.
     let (runtime_dir, tools) = (needs.runtime_dir.clone(), needs.tools.clone());
     let encoders = tokio::task::spawn_blocking(move || load_encoders(&runtime_dir, &tools)).await.context("准备音频处理模块失败")??;
@@ -85,7 +93,7 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
         bail!("{message}");
     }
     let draft = drafts.take(id, &form, waived)?;
-    Ok(Started::Task(queue(draft, needs, encoders, key)))
+    Ok(Started::Task(queue(drafts.clone(), draft, needs, Some(encoders), key)))
 }
 
 fn load_encoders(runtime_dir: &Path, tools: &Path) -> Result<media::Encoders> {
@@ -100,78 +108,138 @@ fn load_encoders(runtime_dir: &Path, tools: &Path) -> Result<media::Encoders> {
 }
 
 /// `createUploadModpackTask2`, submitted.
-fn queue(draft: Draft, needs: Needs, encoders: media::Encoders, key: String) -> String {
+struct Checkout {
+    drafts: Drafts,
+    draft: Option<Draft>,
+}
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            self.drafts.return_draft(draft);
+        }
+    }
+}
+
+fn queue(drafts: Drafts, draft: Draft, needs: Needs, encoders: Option<media::Encoders>, key: String) -> String {
     let Needs { api, deps, .. } = needs;
     let title = format!("上传并安装整合包 {} {}", draft.form.name, draft.form.version);
     let (runtime, tasks) = (deps.runtime.clone(), deps.tasks.clone());
+    // A task cancelled before its worker starts must also put its draft back.
+    let mut checkout = Checkout { drafts, draft: Some(draft) };
     tasks.submit_steps(&runtime, title, key, &STEPS, move |ctx| {
-        let work_dir = draft.work_dir.clone();
-        let mut built: Option<PathBuf> = None;
-        let result = run(&deps, &api, &ctx, &draft, &encoders, &mut built);
-        if let Some(file) = &built {
-            let _ = std::fs::remove_file(file);
+        let draft = checkout.draft.as_mut().unwrap();
+        let result = run(&deps, &api, &ctx, draft, encoders.as_ref());
+        if let Err(e) = &result {
+            draft.notice = Some(format!("提交失败，已保留草稿：{e:#}"));
+            ctx.event(format!("Draft {} retained. Check publication state before retrying.", draft.id));
+        } else {
+            let done = checkout.draft.take().unwrap();
+            crate::upload::reader::remove_tree(&done.work_dir);
         }
-        // The extracted pack, staged files and sound work files go with the draft.
-        drop(encoders);
-        crate::upload::reader::remove_tree(&work_dir);
+        drop(checkout);
         result
     })
 }
 
-fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft: &Draft, encoders: &media::Encoders, built: &mut Option<PathBuf>) -> Result<()> {
+fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft: &mut Draft, encoders: Option<&media::Encoders>) -> Result<()> {
     let pack = draft.pack.as_ref().context("整合包尚未读取")?;
     let form = &draft.form;
     let processed = process_mods(&pack.mods, pack.fabric);
 
     ctx.step(0);
-    ctx.progress("开始上传整合包", Some(0.));
-    let empty = Vec::new();
-    let server_extras = pack.server.as_ref().map(|s| &s.loaded.extras).unwrap_or(&empty);
-    let input = archive::Input {
-        root: &pack.loaded.source_dir,
-        base_name: &form.name,
-        server_extras,
-        excluded: &pack.loaded.embedded_extras,
-        client_extras: &pack.loaded.extras,
-    };
-    let (archived, _) = drafts::read(deps, ctx, &draft.work_dir, |rctx| archive::build(rctx, encoders, &input));
-    let file = archived?;
-    *built = Some(file.clone());
-    let target = match &draft.update {
-        Some(t) => Target::Version { modpack_id: t.id.clone(), version: form.version.clone() },
-        None => Target::New,
-    };
-    let (label, starting) = match &draft.update {
-        Some(_) => (format!("版本 {}", form.version), format!("上传新版本 {}...", form.version)),
-        None => (form.name.clone(), format!("创建新整合包 {}...", form.name)),
-    };
-    ctx.progress(starting, None);
-    let progress = |message: String, fraction: Option<f32>| ctx.progress(message, fraction);
-    let send = Run { task: Some(ctx), runtime: &deps.runtime, cancel: &ctx.cancel, options: Default::default(), progress: &progress, label };
-    let publisher = Arc::new(HttpPublishApi::new(api.server().clone()));
-    let extras = &pack.loaded.extras;
-    let summary = publish::send(&send, &publisher, &file, &target, |upload_id| match &draft.update {
-        Some(_) => publish::version_body(upload_id, &processed, extras),
-        None => {
-            let new = NewPack {
-                name: form.name.clone(),
-                version: form.version.clone(),
-                mc_version: draft.summary.mc_version.clone(),
-                loader: draft.summary.loader.clone(),
-                icon_url: form.icon_url.clone(),
-                source_url: form.source_url.clone(),
-                info: form.info.clone(),
-                categories: form.categories.clone(),
-            };
-            publish::new_pack_body(upload_id, &new, &processed, extras)
+    let file = draft.work_dir.join("published.tar.zst");
+    let marker = draft.work_dir.join("publication.json");
+    let modpack_id = if let Some(encoders) = encoders {
+        ctx.progress("开始上传整合包", Some(0.));
+        let empty = Vec::new();
+        let server_extras = pack.server.as_ref().map(|s| &s.loaded.extras).unwrap_or(&empty);
+        let input = archive::Input {
+            root: &pack.loaded.source_dir,
+            base_name: &form.name,
+            server_extras,
+            excluded: &pack.loaded.embedded_extras,
+            client_extras: &pack.loaded.extras,
+        };
+        let (archived, _) = drafts::read(deps, ctx, &draft.work_dir, |rctx| archive::build(rctx, encoders, &input));
+        std::fs::rename(archived?, &file)?;
+        let target = match &draft.update {
+            Some(t) => Target::Version { modpack_id: t.id.clone(), version: form.version.clone() },
+            None => Target::New,
+        };
+        let (label, starting) = match &draft.update {
+            Some(_) => (format!("版本 {}", form.version), format!("上传新版本 {}...", form.version)),
+            None => (form.name.clone(), format!("创建新整合包 {}...", form.name)),
+        };
+        ctx.progress(starting, None);
+        let progress = |message: String, fraction: Option<f32>| ctx.progress(message, fraction);
+        let send = Run { task: Some(ctx), runtime: &deps.runtime, cancel: &ctx.cancel, options: Default::default(), progress: &progress, label };
+        let publisher = Arc::new(HttpPublishApi::new(api.server().clone()));
+        let extras = &pack.loaded.extras;
+        let mut sent = false;
+        let result = publish::send(&send, &publisher, &file, &target, |upload_id| {
+            let tmp = draft.work_dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
+            std::fs::write(&tmp, serde_json::to_vec("pending")?)?;
+            std::fs::rename(tmp, &marker)?;
+            sent = true;
+            Ok(match &draft.update {
+                Some(_) => publish::version_body(upload_id, &processed, extras),
+                None => {
+                    let new = NewPack {
+                        name: form.name.clone(),
+                        version: form.version.clone(),
+                        mc_version: draft.summary.mc_version.clone(),
+                        loader: draft.summary.loader.clone(),
+                        icon_url: form.icon_url.clone(),
+                        source_url: form.source_url.clone(),
+                        info: form.info.clone(),
+                        categories: form.categories.clone(),
+                    };
+                    publish::new_pack_body(upload_id, &new, &processed, extras)
+                }
+            })
+        });
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(e) => {
+                if sent {
+                    draft.published = Some("pending".into());
+                    if !ctx.cancel.cancelled() && !format!("{e:#}").contains(publish::UNCONFIRMED) {
+                        std::fs::remove_file(&marker)?;
+                        draft.published = None;
+                    }
+                }
+                if draft.published.is_none() {
+                    let _ = std::fs::remove_file(&file);
+                }
+                return Err(e);
+            }
+        };
+        draft.published = Some("pending".into());
+        ctx.progress(summary, Some(1.));
+        match &draft.update {
+            Some(t) => t.id.clone(),
+            None => publish::find_new_pack(&deps.runtime, publisher.as_ref(), &form.name, &form.version)?,
         }
-    })?;
-    ctx.progress(summary, Some(1.));
-    let modpack_id = match &draft.update {
-        Some(t) => t.id.clone(),
-        None => publish::find_new_pack(&deps.runtime, publisher.as_ref(), &form.name, &form.version)?,
+    } else {
+        crate::content_store::no_symlink_under(&draft.work_dir, &file)?;
+        anyhow::ensure!(file.is_file(), "已保留发布记录，但安装归档缺失，请从广场安装");
+        let mine = deps.runtime.block_on(super::api::uploadable(api))?;
+        let mut found = mine.iter().filter(|p| {
+            let same = match draft.published.as_deref() {
+                Some(id) if id != "pending" => p.id == id,
+                _ => match &draft.update {
+                    Some(t) => p.id == t.id,
+                    None => p.name == form.name,
+                },
+            };
+            same && p.versions.contains(&form.version)
+        });
+        let pack = found.next().context(publish::UNCONFIRMED)?;
+        anyhow::ensure!(found.next().is_none(), "存在多个同名整合包，请核对发布结果");
+        pack.id.clone()
     };
-
+    draft.published = Some(modpack_id.clone());
+    ctx.event(format!("Published modpack_id={modpack_id}, version={}. Continuing local installation.", form.version));
     ctx.step(1);
     let missing: Vec<_> = processed.iter().filter(|m| m.side != Side::Server && m.side != Side::Unknown).filter(|m| prepare::cached(&deps.store.root, m).is_none()).cloned().collect();
     if missing.is_empty() {
@@ -203,6 +271,24 @@ fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancelled_checkout_retains_draft_and_pending_publication_blocks_changes() {
+        let dir = crate::test_dir::TestDir::new("draft-checkout");
+        let drafts = Drafts::new(dir.join("root"));
+        let id = drafts.insert_read(super::super::drafts_tests::loaded("forge", vec![], false), &dir.join("cache"));
+        let form = drafts.with(&id, |d| Ok(d.form.clone())).unwrap();
+        let mut draft = drafts.take(&id, &form, true).unwrap();
+        draft.published = Some("pending".into());
+        drop(Checkout { drafts: drafts.clone(), draft: Some(draft) });
+        drafts
+            .with(&id, |d| {
+                assert_eq!(d.published.as_deref(), Some("pending"));
+                assert!(d.mods_for_edit().is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(drafts.take(&id, &form, false).is_ok());
+    }
     #[test]
     fn the_task_key_is_kotlins() {
         assert_eq!(task_key(None, " Sky Frogs ", "1.8.1-Beta"), "modpack-upload:new:sky frogs:1.8.1-beta");

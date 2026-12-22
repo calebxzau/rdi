@@ -11,7 +11,7 @@ type Reports = BTreeMap<PathBuf, (Option<SystemTime>, u64)>;
 
 fn reports(dir: &Path) -> Reports {
     let mut found = Reports::new();
-    for folder in ["logs", "crash-reports"] {
+    for folder in ["", "logs", "crash-reports"] {
         let root = dir.join(folder);
         if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
@@ -20,7 +20,8 @@ fn reports(dir: &Path) -> Reports {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if !(folder == "crash-reports" && name.ends_with(".txt")
-                || name.ends_with(".log") && (name.contains("error") || name.contains("failure") || name.starts_with("hs_err_pid")))
+                || name.ends_with(".log")
+                    && (name.starts_with("hs_err_pid") || folder == "logs" && (name.contains("error") || name.contains("failure"))))
             {
                 continue;
             }
@@ -366,21 +367,32 @@ fn sample(proc: &Proc, jcmd: &Path, cpu: Option<u64>) -> anyhow::Result<Sample> 
     Ok(summarize(&String::from_utf8_lossy(&bytes), cpu))
 }
 fn summarize(text: &str, cpu: Option<u64>) -> Sample {
+    // The JVM lists the actual lock owners after the regular dump, often outside
+    // the render/main threads. Preserve the wait cycle and mod frames first.
+    if let Some((_, section)) = text.split_once("Java-level deadlock:") {
+        let mut frames = String::new();
+        for line in section.lines().filter(|l| {
+            l.starts_with('"')
+                || l.contains("which is held by")
+                || l.contains("waiting to lock monitor")
+                || (l.trim_start().starts_with("at ") && !l.contains("java.base@"))
+        }) {
+            if frames.len() >= 10000 {
+                break;
+            }
+            frames.push('\n');
+            frames.push_str(&safe(line));
+        }
+        return Sample { frames, cpu, deadlock: true, dialog: false };
+    }
     let mut frames = String::new();
     let mut left = 0;
     for line in text.lines() {
         if line.starts_with('"') {
             let name = line.split('"').nth(1).unwrap_or_default();
-            left = if [
-                "main",
-                "Render thread",
-                "Server thread",
-                "Lightspeed-Reload",
-                "modloading-worker",
-                "Worker-Main",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+            left = if ["main", "Render thread", "Server thread", "Worker-ResourceReload", "Lightspeed-Reload", "modloading-worker", "Worker-Main"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
             {
                 6
             } else {
@@ -512,6 +524,15 @@ mod tests {
         assert!(frames.contains("Probe.main"), "{frames}");
     }
 
+    #[test]
+    fn identifies_all_deadlocked_workers_and_redacts_secrets() {
+        let sample = summarize(
+            "Found one Java-level deadlock:\n\"loading-a\":\n  which is held by \"loading-b\"\n\"loading-b\":\n  at my.mod.Registry.wait(Registry.java:5)\n  at password=secret",
+            None,
+        );
+        assert!(sample.deadlock && sample.frames.contains("loading-a") && sample.frames.contains("loading-b"));
+        assert!(sample.frames.contains("Registry.wait") && !sample.frames.contains("secret"));
+    }
     #[test]
     fn distinguishes_dialog_and_changing_stacks() {
         let a = summarize("\"Render thread\" #1\n  at Recipe.load()\n", Some(100));

@@ -34,7 +34,7 @@ impl ModFilter {
         })
     }
 
-    fn keeps(self, m: &Value) -> bool {
+    pub(super) fn keeps(self, m: &Value) -> bool {
         match self {
             Self::All => true,
             Self::Side(side) => m["side"] == side,
@@ -72,6 +72,40 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "game_restart" => restarted(value),
         "game_tool_list" => game_tools(value),
         "modpack_uploadable_list" => my_modpacks(value),
+        "modpack_upload_draft_analyze" => super::preflight::describe(value),
+        "modpack_upload_draft_list" => {
+            let mut out = format!("Upload drafts: {}", list(&value["drafts"]).len());
+            for row in list(&value["drafts"]) {
+                let _ = write!(
+                    out,
+                    "\n  draft_id={} {} {} ({}, join {})",
+                    s(&row["draft_id"]),
+                    s(&row["name"]),
+                    s(&row["version"]),
+                    s(&row["status"]),
+                    s(&row["test"])
+                );
+            }
+            out
+        }
+        "mod_search" => {
+            let mut out = "Catalog matches".to_owned();
+            for row in list(&value["projects"]) {
+                let _ = write!(
+                    out,
+                    "\n  {} ({}) platform={} project_id={}",
+                    s(&row["name"]),
+                    s(&row["slug"]),
+                    s(&row["platform"]),
+                    s(&row["project_id"])
+                );
+            }
+            for row in list(&value["files"]) {
+                let _ = write!(out, "\n  file_id={} {} {}", s(&row["id"]), s(&row["filename"]), s(&row["channel"]));
+            }
+            out
+        }
+        "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
         "modpack_upload_draft_exec" => return command_output(value),
@@ -382,7 +416,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: wait for the reading task; modpack_upload_draft_mod_download for the missing jars; before the first join test, use modpack_upload_draft_exec with read_only=true to scan the draft configuration for custom startup videos, loading animations and loading screen replacements. Use a writable call to disable only the relevant options in the draft wherever supported to restore Forge's default loading screen. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher handles media optimization automatically. Run the join test with modpack_upload_draft_test without inspecting the jars first; when it fails, find the mod in the error and the logs, fix its side with modpack_upload_draft_edit and test again until it passes; check the client mods it then asks about; modpack_upload_draft_submit once the player agreed.";
+const UPLOAD_FLOW: &str = "Steps: wait for automatic downloads and preflight. Review modpack_upload_draft_analyze before launching Java. Confirm strict channel predicates and registration guards, missing dependencies and content on each side. before the first join test, use modpack_upload_draft_exec with read_only=true to scan the draft configuration for custom startup videos, loading animations and loading screen replacements. Use read_only=false to disable only the relevant options in the draft wherever supported to restore Forge's default loading screen. Preserve gameplay settings and unrelated visual effects. Do not modify jars. The launcher handles media optimization automatically. Run modpack_upload_draft_test. Follow task_get with after_event. Diagnose failures with modpack_upload_test_diagnose and logs. Verify versions and dependencies before changing sides. Retest after each fix. Use modpack_upload_draft_submit once the player agrees to the current form and sides. Verify publication and installation separately.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -527,21 +561,36 @@ fn draft_summary(out: &mut String, v: &Value) {
             warnings.iter().for_each(|w| { let _ = write!(out, "\n  - {}", s(w)); });
         }
     }
+    if let Some(id) = present(&v["published"]) {
+        if id == "pending" {
+            out.push_str("\nPublication pending confirmation. Retry checks the plaza before local installation. No second upload.");
+        } else {
+            let _ = write!(out, "\nPublished {id}. Retry submission to resume installation only.");
+        }
+    }
+    let scan = &v["analysis"];
+    if scan.is_object() {
+        let _ = write!(
+            out,
+            "\nPreflight: {} jars, {} cached, {} high-risk findings, {} incomplete. See modpack_upload_draft_analyze.",
+            scan["scanned"], scan["cached"], scan["high"], scan["partial"]
+        );
+        for risk in list(&v["risks"]) {
+            let _ = write!(out, "\n  {} [{}] {}: {}", s(&risk["severity"]), s(&risk["check"]), s(&risk["mod"]), s(&risk["detail"]));
+        }
+    }
     tests_lines(out, &v["tests"], true);
     content_hint(out, v);
 }
 
 /// What the join test cannot see: a client-only mod that brings blocks or items.
 fn content_hint(out: &mut String, v: &Value) {
-    if v["tests"]["join"]["status"] != "passed" {
-        return;
-    }
     let mods = list(&v["mods"]);
     let names: Vec<String> = mod_names(&mods).into_iter().zip(&mods).filter(|(_, m)| m["client_with_content"] == true).map(|(name, _)| name).collect();
     if !names.is_empty() {
         let _ = write!(
             out,
-            "\nMarked client, but with block drops or recipes in the jar, so possibly needed on the server too (the join test cannot tell): {}. Look at these jars only; set the side to both and test again where the mod adds blocks or items.",
+            "\nMarked client, but with block drops or recipes in the jar, so possibly needed on the server too (the join test cannot tell): {}. Look at registration guards and server scripts before deciding whether both sides need them.",
             names.join(", ")
         );
     }
@@ -569,7 +618,17 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
     };
     let all: Vec<&Value> = all.iter().collect();
     let names = mod_names(&all);
-    let rows: Vec<(&Value, &String)> = all.iter().zip(&names).filter(|(m, _)| filter.keeps(m)).map(|(m, n)| (*m, n)).collect();
+    let rows: Vec<(&Value, &String)> = if let Some(ids) = v["indices"].as_array() {
+        let _ = write!(out, "\nMatched {} mods, offset {}.", v["matched"], v["offset"]);
+        ids.iter()
+            .filter_map(|i| {
+                let i = i.as_u64()? as usize;
+                Some((*all.get(i)?, names.get(i)?))
+            })
+            .collect()
+    } else {
+        all.iter().zip(&names).filter(|(m, _)| filter.keeps(m)).map(|(m, n)| (*m, n)).collect()
+    };
     if rows.is_empty() {
         let _ = write!(out, "\n{}.", filter.describe(0));
         return;
@@ -657,7 +716,7 @@ fn edited(v: &Value) -> String {
         let _ = write!(out, "\nReading the server pack, task_id={task}; both tests start over once it is read.");
     }
     if v["mods_changed"] == true {
-        out.push_str("\nMod list changed. Previous passes no longer count. Download missing jars and rerun the join test.");
+        out.push_str("\nMod list changed. Previous passes no longer count. Refresh modpack_upload_draft_analyze and rerun the join test.");
     } else if v["mods_changed"] == false {
         out.push_str("\nNo mod changes.");
     }
@@ -680,6 +739,18 @@ fn downloads(v: &Value) -> String {
 }
 
 fn test_started(v: &Value) -> String {
+    if v["result"] == "preflight" {
+        return format!(
+            "Preflight started, task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and call test again.",
+            s(&v["task_id"])
+        );
+    }
+    if v["result"] == "review" {
+        return format!(
+            "Java has not started. Check these findings, correct confirmed issues or call test with reviewed_risks=true.\n{}",
+            super::preflight::describe(v)
+        );
+    }
     let task = s(&v["task_id"]);
     if v["target"] == "join" {
         format!(
@@ -695,7 +766,7 @@ fn upload_started(v: &Value) -> String {
         return format!("The upload is already running, task_id={}.", s(&v["task_id"]));
     }
     format!(
-        "Upload started, task_id={}: it builds the archive, uploads and publishes it, then installs the modpack on this computer. The draft is used up.\nNext: follow it with task_get.",
+        "Upload started, task_id={}: it builds the archive, uploads and publishes it, then installs the modpack on this computer. If this fails, inspect the retained draft before retrying.\nNext: follow it with task_get.",
         s(&v["task_id"])
     )
 }
