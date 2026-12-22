@@ -123,27 +123,6 @@ pub fn filter(v: &mut Value, a: &Value) -> Result<()> {
     );
     Ok(())
 }
-pub fn structured(mut v: Value) -> Value {
-    if let Some(rows) = v["mods"].as_array() {
-        let mut counts = json!({"total":rows.len()});
-        for side in ["client", "server", "both", "unknown"] {
-            counts[side] = json!(rows.iter().filter(|r| r["side"] == side).count());
-        }
-        let selected = v["indices"].as_array().map(|ids| {
-            ids.iter()
-                .filter_map(|i| rows.get(i.as_u64()? as usize).cloned())
-                .collect::<Vec<_>>()
-        });
-        let obj = v.as_object_mut().unwrap();
-        obj.remove("indices");
-        obj.remove("mods");
-        obj.insert("counts".into(), counts);
-        if let Some(rows) = selected {
-            obj.insert("mods".into(), Value::Array(rows));
-        }
-    }
-    v
-}
 
 #[cfg(test)]
 mod tests {
@@ -151,17 +130,31 @@ mod tests {
     #[test]
     fn pages_preserve_total_and_full_identifiers() {
         let mut v = json!({"mods":[{"id":"a","slug":"abc","side":"server"},{"id":"b","slug":"abc","side":"client"}]});
-        assert!(structured(v.clone()).get("mods").is_none());
+        assert!(!super::super::render::render("modpack_upload_draft_get", &json!({}), &v).contains("abc"));
         filter(
             &mut v,
             &json!({"mods":"all","query":"ABC","offset":1,"limit":1}),
         )
         .unwrap();
-        let r = structured(v);
-        assert_eq!(r["matched"], 2);
-        assert_eq!(r["counts"]["server"], 1);
-        assert_eq!(r["mods"][0]["id"], "b");
+        let text = super::super::render::render("modpack_upload_draft_get", &json!({"mods":"all"}), &v);
+        assert!(text.contains("Matched 2 mods, offset 1.") && text.contains("server 1"), "{text}");
+        assert!(text.contains("b | abc | client") && !text.contains("a | abc | server"), "{text}");
     }
+    #[test]
+    fn detail_keeps_all_channels_and_classes_on_the_requested_page() {
+        let channels = (0..12).map(|id| json!({"name":format!("channel{id}"),"protocol":"1.0"})).collect::<Vec<_>>();
+        let report = json!({"summary":{"scanned":2},"files":[
+            {"mod":"first","bytes":2,"facts":{"ids":["first"],"code":{"channels":channels,"classes":["pkg.Main"]}}},
+            {"mod":"second","bytes":1}
+        ]});
+        let page = select(&json!({"view":"files","limit":1,"detail":true}), &report).unwrap();
+        let text = describe(&page);
+        assert!(text.contains("offset=1") && text.contains("channel11") && text.contains("pkg.Main"), "{text}");
+        assert!(!text.contains("second"));
+        let data = text.split_once("\nfiles:\n").unwrap().1;
+        assert_eq!(serde_norway::from_str::<Value>(data).unwrap(), page["files"]);
+    }
+
     #[test]
     fn reports_are_bounded_and_filtered() {
         let report = json!({"issues":[{"severity":"info","check":"network","mod":"a"},{"severity":"high","check":"network","mod":"b"}],"files":[{"embedded":true,"mod":"abc","facts":{"ids":{"test":"1"}}}]});
@@ -178,59 +171,37 @@ mod tests {
 pub fn describe(v: &Value) -> String {
     use std::fmt::Write as _;
     if let Some(task) = v["task_id"].as_str() {
-        return format!(
-            "Preflight started, task_id={task}. Follow task_get, then query again without refresh."
-        );
+        return format!("started draft_id={} task_id={task}\nNext: task_get id={task}, then query again without refresh.",
+            v["draft_id"].as_str().unwrap_or_default());
     }
     let s = &v["summary"];
-    let mut out = format!(
-        "Preflight: {} jars, {} cached, {} high-risk findings, {} incomplete, {} missing. Draft {} bytes, saves {} bytes.",
-        s["scanned"],
-        s["cached"],
-        s["high"],
-        s["partial"],
-        s["missing"],
-        s["draft_bytes"],
-        s["save_bytes"]
-    );
+    let mut out = String::from("Preflight");
+    if let Some(id) = v["draft_id"].as_str() {
+        let _ = write!(out, " draft_id={id}");
+    }
+    if let Some(summary) = s.as_object() {
+        for (key, value) in summary {
+            let _ = write!(out, " {key}={value}");
+        }
+    }
     if let Some(n) = v["total"].as_u64() {
         let _ = write!(out, "\nMatched {n}, offset {}.", v["offset"]);
     }
-    for i in v["issues"].as_array().into_iter().flatten() {
-        let _ = write!(
-            out,
-            "\n  {} [{}] {}: {}",
-            i["severity"].as_str().unwrap_or("?"),
-            i["check"].as_str().unwrap_or("?"),
-            i["mod"].as_str().unwrap_or("?"),
-            i["detail"].as_str().unwrap_or("?")
-        );
+    if let Some(view) = v["view"].as_str() {
+        let _ = write!(out, " view={view}");
     }
-    for f in v["files"].as_array().into_iter().flatten() {
-        let _ = write!(
-            out,
-            "\n  {} ({}) {} bytes, sha1={}",
-            f["mod"].as_str().unwrap_or("?"),
-            f["side"].as_str().unwrap_or("?"),
-            f["bytes"],
-            f["sha1"].as_str().unwrap_or("?")
-        );
-        for ch in f["facts"]["code"]["channels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(8)
-        {
-            let _ = write!(
-                out,
-                "\n    {} {} at {}, protocol {}, needs server {}, needs client {}",
-                ch["api"],
-                ch["name"],
-                ch["at"],
-                ch["protocol"],
-                ch["client_requires_server"],
-                ch["server_requires_client"]
-            );
+    for key in ["issues", "files"] {
+        let Some(rows) = v[key].as_array().filter(|rows| !rows.is_empty()) else { continue };
+        let next = v["offset"].as_u64().unwrap_or_default() + rows.len() as u64;
+        if v["total"].as_u64().is_some_and(|total| total > next) {
+            let _ = write!(out, "\nRepeat with offset={next}.");
+        } else if key == "issues" && v["result"] == "review" && s["high"].as_u64().is_some_and(|n| n > next) {
+            out.push_str("\nMore findings: modpack_upload_draft_analyze severity=high.");
+        }
+        if key == "files" && rows.iter().all(|row| row.get("facts").is_none()) {
+            super::render::table(&mut out, &v[key], &["mod", "side", "embedded", "bytes", "sha1", "ids"]);
+        } else {
+            let _ = write!(out, "\n{key}:\n{}", super::render::yaml(&v[key]));
         }
     }
     for row in v["largest"].as_array().into_iter().flatten() {

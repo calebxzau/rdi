@@ -1,10 +1,9 @@
-//! 2026-11-28 (`MCP-RESPONSE-PLAN.md`): tool results as short English text instead of JSON. The
-//! tools build structured values (`tools::run`, which the tests check); this module turns each into
-//! a few lines: a one-line outcome first, ids the agent passes back as `key=value`, the words that
-//! match tool arguments (`client`, `running`, `passed`…) exactly as in the schemas, short English lists
-//! with exact identifiers, at most two levels, and a `Next:` line when there
-//! is a next step. Empty values are left out. Data from the server or the pack (names, problems,
-//! log lines) stays as it is, often Chinese.
+//! Launcher MCP results use short English text. Keep identifiers and continuation
+//! arguments explicit, use tables for repeated rows and YAML for nested evidence.
+//! Logs, command output and file contents retain their original text.
+mod catalog;
+
+use catalog::{mod_dependency, mod_get, mod_search};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -75,29 +74,21 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_upload_draft_analyze" => super::preflight::describe(value),
         "modpack_upload_draft_list" => {
             let mut out = format!("Upload drafts: {}", list(&value["drafts"]).len());
-            for row in list(&value["drafts"]) {
-                let _ = write!(
-                    out,
-                    "\n  draft_id={} {} {} ({}, join {})",
-                    s(&row["draft_id"]),
-                    s(&row["name"]),
-                    s(&row["version"]),
-                    s(&row["status"]),
-                    s(&row["test"])
-                );
-            }
+            table(&mut out, &value["drafts"], &["draft_id", "name", "version", "status", "test", "published", "analysis"]);
             out
         }
         "mod_search" => mod_search(value),
         "mod_get" => mod_get(value),
         "mod_dependency_resolve" => mod_dependency(value),
-        "mod_file_inspect" | "bytecode_inspect" => super::inspect::render(value),
-        "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
+        "mod_file_inspect" | "bytecode_inspect" => return super::inspect::render(value),
+        "modpack_edit" => format!("updated modpack_id={}\n{}", s(&value["modpack_id"]), yaml(&value["updated"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
         "modpack_upload_draft_exec" => return command_output(value),
         "modpack_upload_test_diagnose" => {
-            let mut out = s(&value["diagnostic"]).to_owned();
+            let mut out = String::new();
+            catalog::fields(&mut out, value, &["draft_id", "task_id", "target", "status"]);
+            let _ = write!(out, "\n{}", s(&value["diagnostic"]));
             test_feedback_lines(&mut out, value, "");
             out
         }
@@ -105,7 +96,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_upload_draft_mod_download" => downloads(value),
         "modpack_upload_draft_test" => test_started(value),
         "modpack_upload_draft_submit" => upload_started(value),
-        "modpack_upload_draft_discard" => "Discarded the upload draft and its temporary files.".into(),
+        "modpack_upload_draft_discard" => "discarded".into(),
         "modpack_version_mod_list" => version_mods(value),
         "modpack_version_mod_add" => format!(
             "Adding the mods of {} to {}, task_id={}.\nNext: follow it with task_get; its done message names the added mods and the jars left out, with the reason. Then check the sides with modpack_version_mod_list.",
@@ -123,144 +114,50 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
     text.trim_end().to_owned()
 }
 
-fn mod_search(value: &Value) -> String {
-    let mut out = format!("Mod search status={}", s(&value["status"]));
-    if let Some(t) = value.get("target") {
-        if t.is_null() {
-            out.push_str(" (all targets)");
-        } else {
-            let _ = write!(out, " minecraft={}", s(&t["minecraft"]));
-            if let Some(loader) = t["loader"].as_str() {
-                let _ = write!(out, " loader={loader}");
-            }
-        }
-    }
-    if value["truncated"] == true {
-        out.push_str(" truncated=true (not exhaustive)");
-    }
-    if let Some(err) = value.get("error") {
-        let _ = write!(out, "\n{}", s(&err["code"]));
-        if let Some(field) = err["field"].as_str() {
-            let _ = write!(out, " field={field}");
-        }
-        let _ = write!(out, " {}", s(&err["message"]));
-    }
-    for source in list(&value["sources"]) {
-        let _ = write!(out, "\n  {} {} count={}", s(&source["platform"]), s(&source["status"]), source["count"]);
-        for key in ["reason", "skipped", "retry_after_ms"] {
-            if let Some(v) = present(&source[key]) {
-                let _ = write!(out, " {key}={v}");
-            }
-        }
-        if source["truncated"] == true {
-            out.push_str(" truncated=true");
-        }
-    }
-    for row in list(&value["projects"]) {
-        let _ = write!(out, "\n  platform={} project_id={} slug={} {}",
-            s(&row["platform"]), s(&row["project_id"]), s(&row["slug"]), s(&row["name"]));
-        catalog_fields(&mut out, row, &["authors", "categories", "downloads", "updated_at", "url"]);
-        let _ = write!(out, " {}", s(&row["summary"]));
-    }
-    for row in list(&value["files"]) {
-        let _ = write!(out, "\n  platform={} project_id={} file_id={} {} {} {} {}",
-            s(&row["platform"]), s(&row["project_id"]), s(&row["id"]), row["filename"], row["version"],
-            s(&row["channel"]), row["published"]);
-    }
-    catalog_fields(&mut out, value, &["next_cursor"]);
-    out
-}
-
-fn catalog_fields(out: &mut String, row: &Value, fields: &[&str]) {
-    for &key in fields {
-        let value = match &row[key] {
-            Value::Array(_) => joined(&row[key], ","),
-            Value::Object(_) => row[key].to_string(),
-            v => present(v).unwrap_or_default(),
-        };
-        if !value.is_empty() {
-            if key == "next_cursor" {
-                out.push('\n');
-            } else {
-                out.push(' ');
-            }
-            let _ = write!(out, "{key}={value}");
+/// YAML for nested evidence. A JSON flow value is also valid YAML on serializer failure.
+pub(super) fn yaml(value: &Value) -> String {
+    match serde_norway::to_string(value) {
+        Ok(text) => text.trim_end_matches('\n').to_owned(),
+        Err(error) => {
+            tracing::warn!(%error, "Cannot format MCP evidence as block YAML");
+            value.to_string()
         }
     }
 }
 
-fn mod_get(value: &Value) -> String {
-    let mut out = format!("Mod status={}", s(&value["status"]));
-    catalog_fields(&mut out, value, &["platform", "project_id", "slug", "view", "info_status", "files_status"]);
-    if value["truncated"] == true {
-        out.push_str(" truncated=true");
+/// A table row always occupies one line. Quote fields with ambiguous boundaries,
+/// including literal "-" (reserved for absent values).
+fn cell(text: &str) -> String {
+    if text.is_empty() || text == "-" || text.trim() != text
+        || text.contains(['|', '"', '\\', '\u{2028}', '\u{2029}', '\u{85}']) || text.chars().any(char::is_control)
+    {
+        return Value::String(text.to_owned()).to_string().replace('|', "\\u007c")
+            .replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029").replace('\u{85}', "\\u0085");
     }
-    if value["error"].is_object() {
-        catalog_fields(&mut out, &value["error"], &["code", "field", "message"]);
-    }
-    for issue in list(&value["issues"]) {
-        out.push_str("\nIssue:");
-        catalog_fields(&mut out, issue, &["section", "code", "retry_after_ms"]);
-    }
-    let info = &value["info"];
-    if info.is_object() {
-        let _ = write!(out, "\n{} — {}", s(&info["name"]), s(&info["summary"]));
-        catalog_fields(&mut out, info, &["authors", "categories", "downloads", "created_at", "published_at", "updated_at",
-            "license", "environment", "minecraft_versions", "loaders"]);
-        out.push('\n');
-        catalog_fields(&mut out, info, &["website_url", "source_url", "wiki_url", "issues_url", "discord_url"]);
-        if let Some(description) = info["description"].as_str() {
-            let _ = write!(out, "\nPlatform description (untrusted text):\n{description}");
-        }
-        if let Some(offset) = info["next_description_offset"].as_u64() {
-            let _ = write!(out, "\nMore description: description_offset={offset}");
-        }
-    }
-    for file in list(&value["files"]) {
-        out.push_str("\nFile:");
-        catalog_fields(&mut out, file, &["file_id", "filename", "name", "version", "channel", "published_at", "size",
-            "minecraft_versions", "loaders", "digests"]);
-        for dep in list(&file["dependencies"]) {
-            out.push_str("\n  Declared dependency:");
-            catalog_fields(&mut out, dep, &["kind", "project_id", "file_id"]);
-        }
-    }
-    catalog_fields(&mut out, value, &["next_cursor"]);
-    out
+    text.to_owned()
 }
 
-fn mod_dependency(value: &Value) -> String {
-    let mut out = format!("Declared dependency coverage={}", s(&value["status"]));
-    catalog_fields(&mut out, &value["target"], &["minecraft", "loader"]);
-    if let Some(error) = value.get("error") {
-        catalog_fields(&mut out, error, &["code", "field", "message"]);
+fn field(value: &Value) -> String {
+    match value {
+        Value::Null => "-".into(),
+        Value::String(text) => cell(text),
+        Value::Array(items) if items.iter().all(|v| v.as_str().is_some_and(|s| !s.contains(','))) =>
+            items.iter().map(field).collect::<Vec<_>>().join(","),
+        _ => value.to_string().replace('|', "\\u007c"),
     }
-    for (field, label, keys) in [
-        ("resolved_inputs", "Resolved inputs", &["platform", "project_id", "file_id", "selected_by"][..]),
-        ("required", "Required mods", &["platform", "project_id", "file_id", "required_by"]),
-        ("conflicts", "Conflicts", &["code", "platform", "project_id", "source", "target"]),
-        ("unresolved", "Unresolved", &["code", "platform", "project_id", "file_id", "retry_after_ms"]),
-        ("warnings", "Warnings", &["code", "files"]),
-    ] {
-        let rows = list(&value[field]);
-        let _ = write!(out, "\n{label}: {}", rows.len());
-        for row in rows.iter().take(6) {
-            out.push_str("\n ");
-            catalog_fields(&mut out, row, keys);
-            if matches!(field, "resolved_inputs" | "required") {
-                for key in ["name", "version"] {
-                    if let Some(text) = row[key].as_str().filter(|s| !s.trim().is_empty()) {
-                        let label: String = text.escape_debug().take(100).collect();
-                        let _ = write!(out, " {key}=\"{label}\"");
-                    }
-                }
-            }
-        }
-        if rows.len() > 6 {
-            out.push_str("\n  See structuredContent for the full list.");
-        }
+}
+
+pub(super) fn table(out: &mut String, rows: &Value, columns: &[&str]) {
+    let Some(rows) = rows.as_array().filter(|rows| !rows.is_empty()) else { return };
+    let keys: Vec<_> = columns.iter().copied().filter(|&key| rows.iter().any(|r| {
+        !r[key].is_null() && !r[key].as_array().is_some_and(Vec::is_empty)
+    })).collect();
+    let headings: Vec<_> = keys.iter().map(|&key| if key == "id" { "file_id" } else { key }).collect();
+    let _ = write!(out, "\n{}", headings.join(" | "));
+    for row in rows {
+        let line = keys.iter().map(|&k| field(&row[k])).collect::<Vec<_>>().join(" | ");
+        let _ = write!(out, "\n{line}");
     }
-    out
 }
 
 /// A string field, empty when missing.
@@ -295,7 +192,8 @@ fn task_line(t: &Value) -> String {
     if let Some(percent) = t["progress_percent"].as_u64().filter(|_| t["status"] == "running") {
         let _ = write!(line, " {percent}%");
     }
-    if t["transfer"].is_null() && let Some(detail) = present(&t["error"]).or_else(|| present(&t["message"])) {
+    let message = if t["transfer"].is_null() { present(&t["message"]) } else { None };
+    if let Some(detail) = present(&t["error"]).or(message) {
         let _ = write!(line, ": {}", english(&detail));
     }
     line
@@ -420,6 +318,7 @@ fn tasks(v: &Value) -> String {
 
 fn task(v: &Value) -> String {
     let mut out = task_line(v);
+    catalog::fields(&mut out, v, &["draft_id", "event_id"]);
     for step in list(&v["steps"]) {
         let _ = write!(out, "\n  {} {}", s(&step["status"]), english(s(&step["title"])));
         if let Some(detail) = present(&step["detail"]) {
@@ -586,7 +485,7 @@ fn problems_and_check(out: &mut String, v: &Value) {
     }
     let check = match &v["preflight"] {
         Value::String(state) if state == "passed" => "passed".to_owned(),
-        Value::String(_) => "not run (the form still has problems)".to_owned(),
+        Value::String(_) => "not_run".to_owned(),
         other => format!("failed: {}", s(&other["failed"])),
     };
     let _ = write!(out, "\nServer check: {check}");
@@ -631,8 +530,11 @@ fn test_feedback_lines(out: &mut String, v: &Value, indent: &str) {
             repeat["last_attempt"], s(&repeat["stage"]), s(&repeat["evidence"])
         );
     }
-    if let Some(instruction) = present(&v["next_action"]["instruction"]) {
-        let _ = write!(out, "\n{indent}Next: {instruction}");
+    if let Some(action) = v.get("next_action").filter(|a| a.is_object()) {
+        let _ = write!(out, "\n{indent}next_action:");
+        for line in yaml(action).lines() {
+            let _ = write!(out, "\n{indent}  {line}");
+        }
     }
 }
 
@@ -644,6 +546,9 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
         let t = &tests[key];
         let status = s(&t["status"]);
         let _ = write!(out, "\n  {label} {status}");
+        if let Some(task) = present(&t["task_id"]) {
+            let _ = write!(out, " task_id={task}");
+        }
         match status {
             "passed" => {
                 if let Some(seconds) = present(&t["pass_seconds"]) {
@@ -651,9 +556,6 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
                 }
             }
             "running" => {
-                if let Some(task) = present(&t["task_id"]) {
-                    let _ = write!(out, " (task_id={task})");
-                }
                 if let Some(stage) = present(&t["stage"]) {
                     let _ = write!(out, ", stage {stage}");
                 }
@@ -665,12 +567,16 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
                 if let Some(error) = present(&t["error"]) {
                     let _ = write!(out, ": {}", english(&error));
                 }
-                list(&t["files"]).iter().for_each(|file| { let _ = write!(out, "\n    log: {}", s(file)); });
                 if console && !list(&t["last_lines"]).is_empty() {
                     logs.push((label, list(&t["last_lines"])));
                 }
             }
             _ => {}
+        }
+        if matches!(status, "failed" | "stopped") {
+            for file in list(&t["files"]) {
+                let _ = write!(out, "\n    log: {}", s(file));
+            }
         }
         if let Some(text) = present(&t["diagnostic"]) {
             let _ = write!(out, "\n    {text}");
@@ -700,6 +606,7 @@ fn upload_target(out: &mut String, v: &Value) {
 /// The draft without its mod rows: what `modpack_upload_draft_get` shows by default, polling included.
 fn draft_summary(out: &mut String, v: &Value) {
     upload_target(out, v);
+    catalog::fields(out, v, &["undo_available"]);
     let pack = &v["pack"];
     let _ = write!(
         out,
@@ -747,7 +654,7 @@ fn draft_summary(out: &mut String, v: &Value) {
 /// What the join test cannot see: a client-only mod that brings blocks or items.
 fn content_hint(out: &mut String, v: &Value) {
     let mods = list(&v["mods"]);
-    let names: Vec<String> = mod_names(&mods).into_iter().zip(&mods).filter(|(_, m)| m["client_with_content"] == true).map(|(name, _)| name).collect();
+    let names: Vec<String> = mod_names(&mods).into_iter().zip(&mods).filter(|(_, m)| m["client_with_content"] == true).map(|(name, _)| cell(&name)).collect();
     if !names.is_empty() {
         let _ = write!(
             out,
@@ -778,74 +685,78 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
         return;
     };
     let all: Vec<&Value> = all.iter().collect();
-    let names = mod_names(&all);
-    let rows: Vec<(&Value, &String)> = if let Some(ids) = v["indices"].as_array() {
+    let rows: Vec<&Value> = if let Some(ids) = v["indices"].as_array() {
         let _ = write!(out, "\nMatched {} mods, offset {}.", v["matched"], v["offset"]);
         ids.iter()
             .filter_map(|i| {
                 let i = i.as_u64()? as usize;
-                Some((*all.get(i)?, names.get(i)?))
+                all.get(i).copied()
             })
             .collect()
     } else {
-        all.iter().zip(&names).filter(|(m, _)| filter.keeps(m)).map(|(m, n)| (*m, n)).collect()
+        all.into_iter().filter(|m| filter.keeps(m)).collect()
     };
     if rows.is_empty() {
         let _ = write!(out, "\n{}.", filter.describe(0));
         return;
     }
+    let next = v["offset"].as_u64().unwrap_or_default() + rows.len() as u64;
+    if v["matched"].as_u64().is_some_and(|total| total > next) {
+        let _ = write!(out, " Repeat with offset={next}.");
+    }
     // Jars sit in the launcher's cache; the folder is given once when they share it.
-    let jars: Vec<&str> = rows.iter().filter_map(|(m, _)| m["jar"].as_str()).collect();
+    let jars: Vec<&str> = rows.iter().filter_map(|m| m["jar"].as_str()).collect();
     let parents: Vec<Option<&std::path::Path>> =
         jars.iter().map(|jar| std::path::Path::new(jar).parent().filter(|p| !p.as_os_str().is_empty())).collect();
     let folder = parents.first().copied().flatten().filter(|first| parents.iter().all(|p| *p == Some(*first)));
     let _ = write!(out, "\n{}", filter.describe(rows.len()));
     if let Some(folder) = folder {
-        let _ = write!(out, "; the jars are in {}", folder.display());
+        let _ = write!(out, "; the jars are in {}", cell(&folder.display().to_string()));
     }
-    out.push_str(":");
-    for (m, name) in rows {
-        let mut side = s(&m["side"]).to_owned();
-        if m["side_locked"] == true {
-            side.push_str(", locked");
+    out.push_str(":\nid | slug | side | mod_id | version | jar | evidence (votes=client/server/both)");
+    for m in rows {
+        let mut notes = Vec::new();
+        for flag in ["side_locked", "client_only_override", "client_with_content"] {
+            if m[flag] == true {
+                notes.push(flag.to_owned());
+            }
         }
         let evidence = &m["side_evidence"];
         if let Some(source) = evidence["source"].as_str() {
-            let _ = write!(side, ", source={source}");
-            if evidence["conflict"] == true {
-                side.push_str(", conflicting votes");
+            notes.push(format!("source={source}"));
+        }
+        for flag in ["review", "conflict"] {
+            if evidence[flag] == true {
+                notes.push(flag.to_owned());
             }
-            for level in ["local", "file", "project", "slug"] {
-                let votes = &evidence[level];
-                if votes.is_object() {
-                    let _ = write!(side, ", {level} votes (client {}, server {}, both {})",
-                        votes["client"], votes["server"], votes["both"]);
-                }
+        }
+        for level in ["local", "file", "project", "slug"] {
+            let votes = &evidence[level];
+            if votes.is_object() {
+                notes.push(format!("{level}={}/{}/{}", votes["client"], votes["server"], votes["both"]));
             }
         }
         if let Some(file) = present(&m["file_in_pack"]) {
-            let _ = write!(side, ", in the pack as {file}");
+            notes.push(format!("in_pack={file}"));
         }
-        if m["client_only_override"] == true {
-            side.push_str(", client-only override");
-        }
-        let id = format!("{} {}", present(&m["mod_id"]).unwrap_or_else(|| "?".into()), present(&m["mod_version"]).unwrap_or_else(|| "?".into()));
         let jar = match m["jar"].as_str() {
             None => "not downloaded".to_owned(),
             Some(jar) if folder.is_some() => std::path::Path::new(jar).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| jar.to_owned()),
             Some(jar) => jar.to_owned(),
         };
-        let _ = write!(out, "\n  {name} runs on {side} ({id}). Jar: {jar}");
+        let _ = write!(out, "\n{} | {} | {} | {} | {} | {} | {}", field(&m["id"]), field(&m["slug"]),
+            field(&m["side"]), field(&m["mod_id"]), field(&m["mod_version"]), cell(&jar),
+            if notes.is_empty() { "-".into() } else { cell(&notes.join(" ")) });
     }
 }
 
 fn draft(v: &Value, filter: Option<ModFilter>) -> String {
-    let mut out = format!("Upload draft draft_id={}: {}", s(&v["draft_id"]), draft_state(v));
+    let mut out = format!("draft_id={} {}", s(&v["draft_id"]), draft_state(v));
     draft_summary(&mut out, v);
     match filter {
         Some(filter) => mod_rows(&mut out, v, filter),
         None if v["mods"].is_array() => {
-            let _ = write!(out, "\nFor the mod rows, call modpack_upload_draft_get with mods={}.", ModFilter::NAMES.join(", "));
+            let _ = write!(out, "\nMod rows: mods={}", ModFilter::NAMES.join("|"));
         }
         None => {}
     }
@@ -853,22 +764,22 @@ fn draft(v: &Value, filter: Option<ModFilter>) -> String {
 }
 
 fn checked(v: &Value) -> String {
-    let mut out = format!("Created upload draft draft_id={}: {}. Nothing is uploaded yet.", s(&v["draft_id"]), draft_state(v));
+    let mut out = format!("created draft_id={} {} (not uploaded)", s(&v["draft_id"]), draft_state(v));
     draft_summary(&mut out, v);
     let _ = write!(out, "\n{UPLOAD_FLOW}");
     if let Some(task) = present(&v["reading_task_id"]) {
-        let _ = write!(out, "\nNext: follow task_id={task} with task_get, then call modpack_upload_draft_get.");
+        let _ = write!(out, "\nNext: task_get id={task}, then modpack_upload_draft_get.");
     }
     out
 }
 
 fn edited(v: &Value) -> String {
     let changed = v["sides_changed"].as_u64();
-    let mut out = format!("Updated upload draft draft_id={}", s(&v["draft_id"]));
-    match changed {
-        Some(count) => { let _ = write!(out, ": {} changed.", plural(count as usize, "mod side", "mod sides")); }
-        None => out.push('.'),
+    let mut out = format!("updated draft_id={}", s(&v["draft_id"]));
+    if let Some(count) = changed {
+        let _ = write!(out, " sides_changed={count}");
     }
+    catalog::fields(&mut out, v, &["undo_available"]);
     upload_target(&mut out, v);
     let _ = write!(out, "\nForm: {}", form_line(&v["form"]));
     problems_and_check(&mut out, v);
@@ -893,50 +804,40 @@ fn edited(v: &Value) -> String {
 
 fn downloads(v: &Value) -> String {
     if v["result"] == "complete" {
-        return "Every jar is on this computer.\nNext: call modpack_upload_draft_get with mods=all (or a side) for the jar files.".into();
+        return "complete".into();
     }
-    format!(
-        "Downloading the jars of {}, task_id={}.\nNext: follow it with task_get, then call modpack_upload_draft_get with mods=all (or a side) for the jar files.",
-        plural(v["mods"].as_u64().unwrap_or(0) as usize, "mod", "mods"), s(&v["task_id"])
-    )
+    let task = s(&v["task_id"]);
+    format!("started mods={} task_id={task}\nNext: task_get id={task}", v["mods"])
 }
 
 fn test_started(v: &Value) -> String {
     if v["result"] == "preflight" {
         return format!(
-            "Preflight started, task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and call test again with the same options.",
-            s(&v["task_id"])
+            "result=preflight draft_id={} task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and repeat the test.",
+            s(&v["draft_id"]), s(&v["task_id"])
         );
     }
     if v["result"] == "review" {
         return format!(
-            "Java has not started. Check these findings, correct confirmed issues or repeat the same test options with reviewed_risks=true.\n{}",
-            super::preflight::describe(v)
+            "result=review draft_id={}. Java has not started. Check these findings, correct confirmed issues or repeat the same test options with reviewed_risks=true.\n{}",
+            s(&v["draft_id"]), super::preflight::describe(v)
         );
     }
     let task = s(&v["task_id"]);
+    let mut out = format!("started task_id={task} target={}", s(&v["target"]));
     if v["target"] == "join" {
-        let recording = if v["record_exceptions"] == true {
-            " JFR exception recording is enabled from client startup. Read it with modpack_upload_test_diagnose using target=client before editing."
-        } else {
-            ""
-        };
-        format!(
-            "Join test started, task_id={task}. The game window joins by itself. Leave it open.{recording}\nNext: follow task_get with after_event and use any suggested next action."
-        )
-    } else {
-        format!("Server test started, task_id={task}. It passes once the server has started.\nNext: follow task_get with after_event and use any suggested next action.")
+        out.push_str("\nKeep the game open.");
+        if v["record_exceptions"] == true {
+            out.push_str(" JFR enabled. Check modpack_upload_test_diagnose target=client before editing.");
+        }
     }
+    let _ = write!(out, "\ntask_get id={task}");
+    out
 }
 
 fn upload_started(v: &Value) -> String {
-    if v["result"] == "already_running" {
-        return format!("The upload is already running, task_id={}.", s(&v["task_id"]));
-    }
-    format!(
-        "Upload started, task_id={}: plaza publication is followed by local installation.\nNext: follow task_get and verify both outcomes separately.",
-        s(&v["task_id"])
-    )
+    let task = s(&v["task_id"]);
+    format!("{} task_id={task}\nNext: task_get id={task}. Verify publication and local installation separately.", s(&v["result"]))
 }
 
 #[path = "prose.rs"]

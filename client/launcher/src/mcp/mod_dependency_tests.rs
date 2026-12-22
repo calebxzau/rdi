@@ -1,19 +1,14 @@
-//! Dependency reports through the public MCP endpoint with platform API responses as fixtures.
+//! Dependency reports and MCP text with platform API responses as fixtures.
 use super::{
     mod_search_tests::mock,
-    tests::{Live, context_with_ui},
+    tests::{Checked, Live, context_with_ui},
 };
 use crate::catalog::{CatalogError, Platform, search::Handle};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn rpc(live: &Live, name: &str, arguments: Value) -> Value {
-    live.rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))["result"].take()
-}
-
-fn resolve(live: &Live, mods: Value) -> Value {
-    rpc(
-        live,
+fn resolve(live: &Live, mods: Value) -> Checked {
+    live.check(
         "mod_dependency_resolve",
         json!({"minecraft":"1.21.1","loader":"NeoForge","mods":mods}),
     )
@@ -107,8 +102,8 @@ fn mod_dependency_resolve_reads_both_platforms_without_account_or_draft() {
             {"platform":"mr","project_id":"Mr1","file_id":"A101"}
         ]),
     );
-    let v = &result["structuredContent"];
-    assert_eq!(result["isError"], false, "{result}");
+    let v = &result.data;
+    assert_eq!(result.is_error, false, "{result:?}");
     assert_eq!(v["status"], "ok", "{v}");
     assert_eq!(v["target"], json!({"minecraft":"1.21.1","loader":"neoforge"}));
     assert_eq!(v["resolved_inputs"].as_array().unwrap().len(), 2);
@@ -130,9 +125,9 @@ fn mod_dependency_resolve_reads_both_platforms_without_account_or_draft() {
         "name":"Modrinth library","version":"1.0","channel":"release","selected_by":"dependency","required_by":["mr:A101"]})
     );
     assert_eq!(v["unresolved"], json!([]));
-    let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("coverage=ok") && text.contains("file_id=A102"));
-    assert!(text.contains("name=\"Modrinth library\" version=\"1.0\""));
+    let text = result.text.as_str();
+    assert!(text.contains("status=ok") && text.contains("mr | Mr2 | A102 |"));
+    assert!(text.contains("1.0 | release | dependency | mr:A101 | Modrinth library"));
     assert!(requests.try_recv().is_err());
     assert!(ctx.tasks.list().is_empty() && !ctx.versions.exists());
 }
@@ -150,8 +145,8 @@ fn mod_dependency_resolve_distinguishes_partial_evidence_from_lookup_failure() {
     let live = Live::with_context(ctx);
     let failed = json!({"platform":"cf","project_id":"42"});
     let result = resolve(&live, json!([failed, {"platform":"mr","project_id":"Mr1"}]));
-    let v = &result["structuredContent"];
-    assert_eq!(result["isError"], false, "{result}");
+    let v = &result.data;
+    assert_eq!(result.is_error, false, "{result:?}");
     assert_eq!(v["status"], "partial", "{v}");
     assert_eq!(v["resolved_inputs"][0]["file_id"], "A101");
     assert_eq!(
@@ -161,9 +156,9 @@ fn mod_dependency_resolve_distinguishes_partial_evidence_from_lookup_failure() {
     );
 
     let result = resolve(&live, json!([failed]));
-    assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(result["structuredContent"]["status"], "error");
-    assert_eq!(result["structuredContent"]["unresolved"][0]["code"], "rate_limited");
+    assert_eq!(result.is_error, true, "{result:?}");
+    assert_eq!(result.data["status"], "error");
+    assert_eq!(result.data["unresolved"][0]["code"], "rate_limited");
 }
 
 #[test]
@@ -189,8 +184,8 @@ fn mod_dependency_resolve_conflict_is_evidence_even_with_ok_coverage() {
             {"platform":"mr","project_id":"Mr1"},{"platform":"mr","project_id":"Mr2"}
         ]),
     );
-    let v = &result["structuredContent"];
-    assert_eq!(result["isError"], false, "{result}");
+    let v = &result.data;
+    assert_eq!(result.is_error, false, "{result:?}");
     assert_eq!(v["status"], "ok", "{v}");
     assert_eq!(
         v["conflicts"],
@@ -212,7 +207,7 @@ fn mod_dependency_resolve_returns_alpha_candidates_for_explicit_pinning() {
         })
     });
     let result = resolve(&Live::with_context(ctx), json!([{"platform":"mr","project_id":"Mr1"}]));
-    let v = &result["structuredContent"];
+    let v = &result.data;
     assert_eq!(v["resolved_inputs"], json!([]));
     assert_eq!(v["unresolved"][0]["code"], "alpha_only");
     assert_eq!(
@@ -231,6 +226,9 @@ fn mod_dependency_resolve_rejects_bad_requests_before_platform_lookup() {
         ("minecraft", json!("1.21.*"), "minecraft"),
         ("loader", json!("neoforge "), "loader"),
         ("draft_id", json!("old"), "draft_id"),
+        ("limit", json!(0), "limit"),
+        ("limit", json!(101), "limit"),
+        ("cursor", json!(null), "cursor"),
         ("mods", json!([]), "mods"),
         ("mods", json!(vec![base["mods"][0].clone(); 101]), "mods"),
         ("mods", json!([null]), "mods[0]"),
@@ -258,28 +256,28 @@ fn mod_dependency_resolve_rejects_bad_requests_before_platform_lookup() {
     ] {
         let mut args = base.clone();
         args[field] = invalid;
-        let r = rpc(&live, "mod_dependency_resolve", args);
-        assert_eq!(r["isError"], true, "{r}");
-        assert_eq!(r["structuredContent"]["error"]["code"], "invalid_arguments");
-        assert_eq!(r["structuredContent"]["error"]["field"], error_field);
+        let r = live.check("mod_dependency_resolve", args);
+        assert_eq!(r.is_error, true, "{r:?}");
+        assert_eq!(r.data["error"]["code"], "invalid_arguments");
+        assert_eq!(r.data["error"]["field"], error_field);
     }
 }
 
 #[test]
-#[ignore = "Read-only live platform requests through local MCP. No JAR downloads."]
+#[ignore = "Read-only live platform requests via the MCP handler. No JAR downloads."]
 fn real_mod_dependency_resolve() {
     let (mut ctx, ui) = context_with_ui();
     ctx.search = Handle::launcher();
     let mut live = Live::with_context(ctx.clone());
     live.timeout = Duration::from_secs(55);
     for platform in ["mr", "cf"] {
-        let details = rpc(&live, "mod_get", json!({"platform":platform,"slug":"jade"}));
-        let project_id = details["structuredContent"]["project_id"]
+        let details = live.check("mod_get", json!({"platform":platform,"slug":"jade"}));
+        let project_id = details.data["project_id"]
             .as_str()
             .expect("Jade project ID");
         let r = resolve(&live, json!([{"platform":platform,"project_id":project_id}]));
-        let v = &r["structuredContent"];
-        assert_eq!(r["isError"], false, "{r}");
+        let v = &r.data;
+        assert_eq!(r.is_error, false, "{r:?}");
         assert_eq!(v["resolved_inputs"][0]["platform"], platform, "{v}");
         assert_eq!(v["resolved_inputs"][0]["project_id"], project_id);
         assert_eq!(v["resolved_inputs"][0]["selected_by"], "auto");
@@ -288,4 +286,36 @@ fn real_mod_dependency_resolve() {
     }
     assert!(ui.account.lock().unwrap().is_none());
     assert!(ctx.tasks.list().is_empty() && !ctx.versions.exists());
+}
+
+#[test]
+fn http_discovery_to_dependency_pages_uses_only_visible_text() {
+    let ctx = mock(|path, _| {
+        Ok(match path {
+            "search" => json!({"hits":[{"project_id":"Mr1","slug":"main","title":"Main","description":"Example","project_type":"mod","downloads":12}],"total_hits":1}),
+            "project/Mr1" => mr_project("Mr1", "Main"),
+            "project/Mr2" => mr_project("Mr2", "Library"),
+            "project/Mr1/version" => json!([mr_release("Mr1", "A101", json!([]))]),
+            "versions" => json!([mr_release("Mr1", "A101", json!([{"dependency_type":"required","project_id":"Mr2"}]))]),
+            "project/Mr2/version" => json!([mr_release("Mr2", "A102", json!([]))]),
+            _ => panic!("unexpected platform request {path}"),
+        })
+    });
+    let live = Live::with_context(ctx);
+    let search = live.wire("mod_search", json!({"platform":"mr","query":"Main"}), false);
+    let project = search.lines().find(|line| line.starts_with("mr | ")).unwrap().split(" | ").nth(1).unwrap();
+    assert_eq!(project, "Mr1", "{search}");
+    let get = live.wire("mod_get", json!({"platform":"mr","project_id":project,"view":"files"}), false);
+    let file = get.lines().find(|line| line.contains("test.jar")).unwrap().split(" | ").next().unwrap();
+    assert_eq!(file, "A101", "{get}");
+    let name = "mod_dependency_resolve";
+    let mut args = json!({"minecraft":"1.21.1","loader":"neoforge","limit":1,
+        "mods":[{"platform":"mr","project_id":project,"file_id":file}]});
+    let first = live.wire(name, args.clone(), false);
+    assert!(first.contains("mr | Mr2 | A102") && !first.contains("mr | Mr1 | A101"), "{first}");
+    args["cursor"] = json!(first.lines().find_map(|s| s.strip_prefix("next_cursor=")).unwrap());
+    let last = live.wire(name, args.clone(), false);
+    assert!(last.contains("mr | Mr1 | A101") && !last.contains("next_cursor="), "{last}");
+    args["limit"] = json!(2);
+    assert!(live.wire(name, args, true).contains("invalid_cursor"));
 }

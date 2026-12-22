@@ -217,13 +217,12 @@ fn files() -> Value {
     json!({"platform":"mr","project_id":"Ab12","minecraft":"1.20.1","loader":"forge"})
 }
 
-fn request(live: &Live, args: Value) -> Value {
-    live.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mod_search","arguments":args}}))["result"]
-        .take()
+fn request(live: &Live, args: Value) -> Checked {
+    live.check("mod_search", args)
 }
 
 #[test]
-fn standalone_http_never_uses_the_bridge_and_reports_limits() {
+fn standalone_search_never_uses_the_bridge_and_reports_limits() {
     let mut ctx = mock(|path, args| {
         Ok(match path {
             "search" => {
@@ -277,8 +276,8 @@ fn standalone_http_never_uses_the_bridge_and_reports_limits() {
             .contains("No local Chinese alias index")
     );
     let p = request(&live, json!({"query":" Example "}));
-    assert_eq!(p["isError"], false, "{p}");
-    let v = &p["structuredContent"];
+    assert_eq!(p.is_error, false, "{p:?}");
+    let v = &p.data;
     assert_eq!(v["status"], "ok");
     assert_eq!(v["target"], Value::Null);
     assert_eq!(v["truncated"], true);
@@ -291,13 +290,13 @@ fn standalone_http_never_uses_the_bridge_and_reports_limits() {
     assert_eq!(rows[0]["downloads"], 1234);
     let summary = rows[0]["summary"].as_str().unwrap();
     assert!(summary.starts_with("first line ") && summary.len() <= 400);
-    let text = p["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("project_id=Ab12") && text.contains("truncated=true"));
+    let text = p.text.as_str();
+    assert!(text.contains("mr | Ab12 |") && text.contains("truncated=true"));
     let f = request(&live, files());
-    assert_eq!(f["isError"], false);
-    assert_eq!(f["structuredContent"]["files"][0]["id"], "v0");
-    assert_eq!(f["structuredContent"]["files"].as_array().unwrap().len(), 20);
-    assert!(f["content"][0]["text"].as_str().unwrap().contains("file_id=v0"));
+    assert_eq!(f.is_error, false);
+    assert_eq!(f.data["files"][0]["id"], "v0");
+    assert_eq!(f.data["files"].as_array().unwrap().len(), 20);
+    assert!(f.text.as_str().contains("mr | Ab12 | v0 |"));
     assert!(rx.try_recv().is_err());
     assert!(ctx.tasks.list().is_empty() && !ctx.versions.exists());
 }
@@ -316,9 +315,9 @@ fn invalid_inputs_and_draft_conflicts_stop_before_initialization() {
     let live = Live::with_context(ctx);
     let check = |args, code: &str| {
         let result = request(&live, args);
-        assert_eq!(result["isError"], true, "{result}");
-        assert_eq!(result["structuredContent"]["error"]["code"], code, "{result}");
-        assert!(result["content"][0]["text"].as_str().unwrap().contains(code));
+        assert_eq!(result.is_error, true, "{result:?}");
+        assert_eq!(result.data["error"]["code"], code, "{result:?}");
+        assert!(result.text.as_str().contains(code));
     };
     for args in [
         json!({}),
@@ -628,20 +627,20 @@ async fn partial_and_failed_responses_are_safe_and_retriable() {
     // Finish lazy startup so both futures reach the same in-flight request before the mock replies.
     ctx.search.get().await.unwrap();
     let args = json!({"query":"half"});
-    let (a, b) = tokio::join!(tools::call(&ctx, "mod_search", &args), tools::call(&ctx, "mod_search", &args));
-    let a = a.unwrap();
-    assert_eq!(a, b.unwrap());
+    let (a, b) = tokio::join!(checked(&ctx, "mod_search", args.clone()), checked(&ctx, "mod_search", args));
+    assert_eq!(a.data, b.data);
+    assert_eq!(a.text, b.text);
     assert_eq!(hits.load(SeqCst), 1);
-    assert_eq!(a["isError"], false);
-    assert_eq!(a["structuredContent"]["status"], "partial");
-    assert_eq!(a["structuredContent"]["sources"][1]["retry_after_ms"], 3000);
-    assert!(a["content"][0]["text"].as_str().unwrap().contains("rate_limited"));
+    assert_eq!(a.is_error, false);
+    assert_eq!(a.data["status"], "partial");
+    assert_eq!(a.data["sources"][1]["retry_after_ms"], 3000);
+    assert!(a.text.as_str().contains("rate_limited"));
     for q in ["half", "both", "timeout"] {
-        let v = tools::call(&ctx, "mod_search", &json!({"query":q})).await.unwrap();
-        assert_eq!(v["isError"], q != "half");
-        assert!(!v.to_string().contains("secret"));
+        let v = checked(&ctx, "mod_search", json!({"query":q})).await;
+        assert_eq!(v.is_error, q != "half");
+        assert!(!v.text.contains("secret") && !v.data.to_string().contains("secret"));
         if q == "timeout" {
-            assert_eq!(v["structuredContent"]["sources"][0]["reason"], "timeout");
+            assert_eq!(v.data["sources"][0]["reason"], "timeout");
         }
     }
     assert_eq!(hits.load(SeqCst), 4);
@@ -806,7 +805,7 @@ fn real_mod_search() {
     let mut forge = Vec::new();
     for (query, slug) in [("Create", "create"), ("Farmer's Delight", "farmers-delight")] {
         let r = request(&live, json!({"query":query}));
-        let v = &r["structuredContent"];
+        let v = &r.data;
         eprintln!("{query} {} {}", v["status"], v["sources"]);
         let mut found = false;
         for row in v["projects"].as_array().unwrap().iter().filter(|row| row["slug"] == slug) {
@@ -816,7 +815,7 @@ fn real_mod_search() {
                 args["project_id"] = row["project_id"].clone();
                 args["platform"] = row["platform"].clone();
                 let f = request(&live, args.clone());
-                let f = &f["structuredContent"];
+                let f = &f.data;
                 let first = &f["files"][0];
                 eprintln!(
                     "{args} {} {} {} {} {}",
@@ -846,7 +845,7 @@ fn real_mod_search() {
             &live,
             json!({"draft_id":id,"platform":row["platform"],"project_id":row["project_id"]}),
         );
-        assert_eq!(&r["structuredContent"], expected);
+        assert_eq!(&r.data, expected);
     }
     assert_eq!(before, ctx.drafts.list());
     assert!(server.hits.lock().unwrap().is_empty());

@@ -295,7 +295,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "game_tool_call",
-        description: "Run one in-game tool from game_tool_list in a running game (游戏) and return its result unchanged, images included.",
+        description: "Run one in-game tool from game_tool_list in a running game (游戏) and return text or images.",
         schema: game_call_schema,
     },
     Tool {
@@ -315,7 +315,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "mod_dependency_resolve",
-        description: "Resolve dependencies declared by CurseForge and Modrinth for an exact Minecraft and loader target. Use project IDs from mod_search and optional file IDs from mod_get. Automatic selection prefers the newest release, then beta. For alpha_only, review the candidates and pin a file if acceptable. Check conflicts, unresolved entries and warnings even when coverage is ok. Use game tests to check runtime compatibility. No sign-in or JAR downloads.",
+        description: "Resolve dependencies declared by CurseForge and Modrinth for an exact Minecraft and loader target. Use project IDs from mod_search and optional file IDs from mod_get. Automatic selection prefers the newest release, then beta. For alpha_only, review the candidates and pin a file if acceptable. Check conflicts, unresolved entries and warnings even when coverage is ok. Repeat the same arguments with next_cursor as cursor until exhausted. Use game tests to check runtime compatibility. No sign-in or JAR downloads.",
         schema: super::mod_dependency::schema,
     },
     Tool {
@@ -469,29 +469,18 @@ pub fn list() -> Value {
 
 /// The `tools/call` result. An unknown tool is a protocol error, as in the game's RMCP.
 pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Value, RpcError> {
-    check_call(name, arguments)?;
-    // Preserve images and the error flag while describing structured game data.
-    if name == "game_tool_call" {
-        tracing::info!(tool = name, "AI助手调用工具");
-        return match game_call(context, arguments).await {
-            Ok(result) => Ok(super::render::game_response(result)),
-            Err(error) => Ok(failed(name, &error)),
-        };
-    }
     Ok(match run(context, name, arguments).await? {
-        Ok(value) => {
-            let catalog = matches!(name, "mod_search" | "mod_get" | "mod_dependency_resolve" | "mod_file_inspect" | "bytecode_inspect");
-            let is_error = catalog && value["status"] == "error";
-            let mut result = protocol::text_result(super::render::render(name, arguments, &value), is_error);
-            if catalog {
-                result["structuredContent"] = value;
-            } else if value.is_object() && (name.starts_with("modpack_upload_") || matches!(name, "task_get" | "modpack_edit")) {
-                result["structuredContent"] = super::preflight::structured(value);
-            }
-            result
-        }
+        Ok(value) if name == "game_tool_call" => super::render::game_response(value),
+        Ok(value) => response(name, arguments, &value),
         Err(error) => failed(name, &error),
     })
+}
+
+/// Keep the typed business result internal. Some MCP clients prefer structuredContent
+/// over text, bypassing continuation hints, safety notes and compact formatting.
+pub(super) fn response(name: &str, arguments: &Value, value: &Value) -> Value {
+    let catalog = matches!(name, "mod_search" | "mod_get" | "mod_dependency_resolve" | "mod_file_inspect" | "bytecode_inspect");
+    protocol::text_result(super::render::render(name, arguments, value), catalog && value["status"] == "error")
 }
 
 fn check_call(name: &str, arguments: &Value) -> Result<(), RpcError> {

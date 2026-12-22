@@ -122,6 +122,9 @@ pub(super) fn command_output(v: &Value) -> String {
     let code = v["exit_code"].as_i64().unwrap_or(-1);
     let status = if code == 0 { "completed successfully" } else { "failed" };
     let mut out = format!("The command {status} with exit code {code}.");
+    if let Some(changed) = v["changed"].as_bool() {
+        let _ = write!(out, " changed={changed}");
+    }
     if v["truncated"] == true {
         out.push_str(" The output was truncated.");
     }

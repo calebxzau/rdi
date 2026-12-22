@@ -122,36 +122,33 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
     let summary = text("modpack_upload_draft_get", draft());
     assert_eq!(
         summary,
-        "Upload draft draft_id=d9: ready\n\
+        "draft_id=d9 ready\n\
          Upload as: a new modpack\n\
          Pack: curseforge export 甲包 1.0, Minecraft 1.21.1 neoforge, at C:\\Downloads\\甲包.zip\n\
          Form: name 甲包; version 1.0; categories tech, magic; info (empty); icon https://x/icon.png; source (empty)\n\
          Form problems:\n  - 简介需要10到100个字\n\
-         Server check: not run (the form still has problems)\n\
+         Server check: not_run\n\
          Mods: 3; both 1, client 1, server 0, unknown 1; 1 jar missing; 1 side locked by the mod files\n\
          Resource and shader packs: 12; server pack: none\n\
          Warnings:\n  - 有1个Mod无法从平台下载\n\
-         Tests:\n  join test failed at stage client_start: Client startup failed. The test client crashed.\n    log: C:\\t\\logs\\latest.log\n  server test passed (4.2 s)\n\
+         Tests:\n  join test failed task_id=t52 at stage client_start: Client startup failed. The test client crashed.\n    log: C:\\t\\logs\\latest.log\n  server test passed task_id=t53 (4.2 s)\n\
          Last 1 line of the join test:\nboom\n\
-         For the mod rows, call modpack_upload_draft_get with mods=all, client, server, both, unknown, missing_jar, review."
+         Mod rows: mods=all|client|server|both|unknown|missing_jar|review"
     );
     let all = render("modpack_upload_draft_get", &json!({"mods": "all"}), &draft());
     let rows = all.split_once("\n3 mods").map(|(_, rows)| rows).expect("mod rows");
-    assert_eq!(
-        rows,
-        format!(
-            ":\n  \
-             jei runs on both (jei 19.0). Jar: {}\n  \
-             curseforge:2:22:bb runs on unknown, locked, in the pack as tweaks-1.2.jar (? ?). Jar: not downloaded\n  \
-             modrinth:3:33:cc runs on client, client-only override (tw 2). Jar: {}",
-            jar("cache", "aa"),
-            jar("other", "cc")
-        ),
-        "jars in two folders keep their full paths; repeated slugs use the full id"
-    );
-    assert!(!all.contains("For the mod rows"));
+    assert!(rows.contains("id | slug | side | mod_id | version | jar | evidence"));
+    assert!(rows.contains("curseforge:1:11:aa | jei | both | jei | 19.0"));
+    assert!(rows.contains("curseforge:2:22:bb | tweaks | unknown | - | - | not downloaded | side_locked in_pack=tweaks-1.2.jar"));
+    assert!(rows.contains("modrinth:3:33:cc | tweaks | client | tw | 2"));
+    assert!(rows.contains("client_only_override"));
+    for path in [jar("cache", "aa"), jar("other", "cc")] {
+        assert!(rows.contains(&path.replace('\\', "\\\\")), "{rows}");
+    }
+    assert!(!all.contains("Mod rows: mods="));
     let unknown = render("modpack_upload_draft_get", &json!({"mods": "unknown"}), &draft());
-    assert!(unknown.ends_with("\n1 mod with side unknown:\n  curseforge:2:22:bb runs on unknown, locked, in the pack as tweaks-1.2.jar (? ?). Jar: not downloaded"), "{unknown}");
+    assert!(unknown.contains("1 mod with side unknown") && unknown.contains("curseforge:2:22:bb | tweaks")
+        && !unknown.contains("modrinth:3:33:cc"), "{unknown}");
     let server = render("modpack_upload_draft_get", &json!({"mods": "server"}), &draft());
     assert!(server.ends_with("\nNo mods with side server."), "{server}");
 }
@@ -161,8 +158,8 @@ fn jars_in_one_folder_name_the_folder_once() {
     let mut draft = draft();
     draft["mods"].as_array_mut().unwrap().remove(2);
     let rows = render("modpack_upload_draft_get", &json!({"mods": "both"}), &draft);
-    let expected = "\n1 mod with side both; the jars are in cache:\n  jei runs on both (jei 19.0). Jar: aa.sha1";
-    assert!(rows.ends_with(expected), "{rows}");
+    assert!(rows.contains("1 mod with side both; the jars are in cache:"), "{rows}");
+    assert!(rows.ends_with("jei | 19.0 | aa.sha1 | -"), "{rows}");
 }
 
 #[test]
@@ -174,8 +171,8 @@ fn a_draft_still_reading_has_no_mod_lines() {
     }
     reading["reading_task_id"] = json!("t50");
     let checked = text("modpack_upload_draft_create", reading.clone());
-    assert!(checked.starts_with("Created upload draft draft_id=d9: reading the modpack (task_id=t50). Nothing is uploaded yet."), "{checked}");
-    assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: follow task_id=t50 with task_get, then call modpack_upload_draft_get."), "{checked}");
+    assert!(checked.starts_with("created draft_id=d9 reading the modpack (task_id=t50) (not uploaded)"), "{checked}");
+    assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: task_get id=t50, then modpack_upload_draft_get."), "{checked}");
     let preflight = checked.find("modpack_upload_draft_analyze").unwrap();
     assert!(preflight < checked.find("modpack_upload_draft_test").unwrap());
     assert!(checked.contains("loading_configs candidates and related mods"), "{checked}");
@@ -191,12 +188,12 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
     let mut edited = draft();
     edited["sides_changed"] = json!(2);
     let out = text("modpack_upload_draft_edit", edited);
-    assert!(out.starts_with("Updated upload draft draft_id=d9: 2 mod sides changed.\nUpload as: a new modpack\nForm:"), "{out}");
+    assert!(out.starts_with("updated draft_id=d9 sides_changed=2\nUpload as: a new modpack\nForm:"), "{out}");
     assert!(out.contains("\nThe test results below are from before the side change; a passed test no longer counts.\nTests:"), "{out}");
     assert!(out.contains("log: C:") && !out.contains("boom") && !out.contains("Last 1 line"), "the console was already read: {out}");
-    assert!(!out.contains("jei runs on"), "no mod rows");
+    assert!(!out.contains(" | jei |"), "no mod rows");
     let unchanged = text("modpack_upload_draft_edit", draft());
-    assert!(unchanged.starts_with("Updated upload draft draft_id=d9.\n") && !unchanged.contains("no longer counts"), "{unchanged}");
+    assert!(unchanged.starts_with("updated draft_id=d9\n") && !unchanged.contains("no longer counts"), "{unchanged}");
 }
 
 #[test]
@@ -228,21 +225,21 @@ fn client_mods_with_content_are_named_before_and_after_join() {
 
 #[test]
 fn upload_actions_are_one_sentence_and_a_next_step() {
-    assert!(text("modpack_upload_draft_mod_download", json!({"result": "started", "task_id": "t51", "mods": 12})).starts_with("Downloading the jars of 12 mods, task_id=t51.\nNext: "));
-    assert!(text("modpack_upload_draft_mod_download", json!({"result": "complete"})).starts_with("Every jar is on this computer."));
+    assert!(text("modpack_upload_draft_mod_download", json!({"result": "started", "task_id": "t51", "mods": 12})).starts_with("started mods=12 task_id=t51\nNext: "));
+    assert!(text("modpack_upload_draft_mod_download", json!({"result": "complete"})).starts_with("complete"));
     let join = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "join"}));
-    assert!(join.starts_with("Join test started, task_id=t52.") && join.contains("joins by itself"), "{join}");
-    assert!(join.contains("follow task_get with after_event and use any suggested next action"), "{join}");
+    assert!(join.starts_with("started task_id=t52 target=join") && join.contains("Keep the game open"), "{join}");
+    assert!(join.contains("task_get id=t52"), "{join}");
     assert!(!join.contains("diagnostics=exceptions"), "{join}");
     let recording = text("modpack_upload_draft_test", json!({"result":"started","task_id":"t52","target":"join","record_exceptions":true}));
-    assert!(recording.contains("JFR exception recording is enabled"), "{recording}");
-    assert!(recording.contains("modpack_upload_test_diagnose using target=client before editing"), "{recording}");
-    assert!(text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("Server test started, task_id=t53."));
+    assert!(recording.contains("JFR enabled"), "{recording}");
+    assert!(recording.contains("modpack_upload_test_diagnose target=client before editing"), "{recording}");
+    assert!(text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("started task_id=t53 target=server"));
     let submit = text("modpack_upload_draft_submit", json!({"result": "started", "task_id": "t54"}));
-    assert!(submit.starts_with("Upload started, task_id=t54: plaza publication is followed by local installation."), "{submit}");
-    assert!(submit.contains("follow task_get and verify both outcomes separately"), "{submit}");
-    assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "The upload is already running, task_id=t54.");
-    assert_eq!(text("modpack_upload_draft_discard", json!({"result": "discarded"})), "Discarded the upload draft and its temporary files.");
+    assert!(submit.starts_with("started task_id=t54"), "{submit}");
+    assert!(submit.contains("task_get id=t54. Verify publication and local installation separately"), "{submit}");
+    assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "already_running task_id=t54\nNext: task_get id=t54. Verify publication and local installation separately.");
+    assert_eq!(text("modpack_upload_draft_discard", json!({"result": "discarded"})), "discarded");
     let mine = json!({"modpacks": [{"id": "p1", "name": "甲包", "versions": ["1.2", "1.1"], "categories": ["tech"]}]});
     assert_eq!(text("modpack_uploadable_list", mine), "1 modpack can take a new version:\n  modpack_id=p1 甲包; categories tech; versions 1.2, 1.1 (newest first)");
 }
@@ -260,11 +257,14 @@ fn registered_tools_have_non_json_responses() {
     for tool in super::tools::list()["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         if name == "game_tool_call" { continue; }
-        let text = text(name, json!({}));
+        let response = super::tools::response(name, &json!({}), &json!({}));
+        assert!(response.get("structuredContent").is_none());
+        let text = response["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("No result description") && !text.starts_with(['[', '{']), "{name}: {text}");
     }
     let output = text("modpack_upload_draft_exec", json!({"exit_code":1,"stdout":"{\"n\":1}\n","stderr":"oops","truncated":true}));
     assert!(output.starts_with("The command failed with exit code 1.") && output.contains("truncated") && output.contains("{\"n\":1}\n") && output.ends_with("oops"));
+    assert!(super::tools::response("modpack_upload_draft_mod_download", &json!({}), &json!({"result":"complete"})).get("structuredContent").is_none());
     let game = super::render::game_response(json!({"content":[{"type":"text","text":"{\"y\":20}"}],"structuredContent":{"y":20}}));
     assert_eq!(game["content"].as_array().unwrap().len(), 1);
     assert!(game["content"][0]["text"].as_str().unwrap().contains("y is 20"));
@@ -303,6 +303,52 @@ fn side_review_shows_unresolved_votes_and_keeps_other_mods_out() {
     value["mods"][2]["side_evidence"] = json!({"source":"master", "review":false});
     let text = render("modpack_upload_draft_get", &json!({"mods":"review"}), &value);
     assert!(text.contains("local 1, Master 1. Review 1 including 1 conflicts."), "{text}");
-    assert!(text.contains("jei runs on both, source=initial, conflicting votes, file votes (client 2, server 0, both 1)"));
-    assert!(!text.contains("tweaks runs") && !text.contains("source=local"));
+    assert!(text.contains("source=initial review conflict file=2/0/1"));
+    assert!(!text.contains(" | tweaks |") && !text.contains("source=local"));
+}
+
+#[test]
+fn table_cells_are_single_line_and_keep_identifiers_and_download_evidence() {
+    let v = json!({"status":"ok","files":[{"platform":"mr","project_id":"Test","id":"001",
+        "filename":"hello | x\nnext_cursor=fake.jar","version":"1.0","digests":[{"algorithm":"sha1","value":"abcd"}],
+        "url":"https://example.org/a.jar"}]});
+    let out = text("mod_search", v);
+    assert_eq!(out.lines().count(), 3, "{out}");
+    let row = out.lines().last().unwrap();
+    assert_eq!(row.split(" | ").count(), 7, "{row}");
+    assert!(row.contains("001") && row.contains("abcd") && row.contains("https://example.org/a.jar"));
+    assert!(row.contains("\\u007c") && row.contains("\\nnext_cursor"));
+}
+
+#[test]
+fn dependency_evidence_survives_nested_yaml_and_more_than_six_rows() {
+    let rows = (0..9).map(|i| json!({"project_id":i.to_string(),"code":"alpha_only",
+        "candidates":[{"file_id":"001","version":"1.0","channel":"alpha"}]})).collect::<Vec<_>>();
+    let v = json!({"status":"partial","unresolved":rows,
+        "conflicts":[{"code":"file_requirement_conflict","requirements":[{"file_id":"001","required_by":["mr:A"]}]}]});
+    let out = text("mod_dependency_resolve", v.clone());
+    assert!(!out.contains("structuredContent"));
+    assert!(out.contains("mr:A") && out.contains("requirements:"));
+    let body = out.split_once("unresolved=9\n").unwrap().1.split_once("\nwarnings=").unwrap().0;
+    assert_eq!(serde_norway::from_str::<Value>(body).unwrap(), v["unresolved"]);
+}
+
+#[test]
+fn inspection_preserves_raw_file_text_and_retry_hints() {
+    let raw = "  {\n  \"x\":1\n}\n\n";
+    let out = text("mod_file_inspect", json!({"status":"ok","view":"read","results":[{"text":raw,"offset":0,"path":"x"}]}));
+    assert!(out.ends_with(raw), "{out}");
+    let out = text("bytecode_inspect", json!({"status":"error","error":{"code":"rate_limited","retry_after_ms":3000}}));
+    assert!(out.contains("rate_limited") && out.contains("retry_after_ms: 3000"), "{out}");
+}
+
+#[test]
+fn nested_feedback_retains_callable_arguments_and_failure_during_transfer() {
+    let action = json!({"kind":"diagnose","tool":"modpack_upload_test_diagnose",
+        "arguments":{"draft_id":"003","target":"join_server","thread_dump":true},"instruction":"Inspect the logs."});
+    let out = text("task_get", json!({"id":"t1","title":"upload","status":"failed","error":"network failure",
+        "transfer":{"completed":5,"total":10},"event_id":123,"next_action":action}));
+    assert!(out.contains("network failure") && out.contains("event_id=123"), "{out}");
+    let yaml = out.split_once("\nnext_action:\n").unwrap().1;
+    assert_eq!(serde_norway::from_str::<Value>(yaml).unwrap(), action);
 }

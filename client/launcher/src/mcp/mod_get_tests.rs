@@ -1,11 +1,11 @@
-//! Public metadata lookup through the MCP server without an account or a draft.
-use super::{mod_search_tests::mock, tests::*, tools};
+//! Public metadata lookup and MCP text without an account or a draft.
+use super::{mod_search_tests::mock, tests::*};
 use crate::catalog::{CatalogError, Platform, search::Handle};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-fn get(live: &Live, args: Value) -> Value {
-    live.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mod_get","arguments":args}}))["result"].take()
+fn get(live: &Live, args: Value) -> Checked {
+    live.check("mod_get", args)
 }
 
 fn mr_project() -> Value {
@@ -60,8 +60,8 @@ fn public_get_resolves_slug_and_preserves_main_jar_and_declared_dependencies() {
     let mut args = json!({"platform":"mr","slug":"factory","view":"all","minecraft":"1.21.1",
                            "loader":"NeoForge","channel":"release","limit":2});
     let result = get(&live, args.clone());
-    let v = &result["structuredContent"];
-    assert_eq!(result["isError"], false, "{result}");
+    let v = &result.data;
+    assert_eq!(result.is_error, false, "{result:?}");
     assert_eq!(v["status"], "ok", "{v}");
     assert_eq!(v["info"]["authors"], json!(["Ada"]));
     assert_eq!(v["info"]["source_url"], "https://example.org/repo");
@@ -76,26 +76,27 @@ fn public_get_resolves_slug_and_preserves_main_jar_and_declared_dependencies() {
         first["dependencies"][0],
         json!({"project_id":"Machinery","file_id":"v12","kind":"required"})
     );
-    let text = result["content"][0]["text"].as_str().unwrap();
+    let text = result.text.as_str();
     for field in [
         "project_id=Ab12",
-        "file_id=v3",
+        "v3 | factory-3.jar",
+        "https://example.org/factory.jar",
         "description",
         "authors=Ada",
         "next_cursor=",
-        "kind=required",
+        "v3 | required | Machinery | v12",
     ] {
         assert!(text.contains(field), "{text}");
     }
     args["cursor"] = v["next_cursor"].clone();
     let next = get(&live, args.clone());
-    let v = &next["structuredContent"];
+    let v = &next.data;
     assert_eq!(v["files"][0]["file_id"], "v1");
     assert_eq!(v["files"].as_array().unwrap().len(), 1);
     assert_eq!(v["truncated"], false);
     assert!(v["next_cursor"].is_null());
     args["channel"] = json!("beta");
-    assert_eq!(get(&live, args)["structuredContent"]["error"]["code"], "invalid_cursor");
+    assert_eq!(get(&live, args).data["error"]["code"], "invalid_cursor");
     assert_eq!(calls.lock().unwrap().len(), 3);
     assert!(rx.try_recv().is_err());
     assert!(ctx.tasks.list().is_empty() && !ctx.versions.exists());
@@ -145,8 +146,8 @@ fn cf_slug_resolves_canonical_id_and_broken_description_preserves_metadata_and_f
     let mut args =
         json!({"platform":"cf","slug":"factory","view":"all","minecraft":"1.21.1","loader":"neoforge","limit":1});
     let result = get(&live, args.clone());
-    let v = &result["structuredContent"];
-    assert_eq!(result["isError"], false);
+    let v = &result.data;
+    assert_eq!(result.is_error, false);
     assert_eq!(v["status"], "partial", "{v}");
     assert_eq!(v["info_status"], "partial");
     assert_eq!(v["files_status"], "ok");
@@ -159,12 +160,12 @@ fn cf_slug_resolves_canonical_id_and_broken_description_preserves_metadata_and_f
     assert!(v["files"][0]["url"].is_null());
     assert_eq!(v["files"][0]["dependencies"][0]["project_id"], "77");
     assert_eq!(v["issues"][0]["retry_after_ms"], 3000);
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("rate_limited"));
+    assert!(result.text.as_str().contains("rate_limited"));
     args["cursor"] = v["next_cursor"].clone();
     args["view"] = json!("files");
     let r = get(&live, args);
-    assert_eq!(r["structuredContent"]["files"][0]["file_id"], "100", "{r}");
-    assert_eq!(r["structuredContent"]["status"], "ok");
+    assert_eq!(r.data["files"][0]["file_id"], "100", "{r:?}");
+    assert_eq!(r.data["status"], "ok");
     assert_eq!(calls.lock().unwrap().len(), 5);
 }
 
@@ -185,12 +186,10 @@ fn mod_get_rejects_bad_requests_before_network_and_does_not_confuse_slugs_with_i
         json!({"platform":"mr","project_id":"Ab12","view":"files","cursor":"wrong"}),
     ] {
         let r = get(&live, args);
-        assert_eq!(r["isError"], true, "{r}");
-        let e = &r["structuredContent"]["error"];
+        assert_eq!(r.is_error, true, "{r:?}");
+        let e = &r.data["error"];
         assert!(
-            r["content"][0]["text"]
-                .as_str()
-                .unwrap()
+            r.text.as_str()
                 .contains(e["code"].as_str().unwrap())
         );
     }
@@ -199,8 +198,8 @@ fn mod_get_rejects_bad_requests_before_network_and_does_not_confuse_slugs_with_i
         Ok(mr_project())
     }));
     let r = get(&live, json!({"platform":"mr","project_id":"factory"}));
-    assert_eq!(r["isError"], true);
-    assert_eq!(r["structuredContent"]["error"]["code"], "invalid_project");
+    assert_eq!(r.is_error, true);
+    assert_eq!(r.data["error"]["code"], "invalid_project");
 }
 
 #[test]
@@ -215,20 +214,18 @@ fn project_info_is_independent_of_missing_files_and_has_unicode_continuation() {
     }));
     let args = json!({"platform":"cf","project_id":"42"});
     let r = get(&live, args);
-    let v = &r["structuredContent"];
+    let v = &r.data;
     assert_eq!(v["files_status"], "not_requested");
     assert_eq!(v["info"]["next_description_offset"], 6000);
     assert!(
-        r["content"][0]["text"]
-            .as_str()
-            .unwrap()
+        r.text.as_str()
             .contains("description_offset=6000")
     );
     let r = get(
         &live,
         json!({"platform":"cf","project_id":"42","view":"all","description_offset":6000}),
     );
-    let v = &r["structuredContent"];
+    let v = &r.data;
     assert_eq!(v["status"], "partial", "{v}");
     assert_eq!(v["files_status"], "error");
     assert_eq!(v["info"]["description"], "尾");
@@ -251,30 +248,29 @@ fn bounded_lookup_separates_known_misses_from_bad_records_and_handles_duplicate_
     let args = json!({"platform":"mr","project_id":"Ab12","view":"files","minecraft":"1.20.1"});
     let runtime = runtime();
     let (a, b) = runtime
-        .block_on(async { tokio::join!(tools::call(&ctx, "mod_get", &args), tools::call(&ctx, "mod_get", &args)) });
-    let a = a.unwrap();
-    assert_eq!(a, b.unwrap());
-    assert_eq!(a["structuredContent"]["status"], "empty");
+        .block_on(async { tokio::join!(checked(&ctx, "mod_get", args.clone()), checked(&ctx, "mod_get", args)) });
+    assert_eq!(a.data, b.data);
+    assert_eq!(a.text, b.text);
+    assert_eq!(a.data["status"], "empty");
     assert_eq!(calls.lock().unwrap().len(), 2);
     let live = Live::with_context(ctx);
     let r = get(&live, json!({"platform":"mr","project_id":"Ab12","view":"files"}));
-    assert_eq!(r["structuredContent"]["status"], "partial");
-    assert_eq!(r["structuredContent"]["files"][0]["file_id"], "v1");
-    assert_eq!(r["structuredContent"]["issues"][0]["code"], "incomplete_metadata");
+    assert_eq!(r.data["status"], "partial");
+    assert_eq!(r.data["files"][0]["file_id"], "v1");
+    assert_eq!(r.data["issues"][0]["code"], "incomplete_metadata");
 }
 
 #[test]
-#[ignore = "Read-only live platform requests through local MCP. No JAR downloads."]
+#[ignore = "Read-only live platform requests via the MCP handler. No JAR downloads."]
 fn real_mod_get() {
     let (mut ctx, _) = context_with_ui();
     ctx.search = Handle::launcher();
     let mut live = Live::with_context(ctx.clone());
     live.timeout = std::time::Duration::from_secs(25);
     for platform in ["mr", "cf"] {
-        let search = live.rpc(json!({"jsonrpc":"2.0","id":11,"method":"tools/call",
-            "params":{"name":"mod_search","arguments":{"platform":platform,"query":"Create","minecraft":"1.21.1",
-                "loader":"NeoForge","sort":"downloads","limit":5}}}));
-        let results = &search["result"]["structuredContent"];
+        let search = live.check("mod_search", json!({"platform":platform,"query":"Create","minecraft":"1.21.1",
+                "loader":"NeoForge","sort":"downloads","limit":5}));
+        let results = &search.data;
         eprintln!("{platform} search: {}", results["sources"]);
         let project = results["projects"]
             .as_array()
@@ -286,7 +282,7 @@ fn real_mod_get() {
         let args = json!({"platform":platform,"slug":"create","view":"all","minecraft":"1.21.1",
                              "loader":"neoforge","limit":2,"channel":"release"});
         let r = get(&live, args);
-        let v = &r["structuredContent"];
+        let v = &r.data;
         let file = &v["files"][0];
         eprintln!(
             "{platform} id={} status={} issues={} authors={} description_chars={} file_id={} filename={} more={}",
@@ -310,7 +306,7 @@ fn real_mod_get() {
             json!({"platform":platform,"project_id":project["project_id"],"view":"files",
             "minecraft":"1.21.1","loader":"neoforge","version":file["file_id"]}),
         );
-        assert_eq!(r["structuredContent"]["files"][0]["filename"], file["filename"]);
+        assert_eq!(r.data["files"][0]["filename"], file["filename"]);
     }
     assert!(ctx.tasks.list().is_empty() && !ctx.versions.exists());
 }

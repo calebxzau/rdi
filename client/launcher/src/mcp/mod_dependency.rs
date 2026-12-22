@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
+pub(super) const SECTIONS: [&str; 5] = ["conflicts", "unresolved", "warnings", "required", "resolved_inputs"];
+const PAGE_SIZE: usize = 50;
 const MAX_MODS: usize = 100;
 const BUDGET: Duration = Duration::from_secs(45);
 
@@ -19,6 +21,8 @@ pub(super) fn schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["minecraft","loader","mods"],
         "properties":{
+            "limit":{"type":"integer","minimum":1,"maximum":100,"default":PAGE_SIZE,"description":"Total report rows per page across all sections."},
+            "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"Use next_cursor with the same mods, target and limit."},
             "minecraft":{"type":"string","pattern":"^[0-9][A-Za-z0-9._-]*$","maxLength":64,
                 "description":"Exact Minecraft version, for example 1.21.1."},
             "loader":{"type":"string","pattern":"^([Ff][Oo][Rr][Gg][Ee]|[Ff][Aa][Bb][Rr][Ii][Cc]|[Nn][Ee][Oo][Ff][Oo][Rr][Gg][Ee])$",
@@ -50,9 +54,15 @@ fn parse(args: &Value) -> Result<ResolveRequest, String> {
     let args = args.as_object().ok_or_else(|| "arguments".to_owned())?;
     if let Some(key) = args
         .keys()
-        .find(|k| !matches!(k.as_str(), "minecraft" | "loader" | "mods"))
+        .find(|k| !matches!(k.as_str(), "minecraft" | "loader" | "mods" | "limit" | "cursor"))
     {
         return Err(key.clone());
+    }
+    if args.get("limit").is_some_and(|v| !matches!(v.as_u64(), Some(1..=100))) {
+        return Err("limit".into());
+    }
+    if args.get("cursor").is_some_and(|v| !v.as_str().is_some_and(|s| (1..=1024).contains(&s.len()))) {
+        return Err("cursor".into());
     }
     let minecraft = args
         .get("minecraft")
@@ -153,7 +163,47 @@ pub(super) async fn run(context: &Context, args: &Value) -> Value {
     };
     let provider = PlatformProvider::new(&search.get, deadline);
     let target = req.target.clone();
-    report(&target, resolve(&provider, req).await)
+    let report = report(&target, resolve(&provider, req).await);
+    page(args, &target, report)
+}
+
+/// One position across sections. Show blockers first and reject a continuation
+/// if the resolver produced different evidence between calls.
+fn page(args: &Value, target: &Target, mut report: Value) -> Value {
+    use super::catalog_cursor;
+    let limit = args["limit"].as_u64().unwrap_or(PAGE_SIZE as u64) as usize;
+    let mut counts = json!({});
+    let mut total = 0;
+    for key in SECTIONS {
+        let n = report[key].as_array().map_or(0, Vec::len);
+        counts[key] = json!(n);
+        total += n;
+    }
+    let binding = ("dependencies", &args["mods"], target, limit, &report);
+    let offset = match args["cursor"].as_str() {
+        None => 0,
+        Some(cursor) => match catalog_cursor::decode::<usize>(&binding, cursor) {
+            Some(pos) if pos > 0 && pos < total && pos % limit == 0 => pos,
+            _ => return failure(Some(target), "invalid_cursor", Some("cursor"),
+                "Restart without cursor. The filters or dependency report changed."),
+        },
+    };
+    let end = (offset + limit).min(total);
+    let next = (end < total).then(|| catalog_cursor::encode(&binding, &end));
+    let mut start = 0;
+    for key in SECTIONS {
+        if let Some(rows) = report[key].as_array_mut() {
+            let n = rows.len();
+            rows.truncate(end.saturating_sub(start));
+            rows.drain(..offset.saturating_sub(start).min(rows.len()));
+            start += n;
+        }
+    }
+    report["counts"] = counts;
+    report["total"] = json!(total);
+    report["offset"] = json!(offset);
+    report["next_cursor"] = json!(next);
+    report
 }
 
 fn report(target: &Target, report: ResolveReport) -> Value {
@@ -243,4 +293,23 @@ fn file_ref(file: &FileRef) -> String {
 
 fn file_refs(files: &[FileRef]) -> Vec<String> {
     files.iter().map(file_ref).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_cannot_mix_different_reports_or_inputs() {
+        let target = Target { minecraft: "1.21.1".into(), loader: "neoforge".into() };
+        let report = json!({"status":"ok","required":[{"file_id":"A"},{"file_id":"B"}]});
+        let mut args = json!({"limit":1,"mods":[{"project_id":"1","platform":"cf"}]});
+        args["cursor"] = page(&args, &target, report.clone())["next_cursor"].clone();
+        assert_eq!(page(&args, &target, report.clone())["required"][0]["file_id"], "B");
+        let mut changed = report.clone();
+        changed["required"][1]["file_id"] = json!("C");
+        assert_eq!(page(&args, &target, changed)["error"]["code"], "invalid_cursor");
+        args["mods"][0]["project_id"] = json!("2");
+        assert_eq!(page(&args, &target, report)["error"]["code"], "invalid_cursor");
+    }
 }

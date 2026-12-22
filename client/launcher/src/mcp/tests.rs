@@ -71,7 +71,38 @@ pub(super) struct Live {
     _dir: crate::test_dir::TestDir,
 }
 
+/// Check the internal business result and the exact text produced from that same
+/// invocation. Never replay a command, cancellation or diagnostic to inspect it.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    pub data: Value,
+    pub text: String,
+    pub is_error: bool,
+}
+
+pub(crate) async fn checked(context: &tools::Context, name: &str, args: Value) -> Checked {
+    let data = tools::run(context, name, &args).await.unwrap().unwrap();
+    let result = tools::response(name, &args, &data);
+    assert!(result.get("structuredContent").is_none());
+    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(!text.contains("No result description") && !text.is_empty(), "{name}: {text}");
+    let is_error = result["isError"].as_bool().unwrap();
+    Checked { data, text, is_error }
+}
+
 impl Live {
+    pub(super) fn check(&self, name: &str, args: Value) -> Checked {
+        self.runtime.block_on(checked(&self.controller.context, name, args))
+    }
+
+    pub(super) fn wire(&self, name: &str, args: Value, error: bool) -> String {
+        let response = self.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        let result = &response["result"];
+        assert_eq!(result["isError"], error, "{response}");
+        assert!(result.get("structuredContent").is_none(), "{response}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
     fn start() -> Self {
         let (context, _) = context_with_ui();
         Self::with_context(context)

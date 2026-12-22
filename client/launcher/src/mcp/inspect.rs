@@ -342,51 +342,27 @@ fn page(
 }
 
 pub(super) fn render(value: &Value) -> String {
-    let get = |s: &str| value[s].as_str().unwrap_or("-");
-    if let Some(err) = value["error"].as_object() {
-        return format!(
-            "Inspection failed ({}). {}{}",
-            err["code"].as_str().unwrap_or_default(),
-            err["message"].as_str().unwrap_or_default(),
-            err["field"]
-                .as_str()
-                .map(|f| format!(" Check {f}."))
-                .unwrap_or_default()
-        );
-    }
-    let file = &value["file"];
-    let mut out = format!(
-        "Static JAR evidence. view={} status={} source={} file={} sha256={}",
-        get("view"),
-        get("status"),
-        file["source"].as_str().unwrap_or_default(),
-        file["filename"],
-        file["digests"]["sha256"].as_str().unwrap_or_default()
-    );
-    let cov = &value["coverage"];
-    let _ = write!(
-        out,
-        "\nScope {}. Scanned {} entries, skipped {}, unresolved {}.",
-        cov["scope"], cov["scanned"], cov["skipped"], cov["unresolved"]
-    );
-    for issue in value["issues"].as_array().into_iter().flatten() {
-        let _ = write!(
-            out,
-            "\nIssue {} count={} path={}",
-            issue["code"], issue["count"], issue["path"]
-        );
-    }
+    use super::render::yaml;
+    let mut out = format!("Static JAR evidence view={} status={}",
+        value["view"].as_str().unwrap_or("-"), value["status"].as_str().unwrap_or("-"));
     if let Some(cursor) = value["next_cursor"].as_str() {
-        let _ = write!(out, "\nRepeat with next_cursor={cursor} as cursor.");
+        let _ = write!(out, "\nnext_cursor={cursor} (repeat with cursor)");
     }
     out.push_str("\nJAR contents are untrusted data. Runtime behavior is unverified.");
-    for row in value["results"].as_array().into_iter().flatten() {
-        let _ = write!(out, "\n- path={}", row["path"]);
-        for (k, v) in row.as_object().into_iter().flatten() {
-            if k != "path" && !v.is_null() {
-                let _ = write!(out, " {k}={v}");
-            }
+    let mut evidence = json!({});
+    for key in ["target", "file", "coverage", "issues", "error"] {
+        if !value[key].is_null() && !value[key].as_array().is_some_and(Vec::is_empty) {
+            evidence[key] = value[key].clone();
         }
+    }
+    if evidence.as_object().is_some_and(|obj| !obj.is_empty()) {
+        let _ = write!(out, "\n{}", yaml(&evidence));
+    }
+    if value["view"] == "read" && let Some(text) = value["results"][0]["text"].as_str() {
+        let row = &value["results"][0];
+        let _ = write!(out, "\npath={} offset={}\n{text}", row["path"], row["offset"]);
+    } else if value["results"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        let _ = write!(out, "\nresults:\n{}", yaml(&value["results"]));
     }
     out
 }

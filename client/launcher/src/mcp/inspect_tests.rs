@@ -27,19 +27,11 @@ fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-fn rpc(live: &Live, name: &str, args: Value) -> Value {
-    let response=live.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":args}}));
-    let out = &response["result"];
-    let result = &out["structuredContent"];
-    assert!(result["status"].is_string(), "{response}");
-    assert_eq!(out["isError"], result["status"] == "error", "{response}");
-    assert!(
-        !out["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("No result description")
-    );
-    result.clone()
+fn inspect(live: &Live, name: &str, args: Value) -> Value {
+    let result = live.check(name, args);
+    assert!(result.data["status"].is_string(), "{result:?}");
+    assert_eq!(result.is_error, result.data["status"] == "error", "{result:?}");
+    result.data
 }
 
 #[test]
@@ -71,13 +63,13 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
         assert!(tool["inputSchema"]["properties"]["jar_path"].is_object());
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
-    let file = rpc(&live, FILE, json!({"jar_path":path,"query":"电动机"}));
+    let file = inspect(&live, FILE, json!({"jar_path":path,"query":"电动机"}));
     assert_eq!(file["status"], "ok", "{file}");
     assert_eq!(file["view"], "resources");
     assert_eq!(file["results"][0]["evidence"], "translation");
     assert_eq!(file["file"]["source"], "local");
     assert!(file["file"]["platform"].is_null());
-    let jvm = rpc(&live, JVM, json!({"jar_path":path}));
+    let jvm = inspect(&live, JVM, json!({"jar_path":path}));
     assert_eq!(jvm["view"], "registrations");
     assert_eq!(jvm["status"], "empty", "{jvm}");
     assert_eq!(file["file"], jvm["file"]);
@@ -86,7 +78,11 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
         format!("{:x}", sha1::Sha1::digest(&bytes))
     );
     let args = json!({"jar_path":path,"view":"read","path":"notes.md"});
-    let first = rpc(&live, FILE, args.clone());
+    let read = live.wire(FILE, args.clone(), false);
+    assert!(read.contains("sha256:") && read.contains("next_cursor=") && read.ends_with('🌱'));
+    let classes = live.wire(JVM, json!({"jar_path":path}), false);
+    assert!(classes.contains("coverage:") && classes.contains("view=registrations"));
+    let first = inspect(&live, FILE, args.clone());
     assert_eq!(
         first["results"][0]["text"]
             .as_str()
@@ -103,20 +99,20 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
     );
     let mut next = args;
     next["cursor"] = first["next_cursor"].clone();
-    let second = rpc(&live, FILE, next);
+    let second = inspect(&live, FILE, next);
     assert_eq!(second["results"][0]["text"], "余");
     assert_eq!(second["results"][0]["offset"], 6000);
     assert_eq!(second["truncated"], false);
     let mut listing = json!({"jar_path":path,"view":"entries","limit":1});
-    let start = rpc(&live, FILE, listing.clone());
+    let start = inspect(&live, FILE, listing.clone());
     assert_eq!(start["status"], "ok");
     assert_eq!(start["truncated"], true);
     listing["cursor"] = start["next_cursor"].clone();
     assert_ne!(
-        rpc(&live, FILE, listing.clone())["results"][0],
+        inspect(&live, FILE, listing.clone())["results"][0],
         start["results"][0]
     );
-    let other = rpc(
+    let other = inspect(
         &live,
         JVM,
         json!({"jar_path":path,"view":"classes","limit":1,"cursor":listing["cursor"]}),
@@ -124,16 +120,16 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
     assert_eq!(other["error"]["code"], "invalid_cursor");
     assert_eq!(fs::read(&path).unwrap(), bytes);
     fs::write(&path, jar(&[("new.txt", b"changed")])).unwrap();
-    assert_eq!(rpc(&live, FILE, listing)["error"]["code"], "invalid_cursor");
+    assert_eq!(inspect(&live, FILE, listing)["error"]["code"], "invalid_cursor");
     assert_eq!(
-        rpc(
+        inspect(
             &live,
             FILE,
             json!({"jar_path":path,"sha1":file["file"]["digests"]["sha1"]})
         )["error"]["code"],
         "digest_mismatch"
     );
-    let changed = rpc(&live, FILE, json!({"jar_path":path,"view":"entries"}));
+    let changed = inspect(&live, FILE, json!({"jar_path":path,"view":"entries"}));
     assert_eq!(changed["results"][0]["path"], "new.txt");
     assert_ne!(changed["file"]["digests"], file["file"]["digests"]);
     assert!(ctx.tasks.list().is_empty());
@@ -187,14 +183,14 @@ fn invalid_source_target_and_view_fail_before_any_io() {
         ),
         (JVM, json!({"jar_path":local,"loader":"neoforge"})),
     ] {
-        let result = rpc(&live, tool, args.clone());
+        let result = inspect(&live, tool, args.clone());
         assert_eq!(
             result["error"]["code"], "invalid_arguments",
             "{args} {result}"
         );
     }
     assert_eq!(
-        rpc(
+        inspect(
             &live,
             FILE,
             json!({"jar_path":local,"minecraft":"1.20.1","loader":"forge"})
@@ -218,20 +214,20 @@ fn unsafe_duplicate_entries_and_damaged_classes_do_not_turn_into_misses() {
     }
     fs::write(&path, bytes).unwrap();
     let live = Live::with_context(context_with_ui().0);
-    let read = rpc(
+    let read = inspect(
         &live,
         FILE,
         json!({"jar_path":path,"view":"read","path":"a.txt"}),
     );
     assert_eq!(read["error"]["code"], "ambiguous_entry", "{read}");
-    let result = rpc(&live, JVM, json!({"jar_path":path,"view":"classes"}));
+    let result = inspect(&live, JVM, json!({"jar_path":path,"view":"classes"}));
     assert_eq!(result["status"], "partial", "{result}");
     assert!(result["results"].as_array().unwrap().is_empty());
     assert!(!result["coverage"]["complete"].as_bool().unwrap());
     assert!(result["target"].is_null());
     fs::write(&path, b"not a zip").unwrap();
     assert_eq!(
-        rpc(&live, FILE, json!({"jar_path":path}))["error"]["code"],
+        inspect(&live, FILE, json!({"jar_path":path}))["error"]["code"],
         "archive_invalid"
     );
 }
@@ -275,17 +271,13 @@ async fn parallel_tools_share_verified_file_and_detect_tampered_cache() {
     let (ctx, count) = remote(&root, jar(&[("test.txt", b"ok")]), |_| {});
     let args = json!({"platform":"mr","project_id":"Ab12","file_id":"v1"});
     let (a, b) = tokio::join!(
-        tools::call(&ctx, FILE, &args),
-        tools::call(&ctx, JVM, &args)
+        checked(&ctx, FILE, args.clone()),
+        checked(&ctx, JVM, args.clone())
     );
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert_eq!(a["isError"], false, "{a}");
-    assert_eq!(b["isError"], false, "{b}");
-    assert_eq!(
-        a["structuredContent"]["file"],
-        b["structuredContent"]["file"]
-    );
-    assert_eq!(a["structuredContent"]["file"]["filename"], "example.jar");
+    assert!(!a.is_error && !b.is_error);
+    assert_eq!(a.data["file"], b.data["file"]);
+    assert_eq!(a.data["file"]["filename"], "example.jar");
+    assert!(a.text.contains("example.jar") && b.text.contains("example.jar"));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let mut copy = ctx.clone();
     copy.inspect = Default::default();
@@ -344,7 +336,8 @@ async fn platform_identity_digest_size_and_source_restrictions() {
         let (ctx, count) = remote(&root, jar(&[("a.txt", b"a")]), edit);
         let args = json!({"platform":"mr","project_id":"Ab12","file_id":"v1"});
         let out = tools::call(&ctx, JVM, &args).await.unwrap();
-        assert_eq!(out["structuredContent"]["error"]["code"], code, "{out}");
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(out["content"][0]["text"].as_str().unwrap().contains(code), "{out}");
         assert_eq!(count.load(Ordering::SeqCst), hits);
         assert!(!ctx.inspect.directory.exists());
     }
@@ -368,10 +361,8 @@ async fn platform_identity_digest_size_and_source_restrictions() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        out["structuredContent"]["error"]["code"], "download_unavailable",
-        "{out}"
-    );
+    assert_eq!(out["isError"], true);
+    assert!(out["content"][0]["text"].as_str().unwrap().contains("download_unavailable"), "{out}");
 }
 
 #[test]
@@ -385,7 +376,7 @@ fn real_inspect() {
         Arc::get_mut(&mut ctx.inspect).unwrap().directory = root.join("cache");
         let mut live = Live::with_context(ctx);
         live.timeout = Duration::from_secs(65);
-        let lookup = rpc(
+        let lookup = inspect(
             &live,
             "mod_get",
             json!({"platform":platform,"slug":"jade","view":"files","channel":"release",
@@ -394,18 +385,18 @@ fn real_inspect() {
         let f = &lookup["files"][0];
         let mut args = json!({"platform":platform,"project_id":lookup["project_id"],"file_id":f["file_id"],"sha1":f["digests"]["sha1"],
             "view":"metadata"});
-        let file = rpc(&live, FILE, args.clone());
+        let file = inspect(&live, FILE, args.clone());
         assert_eq!(file["file"]["filename"], f["filename"], "{lookup} {file}");
         assert!(!file["results"].as_array().unwrap().is_empty(), "{file}");
         let mut language = args.clone();
         language["view"] = json!("resources");
         language["section"] = json!("lang");
         language["query"] = json!("jade");
-        let lang = rpc(&live, FILE, language);
+        let lang = inspect(&live, FILE, language);
         assert_eq!(lang["results"][0]["evidence"], "translation", "{lang}");
         args["view"] = json!("classes");
         args["limit"] = json!(3);
-        let classes = rpc(&live, JVM, args.clone());
+        let classes = inspect(&live, JVM, args.clone());
         assert_eq!(file["file"], classes["file"], "{classes}");
         assert!(
             !classes["results"].as_array().unwrap().is_empty(),
@@ -427,19 +418,19 @@ fn real_inspect() {
                 p.file_stem().unwrap().to_string_lossy() == f["digests"]["sha1"].as_str().unwrap()
             })
             .unwrap();
-        let local = rpc(
+        let local = inspect(
             &live,
             JVM,
             json!({"jar_path":cached,"view":"classes","limit":3}),
         );
         assert_eq!(local["results"], classes["results"]);
-        let calls = rpc(
+        let calls = inspect(
             &live,
             JVM,
             json!({"jar_path":cached,"view":"calls","limit":3}),
         );
         assert!(!calls["results"].as_array().unwrap().is_empty(), "{calls}");
-        let regs = rpc(
+        let regs = inspect(
             &live,
             JVM,
             json!({"jar_path":cached,"view":"registrations"}),

@@ -1,16 +1,13 @@
-//! Exercise the public JSON-RPC responses with a local draft and simulated test output.
+//! Exercise task feedback and MCP text with a local draft and simulated test output.
 use super::*;
 use crate::mcp::{self, tests::context_with_ui};
 use crate::test_dir::TestDir;
 use crate::upload::{drafts::Drafts, drafts_tests::loaded};
 
 async fn call(ctx: &mcp::tools::Context, name: &str, arguments: Value) -> (String, Value) {
-    let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":arguments}});
-    let response = mcp::handle(ctx, &serde_json::to_vec(&request).unwrap()).await.unwrap();
-    let result = &response["result"];
-    assert_eq!(result["isError"], false, "{response}");
-    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
-    (text, result["structuredContent"].clone())
+    let result = mcp::tests::checked(ctx, name, arguments).await;
+    assert!(!result.is_error, "{result:?}");
+    (result.text, result.data)
 }
 
 fn client_run(dir: &TestDir) -> Result<(mcp::tools::Context, String, Tests, Context, u64)> {
@@ -133,4 +130,29 @@ async fn misplaced_recording_option_points_to_the_start_tool() {
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("modpack_upload_draft_test") && text.contains("diagnostics"), "{text}");
+}
+
+#[tokio::test]
+async fn poll_and_diagnose_stall_using_only_public_mcp_text() -> Result<()> {
+    let dir = TestDir::new("upload-feedback-wire");
+    let (ctx, draft, tests, task, run) = client_run(&dir)?;
+    tests.lock().join.monitors[1].simulate_stall();
+    tests.publish_feedback(&task, &draft, run);
+    let mut params = json!({"name":"task_get","arguments":{"id":task.id(),"wait_seconds":0}});
+    for next in ["modpack_upload_test_diagnose", "task_cancel"] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+        let response = mcp::handle(&ctx, &serde_json::to_vec(&request)?).await.unwrap();
+        let result = &response["result"];
+        assert_eq!(result["isError"], false, "{response}");
+        assert!(result.get("structuredContent").is_none());
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let (_, yaml) = text.rsplit_once("\nnext_action:\n").expect("action in public text");
+        let action: Value = serde_norway::from_str(yaml)?;
+        assert_eq!(action["tool"], next, "{text}");
+        params = json!({"name":action["tool"],"arguments":action["arguments"]});
+    }
+    assert_eq!(params["arguments"]["id"], task.id());
+    tests.end(Target::Join, run, None, None);
+    task.complete(Ok(()));
+    Ok(())
 }
