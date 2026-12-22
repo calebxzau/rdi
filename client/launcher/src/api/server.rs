@@ -77,8 +77,9 @@ fn parse_config(text: &str) -> std::result::Result<Config, toml::de::Error> {
         .join("\n");
     toml::from_str(&text)
 }
-fn client(config: Option<&ProxyConfig>) -> Result<Client> {
+fn client(config: Option<&ProxyConfig>, redirect: reqwest::redirect::Policy) -> Result<Client> {
     let mut builder = Client::builder()
+        .redirect(redirect)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("rdi-launcher/", env!("RDI_APP_VERSION")));
@@ -107,6 +108,9 @@ fn client(config: Option<&ProxyConfig>) -> Result<Client> {
 }
 /// Shares the launcher's proxy policy without constructing an account or a Master client.
 pub(crate) fn http_client(directory: &Path) -> Result<Client> {
+    http_client_with_redirects(directory, reqwest::redirect::Policy::default())
+}
+pub(crate) fn http_client_with_redirects(directory: &Path, redirect: reqwest::redirect::Policy) -> Result<Client> {
     let config = match std::fs::read_to_string(directory.join("config.toml")) {
         Ok(text) => match parse_config(&text) {
             Ok(config) => config,
@@ -121,7 +125,7 @@ pub(crate) fn http_client(directory: &Path) -> Result<Client> {
             Config::default()
         }
     };
-    client(config.proxy.as_ref())
+    client(config.proxy.as_ref(), redirect)
 }
 impl ServerApi {
     pub fn new(base: String) -> Result<Self> {
@@ -443,7 +447,7 @@ pub(crate) mod tests {
         });
         (
             ServerApi {
-                http: client(None).unwrap(),
+                http: client(None, Default::default()).unwrap(),
                 primary: base.trim_end_matches('/').to_owned(),
                 base: base.into(),
                 jwt: Some("fake-token".into()),
@@ -620,7 +624,7 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let api = ServerApi {
-            http: client(None).unwrap(),
+            http: client(None, Default::default()).unwrap(),
             primary: format!("http://{addr}"),
             base: format!("http://{addr}").into(),
             jwt: Some("fake".into()),
@@ -804,7 +808,7 @@ pub(crate) mod tests {
         ] {
             let c = toml::from_str::<ProxyConfig>(text).unwrap();
             assert!(proxy_policy(Some(&c)) == expected);
-            assert!(client(Some(&c)).is_ok());
+            assert!(client(Some(&c), Default::default()).is_ok());
         }
     }
 }

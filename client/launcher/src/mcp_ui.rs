@@ -29,6 +29,7 @@ impl McpUi {
             tasks,
             bridge,
             search,
+            inspect: Default::default(),
             launcher_version: env!("RDI_APP_VERSION").into(),
             versions: crate::local_packs::versions_dir(),
             java: crate::java_runtime::state,

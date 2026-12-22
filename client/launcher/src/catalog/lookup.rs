@@ -21,6 +21,7 @@ pub(crate) struct Lookup {
     projects: MemoryCache<(Platform, String, bool), Arc<Details>>,
     extras: MemoryCache<ProjectRef, Arc<Value>>,
     pages: MemoryCache<files::Key, Arc<files::Page>>,
+    releases: MemoryCache<FileRef, Arc<Value>>,
 }
 
 pub(crate) struct Details {
@@ -68,6 +69,7 @@ impl Lookup {
             projects: MemoryCache::new(TTL, Duration::ZERO, 128),
             extras: MemoryCache::new(TTL, Duration::ZERO, 128),
             pages: MemoryCache::new(TTL, Duration::ZERO, 32),
+            releases: MemoryCache::new(TTL, Duration::ZERO, 64),
         }
     }
 
@@ -130,6 +132,28 @@ impl Lookup {
             })
             .await?
             .ok_or_else(|| CatalogError::NotFound(platform).into())
+    }
+
+    /// Retain the original download permission, public URL and all hashes. The
+    /// install adapter can synthesize a CDN link, which is not valid for inspection.
+    pub(crate) async fn release(&self, file: FileRef, end: Instant) -> Result<Option<Arc<Value>>> {
+        let platform = file.platform;
+        let invalid = CatalogError::InvalidResponse(platform);
+        self.releases.get_or_load_until(file.clone(), Some(end), |_| true, async {
+            let mut rows = match platform {
+                Platform::CurseForge => {
+                    let id = file.id.parse::<u64>()?;
+                    self.transport.request(platform, reqwest::Method::POST, "mods/files", vec![],
+                        Some(json!({"fileIds":[id]}))).await?["data"].take()
+                }
+                Platform::Modrinth => {
+                    self.adapter(platform).get("versions", vec![("ids".into(), json!([file.id]).to_string())]).await?
+                }
+            };
+            let rows = rows.as_array_mut().ok_or(invalid.clone())?;
+            ensure!(rows.len() <= 1, invalid);
+            Ok(rows.pop().map(Arc::new))
+        }).await
     }
 
     /// The extra endpoint can fail without losing the base metadata.

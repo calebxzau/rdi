@@ -35,6 +35,7 @@ mod download;
 mod download_policy;
 mod content_store;
 mod catalog;
+mod mod_inspect;
 #[cfg(test)]
 mod j4b_tests;
 mod import;

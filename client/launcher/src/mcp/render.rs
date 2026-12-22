@@ -90,6 +90,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         }
         "mod_search" => mod_search(value),
         "mod_get" => mod_get(value),
+        "mod_file_inspect" | "bytecode_inspect" => super::inspect::render(value),
         "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),

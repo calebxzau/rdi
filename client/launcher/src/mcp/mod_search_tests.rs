@@ -194,7 +194,7 @@ where
             assert_eq!(p == Platform::CurseForge, path.starts_with("mods"));
             assert_eq!(
                 method,
-                if path == "mods" {
+                if matches!(path, "mods" | "mods/files") {
                     reqwest::Method::POST
                 } else {
                     reqwest::Method::GET
