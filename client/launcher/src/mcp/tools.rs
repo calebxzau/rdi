@@ -18,6 +18,7 @@ pub struct Context {
     pub sessions: crate::play::Sessions,
     pub tasks: crate::tasks::Manager,
     pub bridge: Bridge,
+    pub search: crate::catalog::search::Handle,
     pub launcher_version: String,
     /// Where installed packs live (`local_packs::versions_dir`).
     pub versions: std::path::PathBuf,
@@ -300,8 +301,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "mod_search",
-        description: "Search the catalog for this draft's Minecraft and loader. Give query for projects, or platform and project_id for compatible files.",
-        schema: || json!({"type":"object","properties":{"draft_id":{"type":"string"},"query":{"type":"string"},"platform":{"enum":["mr","cf"],"type":"string"},"project_id":{"type":"string"}},"required":["draft_id"],"additionalProperties":false}),
+        description: "Search CurseForge and Modrinth without login or a draft. Use query for projects, optionally with minecraft and loader. Prefer platform names or English keywords. No local Chinese alias index. For matching files use platform and exact project_id from a result with minecraft and loader. A signed-in upload draft_id can supply both fields. Check source failures and truncation. Matching files have not been tested together.",
+        schema: super::mod_catalog::schema,
     },
     Tool {
         name: "modpack_edit",
@@ -413,6 +414,9 @@ pub fn list() -> Value {
         .filter(|t| t.name != "modpack_upload_draft_mod_download")
         .map(|t| {
             let mut description = t.description.to_owned();
+            if t.name == "mod_search" {
+                description.push_str(&format!(" Supported targets: {}.", super::mod_catalog::target_labels()));
+            }
             if t.name.starts_with("modpack_upload_") {
                 description.push(' ');
                 description.push_str(DRAFT_EDIT_RULE);
@@ -436,7 +440,8 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
     }
     Ok(match run(context, name, arguments).await? {
         Ok(value) => {
-            let mut result = protocol::text_result(super::render::render(name, arguments, &value), false);
+            let is_error = name == "mod_search" && value["status"] == "error";
+            let mut result = protocol::text_result(super::render::render(name, arguments, &value), is_error);
             if value.is_object() && (name.starts_with("modpack_upload_") || matches!(name, "task_get" | "mod_search" | "modpack_edit")) {
                 result["structuredContent"] = super::preflight::structured(value);
             }
@@ -478,7 +483,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "game_log_get" => get_game_log(context, arguments),
         "game_stop" => stop_game(context, arguments),
         "game_restart" => restart_game(context, arguments).await,
-        "mod_search" => super::mod_catalog::search(context, arguments).await,
+        "mod_search" => Ok(super::mod_catalog::search(context, arguments).await),
         "modpack_edit" => super::versions::edit_info(context, arguments).await,
         "modpack_uploadable_list" => list_my_modpacks(context).await,
         "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,

@@ -32,6 +32,8 @@ pub trait Transport: Send + Sync {
     }
 }
 pub struct HttpTransport {
+    /// Only read-only search may parse imperfect file lists from the official API.
+    pub(crate) read_only_search: bool,
     pub http: Client,
     pub official: [String; 2],
     pub mirror: String,
@@ -55,6 +57,7 @@ impl HttpTransport {
         .map(|b| *b as char)
         .collect();
         Self {
+            read_only_search: false,
             http,
             official: [
                 "https://api.curseforge.com/v1".into(),
@@ -102,14 +105,16 @@ impl HttpTransport {
         if let Some(body) = body {
             r = r.json(body);
         }
-        let response = r.send().await.map_err(|_| CatalogError::Network(p))?;
+        let response = r.send().await.map_err(|e| {
+            if self.read_only_search && e.is_timeout() { CatalogError::Timeout } else { CatalogError::Network(p) }
+        })?;
         let status = response.status().as_u16();
         let retry = response
             .headers()
             .get("retry-after")
             .and_then(|h| h.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .map(|v| v * 1000);
+            .map(|v| v.saturating_mul(1000));
         let json = response
             .headers()
             .get("content-type")
@@ -203,14 +208,15 @@ impl HttpTransport {
                 .call(p, base, method.clone(), path, query, body, None)
                 .await;
             match response {
-                Ok((200..=299, _, v)) if valid_shape(p, path, &v) => return Ok(v),
+                Ok((200..=299, _, v)) if valid_shape(p, path, &v)
+                    || (self.read_only_search && file_list_envelope(p, path, &v)) => return Ok(v),
                 Ok((401 | 403, _, _)) => return Err(CatalogError::Unauthorized(p).into()),
                 Ok((429, retry, _)) => return Err(CatalogError::RateLimited(p, retry).into()),
                 Ok((502..=504, _, _)) if attempt == 0 => {}
                 Err(ref e)
                     if attempt == 0
                         && e.downcast_ref::<CatalogError>()
-                            .is_some_and(|e| matches!(e, CatalogError::Network(_))) => {}
+                            .is_some_and(|e| matches!(e, CatalogError::Network(_) | CatalogError::Timeout)) => {}
                 Err(e) => return Err(e),
                 _ => return Err(CatalogError::InvalidResponse(p).into()),
             }
@@ -305,8 +311,8 @@ pub fn prefer_mirror(path: &std::path::Path) -> bool {
                     .get("preferModMirror")
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(true),
-                Err(error) => {
-                    tracing::warn!(%error,"读取Mod镜像设置失败");
+                Err(_) => {
+                    tracing::warn!("config.toml格式无效，使用默认Mod镜像设置");
                     true
                 }
             }
@@ -317,6 +323,13 @@ pub fn prefer_mirror(path: &std::path::Path) -> bool {
             }
             true
         }
+    }
+}
+
+fn file_list_envelope(platform: Platform, path: &str, value: &Value) -> bool {
+    match platform {
+        Platform::CurseForge => path.starts_with("mods/") && path.ends_with("/files") && value["data"].is_array(),
+        Platform::Modrinth => path.starts_with("project/") && path.ends_with("/version") && value.is_array(),
     }
 }
 
@@ -390,6 +403,10 @@ mod tests {
 
     /// Answers every request with `status` and a one-project list whose id is `id`, after `delay`.
     async fn server(id: &'static str, status: u16, delay: Duration) -> (String, Arc<AtomicUsize>) {
+        serve_body(format!(r#"[{{"id":"{id}","slug":"{id}","title":"{id}"}}]"#), status, delay).await
+    }
+
+    async fn serve_body(body: String, status: u16, delay: Duration) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -398,11 +415,11 @@ mod tests {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { return };
                 counter.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
                 tokio::spawn(async move {
                     let mut bytes = [0u8; 4096];
                     let _ = stream.read(&mut bytes).await;
                     tokio::time::sleep(delay).await;
-                    let body = format!(r#"[{{"id":"{id}","slug":"{id}","title":"{id}"}}]"#);
                     let head = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -422,6 +439,20 @@ mod tests {
         t.official[1] = official;
         t.hedge_delay = hedge;
         t
+    }
+
+    #[tokio::test]
+    async fn only_search_accepts_a_mixed_file_list_after_mirror_fallback() {
+        let row = serde_json::json!({"id":"v1","project_id":"Ab12","files":[],"version_type":"release"});
+        let mixed = serde_json::json!([row,null]);
+        let (mirror, _) = serve_body("[null]".into(), 200, Duration::ZERO).await;
+        let (official, hits) = serve_body(mixed.to_string(), 200, Duration::ZERO).await;
+        let mut t = transport(mirror, official, Duration::from_secs(3));
+        let path = "project/Ab12/version";
+        assert!(t.request(Platform::Modrinth, Method::GET, path, vec![], None).await.is_err());
+        t.read_only_search = true;
+        assert_eq!(t.request(Platform::Modrinth, Method::GET, path, vec![], None).await.unwrap(), mixed);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     async fn ask(t: &HttpTransport) -> Result<String> {

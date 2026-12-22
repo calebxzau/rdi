@@ -5,6 +5,7 @@ mod cache;
 pub mod disk;
 mod identity;
 pub mod models;
+pub mod search;
 pub mod transport;
 use crate::{
     digests::{Algorithm, hash},

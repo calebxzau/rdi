@@ -573,11 +573,22 @@ impl Drafts {
         }
     }
 
+    fn expired(d: &Draft) -> bool {
+        d.touched.elapsed() > IDLE && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy()
+    }
+
+    /// A search must not renew, checkpoint or retire any draft.
+    pub(crate) fn search_target(&self, id: &str) -> Option<(String, String)> {
+        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let d = slot.get(id).filter(|d| d.id == id && !Self::expired(d))?;
+        Some((d.summary.mc_version.clone(), d.summary.loader.clone()))
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Draft>> {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         let expired = slot
             .iter()
-            .filter(|(_, d)| d.touched.elapsed() > IDLE && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy())
+            .filter(|(_, d)| Self::expired(d))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
@@ -964,6 +975,14 @@ pub(super) fn download(deps: &Deps, ctx: &crate::tasks::Context, mods: Vec<Mod>)
 
 #[cfg(test)]
 impl Drafts {
+    pub(super) fn inspect<T>(&self, id: &str, f: impl FnOnce(&mut Draft) -> T) -> T {
+        f(self.slot.lock().unwrap().get_mut(id).unwrap())
+    }
+
+    pub(super) fn touched(&self, id: &str) -> Instant {
+        self.inspect(id, |d| d.touched)
+    }
+
     /// A draft whose client pack is read, as the read task leaves it.
     pub(crate) fn insert_read(&self, loaded: Loaded, cache: &Path) -> String {
         let summary = loaded.summary.clone();

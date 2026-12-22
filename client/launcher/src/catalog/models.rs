@@ -120,7 +120,7 @@ pub struct File {
     pub dependencies: Vec<Dependency>,
     pub url: Option<String>,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Target {
     pub minecraft: String,
     pub loader: String,
@@ -260,6 +260,8 @@ pub struct DependencyGraph {
 }
 #[derive(Clone, Debug)]
 pub enum CatalogError {
+    Timeout,
+    InvalidProject,
     Unauthorized(Platform),
     RateLimited(Platform, Option<u64>),
     Network(Platform),
@@ -271,6 +273,8 @@ pub enum CatalogError {
 impl std::fmt::Display for CatalogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Timeout => write!(f, "Catalog query timed out"),
+            Self::InvalidProject => write!(f, "Expected the exact id of a mod project"),
             Self::Unauthorized(p) => write!(f, "{} rejected the credentials", p.db()),
             Self::RateLimited(p, _) => write!(f, "{} rate limit exceeded", p.db()),
             Self::Network(p) => write!(f, "{} request failed", p.db()),

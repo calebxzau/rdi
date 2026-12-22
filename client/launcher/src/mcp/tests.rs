@@ -43,6 +43,7 @@ pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
         sessions: crate::play::Sessions::default(),
         tasks: crate::tasks::Manager::default(),
         bridge,
+        search: crate::catalog::search::Handle::new(|| anyhow::bail!("no test transport")),
         launcher_version: "9.9.9".into(),
         // Never created here; a test that installs something points it at its own folder.
         versions: std::env::temp_dir().join(format!("rdi-mcp-missing-{}", uuid::Uuid::now_v7())).join("versions"),
@@ -59,24 +60,29 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
-struct Live {
+pub(super) struct Live {
     runtime: tokio::runtime::Runtime,
     controller: Controller,
     port: u16,
     http: reqwest::Client,
+    pub(super) timeout: Duration,
     /// Last, so the folder goes after the server that saved into it.
     _dir: crate::test_dir::TestDir,
 }
 
 impl Live {
     fn start() -> Self {
-        let runtime = runtime();
         let (context, _) = context_with_ui();
+        Self::with_context(context)
+    }
+
+    pub(super) fn with_context(context: tools::Context) -> Self {
+        let runtime = runtime();
         let dir = temp();
         let mut controller = Controller::new(dir.join(SETTINGS_FILE), runtime.handle().clone(), context);
         let started = controller.start().unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        Live { runtime, controller, port: started.port, http, _dir: dir }
+        Live { runtime, controller, port: started.port, http, timeout: Duration::from_secs(5), _dir: dir }
     }
 
     fn url(&self) -> String {
@@ -94,7 +100,7 @@ impl Live {
             }
         }
         self.runtime.block_on(async {
-            let mut request = self.http.post(self.url()).body(body).timeout(Duration::from_secs(5));
+            let mut request = self.http.post(self.url()).body(body).timeout(self.timeout);
             for (name, value) in headers {
                 request = request.header(name, value);
             }
@@ -129,7 +135,7 @@ impl Live {
         line.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
     }
 
-    fn rpc(&self, body: Value) -> Value {
+    pub(super) fn rpc(&self, body: Value) -> Value {
         let (status, text) = self.send(serde_json::to_vec(&body).unwrap(), &[]);
         assert_eq!(status, 200, "{text}");
         serde_json::from_str(&text).unwrap()

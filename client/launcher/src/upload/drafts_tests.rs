@@ -469,3 +469,35 @@ fn freshly_downloaded_fabric_declarations_take_priority()->anyhow::Result<()>{
         Ok(())
     })
 }
+
+#[test]
+fn search_target_is_read_only_even_with_expired_neighbors() {
+    use super::testrun::Target;
+    let dir = TestDir::new("rdi-draft-search");
+    let drafts = Drafts::new(dir.join("root"));
+    let make = || drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
+    let id = make();
+    let expired = make();
+    let path = drafts.work_dir_of(&id).join("draft.json");
+    drafts.inspect(&id, |d| {
+        d.dirty = true;
+        Drafts::checkpoint(d);
+        d.form.name = "unsaved".into();
+        d.dirty = true;
+    });
+    let snapshot = || (drafts.touched(&id), drafts.inspect(&id, |d| (d.dirty, d.revision, d.tests.view())), std::fs::read(&path).unwrap());
+    let before = snapshot();
+    drafts.age(IDLE + Duration::from_secs(1));
+    let expected = Some(("V201".to_owned(), "forge".to_owned()));
+    assert_eq!(drafts.search_target(&id), expected);
+    assert_eq!(drafts.search_target(&expired), None);
+    assert_eq!(snapshot(), before);
+    assert!(drafts.work_dir_of(&expired).is_dir());
+    drafts.inspect(&expired, |d| d.phase = Phase::Reading { task: "reading".into(), server: false });
+    assert_eq!(drafts.search_target(&expired), expected);
+    let tests = drafts.inspect(&expired, |d| { d.phase = Phase::Ready; d.tests.clone() });
+    let run = tests.begin(Target::Join, "sig".into()).unwrap();
+    assert_eq!(drafts.search_target(&expired), expected);
+    tests.end(Target::Join, run, None, None);
+    assert!(drafts.search_target(&expired).is_none());
+}

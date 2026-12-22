@@ -380,11 +380,12 @@ impl Adapter {
                 self.get("projects", vec![("ids".into(), json!(ids).to_string())])
                     .await?
             };
-            for v in array(if self.platform == Platform::CurseForge {
+            let rows = if self.platform == Platform::CurseForge {
                 &response["data"]
             } else {
                 &response
-            }) {
+            };
+            for v in rows.as_array().ok_or(CatalogError::InvalidResponse(self.platform))? {
                 if self.platform == Platform::CurseForge
                     && v["gameId"].as_u64().is_some_and(|n| n != 432)
                 {
@@ -459,13 +460,13 @@ impl Adapter {
         }
         Ok(result)
     }
-    pub async fn list_files(
+    pub(super) async fn file_response(
         &self,
         project: &ProjectRef,
         target: &Target,
         offset: usize,
         limit: usize,
-    ) -> Result<(Vec<File>, Option<usize>)> {
+    ) -> Result<Value> {
         let cf = self.platform == Platform::CurseForge;
         let path = if cf {
             format!("mods/{}/files", project.id)
@@ -494,7 +495,17 @@ impl Adapter {
                 ),
             ]
         };
-        let response = self.get(&path, query).await?;
+        self.get(&path, query).await
+    }
+    pub async fn list_files(
+        &self,
+        project: &ProjectRef,
+        target: &Target,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<File>, Option<usize>)> {
+        let cf = self.platform == Platform::CurseForge;
+        let response = self.file_response(project, target, offset, limit).await?;
         let mut files = array(if cf { &response["data"] } else { &response })
             .iter()
             .map(|v| self.file(v, None))
@@ -519,58 +530,8 @@ impl Adapter {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<Project>, Option<usize>, Option<u64>)> {
+        let response = self.search_response(query, Some(target), sort, offset, limit).await?;
         let cf = self.platform == Platform::CurseForge;
-        let parameters = if cf {
-            vec![
-                ("gameId".into(), "432".into()),
-                ("classId".into(), "6".into()),
-                ("searchFilter".into(), query.trim().into()),
-                ("gameVersion".into(), target.minecraft.clone()),
-                (
-                    "modLoaderType".into(),
-                    cf_loader(&target.loader).to_string(),
-                ),
-                ("sortOrder".into(), "desc".into()),
-                (
-                    "sortField".into(),
-                    match sort {
-                        Sort::Relevance => "1",
-                        Sort::Downloads => "6",
-                        Sort::Updated => "3",
-                    }
-                    .into(),
-                ),
-                ("index".into(), offset.to_string()),
-                ("pageSize".into(), limit.to_string()),
-            ]
-        } else {
-            vec![
-                ("query".into(), query.trim().into()),
-                (
-                    "facets".into(),
-                    json!([
-                        ["project_type:mod"],
-                        [format!("versions:{}", target.minecraft)],
-                        [format!("categories:{}", target.loader.to_lowercase())]
-                    ])
-                    .to_string(),
-                ),
-                (
-                    "index".into(),
-                    match sort {
-                        Sort::Relevance => "relevance",
-                        Sort::Downloads => "downloads",
-                        Sort::Updated => "updated",
-                    }
-                    .into(),
-                ),
-                ("offset".into(), offset.to_string()),
-                ("limit".into(), limit.to_string()),
-            ]
-        };
-        let response = self
-            .get(if cf { "mods/search" } else { "search" }, parameters)
-            .await?;
         let raw = array(&response[if cf { "data" } else { "hits" }]);
         let total = if cf {
             response["pagination"]["totalCount"].as_u64()
@@ -590,6 +551,62 @@ impl Adapter {
             (!raw.is_empty() && total.is_none_or(|n| next < (n as usize))).then_some(next),
             total,
         ))
+    }
+    pub(super) async fn search_response(
+        &self,
+        query: &str,
+        target: Option<&Target>,
+        sort: Sort,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value> {
+        let cf = self.platform == Platform::CurseForge;
+        let parameters = if cf {
+            let mut params = vec![
+                ("gameId".into(), "432".into()),
+                ("classId".into(), "6".into()),
+                ("searchFilter".into(), query.trim().into()),
+                ("sortOrder".into(), "desc".into()),
+                (
+                    "sortField".into(),
+                    match sort {
+                        Sort::Relevance => "1",
+                        Sort::Downloads => "6",
+                        Sort::Updated => "3",
+                    }
+                    .into(),
+                ),
+                ("index".into(), offset.to_string()),
+                ("pageSize".into(), limit.to_string()),
+            ];
+            if let Some(target) = target {
+                params.push(("gameVersion".into(), target.minecraft.clone()));
+                params.push(("modLoaderType".into(), cf_loader(&target.loader).to_string()));
+            }
+            params
+        } else {
+            let mut facets = vec![[String::from("project_type:mod")]];
+            if let Some(target) = target {
+                facets.push([format!("versions:{}", target.minecraft)]);
+                facets.push([format!("categories:{}", target.loader.to_lowercase())]);
+            }
+            vec![
+                ("query".into(), query.trim().into()),
+                ("facets".into(), json!(facets).to_string()),
+                (
+                    "index".into(),
+                    match sort {
+                        Sort::Relevance => "relevance",
+                        Sort::Downloads => "downloads",
+                        Sort::Updated => "updated",
+                    }
+                    .into(),
+                ),
+                ("offset".into(), offset.to_string()),
+                ("limit".into(), limit.to_string()),
+            ]
+        };
+        self.get(if cf { "mods/search" } else { "search" }, parameters).await
     }
     pub async fn resolve_slugs(
         &self,

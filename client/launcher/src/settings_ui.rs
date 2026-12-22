@@ -27,6 +27,7 @@ pub struct SettingsUi {
     tasks: Manager,
     play: crate::play::Sessions,
     primary: String,
+    search: crate::catalog::search::Handle,
     tx: mpsc::Sender<Reply>,
     rx: mpsc::Receiver<Reply>,
     epoch: u64,
@@ -44,7 +45,7 @@ fn global(ui: &AppWindow) -> Settings<'_> {
 }
 
 impl SettingsUi {
-    pub fn wire(ui: &AppWindow, runtime: Handle, tasks: Manager, play: crate::play::Sessions, primary: String) -> Rc<RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: Handle, tasks: Manager, play: crate::play::Sessions, primary: String, search: crate::catalog::search::Handle) -> Rc<RefCell<Self>> {
         let (tx, rx) = mpsc::channel();
         let state = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
@@ -53,6 +54,7 @@ impl SettingsUi {
             tasks,
             play,
             primary,
+            search,
             tx,
             rx,
             epoch: 0,
@@ -190,6 +192,7 @@ impl SettingsUi {
                 g.set_saving(true);
                 g.set_error("".into());
                 self.loaded = Some(draft.clone());
+                let search = self.search.clone();
                 let (tx, epoch) = (self.tx.clone(), self.epoch);
                 let (compat_render, clear_fallback) = crate::render_mode::saved_setting(draft.compat_render, self.compat_from_fallback);
                 let draft = Draft { compat_render, ..draft };
@@ -198,6 +201,9 @@ impl SettingsUi {
                 self.runtime.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         settings::save(&settings::config_path(), &draft)?;
+                        if proxy_changed {
+                            search.invalidate();
+                        }
                         if clear_fallback {
                             crate::render_mode::clear_fallback(&crate::paths::data_dir())?;
                         }
@@ -331,6 +337,7 @@ impl SettingsUi {
                     match result {
                         Ok(()) => ui.invoke_notify(if proxy_changed { "设置已保存，代理设置重新登录后生效" } else { "设置已保存" }.into()),
                         Err(error) => {
+                            self.loaded = None;
                             tracing::warn!(error = %format!("{error:#}"), "保存设置失败");
                             g.set_error(format!("保存失败: {error:#}").into());
                         }

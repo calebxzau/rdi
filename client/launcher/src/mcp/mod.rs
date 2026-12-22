@@ -11,6 +11,8 @@ pub mod tools;
 mod mod_ops;
 mod draft_mods;
 mod mod_catalog;
+#[cfg(test)]
+mod mod_search_tests;
 mod preflight;
 mod versions;
 #[cfg(test)]

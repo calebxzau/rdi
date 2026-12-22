@@ -19,7 +19,7 @@ fn status_lists_games_and_tasks_or_says_there_are_none() {
     let idle = json!({"launcher_version": "6.8.0", "signed_in": false, "player": null, "games": [], "active_tasks": []});
     assert_eq!(
         text("launcher_status_get", idle),
-        "Not signed in; ask the player to sign in to the launcher. Launcher 6.8.0. No running games or active tasks."
+        "Not signed in. mod_search works without a draft. Ask for sign-in only when required. Launcher 6.8.0. No running games or active tasks."
     );
 }
 

@@ -88,23 +88,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
             }
             out
         }
-        "mod_search" => {
-            let mut out = "Catalog matches".to_owned();
-            for row in list(&value["projects"]) {
-                let _ = write!(
-                    out,
-                    "\n  {} ({}) platform={} project_id={}",
-                    s(&row["name"]),
-                    s(&row["slug"]),
-                    s(&row["platform"]),
-                    s(&row["project_id"])
-                );
-            }
-            for row in list(&value["files"]) {
-                let _ = write!(out, "\n  file_id={} {} {}", s(&row["id"]), s(&row["filename"]), s(&row["channel"]));
-            }
-            out
-        }
+        "mod_search" => mod_search(value),
         "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
@@ -130,6 +114,48 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         _ => format!("No result description is registered for {tool}."),
     };
     text.trim_end().to_owned()
+}
+
+fn mod_search(value: &Value) -> String {
+    let mut out = format!("Mod search status={}", s(&value["status"]));
+    if let Some(t) = value.get("target") {
+        if t.is_null() {
+            out.push_str(" (all targets)");
+        } else {
+            let _ = write!(out, " minecraft={} loader={}", s(&t["minecraft"]), s(&t["loader"]));
+        }
+    }
+    if value["truncated"] == true {
+        out.push_str(" truncated=true (not exhaustive)");
+    }
+    if let Some(err) = value.get("error") {
+        let _ = write!(out, "\n{}", s(&err["code"]));
+        if let Some(field) = err["field"].as_str() {
+            let _ = write!(out, " field={field}");
+        }
+        let _ = write!(out, " {}", s(&err["message"]));
+    }
+    for source in list(&value["sources"]) {
+        let _ = write!(out, "\n  {} {} count={}", s(&source["platform"]), s(&source["status"]), source["count"]);
+        for key in ["reason", "skipped", "retry_after_ms"] {
+            if let Some(v) = present(&source[key]) {
+                let _ = write!(out, " {key}={v}");
+            }
+        }
+        if source["truncated"] == true {
+            out.push_str(" truncated=true");
+        }
+    }
+    for row in list(&value["projects"]) {
+        let _ = write!(out, "\n  platform={} project_id={} {} ({}) downloads={} {}",
+            s(&row["platform"]), s(&row["project_id"]), s(&row["name"]), row["slug"], row["downloads"], s(&row["summary"]));
+    }
+    for row in list(&value["files"]) {
+        let _ = write!(out, "\n  platform={} project_id={} file_id={} {} {} {} {}",
+            s(&row["platform"]), s(&row["project_id"]), s(&row["id"]), row["filename"], row["version"],
+            s(&row["channel"]), row["published"]);
+    }
+    out
 }
 
 /// A string field, empty when missing.
@@ -177,7 +203,7 @@ fn game_line(g: &Value) -> String {
 fn status(v: &Value) -> String {
     let mut out = match present(&v["player"]).filter(|_| v["signed_in"] == true) {
         Some(player) => format!("Signed in as {player}. Launcher {}.", s(&v["launcher_version"])),
-        None => format!("Not signed in; ask the player to sign in to the launcher. Launcher {}.", s(&v["launcher_version"])),
+        None => format!("Not signed in. mod_search works without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
     };
     let (games, tasks) = (list(&v["games"]), list(&v["active_tasks"]));
     if games.is_empty() && tasks.is_empty() {

@@ -22,12 +22,13 @@ pub struct McpUi {
 const HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 impl McpUi {
-    pub fn wire(ui: &AppWindow, runtime: tokio::runtime::Handle, sessions: crate::play::Sessions, tasks: crate::tasks::Manager) -> Rc<RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: tokio::runtime::Handle, sessions: crate::play::Sessions, tasks: crate::tasks::Manager, search: crate::catalog::search::Handle) -> Rc<RefCell<Self>> {
         let (bridge, requests) = bridge::Bridge::new();
         let context = mcp::tools::Context {
             sessions,
             tasks,
             bridge,
+            search,
             launcher_version: env!("RDI_APP_VERSION").into(),
             versions: crate::local_packs::versions_dir(),
             java: crate::java_runtime::state,

@@ -105,27 +105,31 @@ fn client(config: Option<&ProxyConfig>) -> Result<Client> {
         .build()
         .map_err(|_| anyhow::anyhow!("创建服务器连接失败"))
 }
+/// Shares the launcher's proxy policy without constructing an account or a Master client.
+pub(crate) fn http_client(directory: &Path) -> Result<Client> {
+    let config = match std::fs::read_to_string(directory.join("config.toml")) {
+        Ok(text) => match parse_config(&text) {
+            Ok(config) => config,
+            Err(_) => {
+                tracing::warn!("config.toml格式无效，禁用代理");
+                Config::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(error) => {
+            tracing::warn!(%error, "读取config.toml失败，禁用代理");
+            Config::default()
+        }
+    };
+    client(config.proxy.as_ref())
+}
 impl ServerApi {
     pub fn new(base: String) -> Result<Self> {
         Self::from_dir(base, &crate::paths::data_dir())
     }
     pub fn from_dir(base: String, directory: &Path) -> Result<Self> {
-        let config = match std::fs::read_to_string(directory.join("config.toml")) {
-            Ok(text) => match parse_config(&text) {
-                Ok(config) => config,
-                Err(_) => {
-                    tracing::warn!("config.toml格式无效，禁用代理");
-                    Config::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(error) => {
-                tracing::warn!(%error, "读取config.toml失败，禁用代理");
-                Config::default()
-            }
-        };
         Ok(Self {
-            http: client(config.proxy.as_ref())?,
+            http: http_client(directory)?,
             primary: base.trim_end_matches('/').to_owned(),
             base: base.into(),
             jwt: None,

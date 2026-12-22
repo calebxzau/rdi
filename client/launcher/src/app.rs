@@ -428,8 +428,9 @@ impl App {
         let content_ui = crate::content_ui::ContentUi::wire(ui, runtime.clone(), pack_ui.clone());
         let base_world_ui = crate::base_world_ui::BaseWorldUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let closet_ui = crate::closet_ui::ClosetUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
-        let settings_ui = crate::settings_ui::SettingsUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone(), config.server.clone());
-        let mcp_ui = crate::mcp_ui::McpUi::wire(ui, runtime.clone(), pack_ui.borrow().play.clone(), pack_ui.borrow().tasks());
+        let search = crate::catalog::search::Handle::launcher();
+        let settings_ui = crate::settings_ui::SettingsUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone(), config.server.clone(), search.clone());
+        let mcp_ui = crate::mcp_ui::McpUi::wire(ui, runtime.clone(), pack_ui.borrow().play.clone(), pack_ui.borrow().tasks(), search);
         if !config.gallery && !config.ui_proof {
             mcp_ui.borrow_mut().start_by_itself(ui);
         }
