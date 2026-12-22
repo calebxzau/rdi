@@ -180,9 +180,16 @@ class ModpackServiceUploadTest {
                 ByteReadChannel(bytes),
             ).getOrThrow()
             uploader.complete(player._id, session.id).getOrThrow()
-            uploader.withReadyUpload(player._id, session.id) { uploadFile ->
-                ModpackContext(player, pack, null).createVersion("1.0.0", uploadFile, mutableListOf())
+            val receipt = uploader.withReadyUpload(player._id, session.id) { uploadFile ->
+                ModpackUploadService.run {
+                    ModpackContext(player, pack, null).createVersion(
+                        "1.0.0", uploadFile, mutableListOf(), publicationId = session.id.toString()
+                    )
+                }
             }.getOrThrow()
+            assertEquals(session.id.toString(), receipt.publicationId)
+            assertEquals(pack._id.toHexString(), receipt.modpackId)
+            assertEquals("1.0.0", receipt.version)
             assertEquals(bytes.toList(), pack.dir.resolve("1.0.0.tar.zst").readBytes().toList())
             assertTrue(uploader.status(player._id, session.id).isFailure)
         } finally {
@@ -225,10 +232,13 @@ class ModpackServiceUploadTest {
                 ByteReadChannel(bytes),
             ).getOrThrow()
             uploader.complete(player._id, session.id).getOrThrow()
-            uploader.withReadyUpload(player._id, session.id) { uploadFile ->
-                dto.createWithVersion(player, uploadFile)
+            val receipt = uploader.withReadyUpload(player._id, session.id) { uploadFile ->
+                ModpackUploadService.run { dto.createWithVersion(player, uploadFile, session.id.toString()) }
             }.getOrThrow()
             assertTrue(inserted.isCaptured)
+            assertEquals(session.id.toString(), receipt.publicationId)
+            assertEquals(receipt.publicationId, inserted.captured.versions.single().publicationId)
+            assertEquals(inserted.captured._id.toHexString(), receipt.modpackId)
             assertEquals(bytes.toList(), inserted.captured.dir.resolve("1.0.0.tar.zst").readBytes().toList())
             assertEquals(player._id, inserted.captured.versions.single().uploaderId)
         } finally {
@@ -493,7 +503,9 @@ class ModpackServiceUploadTest {
         coEvery { collection.updateOne(any<Bson>(), any<Bson>(), any()) } returns update
         ServerTaskManager.testSubmitter = { _, _, _ -> "test" }
         try {
-            ModpackContext(player, pack, null).createVersion("v1.0.0", archive, mutableListOf())
+            val receipt = ModpackContext(player, pack, null).createVersion("v1.0.0", archive, mutableListOf())
+            assertEquals(pack._id.toHexString(), receipt.modpackId)
+            assertEquals("v1.0.0", receipt.version)
             assertTrue(canonical.exists())
             assertFalse(marker.exists())
         } finally {
@@ -571,8 +583,12 @@ class ModpackServiceUploadTest {
         coEvery { collection.insertOne(capture(inserted), any()) } returns mockk(relaxed = true)
         ServerTaskManager.testSubmitter = { _, _, _ -> "test" }
         try {
-            dto.createWithVersion(player, archive)
+            val receipt = dto.createWithVersion(player, archive)
             val stored = inserted.captured
+            assertEquals(stored._id.toHexString(), receipt.modpackId)
+            assertEquals("1.0.0", receipt.version)
+            assertEquals(7, java.util.UUID.fromString(receipt.publicationId).version())
+            assertEquals(receipt.publicationId, stored.versions.single().publicationId)
             assertEquals(1, stored.versions.size)
             assertEquals(listOf("kotlin-for-forge", "status-effect-bars-reforged"), stored.versions.single().mods.map { it.slug })
             assertEquals(Mod.Side.CLIENT, stored.versions.single().mods.single { it.slug == "status-effect-bars-reforged" }.side)

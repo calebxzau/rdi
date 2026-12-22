@@ -592,6 +592,9 @@ pub fn task_summary(task: &Value) -> Value {
     let fraction = task["fraction"].as_f64().filter(|f| *f >= 0.0);
     json!({
         "id": task["runId"],
+        "can_cancel": task["canCancel"],
+        "publication": task["publication"],
+        "warnings": task["warnings"],
         "title": task["title"],
         "status": status,
         "message": task["message"],
@@ -843,7 +846,7 @@ fn cancel_task(context: &Context, arguments: &Value) -> Result<Value> {
     if task["terminal"] == true {
         bail!("任务已结束，无法取消");
     }
-    context.tasks.cancel(&id);
+    context.tasks.request_cancel(&id)?;
     Ok(json!({"result": "cancelling", "task_id": id}))
 }
 

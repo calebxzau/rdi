@@ -916,14 +916,15 @@ impl Plaza {
             version,
         )
     }
-    /// D2/D7: 安装, 安装中 or 重新安装, only for built versions.
+    /// Only offer a repair when starting new repairs is enabled.
     fn update_install(&mut self, ui: &AppWindow) {
         self.install_checked = std::time::Instant::now();
         let value = match &self.shown_version {
             Some((name, true)) => match self.install_state(name) {
                 crate::pack_install::State::Missing => 1,
                 crate::pack_install::State::Installing(_) => 2,
-                crate::pack_install::State::Installed => 3,
+                crate::pack_install::State::Installed if crate::pack_install::REPAIR_ENABLED => 3,
+                crate::pack_install::State::Installed => 0,
             },
             _ => 0,
         };

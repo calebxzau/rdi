@@ -22,6 +22,14 @@ data class ModpackInstallSnapshot(
     val manifest: ModpackFileManifest,
     val mods: List<Mod>,
     val clientExtras: List<Content>,
+    val publicationId: String? = null,
+)
+
+@Serializable
+data class ModpackPublication(
+    val modpackId: String,
+    val version: String,
+    val publicationId: String,
 )
 
 /** Historical hints only. Never authorize installation or blob access from this record. */

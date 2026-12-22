@@ -31,6 +31,8 @@ import io.ktor.server.auth.jwt.JWTPrincipal
 import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.routing.routing
+import io.ktor.server.routing.post
+import calebxzhou.rdi.master.net.response
 import io.ktor.server.testing.testApplication
 import calebxzhou.rdi.master.quotaErrors
 import org.bson.BsonDocument
@@ -109,6 +111,7 @@ class ModpackServiceQueryTest {
         coEvery { PlayerService.run { listOf(pack.authorId).getPlayerNames() } } returns mapOf(pack.authorId to "owner")
         val algorithm = Algorithm.HMAC256("loopback-test-only")
         val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+        val same = ModpackServiceTestFixtures.version(pack, "same").copy(publicationId = "first")
         val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
             install(ContentNegotiation) { json(serdesJson) }
             install(StatusPages) { quotaErrors() }
@@ -118,13 +121,35 @@ class ModpackServiceQueryTest {
                     validate { JWTPrincipal(it.payload) }
                 }
             }
-            routing { authenticate("test") { modpackRoutes() } }
+            routing {
+                authenticate("test") {
+                    modpackRoutes()
+                    // Fixture-only switch between two published states of the same version.
+                    post("/test/republish") {
+                        ModpackManifestService.preserveLocked(pack, same)
+                        ModpackManifestService.deleteManifests(same)
+                        check(pack.versions.remove(same))
+                        check(same.clientZstdPack.delete())
+                        val next = same.copy(publicationId = "second")
+                        TarZstArchiveWriter(next.clientZstdPack).use { tar ->
+                            tar.addFile("mods/kotlin.jar", "new".encodeToByteArray())
+                        }
+                        pack.versions.add(next)
+                        response(data = "second")
+                    }
+                }
+            }
         }
         mockkObject(DownloadQuotaService)
         try {
             coEvery { DownloadQuotaService.reserve(player._id, any()) } returns Unit
             val staticJar = kotlin.random.Random(123).nextBytes(7 * 1024 * 1024)
             pack.dir.mkdirs()
+            pack.versions.add(same)
+            TarZstArchiveWriter(same.clientZstdPack).use { tar ->
+                tar.addFile("mods/ruok.jar", "removed".encodeToByteArray())
+                tar.addFile("mods/kotlin.jar", "old".encodeToByteArray())
+            }
             for (name in listOf("initial", "small", "complex", "empty")) {
                 val v = ModpackServiceTestFixtures.version(pack, name)
                 pack.versions.add(v)

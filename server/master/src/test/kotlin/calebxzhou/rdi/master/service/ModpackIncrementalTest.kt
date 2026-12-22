@@ -33,6 +33,27 @@ import kotlin.io.path.createTempFile
 import kotlin.test.*
 
 class ModpackIncrementalTest {
+    /** Build the client layer of a disposable upload sample for the launcher's offline repair test. */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "RDI_REPAIR_SAMPLE", matches = ".+")
+    fun exportRepairClientLayer() = runBlocking {
+        val sample = java.io.File(System.getenv("RDI_REPAIR_SAMPLE"))
+        val pack = ModpackServiceTestFixtures.modpack()
+        val version = ModpackServiceTestFixtures.version(pack)
+        try {
+            version.storageDir.mkdirs()
+            sample.resolve("published.tar.zst").copyTo(version.zstdPack)
+            ModpackService.buildClientPackForTest(version)
+            val manifest = Manifests.clientManifest(version, refresh = false)
+            val output = sample.resolve("client-fixture").also { check(it.mkdir()) }
+            version.clientZstdPack.copyTo(output.resolve("client.tar.zst"))
+            output.resolve("manifest.json").writeText(Json.encodeToString(manifest))
+        } finally {
+            Manifests.invalidate(version)
+            pack.dir.deleteRecursivelyNoSymlink()
+        }
+    }
+
     /** Optional interoperability corpus. Copy into a disposable version so production archives stay read-only. */
     @Test
     @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "RDI_CLIENT_ARCHIVES", matches = ".+")

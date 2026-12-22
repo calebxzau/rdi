@@ -132,6 +132,8 @@ pub struct PackUi {
     pub(crate) submitted: Option<(u64, String)>,
     estimating: crate::tasks::Cancellation,
     unlock: Option<String>,
+    refetch: Option<String>,
+    refetch_run: Option<String>,
     recovering: bool,
     /// J5a: games started by Rust.
     pub play: crate::play::Sessions,
@@ -203,6 +205,8 @@ impl PackUi {
             submitted: None,
             estimating: Default::default(),
             unlock: None,
+            refetch: None,
+            refetch_run: None,
             recovering: false,
             play: Default::default(),
             native_play: None,
@@ -333,11 +337,13 @@ impl PackUi {
     pub(crate) fn report(&mut self, ui: &AppWindow, report: crate::pack_install::tx::Report) {
         ui.set_recovery_message(report.message.into());
         ui.set_recovery_unlockable(report.unlock.is_some());
+        ui.set_recovery_refetchable(report.refetch.is_some());
+        self.refetch = report.refetch;
         ui.set_confirm_unlock(false);
         self.unlock = report.unlock;
     }
     fn recovery(&mut self, manual: bool) {
-        if self.recovering {
+        if self.recovering || self.refetch_run.is_some() {
             return;
         }
         let unlock = if manual {
@@ -645,13 +651,22 @@ impl PackUi {
         for task in &all {
             if task["terminal"] == true && self.refreshed_tasks.insert(text(task, "runId").into()) {
                 refresh = true;
+                if self.refetch_run.as_deref() == Some(text(task, "runId")) {
+                    self.refetch_run = None;
+                    if task["status"] == 2 {
+                        self.recovery(false);
+                    } else if let Some(ui) = self.ui.upgrade() {
+                        ui.set_recovery_message(format!("恢复未完成，{}", text(task, "error")).into());
+                        ui.set_recovery_refetchable(true);
+                    }
+                }
             }
         }
         if refresh {
             if let Some(reason) = self.play.blocked_reason()
                 && let Some(ui) = self.ui.upgrade()
             {
-                if self.unlock.is_none() {
+                if self.unlock.is_none() && self.refetch.is_none() {
                     ui.set_recovery_unlockable(false);
                     ui.set_confirm_unlock(false);
                     ui.set_recovery_message(format!("整合包更新未完成，{reason}").into());
@@ -1011,6 +1026,19 @@ impl PackUi {
                 }
             }
             "recovery.retry" => self.recovery(false),
+            "recovery.refetch" if !self.recovering && self.refetch_run.is_none() => {
+                let Some(id) = self.refetch.clone() else { return };
+                let Some(deps) = self.install_deps() else {
+                    ui.set_action_error("请先登录".into());
+                    return;
+                };
+                let run = self.native_tasks.submit(&self.runtime, "重新获取官方文件并修复".into(),
+                    format!("repair-recovery:{id}"), move |ctx| crate::pack_install::tx::refetch(&deps(), &ctx, &id));
+                self.refetch_run = Some(run.clone());
+                ui.set_recovery_refetchable(false);
+                ui.set_recovery_message("正在重新获取官方文件，请在任务中心查看进度".into());
+                self.open_task(&run);
+            }
             "recovery.unlock" if ui.get_confirm_unlock() => self.recovery(true),
             "install.prompt" => self.prompt_install(&ui, value),
             "install.cancel" => {
@@ -1543,7 +1571,7 @@ impl PackUi {
             ui.set_activity_status(self.task["status"].as_i64().unwrap_or_default() as i32);
             ui.set_activity_step(task_step(&self.task).into());
             ui.set_activity_retryable(self.native_tasks.failed_test(&self.watched).is_some());
-            ui.set_activity_can_cancel(self.task["terminal"] == false);
+            ui.set_activity_can_cancel(self.task["canCancel"] == true);
             ui.set_activity_title(text(&self.task, "title").into());
             ui.set_activity_message(text(&self.task, "message").into());
             ui.set_activity_error(text(&self.task, "error").into());

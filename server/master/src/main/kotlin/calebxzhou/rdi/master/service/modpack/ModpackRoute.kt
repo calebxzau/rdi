@@ -115,10 +115,10 @@ fun Route.modpackRoutes() {
             val player = call.player()
             requireUploadAccount(player)
             val dto = call.receive<ModpackCreateFromUploadDto>()
-            parallelUploadService.withReadyUpload(player._id, dto.uploadId) { uploadFile ->
-                dto.modpack.createWithVersion(player, uploadFile)
+            val receipt = parallelUploadService.withReadyUpload(player._id, dto.uploadId) { uploadFile ->
+                dto.modpack.createWithVersion(player, uploadFile, dto.uploadId.toString())
             }.getOrThrow()
-            ok()
+            response(data = receipt)
         }
         get("/my") {
             val mods = ModpackQueryService.listByAuthor(call.uid)
@@ -266,10 +266,10 @@ fun Route.modpackRoutes() {
                     val ctx = call.modpackGuardContext()
                     val verName = ctx.validateVersionUpload(param("verName"))
                     val dto = call.receive<ModpackVersionCreateFromUploadDto>()
-                    parallelUploadService.withReadyUpload(call.uid, dto.uploadId) { uploadFile ->
-                        ctx.createVersion(verName, uploadFile, dto.mods, dto.clientExtras)
+                    val receipt = parallelUploadService.withReadyUpload(call.uid, dto.uploadId) { uploadFile ->
+                        ctx.createVersion(verName, uploadFile, dto.mods, dto.clientExtras, dto.uploadId.toString())
                     }.getOrThrow()
-                    ok()
+                    response(data = receipt)
                 }
             }
 

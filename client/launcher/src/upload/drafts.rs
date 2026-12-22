@@ -112,6 +112,23 @@ struct Undo {
     embedded: Option<(PathBuf, String)>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Publication {
+    pub publication_id: String,
+    pub version: String,
+    pub modpack_id: Option<String>,
+    pub install_revision: Option<String>,
+}
+
+impl Publication {
+    pub fn status(&self, local: &str, next: &str) -> Value {
+        json!({"status": if self.modpack_id.is_some() {"published"} else {"pending"},
+            "local_status":local,"next":next,"modpack_id":self.modpack_id,"version":self.version,
+            "publication_id":self.publication_id,"install_revision":self.install_revision})
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub id: String,
@@ -147,6 +164,8 @@ pub struct Draft {
     pub dirty: bool,
     #[serde(default)]
     pub published: Option<String>,
+    #[serde(default)]
+    pub(super) publication: Option<Publication>,
     #[serde(default)]
     pub attempted_join: bool,
 }
@@ -383,6 +402,8 @@ impl Draft {
             "risks": self.analysis.as_ref().and_then(|a|a["issues"].as_array()).map(|issues|issues.iter().filter(|i|i["severity"]!="info").take(8).collect::<Vec<_>>()),
             "undo_available": self.history.len(),
             "published": self.published,
+            "publication": self.publication.as_ref().map(|p| p.status("pending",
+                if p.modpack_id.is_some() {"retry_local"} else {"verify_publication"})),
             "analysis": self.analysis.as_ref().map(|a| &a["summary"]),
             "status": status,
             "pack": {"format": s.kind.name(), "name": s.name, "version": s.version,
@@ -533,10 +554,18 @@ impl Drafts {
                     crate::pack_install::archive::normalize_safe_path(name)?;
                 }
                 let marker = folder.join("publication.json");
-                if marker.try_exists()? && d.published.is_none() {
+                if marker.try_exists()? {
                     crate::content_store::no_symlink_under(&folder, &marker)?;
                     ensure!(marker.metadata()?.len() < 4096, "发布记录异常");
-                    d.published = Some(serde_json::from_slice(&std::fs::read(marker)?)?);
+                    let value: Value = serde_json::from_slice(&std::fs::read(marker)?)?;
+                    if let Some(legacy) = value.as_str() {
+                        d.published.get_or_insert_with(|| legacy.into());
+                    } else {
+                        let record: Publication = serde_json::from_value(value)?;
+                        ensure!(record.version == d.form.version && !record.publication_id.is_empty(), "发布记录与草稿不一致");
+                        d.published = Some(record.modpack_id.clone().unwrap_or_else(|| "pending".into()));
+                        d.publication = Some(record);
+                    }
                 }
                 if let Some(server) = &p.server {
                     check(&server.loaded.files_root)?;
@@ -672,6 +701,7 @@ impl Drafts {
             revision: 0,
             dirty: false,
             published: None,
+            publication: None,
             attempted_join: false,
             touched: Instant::now(),
         };

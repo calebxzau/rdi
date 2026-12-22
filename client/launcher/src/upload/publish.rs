@@ -12,7 +12,7 @@ use crate::pack_install::mods::Mod;
 use crate::save_import::api::decode_envelope;
 use crate::save_import::upload;
 use crate::tasks::Cancellation;
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -47,7 +47,15 @@ fn eight() -> u64 {
     8
 }
 
-/// A pack of `GET /modpack/my`, the fields `resolveUploadedModpackId` reads.
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    pub modpack_id: String,
+    pub version: String,
+    pub publication_id: String,
+}
+
+/// A pack of `GET /modpack/my` used after a lost publication response.
 #[derive(Clone, Debug, Deserialize)]
 pub struct MyPack {
     #[serde(rename = "_id")]
@@ -61,7 +69,8 @@ pub struct MyPack {
 pub struct MyVersion {
     pub name: String,
     #[serde(default)]
-    pub time: i64,
+    #[serde(rename = "publicationId")]
+    pub publication_id: Option<String>,
 }
 
 /// The connection failed or timed out: Kotlin's `IOException` and `HttpRequestTimeoutException`,
@@ -82,7 +91,7 @@ pub trait PublishApi: Send + Sync + 'static {
     fn complete(&self, upload_id: &str) -> impl Future<Output = Result<SessionVo>> + Send;
     fn cancel(&self, upload_id: &str) -> impl Future<Output = Result<()>> + Send;
     /// `POST /modpack/from-upload` or `/modpack/{id}/version/{name}/from-upload`.
-    fn publish(&self, target: &Target, body: &Value) -> impl Future<Output = Result<()>> + Send;
+    fn publish(&self, target: &Target, body: &Value) -> impl Future<Output = Result<Option<Receipt>>> + Send;
     fn list_my(&self) -> impl Future<Output = Result<Vec<MyPack>>> + Send;
 }
 
@@ -183,7 +192,7 @@ pub struct Run<'a> {
 }
 
 /// `ModpackChunkedUploader.upload` with the publish of `body(upload_id)`; returns `uploadSummary`.
-pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target, body: impl FnOnce(&str) -> Result<Value>) -> Result<String> {
+pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target, body: impl FnOnce(&str) -> Result<Value>) -> Result<(String, Option<Receipt>)> {
     let started = Instant::now();
     let meta = std::fs::symlink_metadata(file).ok().filter(|m| m.is_file() && m.len() > 0).context("上传文件不存在或为空")?;
     let total = meta.len();
@@ -191,7 +200,7 @@ pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let session = run.runtime.block_on(cancellable(run.cancel, api.create_session(&name, total, &sha1)))?;
     let mut publishing = false;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Option<Receipt>> {
         run.cancel.check()?;
         let completed = if session.ready {
             let (message, fraction) = progress_message(&run.label, total, total, 0.0);
@@ -211,12 +220,12 @@ pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target
         let body = body(&completed.id)?;
         publishing = true;
         match run.runtime.block_on(cancellable(run.cancel, with_timeout(PUBLISH_TIMEOUT, api.publish(target, &body)))) {
-            Ok(()) => Ok(()),
+            Ok(receipt) => Ok(receipt),
             Err(error) if run.cancel.cancelled() => {
                 (run.progress)(UNCONFIRMED.into(), None);
                 Err(error)
             }
-            Err(error) if error.downcast_ref::<Transport>().is_some() => Err(error.context(UNCONFIRMED)),
+            Err(error) if error.downcast_ref::<crate::save_import::api::Rejected>().is_none() => Err(error.context(UNCONFIRMED)),
             Err(error) => Err(error),
         }
     })();
@@ -228,7 +237,7 @@ pub fn send<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, target: &Target
             tracing::error!(error = %format!("{cleanup:#}"), cause = %format!("{error:#}"), "清理整合包上传会话失败");
         }
     }
-    result.map(|()| summary(total, started.elapsed()))
+    result.map(|receipt| (summary(total, started.elapsed()), receipt))
 }
 
 async fn with_timeout<T>(limit: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
@@ -285,18 +294,14 @@ fn parts<A: PublishApi>(run: &Run, api: &Arc<A>, file: &Path, session: &SessionV
     }))
 }
 
-/// `resolveUploadedModpackId` for a new pack: the newest of the player's packs with this name
-/// and version.
-pub fn find_new_pack<A: PublishApi>(runtime: &tokio::runtime::Handle, api: &A, name: &str, version: &str) -> Result<String> {
-    let mine = runtime.block_on(api.list_my()).map_err(|error| {
-        tracing::warn!(error = %format!("{error:#}"), "读取我的整合包失败");
-        anyhow!("上传成功，但未能定位到刚创建的整合包，请刷新列表查看")
-    })?;
-    mine.into_iter()
-        .filter(|p| p.name == name && p.versions.iter().any(|v| v.name == version))
-        .max_by_key(|p| p.versions.iter().map(|v| v.time).max().unwrap_or(0))
-        .map(|p| p.id)
-        .context("上传成功，但未能定位到刚创建的整合包")
+/// A name or version alone cannot identify a deleted and republished pack.
+pub fn find_new_pack<A: PublishApi>(runtime: &tokio::runtime::Handle, api: &A, name: &str, version: &str, publication: &str) -> Result<String> {
+    let mine = runtime.block_on(api.list_my()).context(UNCONFIRMED)?;
+    let mut matching = mine.into_iter().filter(|p| p.name == name && p.versions.iter()
+        .any(|v| v.name == version && v.publication_id.as_deref() == Some(publication)));
+    let pack = matching.next().context(UNCONFIRMED)?;
+    ensure!(matching.next().is_none(), "发布记录冲突，已停止自动安装");
+    Ok(pack.id)
 }
 
 /// Kotlin `HttpModpackUploadApi`.
@@ -363,12 +368,12 @@ impl PublishApi for HttpPublishApi {
         let path = format!("/modpack/upload-sessions/{}", segment(upload_id));
         self.call::<Value>(self.server.api_request(reqwest::Method::DELETE, &path, None).timeout(CANCEL_TIMEOUT)).await.map(drop)
     }
-    async fn publish(&self, target: &Target, body: &Value) -> Result<()> {
+    async fn publish(&self, target: &Target, body: &Value) -> Result<Option<Receipt>> {
         let path = match target {
             Target::New => "/modpack/from-upload".to_owned(),
             Target::Version { modpack_id, version } => format!("/modpack/{}/version/{}/from-upload", segment(modpack_id), segment(version)),
         };
-        self.call::<Value>(self.server.api_request(reqwest::Method::POST, &path, Some(body.to_string())).timeout(PUBLISH_TIMEOUT)).await.map(drop)
+        self.call(self.server.api_request(reqwest::Method::POST, &path, Some(body.to_string())).timeout(PUBLISH_TIMEOUT)).await
     }
     async fn list_my(&self) -> Result<Vec<MyPack>> {
         self.data(reqwest::Method::GET, "/modpack/my", None).await

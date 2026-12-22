@@ -1,21 +1,21 @@
 //! Stage A5d: Kotlin `submitUpload` from the draft checks on, `queueUpload` and
 //! `createUploadModpackTask2`: the task `上传并安装整合包 {name} {version}` with the steps 上传整合包
-//! (archive, chunked upload, publish), 下载剩余客户端Mod and 本地安装整合包.
+//! (archive, chunked upload, publish), 等待广场构建 and 同步本地整合包.
 //!
 //! Stage A6: without a server pack the client and server tests must have passed with the draft's
 //! current mods and sides (owner decision E1), unless `RDI_IGNORE_MODPACK_TEST=1` waives them
 //! (owner decision E8, Kotlin `rdi.ignoreModpackTest`).
-use super::drafts::{self, Draft, Drafts};
+use super::drafts::{self, Draft, Drafts, Publication};
 use super::publish::{self, HttpPublishApi, NewPack, Run, Target};
-use super::{archive, media, prepare};
-use crate::pack_install::mods::{Side, process_mods};
-use crate::pack_install::{self, Deps, LocalInstall};
+use super::{archive, media};
+use crate::pack_install::mods::process_mods;
+use crate::pack_install::{self, Deps};
 use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const IGNORE_TESTS: &str = "RDI_IGNORE_MODPACK_TEST";
-pub const STEPS: [&str; 3] = ["上传整合包", "下载剩余客户端Mod", "本地安装整合包"];
+pub const STEPS: [&str; 3] = ["上传整合包", "等待广场构建", "同步本地整合包"];
 
 /// `IGNORE_MODPACK_TEST`.
 pub fn tests_waived() -> bool {
@@ -60,11 +60,11 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     let waived = tests_waived();
     let (snapshot, summary, published) = drafts.with(id, |draft| {
         let update = draft.update.is_some();
-        let problems = super::draft::problems(&draft.form, update);
-        if let Some(first) = problems.first() {
-            bail!("{first}");
-        }
         if draft.published.is_none() {
+            let problems = super::draft::problems(&draft.form, update);
+            if let Some(first) = problems.first() {
+                bail!("{first}");
+            }
             let attempted = draft.attempted_join;
             let tests = draft.tests.clone();
             let pack = draft.pack_mut()?;
@@ -131,7 +131,15 @@ fn queue(drafts: Drafts, draft: Draft, needs: Needs, encoders: Option<media::Enc
         let draft = checkout.draft.as_mut().unwrap();
         let result = run(&deps, &api, &ctx, draft, encoders.as_ref());
         if let Err(e) = &result {
-            draft.notice = Some(format!("提交失败，已保留草稿：{e:#}"));
+            let message = match draft.published.as_deref() {
+                Some("pending") => "发布结果待确认，请勿重复上传",
+                Some(_) => "已发布，本地尚未同步",
+                None => "提交失败，已保留草稿",
+            };
+            draft.notice = Some(format!("{message}。{e:#}"));
+            if let Some(record) = &draft.publication {
+                ctx.publication(record.status("pending", if record.modpack_id.is_some() {"retry_local"} else {"verify_publication"}));
+            }
             ctx.event(format!("Draft {} retained. Check publication state before retrying.", draft.id));
         } else {
             let done = checkout.draft.take().unwrap();
@@ -143,14 +151,21 @@ fn queue(drafts: Drafts, draft: Draft, needs: Needs, encoders: Option<media::Enc
 }
 
 fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft: &mut Draft, encoders: Option<&media::Encoders>) -> Result<()> {
-    let pack = draft.pack.as_ref().context("整合包尚未读取")?;
     let form = &draft.form;
-    let processed = process_mods(&pack.mods, pack.fabric);
 
     ctx.step(0);
-    let file = draft.work_dir.join("published.tar.zst");
+    let file = draft.work_dir.join(format!("published-{}.tar.zst", draft.id));
     let marker = draft.work_dir.join("publication.json");
-    let modpack_id = if let Some(encoders) = encoders {
+    if let Some(encoders) = encoders {
+        let pack = draft.pack.as_ref().context("整合包尚未读取")?;
+        let processed = process_mods(&pack.mods, pack.fabric);
+        if let Some(target) = &draft.update {
+            match pack_install::has_baseline(deps, &target.id, &form.version) {
+                Ok(true) => ctx.event("本地已有这个版本，发布后将同步官方文件并保留存档"),
+                Ok(false) => {}
+                Err(error) => ctx.event(format!("暂时无法检查本地安装，发布后会重新检查。{error:#}")),
+            }
+        }
         ctx.progress("开始上传整合包", Some(0.));
         let empty = Vec::new();
         let server_extras = pack.server.as_ref().map(|s| &s.loaded.extras).unwrap_or(&empty);
@@ -176,12 +191,14 @@ fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft
         let send = Run { task: Some(ctx), runtime: &deps.runtime, cancel: &ctx.cancel, options: Default::default(), progress: &progress, label };
         let publisher = Arc::new(HttpPublishApi::new(api.server().clone()));
         let extras = &pack.loaded.extras;
-        let mut sent = false;
+        let mut sent = None;
         let result = publish::send(&send, &publisher, &file, &target, |upload_id| {
-            let tmp = draft.work_dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
-            std::fs::write(&tmp, serde_json::to_vec("pending")?)?;
-            std::fs::rename(tmp, &marker)?;
-            sent = true;
+            let record = Publication {
+                publication_id: upload_id.into(), version: form.version.clone(), modpack_id: None, install_revision: None,
+            };
+            pack_install::tx::atomic(&marker, &record)?;
+            ctx.publication(record.status("pending", "verify_publication"));
+            sent = Some(record);
             Ok(match &draft.update {
                 Some(_) => publish::version_body(upload_id, &processed, extras),
                 None => {
@@ -199,73 +216,150 @@ fn run(deps: &Deps, api: &crate::api::Client, ctx: &crate::tasks::Context, draft
                 }
             })
         });
-        let summary = match result {
-            Ok(summary) => summary,
-            Err(e) => {
-                if sent {
-                    draft.published = Some("pending".into());
-                    if !ctx.cancel.cancelled() && !format!("{e:#}").contains(publish::UNCONFIRMED) {
-                        std::fs::remove_file(&marker)?;
-                        draft.published = None;
-                    }
+        if let Some(record) = sent {
+            draft.published = Some("pending".into());
+            draft.publication = Some(record);
+        }
+        let (summary, receipt) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if draft.publication.is_some() && error.downcast_ref::<crate::save_import::api::Rejected>().is_some() {
+                    std::fs::remove_file(&marker)?;
+                    draft.published = None;
+                    draft.publication = None;
+                    ctx.publication(serde_json::json!({"status":"rejected","local_status":"not_started","next":"edit_draft"}));
                 }
-                if draft.published.is_none() {
-                    let _ = std::fs::remove_file(&file);
-                }
-                return Err(e);
+                return Err(error);
             }
         };
-        draft.published = Some("pending".into());
         ctx.progress(summary, Some(1.));
-        match &draft.update {
-            Some(t) => t.id.clone(),
-            None => publish::find_new_pack(&deps.runtime, publisher.as_ref(), &form.name, &form.version)?,
+        let record = draft.publication.as_mut().context("缺少发布记录")?;
+        if let Some(receipt) = receipt {
+            anyhow::ensure!(receipt.publication_id == record.publication_id && receipt.version == form.version
+                && draft.update.as_ref().is_none_or(|t| t.id == receipt.modpack_id), "发布回执与草稿不一致，请核实广场版本");
+            pack_install::check_ids(&receipt.modpack_id, &receipt.version)?;
+            draft.published = Some(receipt.modpack_id.clone());
+            record.modpack_id = Some(receipt.modpack_id);
+            if let Err(error) = pack_install::tx::atomic(&marker, record) {
+                ctx.step(1);
+                return Err(error.context("已发布，无法保存本地发布回执"));
+            }
         }
-    } else {
-        crate::content_store::no_symlink_under(&draft.work_dir, &file)?;
-        anyhow::ensure!(file.is_file(), "已保留发布记录，但安装归档缺失，请从广场安装");
-        let mine = deps.runtime.block_on(super::api::uploadable(api))?;
-        let mut found = mine.iter().filter(|p| {
-            let same = match draft.published.as_deref() {
-                Some(id) if id != "pending" => p.id == id,
-                _ => match &draft.update {
-                    Some(t) => p.id == t.id,
-                    None => p.name == form.name,
-                },
-            };
-            same && p.versions.contains(&form.version)
-        });
-        let pack = found.next().context(publish::UNCONFIRMED)?;
-        anyhow::ensure!(found.next().is_none(), "存在多个同名整合包，请核对发布结果");
-        pack.id.clone()
-    };
-    draft.published = Some(modpack_id.clone());
-    ctx.event(format!("Published modpack_id={modpack_id}, version={}. Continuing local installation.", form.version));
-    ctx.step(1);
-    let missing: Vec<_> = processed.iter().filter(|m| m.side != Side::Server && m.side != Side::Unknown).filter(|m| prepare::cached(&deps.store.root, m).is_none()).cloned().collect();
-    if missing.is_empty() {
-        ctx.progress("客户端Mod已齐全", Some(1.));
-    } else {
-        drafts::download(deps, ctx, missing)?;
     }
-
+    let record = draft.publication.as_mut().context("旧草稿缺少发布标识，已保留本地文件，请从广场手动确认安装或修复")?;
+    let id = match (&record.modpack_id, &draft.update) {
+        (Some(id), _) => id.clone(),
+        (None, Some(target)) => target.id.clone(),
+        (None, None) => publish::find_new_pack(&deps.runtime, &HttpPublishApi::new(api.server().clone()),
+            &form.name, &form.version, &record.publication_id)?,
+    };
+    pack_install::check_ids(&id, &form.version)?;
+    anyhow::ensure!(record.version == form.version && draft.update.as_ref().is_none_or(|t| t.id == id), "发布目标与草稿不一致");
+    if record.modpack_id.is_some() {
+        ctx.step(1);
+        ctx.publication(record.status("waiting", "wait_for_build"));
+    }
+    let snap = wait_for_build(deps, ctx, &id, record, || {
+        draft.published = Some(id.clone());
+    }, &marker)?;
+    anyhow::ensure!(snap.mc_ver == draft.summary.mc_version && snap.modloader.eq_ignore_ascii_case(&draft.summary.loader),
+        "服务器版本或加载器与草稿不一致，已停止自动同步");
+    record.install_revision = Some(snap.install_revision.clone());
+    pack_install::tx::atomic(&marker, record)?;
     ctx.step(2);
-    pack_install::install_local(
-        deps,
-        ctx,
-        LocalInstall {
-            modpack_id,
-            version: form.version.clone(),
-            mc_version: draft.summary.mc_version.clone(),
-            fabric: pack.fabric,
-            mods: processed.clone(),
-            extras: pack.loaded.extras.clone(),
-            archive: file,
-            embedded_names: pack.loaded.embedded_names.clone(),
-        },
-    )?;
-    ctx.finish(format!("整合包{} {}已上传并安装", form.name, form.version));
+    ctx.publication(record.status("syncing", "wait"));
+    let repaired = pack_install::install_published(deps, ctx, snap).context("已发布，本地同步未完成")?;
+    ctx.publication(record.status(if repaired {"repaired"} else {"installed"}, "done"));
+    ctx.finish(if repaired {"已发布并修复本地版本。冲突文件备份在版本目录的.rdi/update-backups/"} else {"已发布并安装本地版本"});
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Detail {
+    #[serde(rename = "_id")]
+    id: String,
+    versions: Vec<Build>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Build {
+    name: String,
+    status: String,
+    publication_id: Option<String>,
+}
+
+fn wait_for_build(
+    deps: &Deps, ctx: &crate::tasks::Context, id: &str, record: &mut Publication,
+    mut confirmed: impl FnMut(), marker: &Path,
+) -> Result<pack_install::manifest::InstallSnapshot> {
+    use std::time::Duration;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let changed = "广场版本已变化或缺少发布标识，已停止自动同步，请从广场确认安装或修复";
+    loop {
+        ctx.cancel.check()?;
+        let detail: Detail = deps.runtime.block_on(crate::download::cancellable(&ctx.cancel,
+            deps.server.get(&format!("/modpack/{id}/detail"))))?;
+        anyhow::ensure!(detail.id == id, "整合包编号与发布记录不一致");
+        let build = detail.versions.iter().find(|v| v.name == record.version)
+            .context(if record.modpack_id.is_some() {"此版本已从广场删除"} else {publish::UNCONFIRMED})?;
+        anyhow::ensure!(build.publication_id.as_ref() == Some(&record.publication_id), changed);
+        if record.modpack_id.is_none() {
+            record.modpack_id = Some(id.into());
+            confirmed();
+            ctx.step(1);
+            ctx.publication(record.status("waiting", "wait_for_build"));
+            pack_install::tx::atomic(marker, record)?;
+        }
+        match build.status.as_str() {
+            "OK" => break,
+            "FAIL" => bail!("已发布，广场构建失败，请先重新构建"),
+            "WAIT" | "BUILDING" => {
+                anyhow::ensure!(std::time::Instant::now() < deadline, "已发布，等待广场构建完成，请稍后重试本地同步");
+                ctx.progress("已发布，等待广场构建完成", None);
+                deps.runtime.block_on(crate::download::cancellable(&ctx.cancel, async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok(())
+                }))?;
+            }
+            other => bail!("未知构建状态 {other}"),
+        }
+    }
+    let snap = pack_install::snapshot(deps, id, &record.version)?;
+    anyhow::ensure!(snap.publication_id.as_ref() == Some(&record.publication_id)
+        && record.install_revision.as_ref().is_none_or(|r| r == &snap.install_revision), changed);
+    Ok(snap)
+}
+
+#[cfg(test)]
+pub(crate) fn restored_for_test(deps: &Deps, pack: &str, version: &str, publication: &str) -> (Drafts, String, Needs) {
+    let root = deps.store.root.parent().unwrap().join("pack-proc");
+    let drafts = Drafts::new(root.clone());
+    let id = drafts.insert_read(super::drafts_tests::loaded("neoforge", vec![], false), &deps.store.root);
+    drafts.with(&id, |draft| {
+        draft.form.name = "测试包".into();
+        draft.form.version = version.into();
+        draft.summary.mc_version = "V211".into();
+        draft.update = Some(super::api::Target {
+            id: pack.into(), name: draft.form.name.clone(), categories: vec![], icon: String::new(), info: String::new(),
+        });
+        let src = draft.work_dir.join("pack-source");
+        std::fs::create_dir(&src)?;
+        draft.pack.as_mut().unwrap().loaded.source_dir = src;
+        draft.dirty = true;
+        Drafts::checkpoint(draft);
+        pack_install::tx::atomic(&draft.work_dir.join("publication.json"), &Publication {
+            publication_id: publication.into(), version: version.into(), modpack_id: None, install_revision: None,
+        })
+    }).unwrap();
+    drop(drafts);
+    let restored = Drafts::new(root);
+    restored.restore(&deps.store.root);
+    let needs = Needs {
+        api: crate::api::Client::for_test(deps.server.clone(), "tester", "tester"),
+        deps: deps.clone(), runtime_dir: PathBuf::new(), tools: PathBuf::new(),
+    };
+    (restored, id, needs)
 }
 
 #[cfg(test)]

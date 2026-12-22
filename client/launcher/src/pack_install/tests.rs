@@ -223,6 +223,7 @@ fn publish(server: &FakeServer, version: &str, files: &[(&str, &[u8])], metadata
     };
     m.revision = m.content_revision();
     let mut snap = InstallSnapshot {
+        publication_id: metadata["publicationId"].as_str().map(str::to_owned),
         modpack_id: PACK.into(),
         version: version.into(),
         status: metadata["status"].as_str().unwrap_or("OK").into(),
@@ -1586,6 +1587,26 @@ fn loopback_master_updates() {
     let pack = std::env::var("RDI_MASTER_TEST_PACK").unwrap();
     e.deps.server = ServerApi::with_token(&server, &std::env::var("RDI_MASTER_TEST_TOKEN").unwrap());
     e.deps.server.http = e.deps.store.downloader.http.clone();
+    let sync = |publication: &str| {
+        let snap = snapshot(&e.deps, &pack, "same").unwrap();
+        assert_eq!(snap.publication_id.as_deref(), Some(publication));
+        install_published(&e.deps, &e.deps.tasks.test_context(), snap).unwrap()
+    };
+    assert!(!sync("first"));
+    let same = e.deps.versions.join(version_id(&pack, "same"));
+    put(&same, "saves/world/level.dat", b"mine");
+    let next: String = e.deps.runtime.block_on(e.deps.server.post("/test/republish", &json!({}))).unwrap();
+    assert_eq!(next, "second");
+    let (drafts, id, needs) = crate::upload::submit::restored_for_test(&e.deps, &pack, "same", &next);
+    let crate::upload::submit::Started::Task(task) = e.deps.runtime.block_on(crate::upload::submit::start(&drafts, &id, needs)).unwrap()
+        else { panic!("expected local retry") };
+    let status = wait(&e.deps, &task);
+    assert_eq!(status["publication"]["local_status"], "repaired", "{status}");
+    assert!(sync("second"));
+    assert_eq!(std::fs::read(same.join("saves/world/level.dat")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(same.join("mods/kotlin.jar")).unwrap(), b"new");
+    assert!(!same.join("mods/ruok.jar").exists());
+    assert!(diff::exact(&same, &pack, "same").unwrap().is_some());
     let install = |mut r: InstallRequest| {
         r.modpack_id = pack.clone();
         let new = e.deps.versions.join(version_id(&pack, &r.version));

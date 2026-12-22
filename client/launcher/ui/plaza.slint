@@ -342,7 +342,7 @@ export component ModpackDetails inherits Rectangle {
     in property <bool> mods-hydrating;
     in-out property <string> mod-query;
     private property <bool> show-mod-details: false;
-    // 0 hidden, 1 安装, 2 安装中 (opens the task), 3 重新安装.
+    // 0 hidden, 1 安装, 2 安装中 (opens the task), 3 修复该版本.
     in property <int> install-state;
     callback action(string, string);
     background: #f8f7eff7;
@@ -371,7 +371,7 @@ export component ModpackDetails inherits Rectangle {
                 label: "创建房间"; tint: Theme.accent; glyph: "\u{f0c0}"; enabled: root.version.available; clicked => { root.action("create-room", ""); }
             }
             if root.version-page && root.install-state > 0 && !root.loading && root.error == "": GlassButton {
-                label: root.install-state == 2 ? "安装中" : root.install-state == 3 ? "重新安装" : "安装";
+                label: root.install-state == 2 ? "安装中" : root.install-state == 3 ? "修复该版本" : "安装";
                 glyph: "\u{f019}"; filled: root.install-state == 1; tint: #28629a; clicked => { root.action("install", ""); }
             }
             if !root.version-page && root.pack.code != "": Text {

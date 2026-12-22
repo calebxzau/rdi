@@ -63,13 +63,13 @@ impl PublishApi for Fake {
         self.log(format!("cancel {upload_id}"));
         Ok(())
     }
-    async fn publish(&self, target: &Target, body: &Value) -> Result<()> {
+    async fn publish(&self, target: &Target, body: &Value) -> Result<Option<publish::Receipt>> {
         self.log("publish");
         if let Some(error) = self.publish_error.lock().unwrap().take() {
             return Err(error);
         }
         *self.published.lock().unwrap() = Some((target.clone(), body.clone()));
-        Ok(())
+        Ok(None)
     }
     async fn list_my(&self) -> Result<Vec<MyPack>> {
         Ok(self.mine.clone())
@@ -100,7 +100,7 @@ impl Setup {
     fn send(&self, api: &Arc<Fake>, cancel: &Cancellation) -> Result<String> {
         let progress = |message: String, fraction: Option<f32>| self.messages.lock().unwrap().push((message, fraction));
         let run = Run { task: None, runtime: self.runtime.handle(), cancel, options: options(), progress: &progress, label: "测试包".into() };
-        publish::send(&run, api, &self.dir.join("pack_1.tar.zst"), &Target::New, |id| Ok(json!({"uploadId": id})))
+        publish::send(&run, api, &self.dir.join("pack_1.tar.zst"), &Target::New, |id| Ok(json!({"uploadId": id}))).map(|(summary, _)| summary)
     }
 }
 
@@ -178,16 +178,16 @@ fn a_lost_publish_answer_is_unconfirmed_and_keeps_the_session() {
 }
 
 #[test]
-fn the_new_pack_is_the_newest_with_its_name_and_version() {
+fn lost_response_matches_publication_even_if_a_newer_pack_has_the_same_name() {
     let runtime = runtime();
     let pack = |id: &str, name: &str, versions: &[(&str, i64)]| MyPack {
         id: id.into(),
         name: name.into(),
-        versions: versions.iter().map(|(n, t)| MyVersion { name: (*n).into(), time: *t }).collect(),
+        versions: versions.iter().map(|(n, t)| MyVersion { name: (*n).into(), publication_id: Some(t.to_string()) }).collect(),
     };
     let api = Fake { mine: vec![pack("a", "包", &[("1.0", 5)]), pack("b", "包", &[("1.0", 9), ("0.9", 1)]), pack("c", "别的包", &[("1.0", 99)])], ..Default::default() };
-    assert_eq!(publish::find_new_pack(runtime.handle(), &api, "包", "1.0").unwrap(), "b");
-    assert_eq!(publish::find_new_pack(runtime.handle(), &api, "包", "2.0").unwrap_err().to_string(), "上传成功，但未能定位到刚创建的整合包");
+    assert_eq!(publish::find_new_pack(runtime.handle(), &api, "包", "1.0", "5").unwrap(), "a");
+    assert_eq!(publish::find_new_pack(runtime.handle(), &api, "包", "1.0", "7").unwrap_err().to_string(), UNCONFIRMED);
 }
 
 #[test]

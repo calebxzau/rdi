@@ -103,7 +103,7 @@ object ModpackManifestService {
         val manifest = clientIndexLocked(fresh).manifest
         return ModpackInstallSnapshot(manifest.modpackId, fresh.name, fresh.status, pack.mcVer, pack.modloader,
             installRevision(requireNotNull(manifest.revision), pack.modloader, fresh.mods, fresh.clientExtras),
-            manifest, fresh.mods, fresh.clientExtras)
+            manifest, fresh.mods, fresh.clientExtras, fresh.publicationId)
     }
 
     private fun historyFile(pack: Modpack, name: String) =

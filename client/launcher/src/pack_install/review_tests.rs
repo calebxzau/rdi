@@ -10,6 +10,199 @@ fn review_jar(version: &str) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires an isolated V201 Forge sample and ModpackIncrementalTest.exportRepairClientLayer"]
+fn offline_republished_forge_sample() -> Result<()> {
+    let sample = PathBuf::from(std::env::var("RDI_REPAIR_SAMPLE")?);
+    let versions = sample.join("mc/versions");
+    let source = std::fs::read_dir(&versions)?.next().context("missing sample")??;
+    let name = source.file_name().to_string_lossy().to_string();
+    let (id, version) = tx::validate_id(&name)?;
+    let src = diff::safe(&versions, &name)?;
+    let old = diff::exact(&src, &id, &version)?.context("sample receipt mismatch")?;
+    let e = env("unused");
+    let root = e.deps.versions.join(&name);
+    for rel in old.official_client_files.iter().chain(&old.launcher_generated_files).map(|f| &f.path)
+        .chain(old.official_mods.iter().map(|m| &m.relative_path)) {
+        if policy::classify(rel, true) == Some(policy::Ownership::WorldDirectory) {
+            continue;
+        }
+        let out = diff::safe(&root, rel)?;
+        std::fs::create_dir_all(out.parent().unwrap())?;
+        std::fs::copy(diff::safe(&src, rel)?, &out).with_context(|| rel.clone())?;
+    }
+    tx::atomic(&root.join(diff::BASELINE), &old)?;
+    diff::register(&e.deps.versions, &old)?;
+    put(&root, "saves/check/level.dat", b"sample world");
+    let mut manifest: manifest::ClientManifest = serde_json::from_slice(&std::fs::read(sample.join("client-fixture/manifest.json"))?)?;
+    manifest.validate()?;
+    manifest.modpack_id = id.clone();
+    manifest.version = version.clone();
+    manifest.revision = manifest.content_revision();
+    let mut mods: Vec<mods::Mod> = serde_json::from_slice(&std::fs::read(sample.join("mods.json"))?)?;
+    for m in &mut mods {
+        m.download_urls.clear();
+        let digest = m.digest()?;
+        let cache = content_store::cache_file(&sample.join("dlc"), &digest);
+        if cache.is_file() {
+            std::fs::create_dir_all(&e.deps.store.root)?;
+            std::fs::copy(&cache, content_store::cache_file(&e.deps.store.root, &digest))?;
+        }
+    }
+    let mut snap = InstallSnapshot {
+        publication_id: Some("republished".into()), modpack_id: id.clone(), version: version.clone(),
+        status: "OK".into(), mc_ver: "V201".into(), modloader: "forge".into(),
+        install_revision: String::new(), manifest, mods: mods::process_mods(&mods, false), client_extras: vec![],
+    };
+    snap.install_revision = snap.revision();
+    let path = format!("/modpack/{id}/version/{}", encode_segment(&version));
+    e.server.routes.json(&format!("{path}/install-snapshot"), json!(snap));
+    let archive = sample.join("client-fixture/client.tar.zst");
+    let cached = e.data.join("client.tar.zst");
+    std::fs::copy(&archive, &cached)?;
+    let digest = Digest::new(Algorithm::Sha1, snap.manifest.client_archive_sha1.as_deref().unwrap())?;
+    assert!(diff::matches(&cached, &digest, &Default::default())?);
+    content_store::adopt(&e.deps.store.root, &cached, &[digest])?;
+    let ctx = || e.deps.tasks.test_context();
+    assert!(install_published(&e.deps, &ctx(), snapshot(&e.deps, &id, &version)?)?);
+    let new = diff::exact(&root, &id, &version)?.context("missing new baseline")?;
+    let removed = old.official_mods.iter().filter(|o| !new.official_mods.iter().any(|n| o.relative_path == n.relative_path)).collect::<Vec<_>>();
+    for m in &removed {
+        assert!(!root.join(&m.relative_path).exists());
+        assert!(root.join(diff::BACKUPS).join(&version).join(&m.relative_path).is_file());
+    }
+    let count = std::fs::read_dir(root.join(diff::BACKUPS))?.count();
+    let gets = e.server.gets(&format!("{path}/client"));
+    assert!(install_published(&e.deps, &ctx(), snapshot(&e.deps, &id, &version)?)?);
+    assert_eq!(gets, e.server.gets(&format!("{path}/client")));
+    assert_eq!(count, std::fs::read_dir(root.join(diff::BACKUPS))?.count());
+    assert_eq!(std::fs::read(root.join("saves/check/level.dat"))?, b"sample world");
+    let added = new.official_mods.iter().filter(|n| !old.official_mods.iter().any(|o| o.relative_path == n.relative_path));
+    println!("files={} mods={} removed={:?} added={:?} backups={count} archive_requests={gets}",
+        new.official_client_files.len(), new.official_mods.len(), removed.iter().map(|m| &m.relative_path).collect::<Vec<_>>(),
+        added.map(|m| &m.relative_path).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn retry_after_lost_publication_response_never_reposts_or_requires_the_upload_archive() {
+    use crate::upload::submit;
+    let e = env("r");
+    let (drafts, id, needs) = submit::restored_for_test(&e.deps, PACK, "r", "publication");
+    let retry = || {
+        let deps = e.deps.clone();
+        let needs = submit::Needs { api: crate::api::Client::for_test(deps.server.clone(), "tester", "tester"),
+            deps, runtime_dir: PathBuf::new(), tools: PathBuf::new() };
+        let submit::Started::Task(task) = e.deps.runtime.block_on(submit::start(&drafts, &id, needs)).unwrap()
+            else { panic!("expected retry") };
+        wait(&e.deps, &task)
+    };
+    drop(needs);
+    let detail = |status: &str, publication: &str| e.server.routes.json(&format!("/modpack/{PACK}/detail"),
+        json!({"_id":PACK,"versions":[{"name":"r","status":status,"publicationId":publication}]}));
+    detail("FAIL", "publication");
+    let failed = retry();
+    assert_eq!(failed["status"], 3, "{failed}");
+    assert_eq!(failed["publication"]["status"], "published");
+    assert_eq!(failed["rows"][1]["status"], 2);
+    assert_eq!(e.server.gets(&format!("/modpack/{PACK}/version/r/install-snapshot")), 0);
+    detail("OK", "different");
+    assert_eq!(retry()["status"], 3);
+    assert!(!e.deps.versions.join(version_id(PACK, "r")).exists());
+    detail("OK", "publication");
+    publish(&e.server, "r", &[], json!({"publicationId":"publication"}));
+    let result = retry();
+    assert_eq!(result["publication"]["local_status"], "installed", "{result}");
+    assert!(!e.server.log.lock().unwrap().iter().any(|line| line.contains("from-upload")));
+}
+
+#[test]
+fn published_version_reconciles_old_official_mods_preserving_player_files_and_siblings() {
+    let e = env("r");
+    let run = || {
+        let snap = snapshot(&e.deps, PACK, "r")?;
+        install_published(&e.deps, &e.deps.tasks.test_context(), snap)
+    };
+    publish(&e.server, "r", &[("mods/ruok.jar", b"removed"), ("mods/kotlin.jar", b"old"),
+        ("config/player.toml", b"default")], json!({"publicationId":"first"}));
+    assert!(!run().unwrap());
+    let root = e.deps.versions.join(version_id(PACK, "r"));
+    let sibling = e.deps.versions.join("sibling.jar");
+    std::fs::hard_link(root.join("mods/kotlin.jar"), &sibling).unwrap();
+    put(&root, "config/player.toml", b"player");
+    put(&root, "saves/world/level.dat", b"untouched");
+    put(&root, "mods/mine.jar", &review_jar("1"));
+    put(&root, "mods/mine2.jar", &review_jar("2"));
+    publish(&e.server, "r", &[("mods/kotlin.jar", b"new"), ("config/player.toml", b"default")],
+        json!({"publicationId":"second"}));
+    assert!(run().unwrap());
+    assert!(run().unwrap());
+    assert!(diff::exact(&root, PACK, "r").unwrap().unwrap().include_extras);
+    assert!(!root.join("mods/ruok.jar").exists());
+    assert_eq!(std::fs::read(root.join(".rdi/update-backups/r/mods/ruok.jar")).unwrap(), b"removed");
+    assert_eq!(std::fs::read(root.join("mods/kotlin.jar")).unwrap(), b"new");
+    assert_eq!(std::fs::read(sibling).unwrap(), b"old");
+    assert_eq!(std::fs::read(root.join("config/player.toml")).unwrap(), b"player");
+    assert_eq!(std::fs::read(root.join("saves/world/level.dat")).unwrap(), b"untouched");
+    assert!(root.join("mods/mine.jar").exists() && root.join("mods/mine2.jar").exists());
+    assert_eq!(std::fs::read_dir(root.join(diff::BACKUPS)).unwrap().count(), 1);
+}
+
+#[test]
+fn neither_automatic_nor_manual_repair_adopts_an_untrusted_install() {
+    let e = env("r");
+    let root = e.deps.versions.join(version_id(PACK, "r"));
+    put(&root, "mods/old.jar", b"mine");
+    publish(&e.server, "r", &[("mods/old.jar", b"new")], json!({"publicationId":"new"}));
+    assert!(install_published(&e.deps, &e.deps.tasks.test_context(), snapshot(&e.deps, PACK, "r").unwrap()).is_err());
+    let task = start(&e.deps, repair_request("r", false)).unwrap();
+    assert_eq!(wait(&e.deps, &task)["status"], 3);
+    assert_eq!(std::fs::read(root.join("mods/old.jar")).unwrap(), b"mine");
+    assert!(!root.join(diff::BASELINE).exists());
+}
+
+#[test]
+fn pinned_upload_stops_instead_of_following_a_republication() {
+    let e = env("r");
+    publish(&e.server, "r", &[], json!({"publicationId":"first"}));
+    let snap = snapshot(&e.deps, PACK, "r").unwrap();
+    publish(&e.server, "r", &[], json!({"publicationId":"second"}));
+    let error = install_published(&e.deps, &e.deps.tasks.test_context(), snap).unwrap_err();
+    assert!(error.to_string().contains("广场版本已变化"));
+    assert!(!e.deps.versions.join(version_id(PACK, "r")).exists());
+}
+
+#[test]
+fn refetch_rebuilds_missing_copies_only_for_the_original_revision() {
+    let mut e = env("old");
+    crash_at(&e.data, "repair-10");
+    let v = e.data.join("mc/versions");
+    e.deps.versions = v.clone();
+    let root = v.join(version_id(PACK, "old"));
+    for dir in std::fs::read_dir(root.join(".rdi")).unwrap().flatten() {
+        if dir.file_name().to_string_lossy().starts_with("repair-") {
+            std::fs::remove_file(dir.path().join("mods/14.jar")).unwrap();
+        }
+    }
+    let report = tx::recover(&v, &e.deps.sessions, None);
+    let id = report.refetch.unwrap();
+    put(&root, "config/fancymenu/options.txt", b"changed after the interruption");
+    let ctx = e.deps.tasks.test_context();
+    assert!(tx::refetch(&e.deps, &ctx, &id).is_err());
+    assert!(e.deps.sessions.blocked_reason().is_some());
+    let files = (0..20).map(|i| format!("mods/{i:02}.jar")).collect::<Vec<_>>();
+    let entries = files.iter().map(|p| (p.as_str(), b"ok".as_slice())).collect::<Vec<_>>();
+    publish(&e.server, "old", &entries, json!({}));
+    let cancelled = e.deps.tasks.test_context();
+    cancelled.cancel.cancel();
+    assert!(tx::refetch(&e.deps, &cancelled, &id).is_err());
+    tx::refetch(&e.deps, &ctx, &id).unwrap();
+    assert!(e.deps.sessions.blocked_reason().is_none());
+    assert_eq!(std::fs::read(root.join("mods/14.jar")).unwrap(), b"ok");
+    assert_eq!(std::fs::read(root.join("config/fancymenu/options.txt")).unwrap(), FANCYMENU_OPTIONS);
+    assert_eq!(std::fs::read(root.join("saves/A/level.dat")).unwrap(), b"world");
+}
+
+#[test]
 fn review_repair_duplicate() {
     let e = env("r");
     publish(&e.server, "r", &[], json!({}));
@@ -111,8 +304,10 @@ fn review_stale_baseline() {
     local["officialClientFiles"] = json!([{"path":"screenshots/player.png","size":12,"sha1":sha1(b"player bytes")}]);
     put(&root, diff::BASELINE, &serde_json::to_vec(&local).unwrap());
     assert!(diff::exact(&root, PACK, "r").unwrap().is_none());
-    complete(&e, repair_request("r", false));
-    assert!(root.join("screenshots/player.png").exists());
+    let task = start(&e.deps, repair_request("r", false)).unwrap();
+    assert_eq!(wait(&e.deps, &task)["status"], 3);
+    assert!(diff::exact(&root, PACK, "r").unwrap().is_none());
+    assert_eq!(std::fs::read(root.join("screenshots/player.png")).unwrap(), b"player bytes");
 }
 
 #[test]
@@ -122,8 +317,9 @@ fn review_approximate_unknown_jar() {
     let jar = review_jar("2.0");
     put(&root, "mods/old.jar", &review_jar("1.0"));
     publish(&e.server, "r", &[("mods/current.jar", jar.as_slice())], json!({}));
-    complete(&e, repair_request("r", false));
-    assert!(!root.join("mods/old.jar").exists() && root.join("mods/current.jar").exists());
+    let task = start(&e.deps, repair_request("r", false)).unwrap();
+    assert_eq!(wait(&e.deps, &task)["status"], 3);
+    assert!(root.join("mods/old.jar").exists() && !root.join("mods/current.jar").exists());
 }
 
 #[test]
@@ -180,8 +376,10 @@ fn review2_layered_metadata() {
     let exact = diff::exact(&root, PACK, "r").unwrap().is_some();
     put(&root, "screenshots/player.png", b"player bytes");
     publish(&e.server, "r", &[], json!({}));
-    complete(&e, repair_request("r", false));
+    let task = start(&e.deps, repair_request("r", false)).unwrap();
+    assert_eq!(wait(&e.deps, &task)["status"], 3);
     assert!(!exact && root.join("screenshots/player.png").exists());
+    assert!(diff::exact(&root, PACK, "r").unwrap().is_none());
 }
 
 #[test]

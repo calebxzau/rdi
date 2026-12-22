@@ -318,7 +318,13 @@ fn tasks(v: &Value) -> String {
 
 fn task(v: &Value) -> String {
     let mut out = task_line(v);
-    catalog::fields(&mut out, v, &["draft_id", "event_id"]);
+    catalog::fields(&mut out, v, &["draft_id", "event_id", "can_cancel"]);
+    if v["publication"].is_object() {
+        let _ = write!(out, "\nPublication {}", v["publication"]);
+    }
+    for warning in list(&v["warnings"]) {
+        let _ = write!(out, "\n{}", s(warning));
+    }
     for step in list(&v["steps"]) {
         let _ = write!(out, "\n  {} {}", s(&step["status"]), english(s(&step["title"])));
         if let Some(detail) = present(&step["detail"]) {
@@ -629,7 +635,9 @@ fn draft_summary(out: &mut String, v: &Value) {
             warnings.iter().for_each(|w| { let _ = write!(out, "\n  - {}", s(w)); });
         }
     }
-    if let Some(id) = present(&v["published"]) {
+    if v["publication"].is_object() {
+        let _ = write!(out, "\nPublication {}", v["publication"]);
+    } else if let Some(id) = present(&v["published"]) {
         if id == "pending" {
             out.push_str("\nPublication pending confirmation. Retry checks the plaza before local installation. No second upload.");
         } else {

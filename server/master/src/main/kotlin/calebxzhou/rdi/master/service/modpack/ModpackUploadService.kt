@@ -1,6 +1,7 @@
 package calebxzhou.rdi.master.service.modpack
 
 import calebxzau.rdi.common.model.Content
+import calebxzau.rdi.common.model.ModpackPublication
 import calebxzau.rdi.common.model.ContentSide
 import calebxzau.rdi.common.model.validateAndMergeClientExtras
 import calebxzhou.rdi.common.VALID_NAME_REGEX
@@ -174,7 +175,14 @@ object ModpackUploadService {
         )
     }
 
-    suspend fun Modpack.CreateWithVersionDto.createWithVersion(player: RAccount, uploadFile: File) {
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    private fun newPublicationId() = kotlin.uuid.Uuid.generateV7().toString()
+
+    suspend fun Modpack.CreateWithVersionDto.createWithVersion(
+        player: RAccount,
+        uploadFile: File,
+        publicationId: String = newPublicationId(),
+    ): ModpackPublication {
         val metadata = validateCreateMetadata(
             player = player,
             name = name,
@@ -206,6 +214,7 @@ object ModpackUploadService {
                 mods,
                 clientExtras = validateClientExtras(clientExtras),
                 uploaderId = player._id,
+                publicationId = publicationId,
             )
             var published = false
             var inserted = false
@@ -226,6 +235,7 @@ object ModpackUploadService {
                 if (error.isDuplicateKeyError()) throw RequestError("同名整合包已存在")
                 throw error
             }
+            return ModpackPublication(modpack._id.toHexString(), prepared.version.name, publicationId)
         } finally { deleteUploadTempFile(uploadFile, "创建整合包结束") }
     }
 
@@ -234,7 +244,8 @@ object ModpackUploadService {
         uploadFile: File,
         mods: MutableList<Mod>,
         clientExtras: MutableList<Content> = arrayListOf(),
-    ) {
+        publicationId: String = newPublicationId(),
+    ): ModpackPublication {
         requireUploadAccount(player)
         val normalizedVerName = ModpackQueryService.run { verName.validateVerName() }.getOrThrow()
         requireModpackUploadVersion(modpack.mcVer)
@@ -260,6 +271,7 @@ object ModpackUploadService {
                         mods,
                         clientExtras = validateClientExtras(clientExtras),
                         uploaderId = player._id,
+                        publicationId = publicationId,
                         stageArchive = false,
                     )
                     marker = pendingVersionPublication(prepared.version, prepared.stagedArchive)
@@ -322,6 +334,7 @@ object ModpackUploadService {
                     throw error
                 }
             }
+            return ModpackPublication(modpack._id.toHexString(), normalizedVerName, publicationId)
         } finally { deleteUploadTempFile(uploadFile, "创建整合包版本结束") }
     }
 
@@ -569,6 +582,7 @@ object ModpackUploadService {
         mods: MutableList<Mod>,
         clientExtras: MutableList<Content> = arrayListOf(),
         uploaderId: org.bson.types.ObjectId,
+        publicationId: String,
         stageArchive: Boolean = true,
     ): PreparedVersionUpload {
         try {
@@ -588,6 +602,7 @@ object ModpackUploadService {
             mods = ManagedKotlin.normalize(modpack, ModpackModProcessor.processMods(mods, modpack.modloader)),
             clientExtras = clientExtras,
             time = System.currentTimeMillis(),
+            publicationId = publicationId,
             uploaderId = uploaderId,
         )
         val stagedArchive = reserveStagedArchive(version, uploadFile.detectArchiveFormat())

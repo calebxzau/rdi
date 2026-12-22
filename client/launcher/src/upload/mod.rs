@@ -6,7 +6,7 @@
 //! Stage A1: the draft rules, the first look at a pack (`source`) and the server checks before
 //! upload (`api`). A2 to A4: the pack readers, the archive builder and the encoders. A5a: the
 //! drafts of the MCP tools (`drafts`), which wire the readers. A5b to A5d: publishing
-//! (`publish`), the local install (`pack_install::install_local`) and the upload task (`submit`).
+//! (`publish`), the local install (`pack_install::install_published`) and the upload task (`submit`).
 //! A6: the client and server test runs (`testrun` for folders and line rules, `tester` for the
 //! processes), with the test server of `mc_install::server`.
 pub mod analyze;

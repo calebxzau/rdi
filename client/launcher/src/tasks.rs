@@ -5,22 +5,36 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<AtomicU8>);
 impl Cancellation {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTED: u8 = 2;
+
+    fn try_cancel(&self) -> bool {
+        self.0.compare_exchange(Self::ACTIVE, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            != Err(Self::COMMITTED)
+    }
+
+    pub(crate) fn begin_commit(&self) -> Result<()> {
+        ensure!(self.0.compare_exchange(Self::ACTIVE, Self::COMMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok(), "任务已取消或正在提交");
+        Ok(())
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.try_cancel();
     }
     pub fn check(&self) -> Result<()> {
         ensure!(!self.cancelled(), "任务已取消");
         Ok(())
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
     }
 }
 #[derive(Clone)]
@@ -40,6 +54,8 @@ enum Registration {
 }
 type Intent = (crate::pack_install::Update, bool);
 struct Entry {
+    publication: Option<Value>,
+    warnings: Vec<String>,
     intent: Option<Intent>,
     events: events::Events,
     id: String,
@@ -68,6 +84,13 @@ impl Entry {
                 "group":r.group,"expanded":r.expanded,"detail":r.fraction.map(|f|format!("{}%",(f.clamp(0.,1.)*100.) as u32)).unwrap_or_else(||r.message.clone()),
                 "fraction":if r.done {1.} else {r.fraction.unwrap_or(-1.)},
                 "status":if r.done {2} else if self.status>=2 && (i==0 || i==self.current) {self.status} else if !r.message.is_empty() {1} else {0}})).collect::<Vec<_>>()});
+        snapshot["canCancel"] = json!(self.status < 2 && self.cancel.0.load(Ordering::Acquire) == Cancellation::ACTIVE);
+        if let Some(publication) = &self.publication {
+            snapshot["publication"] = publication.clone();
+        }
+        if !self.warnings.is_empty() {
+            snapshot["warnings"] = json!(self.warnings);
+        }
         if self.status >= 3 {
             snapshot["rows"][self.current]["detail"] = json!(if self.status == 3 { &self.error } else { &self.message });
         }
@@ -92,6 +115,19 @@ pub struct Context {
     pub cancel: Cancellation,
 }
 impl Context {
+    pub(crate) fn publication(&self, value: Value) {
+        if let Some(e) = self.manager.0.lock().unwrap().iter_mut().find(|e| e.id == self.id) {
+            e.publication = Some(value);
+        }
+    }
+
+    pub(crate) fn warn(&self, message: String) {
+        self.event(message.clone());
+        if let Some(e) = self.manager.0.lock().unwrap().iter_mut().find(|e| e.id == self.id) {
+            e.warnings.push(message);
+        }
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -157,20 +193,31 @@ impl Context {
                 e.status = 2;
                 e.fraction = Some(1.);
                 e.message = e.done_message.take().unwrap_or_else(|| "安装完成".into());
+                if let Some(warning) = e.warnings.first() {
+                    e.message.push_str(&format!("。{warning}"));
+                }
                 for row in &mut e.rows {
                     row.done = true;
                 }
             }
             Err(_) if e.cancel.cancelled() => {
                 e.status = 4;
-                e.message = "任务已取消".into();
+                e.message = if e.publication.as_ref().is_some_and(|p| p["status"] == "published") {
+                    "已发布，本地同步已取消".into()
+                } else {
+                    "任务已取消".into()
+                };
                 e.error = e.message.clone();
             }
             Err(error) => {
                 tracing::error!(error=%format!("{error:#}"),title=%e.title,"整合包任务失败");
                 e.status = 3;
-                e.error = error.root_cause().to_string();
-                e.message = "任务失败".into();
+                e.error = format!("{error:#}");
+                e.message = if e.publication.as_ref().is_some_and(|p| p["status"] == "published") {
+                    "已发布，本地尚未同步".into()
+                } else {
+                    "任务失败".into()
+                };
             }
         }
     }
@@ -281,6 +328,8 @@ impl Manager {
             mod_rows: vec![],
             mod_summary: None,
             done_message: None,
+            publication: None,
+            warnings: vec![],
             current: 0,
             cancel: cancel.clone(),
         });
@@ -292,9 +341,14 @@ impl Manager {
         })
     }
     pub fn cancel(&self, id: &str) {
-        if let Some(e) = self.0.lock().unwrap().iter().find(|e| e.id == id && e.status < 2) {
-            e.cancel.cancel();
-        }
+        let _ = self.request_cancel(id);
+    }
+    pub fn request_cancel(&self, id: &str) -> Result<()> {
+        let entries = self.0.lock().unwrap();
+        let active = entries.iter().find(|e| e.id == id && e.status < 2);
+        let Some(e) = active else { anyhow::bail!("任务已结束，无法取消") };
+        ensure!(e.cancel.try_cancel(), "正在应用修复，无法取消，请稍候");
+        Ok(())
     }
     /// The cancellation of a task, so its owner can stop it later without its id.
     pub fn cancellation(&self, id: &str) -> Option<Cancellation> {
@@ -387,6 +441,8 @@ mod tests {
     fn shared_hierarchical_snapshot() {
         let fixture: Value = serde_json::from_str(include_str!("../protocol/fixtures/j4a.json")).unwrap();
         let entry = Entry {
+            publication: None,
+            warnings: vec![],
             events: Default::default(),
             id: "run".into(),
             title: "安装".into(),
@@ -426,12 +482,33 @@ mod tests {
             ],
         };
         let mut expected = fixture["taskSnapshot"].clone();
+        expected["canCancel"] = json!(true);
         expected["fraction"] = json!(0.4_f32);
         for row in expected["rows"].as_array_mut().unwrap() {
             row["fraction"] = json!(0.4_f32);
         }
         assert_eq!(entry.snapshot(), expected);
     }
+    #[test]
+    fn cancellation_and_commit_are_exclusive_for_all_token_holders() {
+        for _ in 0..50 {
+            let token = Cancellation::default();
+            let other = token.clone();
+            let cancel = std::thread::spawn(move || other.try_cancel());
+            let committed = token.begin_commit().is_ok();
+            assert_ne!(committed, cancel.join().unwrap());
+            token.cancel();
+            assert_ne!(committed, token.cancelled());
+        }
+        let manager = Manager::default();
+        let ctx = manager.begin("修复".into(), "repair".into()).unwrap();
+        ctx.cancel.begin_commit().unwrap();
+        assert!(manager.request_cancel(ctx.id()).is_err());
+        manager.shutdown(Duration::ZERO);
+        assert!(!ctx.cancel.cancelled());
+        assert_eq!(manager.snapshot(ctx.id()).unwrap()["canCancel"], false);
+    }
+
     #[test]
     fn dedupe_cancel_and_history() {
         let runtime = tokio::runtime::Runtime::new().unwrap();

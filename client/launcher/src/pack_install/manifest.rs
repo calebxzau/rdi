@@ -35,6 +35,8 @@ pub struct ClientManifest {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallSnapshot {
+    #[serde(default)]
+    pub publication_id: Option<String>,
     pub modpack_id: String,
     pub version: String,
     pub status: String,

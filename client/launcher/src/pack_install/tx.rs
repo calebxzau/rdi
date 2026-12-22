@@ -14,7 +14,7 @@ pub(super) const MARKER: &str = ".rdi/tx-commit.marker";
 const RETIRED: &str = ".rdi/retired.json";
 pub(super) const LOGS: &str = ".rdi-tx";
 
-pub(super) fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path.parent().context("缺少记录目录")?;
     fs::create_dir_all(dir)?;
     let temp = dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
@@ -488,6 +488,7 @@ fn pending(root: &Path) -> Result<Vec<Pending>> {
 
 #[derive(Default, Debug)]
 pub(crate) struct Report {
+    pub refetch: Option<String>,
     pub issues: Vec<(String, String, bool)>,
     pub message: String,
     pub unlock: Option<String>,
@@ -519,6 +520,7 @@ pub(crate) fn recover(root: &Path, sessions: &Sessions, unlock: Option<&str>) ->
     let mut report = Report::default();
     let result = (|| -> Result<()> {
         let logs = pending(root)?;
+        let mut repair_failed = HashSet::new();
         for log in &logs {
             sessions.block_versions(&log.ids(), log.tx(), "上次更新未完成")?;
         }
@@ -553,13 +555,15 @@ pub(crate) fn recover(root: &Path, sessions: &Sessions, unlock: Option<&str>) ->
                         Pending::Upgrade(t) if t.replace && !REPLACEMENT_ENABLED => {
                             Err(anyhow::anyhow!("旧版回收已暂停，文件和恢复记录已保留"))
                         }
-                        Pending::Repair(_) if !REPAIR_ENABLED => Err(anyhow::anyhow!("修复已暂停，文件和恢复记录已保留")),
                         Pending::Upgrade(t) if unlock == Some(&id) => t.unlock(root),
                         Pending::Upgrade(t) => t.resume(root),
                         Pending::Repair(t) => t.resume(root, &Default::default()),
                     };
                     if let Err(error) = result {
                         let reason = format!("{error:#}");
+                        if matches!(log, Pending::Repair(_)) {
+                            repair_failed.insert(id.clone());
+                        }
                         sessions.block_versions(&log.ids(), &id, &reason)?;
                         let message = format!("{description} 恢复未完成，{reason}");
                         let mut can_unlock = false;
@@ -587,6 +591,7 @@ pub(crate) fn recover(root: &Path, sessions: &Sessions, unlock: Option<&str>) ->
         if let Some((id, message, can_unlock)) = report.issues.first() {
             report.message = message.clone();
             report.unlock = can_unlock.then(|| id.clone());
+            report.refetch = repair_failed.contains(id).then(|| id.clone());
             if report.issues.len() > 1 {
                 report.message.push_str(&format!("（另有{}项待恢复）", report.issues.len() - 1));
             }
@@ -604,7 +609,31 @@ pub(crate) fn recover(root: &Path, sessions: &Sessions, unlock: Option<&str>) ->
         sessions.freeze();
         report.message = format!("运行或更新记录异常，已暂停整合包操作。请退出所有游戏，检查记录后重启启动器，{error:#}");
         report.unlock = None;
+        report.refetch = None;
         tracing::error!("{}", report.message);
     }
     report
+}
+
+pub(crate) fn refetch(deps: &Deps, ctx: &Context, id: &str) -> Result<()> {
+    let root = &deps.versions;
+    let (mut repair, _lease) = {
+        let _lock = COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut logs = pending(root)?;
+        let log = logs.drain(..).find(|log| log.tx() == id).context("修复记录已变化，请重新检查")?;
+        let Pending::Repair(repair) = log else { anyhow::bail!("仅支持同版本修复") };
+        let ids = [&*repair.version_id];
+        deps.sessions.block_versions(&ids, id, "请继续修复整合包")?;
+        let lease = deps.sessions.reserve_recovery(&ids, id)?;
+        for game in recovery::read_strict(&data(root)?.join("running_games.json"))? {
+            if game.version_id.eq_ignore_ascii_case(&repair.version_id) {
+                ensure!(!recovery::running(&game)?, "请先退出游戏");
+            }
+        }
+        (repair, lease)
+    };
+    repair.refetch(deps, ctx)?;
+    deps.sessions.clear_blocks(id);
+    ctx.finish("已重新获取官方文件并完成修复");
+    Ok(())
 }

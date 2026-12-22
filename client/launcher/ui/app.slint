@@ -133,7 +133,7 @@ export component AppWindow inherits Window {
     in property <int> install-runtime-index;
     in property <[ContentRow]> install-contents;
     in-out property <bool> install-missing;
-    // J4c room pack install confirmation; plaza-install: 0 hidden, 1 安装, 2 安装中, 3 重新安装.
+    // J4c host pack install confirmation; plaza-install: 0 hidden, 1 安装, 2 安装中, 3 修复该版本.
     in-out property <bool> install-prompt;
     in property <string> install-prompt-name;
     in property <string> install-prompt-detail;
@@ -151,6 +151,7 @@ export component AppWindow inherits Window {
     in-out property <bool> copy-worlds;
     in-out property <bool> recycle-old;
     in property <string> recovery-message;
+    in property <bool> recovery-refetchable;
     in property <bool> recovery-unlockable;
     in-out property <bool> confirm-unlock;
     in property <int> plaza-install;
@@ -910,6 +911,8 @@ export component AppWindow inherits Window {
                 color: Theme.ink; vertical-alignment: center; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
             GlassButton { width: 100px; label: root.confirm-unlock ? "取消" : "重试恢复";
                 clicked => { if root.confirm-unlock {root.confirm-unlock = false;} else {root.pack-action("recovery.retry","");} } }
+            if root.recovery-refetchable: GlassButton { width: 186px; label: "重新获取官方文件并修复";
+                clicked => { root.pack-action("recovery.refetch",""); } }
             if root.recovery-unlockable: GlassButton { width: 110px; label: root.confirm-unlock ? "确认解锁" : "人工解锁";
                 clicked => { if root.confirm-unlock {root.pack-action("recovery.unlock","");} root.confirm-unlock = !root.confirm-unlock; } }
         }

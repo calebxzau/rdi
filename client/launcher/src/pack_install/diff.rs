@@ -118,7 +118,7 @@ struct Base {
     names: BTreeMap<String, String>,
     files: BTreeMap<String, Digest>,
 }
-fn base(deps: &Deps, root: &Path, id: &str, version: &str) -> Result<Base> {
+fn base(deps: &Deps, root: &Path, id: &str, version: &str, repair: bool) -> Result<Base> {
     let mut b = Base::default();
     let files = if let Some(local) = exact(root, id, version)? {
         b.exact = true;
@@ -128,6 +128,7 @@ fn base(deps: &Deps, root: &Path, id: &str, version: &str) -> Result<Base> {
         }
         local.official_client_files
     } else {
+        ensure!(!repair, "缺少可信的安装记录，已保留原目录。请备份并移走目录后重新安装");
         let old = match migration_snapshot(deps, id, version).and_then(|s| remote_plan(s, true)) {
             Ok(old) => old,
             Err(error) => {
@@ -215,6 +216,17 @@ pub(super) struct Decisions {
     pub backup: String,
 }
 impl Decisions {
+    pub(super) fn recovery(root: &Path, snapshot: &InstallSnapshot, missing: &HashSet<String>) -> Self {
+        let mut d = Self::default();
+        d.old = Some(root.to_owned());
+        for file in &snapshot.manifest.files {
+            if !missing.contains(&file.path) {
+                d.outputs.insert(file.path.clone(), None);
+            }
+        }
+        d
+    }
+
     pub fn output<'a>(&'a self, path: &'a str) -> Option<&'a str> {
         self.outputs.get(path).map_or(Some(path), |p| p.as_deref())
     }
@@ -378,7 +390,10 @@ pub(super) fn decide_content(deps: &Deps, plan: &Plan, cancel: &Cancellation) ->
     if !update.migrate_user_data && !update.repair {
         return Ok(d);
     }
-    let b = base(deps, &root, id, version)?;
+    if update.repair {
+        ensure!(crate::local_packs::installed_version(&root), "本地版本不完整或已停用，请备份并移走目录后重新安装");
+    }
+    let b = base(deps, &root, id, version, update.repair)?;
     let marks = if update.repair {
         HashSet::new()
     } else {

@@ -55,7 +55,7 @@ export component InstallPackDialog inherits GlassSurface {
             if root.step == 1: Text { text: root.direct ? root.pack-title : "请选择" + root.title-or-pack + "下载方式"; color: Theme.ink; font-size: 16px; wrap: word-wrap; }
             if root.step == 1 && root.detail != "": Text { text: root.detail; color: #526050; font-size: 14px; wrap: word-wrap; }
             if root.step == 1 && root.estimate != "": Text { text: root.estimate; font-size: 14px; color: Theme.ink; wrap: word-wrap; }
-            if root.repair: Text { text: "重新检查官方文件，保留个人设置和单人存档。"; font-size: 14px; color: Theme.ink; }
+            if root.repair: Text { text: "同步官方文件，保留个人设置和单人存档。冲突文件将备份到版本目录下的.rdi/update-backups/。"; font-size: 14px; color: Theme.ink; wrap: word-wrap; }
             if root.upgrade: CheckBox { text: "保留版本" + root.source-version + "的个人数据与设置"; checked <=> root.migrate-data; toggled => {root.reestimate();} }
             if root.upgrade: CheckBox { text: "更新后将旧版本移入回收站"; checked <=> root.recycle-old;
                 enabled: root.migrate-data && root.recycle-reason == ""; }

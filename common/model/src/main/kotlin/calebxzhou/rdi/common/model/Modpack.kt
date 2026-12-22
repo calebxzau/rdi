@@ -74,6 +74,7 @@ class Modpack(
         @Contextual
         val uploaderId: ObjectId? =null,
         val baseWorld: BaseWorldBinding? = null,
+        val publicationId: String? = null,
 
     ) {
         @Serializable

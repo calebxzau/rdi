@@ -13,9 +13,9 @@ mod repair;
 mod sources;
 pub(crate) use sources::linked;
 
-// Production gates stay closed until the recovery and real-game acceptance runs.
 pub(crate) const REPLACEMENT_ENABLED: bool = cfg!(test);
-pub(crate) const REPAIR_ENABLED: bool = cfg!(test);
+// Controls new same-version repairs. Existing repair transactions can always resume.
+pub(crate) const REPAIR_ENABLED: bool = true;
 pub(crate) const AUTO_ENTER_ENABLED: bool = false;
 
 impl Update {
@@ -175,7 +175,8 @@ struct LocalSource {
     embedded_names: BTreeMap<String, String>,
 }
 
-/// An upload archive to install where it was built (`installBuiltClientZipTask2`).
+/// Reproduce legacy unregistered installations for migration tests.
+#[cfg(test)]
 pub struct LocalInstall {
     pub modpack_id: String,
     pub version: String,
@@ -191,6 +192,7 @@ pub struct LocalInstall {
 
 /// `installBuiltClientZipTask2` inside a running task: the steps after the download, with the
 /// archive extracted in layers and embedded mods under their names in the pack.
+#[cfg(test)]
 pub fn install_local(deps: &Deps, ctx: &Context, request: LocalInstall) -> Result<()> {
     let modpack_id = request.modpack_id.to_ascii_lowercase();
     check_ids(&modpack_id, &request.version)?;
@@ -235,7 +237,7 @@ fn local_mod_name(m: &mods::Mod, embedded: &BTreeMap<String, String>) -> String 
         .unwrap_or(name)
 }
 
-fn snapshot(deps: &Deps, id: &str, version: &str) -> Result<InstallSnapshot> {
+pub(crate) fn snapshot(deps: &Deps, id: &str, version: &str) -> Result<InstallSnapshot> {
     let snap: InstallSnapshot = deps.runtime.block_on(
         deps.server
             .get(&format!("/modpack/{id}/version/{}/install-snapshot", encode_segment(version))),
@@ -513,6 +515,35 @@ pub fn option_overrides(mc_version: &str) -> Vec<(&'static str, &'static str)> {
     out
 }
 
+pub(crate) fn has_baseline(deps: &Deps, id: &str, version: &str) -> Result<bool> {
+    check_ids(id, version)?;
+    let root = diff::safe(&deps.versions, &version_id(id, version))?;
+    Ok(crate::local_packs::installed_version(&root) && diff::exact(&root, id, version)?.is_some())
+}
+
+/// Upload and plaza installs share the installer, but only a plaza install may follow a newer snapshot.
+pub(crate) fn install_published(deps: &Deps, ctx: &Context, snap: InstallSnapshot) -> Result<bool> {
+    let (id, version) = (&snap.modpack_id, &snap.version);
+    check_ids(id, version)?;
+    let target = version_id(id, version);
+    let _lease = deps.sessions.reserve_pack_mutation(&[&target], crate::play::MutationKind::Install)?;
+    let root = diff::safe(&deps.versions, &target)?;
+    let repair = root.try_exists()?;
+    let update = Update { repair, ..Default::default() };
+    update.check_release()?;
+    let include_extras = if repair {
+        ensure!(crate::local_packs::installed_version(&root), "本地版本不完整或已停用，请备份并移走目录后重新安装");
+        diff::exact(&root, id, version)?.context("缺少可信的安装记录，已保留原目录，请备份并移走后重新安装")?.include_extras
+    } else {
+        true
+    };
+    let mut plan = remote_plan(snap, include_extras)?;
+    plan.rows = false;
+    plan.update = update;
+    install_locked(deps, &plan, ctx, &target, true)?;
+    Ok(repair)
+}
+
 fn install(deps: &Deps, plan: &Plan, ctx: &Context) -> Result<()> {
     let version_id = version_id(&plan.modpack_id, &plan.version);
     use crate::play::MutationKind;
@@ -530,6 +561,10 @@ fn install(deps: &Deps, plan: &Plan, ctx: &Context) -> Result<()> {
         MutationKind::Install
     };
     let _lease = deps.sessions.reserve_pack_mutation(&ids, kind)?;
+    install_locked(deps, plan, ctx, &version_id, false)
+}
+
+fn install_locked(deps: &Deps, plan: &Plan, ctx: &Context, version_id: &str, pinned: bool) -> Result<()> {
     std::fs::create_dir_all(&deps.versions)?;
     diff::safe(&deps.versions, "")?;
     if !plan.update.repair {
@@ -565,6 +600,7 @@ fn install(deps: &Deps, plan: &Plan, ctx: &Context) -> Result<()> {
         }
         match result? {
             None => return Ok(()),
+            Some(_) if pinned => anyhow::bail!("广场版本已变化，已停止自动同步。请从广场确认修复到当前版本"),
             Some(latest) if attempt == 0 => {
                 ctx.progress("版本内容已变化，正在重新准备", None);
                 let mut next = remote_plan(latest, plan.include_extras)?;
@@ -743,11 +779,12 @@ fn install_into(deps: &Deps, plan: &Plan, ctx: &Context, version_id: &str, stagi
     if let Some(snap) = &plan.snapshot {
         let baseline = write_baseline(plan, snap, staging, &requests, &extra_requests, skipped, cancel)?;
         let latest = snapshot(deps, &plan.modpack_id, &plan.version)?;
-        if latest.install_revision != snap.install_revision || latest.mc_ver != snap.mc_ver || latest.modloader != snap.modloader {
+        if latest.install_revision != snap.install_revision || latest.mc_ver != snap.mc_ver || latest.modloader != snap.modloader
+            || latest.publication_id != snap.publication_id {
             return Ok(Some(latest));
         }
         if plan.update.repair {
-            repair::commit(deps, plan, &decisions, run, cancel, baseline)?;
+            repair::commit(deps, plan, &decisions, run, ctx, baseline)?;
             ctx.progress("写入完成", Some(1.));
             return Ok(None);
         }

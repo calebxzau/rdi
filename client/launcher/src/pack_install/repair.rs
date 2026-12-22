@@ -110,12 +110,65 @@ fn replace(src: &Path, dest: &Path, tx: &str) -> Result<()> {
     Ok(())
 }
 
+// Publish only a fully verified file. A colliding backup stays intact and the journal's
+// transaction id gives the alternate copy a stable name across restarts.
+fn publish_backup(src: &Path, root: &Path, rel: &str, tx: &str, d: &Digest, cancel: &Cancellation) -> Result<()> {
+    let mut dst = safe(root, rel)?;
+    if diff::matches(&dst, d, cancel)? {
+        return Ok(());
+    }
+    if dst.try_exists()? {
+        let name = dst.file_name().and_then(|n| n.to_str()).context("备份文件名无效")?;
+        dst = safe(dst.parent().context("备份目录无效")?, &format!("recovered-{tx}/{name}"))?;
+        if diff::matches(&dst, d, cancel)? {
+            return Ok(());
+        }
+    }
+    let parent = dst.parent().context("备份目录无效")?;
+    fs::create_dir_all(parent)?;
+    let temp = safe(parent, &format!(".rdi-{tx}.tmp"))?;
+    if temp.try_exists()? {
+        fs::remove_file(&temp)?;
+    }
+    let mut file = fs::File::create_new(&temp)?;
+    std::io::copy(&mut fs::File::open(src)?, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    ensure!(diff::matches(&temp, d, cancel)?, "备份写入不完整 {rel}");
+    // Both names refer only to our private copy. Never replace a file created concurrently.
+    fs::hard_link(&temp, &dst).with_context(|| format!("无法保存备份 {}", dst.display()))?;
+    fs::remove_file(&temp)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_backup_never_overwrites_or_blocks_a_retry() -> Result<()> {
+    let dir = crate::test_dir::TestDir::new("rdi-repair-backup");
+    let tx = uuid::Uuid::now_v7().to_string();
+    let src = dir.join("prepared");
+    fs::write(&src, b"personal")?;
+    let rel = ".rdi/update-backups/v/config/file";
+    let dst = dir.join(rel);
+    fs::create_dir_all(dst.parent().unwrap())?;
+    fs::write(&dst, b"partial")?;
+    let cancel = Cancellation::default();
+    let d = Digest::new(Algorithm::Sha1, &digests::hash(&src, Algorithm::Sha1, &cancel)?)?;
+    for _ in 0..2 {
+        publish_backup(&src, &dir, rel, &tx, &d, &cancel)?;
+    }
+    assert_eq!(fs::read(&dst)?, b"partial");
+    assert_eq!(fs::read(dst.parent().unwrap().join(format!("recovered-{tx}/file")))?, b"personal");
+    Ok(())
+}
+
 fn jar_ids(
     root: &Path,
     prepared: Option<&Path>,
     files: &BTreeMap<String, Digest>,
     removed: &[String],
     plan: Option<&Plan>,
+    context: Option<&Context>,
 ) -> Result<Vec<String>> {
     let mut ids = HashSet::new();
     let mut official = HashSet::new();
@@ -129,6 +182,7 @@ fn jar_ids(
         ensure!(diff::claim_jar(&mut ids, &path), "官方模组重复 {p}");
     }
     let records = diff::records_in(root)?;
+    let mut personal_ids = HashSet::new();
     let mut conflicts = vec![];
     let mut names = fs::read_dir(safe(root, "mods")?)?
         .map(|e| Ok(e?.file_name().into_string().map_err(|_| anyhow::anyhow!("模组名称无效"))?))
@@ -141,11 +195,19 @@ fn jar_ids(
             continue;
         }
         let path = safe(root, &p)?;
-        if path.is_file()
-            && (plan.is_some_and(|plan| diff::project_conflict(&key, records.get(&key), plan))
-                || !diff::claim_jar(&mut ids, &path))
-        {
+        if !path.is_file() {
+            continue;
+        }
+        let meta = crate::upload::jar_meta::read(&path);
+        if plan.is_some_and(|plan| diff::project_conflict(&key, records.get(&key), plan))
+            || meta.as_ref().is_some_and(|m| m.mod_ids.iter().any(|id| ids.contains(id))) {
             conflicts.push(p);
+        } else if let (Some(ctx), Some(meta)) = (context, meta) {
+            for id in meta.mod_ids {
+                if !personal_ids.insert(id.clone()) {
+                    ctx.warn(format!("自装Mod重复声明{id}，已保留，请检查{p}"));
+                }
+            }
         }
     }
     Ok(conflicts)
@@ -242,6 +304,131 @@ impl Repair {
         }
         Ok(())
     }
+    /// Rebuild only missing official payloads. Never run the normal diff against
+    /// a half-applied tree or infer ownership from what happens to remain there.
+    pub(super) fn refetch(&mut self, deps: &Deps, ctx: &Context) -> Result<()> {
+        let versions = &deps.versions;
+        let root = safe(versions, &self.version_id)?;
+        ensure!(self.phase != Phase::Completed && !self.group.is_empty(), "请先重试本地恢复");
+        let scratch = safe(&root, &format!(".rdi/refetch-{}", self.tx_id))?;
+        remove_tree(&scratch)?;
+        fs::create_dir_all(&scratch)?;
+        let result = self.prepare_missing(deps, ctx, &root, &scratch);
+        if let Err(error) = remove_tree(&scratch) {
+            tracing::warn!(%error, "清理重新获取的临时文件失败");
+        }
+        result?;
+        let _lock = COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.validate(versions, &self.log(versions)?)?;
+        ctx.cancel.begin_commit()?;
+        ctx.progress("正在应用修复，请稍候", None);
+        self.next = 0;
+        self.phase = Phase::Applying;
+        self.save(versions)?;
+        self.resume(versions, &Cancellation::default())
+    }
+
+    fn prepare_missing(&mut self, deps: &Deps, ctx: &Context, root: &Path, scratch: &Path) -> Result<()> {
+        let (id, version) = tx::validate_id(&self.version_id)?;
+        let cancel = &ctx.cancel;
+        let prepared = stage(&deps.versions, &self.version_id, &self.tx_id)?;
+        let check = |snap: &InstallSnapshot| -> Result<()> {
+            ensure!(snap.install_revision == self.target_install_revision && snap.mc_ver == self.mc_version,
+                "广场版本已变化，不能继续获取原版文件。已保留修复记录和备份");
+            Ok(())
+        };
+        ctx.progress("正在核对原修订和本地文件", None);
+        cancel.check()?;
+        let snap = snapshot(deps, &id, &version).context("原版暂不可用，已保留修复记录和备份")?;
+        check(&snap)?;
+        let plan = remote_plan(snap, self.include_extras)?;
+        let snap = plan.snapshot.as_ref().context("缺少快照")?;
+        let mut missing = HashSet::new();
+        let mut restore = BTreeMap::new();
+        let targets = requirements(&self.baseline)?;
+        // A surviving verified payload, backup or installed file is preferable to a download.
+        for (rel, hash) in &self.payload {
+            let d = Digest::new(Algorithm::Sha256, hash)?;
+            let staged = safe(&prepared, rel)?;
+            if diff::matches(&staged, &d, cancel)? {
+                continue;
+            }
+            let spare = safe(root, &format!(".rdi/repair-copy-{}/{rel}", self.tx_id))?;
+            let actual = safe(root, rel)?;
+            if diff::matches(&spare, &d, cancel)? {
+                restore.insert(rel.clone(), spare);
+            } else if diff::matches(&actual, &d, cancel)? {
+                restore.insert(rel.clone(), actual);
+            } else {
+                ensure!(targets.contains_key(rel), "缺少玩家备份，不能从广场替代 {rel}");
+                missing.insert(rel.clone());
+            }
+        }
+        for (rel, d) in &targets {
+            if self.payload.contains_key(rel) || self.preserved.contains(rel) {
+                continue;
+            }
+            if !diff::matches(&safe(root, rel)?, d, cancel)? {
+                missing.insert(rel.clone());
+            }
+        }
+        let decisions = diff::Decisions::recovery(root, snap, &missing);
+        sources::materialize(deps, ctx, &snap.manifest, scratch, &decisions)?;
+        let mods = plan.mods.iter().filter(|m| missing.contains(&format!("mods/{}", m.file_name()))).cloned().collect::<Vec<_>>();
+        let mut extras = Vec::new();
+        for extra in &plan.extras {
+            let rel = extra.target()?;
+            if missing.contains(&rel) && !safe(scratch, &rel)?.is_file() {
+                extras.push(extra.clone());
+            }
+        }
+        for (requests, dest) in [
+            (mod_download_requests(deps, &mods)?, scratch.join("mods")),
+            (extra_download_requests(deps, &extras)?, scratch.to_owned()),
+        ] {
+            if !requests.is_empty() {
+                fs::create_dir_all(&dest)?;
+                deps.runtime.block_on(cancellable(cancel, deps.store.materialize(&requests, &dest, cancel, &|_| {})))?;
+            }
+        }
+        for rel in missing {
+            let path = safe(scratch, &rel)?;
+            if rel == "config/fancymenu/options.txt" {
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(&path, FANCYMENU_OPTIONS)?;
+            } else if rel == "options.txt" {
+                // Never reconstruct lost player settings from default values.
+                let original = safe(root, &rel)?;
+                let options = fs::read_to_string(&original).context("缺少原有options.txt，请从备份恢复个人设置")?;
+                fs::write(&path, merge_options(&options, &option_overrides(&self.mc_version)))?;
+            }
+            ensure!(diff::matches(&path, &targets[&rel], cancel)?, "无法恢复原修订文件 {rel}");
+            let hash = digests::hash(&path, Algorithm::Sha256, cancel)?;
+            if let Some(old) = self.payload.get(&rel) {
+                ensure!(&hash == old, "修复副本摘要不一致 {rel}");
+            } else {
+                self.payload.insert(rel.clone(), hash);
+                self.replacements.push(rel.clone());
+            }
+            restore.insert(rel, path);
+        }
+        check(&snapshot(deps, &id, &version)?)?;
+        // Publish only verified additions. The previous journal remains usable until
+        // its atomic replacement, even if the process exits between copies.
+        for (rel, src) in restore {
+            cancel.check()?;
+            let staged = safe(&prepared, &rel)?;
+            let spare = safe(root, &format!(".rdi/repair-copy-{}/{rel}", self.tx_id))?;
+            let d = Digest::new(Algorithm::Sha256, &self.payload[&rel])?;
+            replace(&src, &staged, &self.tx_id)?;
+            ensure!(diff::matches(&staged, &d, cancel)?, "修复文件损坏 {rel}");
+            if !diff::matches(&spare, &d, cancel)? {
+                replace(&staged, &spare, &self.tx_id)?;
+            }
+        }
+        verify(root, Some(&prepared), &self.baseline, &self.mc_version, &self.preserved, cancel)
+    }
+
     pub fn resume(&mut self, versions: &Path, cancel: &Cancellation) -> Result<()> {
         let root = safe(versions, &self.version_id)?;
         let prepared = stage(versions, &self.version_id, &self.tx_id)?;
@@ -259,34 +446,33 @@ impl Repair {
             }
             if self.phase != Phase::Verifying {
                 verify(&root, Some(&prepared), &self.baseline, &self.mc_version, &self.preserved, cancel)?;
-                if !self.removed.is_empty() {
+                let mut pending_removals = HashSet::new();
+                for p in &self.removed {
+                    if safe(&root, p)?.try_exists()? {
+                        pending_removals.insert(p.clone());
+                    }
+                }
+                if !pending_removals.is_empty() {
                     let (id, ver) = tx::validate_id(&self.version_id)?;
                     let old = diff::exact(&root, &id, &ver)?.context("无法确认旧版官方文件")?;
                     let allowed = requirements(&old)?;
-                    ensure!(self.removed.iter().all(|p| allowed.contains_key(p)), "修复删除清单无效");
+                    ensure!(pending_removals.iter().all(|p| allowed.contains_key(p)), "修复删除清单无效");
                 }
                 self.phase = Phase::Applying;
                 self.save(versions)?;
                 for f in &self.backups {
                     let rel = format!("{BACKUPS}/{}", f.path);
                     let src = safe(&prepared, &rel)?;
-                    let dst = safe(&root, &rel)?;
                     let d = digest(f)?;
                     ensure!(diff::matches(&src, &d, cancel)?, "备份内容损坏");
-                    if !dst.try_exists()? {
-                        fs::create_dir_all(dst.parent().unwrap())?;
-                        let mut output = fs::File::create_new(&dst)?;
-                        std::io::copy(&mut fs::File::open(src)?, &mut output)?;
-                        output.sync_all()?;
-                    }
-                    ensure!(diff::matches(&dst, &d, cancel)?, "备份文件已变化");
+                    publish_backup(&src, &root, &rel, &self.tx_id, &d, cancel)?;
                 }
                 while self.next < self.replacements.len() {
                     cancel.check()?;
                     let p = &self.replacements[self.next];
                     let dst = safe(&root, p)?;
                     if !diff::matches(&dst, &Digest::new(Algorithm::Sha256, &self.payload[p])?, cancel)? {
-                        self.preserve(&root, p)?;
+                        self.preserve(&root, p).with_context(|| format!("无法备份 {p}，请关闭占用文件的程序"))?;
                         let src = safe(&prepared, p)?;
                         // Never overwrite a file recreated between the rename and publication.
                         fs::create_dir_all(dst.parent().unwrap())?;
@@ -300,15 +486,15 @@ impl Repair {
                         self.save(versions)?;
                     }
                 }
-                for p in self.removed.iter().chain(&self.conflicts) {
-                    self.preserve(&root, p)?;
+                for p in self.removed.iter().filter(|p| pending_removals.contains(*p)).chain(&self.conflicts) {
+                    self.preserve(&root, p).with_context(|| format!("无法移走 {p}，请关闭占用文件的程序"))?;
                 }
                 self.phase = Phase::Verifying;
                 self.save(versions)?;
             }
             verify(&root, None, &self.baseline, &self.mc_version, &self.preserved, cancel)?;
             ensure!(
-                jar_ids(&root, None, &requirements(&self.baseline)?, &[], None)?.is_empty(),
+                jar_ids(&root, None, &requirements(&self.baseline)?, &[], None, None)?.is_empty(),
                 "修复后仍有重复模组"
             );
             for p in self.removed.iter().chain(&self.conflicts) {
@@ -345,9 +531,10 @@ pub(super) fn commit(
     plan: &Plan,
     d: &diff::Decisions,
     tx: &str,
-    cancel: &Cancellation,
+    ctx: &Context,
     baseline: InstalledManifest,
 ) -> Result<()> {
+    let cancel = &ctx.cancel;
     let _lock = COMMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = version_id(&plan.modpack_id, &plan.version);
     let root = safe(&deps.versions, &id)?;
@@ -374,7 +561,7 @@ pub(super) fn commit(
         });
     }
     let requirements_set: HashSet<_> = requirements(&baseline)?.into_keys().collect();
-    let conflicts = jar_ids(&root, Some(&prepared), &requirements(&baseline)?, &d.remove, Some(plan))?;
+    let conflicts = jar_ids(&root, Some(&prepared), &requirements(&baseline)?, &d.remove, Some(plan), Some(ctx))?;
     let mut payload = BTreeMap::new();
     let backup_paths = backups.iter().map(|b| format!("{BACKUPS}/{}", b.path)).collect::<Vec<_>>();
     for p in replacements.iter().chain(&backup_paths) {
@@ -408,7 +595,8 @@ pub(super) fn commit(
         phase: Phase::Preparing,
     };
     op.validate(&deps.versions, &op.log(&deps.versions)?)?;
-    cancel.check()?;
+    cancel.begin_commit()?;
+    ctx.progress("正在应用修复，请稍候", None);
     deps.sessions.block_versions(&[&id], tx, "请继续修复整合包")?;
     if let Err(e) = op.save(&deps.versions) {
         if matches!(op.log(&deps.versions)?.try_exists(), Ok(false)) {
@@ -416,7 +604,8 @@ pub(super) fn commit(
         }
         return Err(e);
     }
-    op.resume(&deps.versions, cancel)?;
+    op.resume(&deps.versions, &Cancellation::default())
+        .with_context(|| format!("修复未完成，请继续修复。备份位置 {}", root.join(BACKUPS).join(&op.group).display()))?;
     deps.sessions.clear_blocks(tx);
     Ok(())
 }
