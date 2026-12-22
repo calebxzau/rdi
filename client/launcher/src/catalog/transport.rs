@@ -211,6 +211,7 @@ impl HttpTransport {
                 Ok((200..=299, _, v)) if valid_shape(p, path, &v)
                     || (self.read_only_search && file_list_envelope(p, path, &v)) => return Ok(v),
                 Ok((401 | 403, _, _)) => return Err(CatalogError::Unauthorized(p).into()),
+                Ok((404, _, _)) if self.read_only_search => return Err(CatalogError::NotFound(p).into()),
                 Ok((429, retry, _)) => return Err(CatalogError::RateLimited(p, retry).into()),
                 Ok((502..=504, _, _)) if attempt == 0 => {}
                 Err(ref e)
@@ -374,6 +375,10 @@ fn valid_shape(platform: Platform, path: &str, value: &Value) -> bool {
         value
             .as_array()
             .is_some_and(|a| a.iter().all(|v| project(v, false)))
+    } else if path.starts_with("project/") && path.ends_with("/members") {
+        value.as_array().is_some_and(|members| members.iter().all(|m| {
+            m["user"]["username"].is_string() || m["user"]["name"].is_string()
+        }))
     } else if path == "versions" || path.ends_with("/version") {
         value
             .as_array()
@@ -439,6 +444,22 @@ mod tests {
         t.official[1] = official;
         t.hedge_delay = hedge;
         t
+    }
+
+    #[tokio::test]
+    async fn lookup_accepts_member_lists_and_distinguishes_project_404() {
+        let members = serde_json::json!([{"user":{"username":"Ada"}}]);
+        let (official, _) = serve_body(members.to_string(), 200, Duration::ZERO).await;
+        let mut t = transport(String::new(), official, Duration::ZERO);
+        t.prefer_mirror = false;
+        t.read_only_search = true;
+        let mr = Platform::Modrinth;
+        let path = "project/Ab12/members";
+        assert_eq!(t.request(mr, Method::GET, path, vec![], None).await.unwrap(), members);
+        assert!(!valid_shape(mr, path, &serde_json::json!([{"id":"not-a-member"}])));
+        t.official[1] = serve_body("{}".into(), 404, Duration::ZERO).await.0;
+        let err = t.request(mr, Method::GET, "project/unknown", vec![], None).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<CatalogError>(), Some(CatalogError::NotFound(Platform::Modrinth))));
     }
 
     #[tokio::test]

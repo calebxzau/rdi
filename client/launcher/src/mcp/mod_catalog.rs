@@ -1,13 +1,17 @@
-use super::tools::{Context, signed_in};
+use super::{
+    catalog_cursor,
+    tools::{Context, signed_in},
+};
 use crate::{
-    catalog::search::{Source, compatible, valid_id},
-    catalog::{self, Channel, FileRequest, Platform, ProjectRef, Target},
+    catalog::search::{ProjectQuery, Source, clean, compatible, search_window, valid_id},
+    catalog::{self, Channel, FileRequest, Platform, ProjectRef, Sort, Target},
     digests::Algorithm,
     import::scanner,
     pack_install::mods::Mod,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 fn project(platform: &str, id: &str) -> Result<ProjectRef> {
     let platform = match platform {
@@ -91,13 +95,19 @@ pub fn schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,
         "properties":{"query":text,"platform":{"type":"string","enum":["mr","cf"]},
-            "project_id":text,"minecraft":text,"loader":text,"draft_id":text},
+            "project_id":text,"minecraft":text,"loader":text,"draft_id":text,
+            "sort":{"type":"string","enum":["default","downloads","updated"],"default":"default",
+                "description":"Platform default (Modrinth relevance, CurseForge Featured), downloads or last update."},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"default":10,"description":"Projects per platform."},
+            "cursor":text},
         "oneOf":[
-            {"required":["query"],"not":{"anyOf":[{"required":["platform"]},{"required":["project_id"]}]}},
-            {"required":["platform","project_id"],"not":{"required":["query"]},
+            {"required":["query"],"not":{"required":["project_id"]}},
+            {"required":["platform","project_id"],
+                "not":{"anyOf":[{"required":["query"]},{"required":["sort"]},{"required":["limit"]},{"required":["cursor"]}]},
+                "dependentRequired":{"minecraft":["loader"]},
                 "anyOf":[{"required":["draft_id"]},{"required":["minecraft","loader"]}]}
         ],
-        "dependentRequired":{"minecraft":["loader"],"loader":["minecraft"]}
+        "dependentRequired":{"loader":["minecraft"]}
     })
 }
 
@@ -131,37 +141,63 @@ fn normalize(mc: &str, loader: &str) -> Result<Target, Value> {
     })
 }
 
-enum Request<'a> {
-    Projects(&'a str, Option<Target>),
+#[derive(serde::Serialize)]
+struct Discovery {
+    query: ProjectQuery,
+    sort: Sort,
+    platform: Option<Platform>,
+}
+
+type Offsets = BTreeMap<Platform, usize>;
+enum Request {
+    Projects(Discovery, Offsets),
     Files(ProjectRef, Target),
 }
 
-async fn parse<'a>(ctx: &Context, args: &'a Value) -> Result<Request<'a>, Value> {
+async fn parse(ctx: &Context, args: &Value) -> Result<Request, Value> {
     let invalid = |field: &str, msg: &str| error("invalid_arguments", field, msg);
     // tools::check_call has already rejected non-objects.
+    let limit = args
+        .get("limit")
+        .map_or(Some(10), Value::as_u64)
+        .filter(|n| (1..=50).contains(n))
+        .ok_or_else(|| invalid("limit", "Provide a per-platform integer limit from 1 to 50."))?;
     for (name, value) in args.as_object().unwrap() {
+        if name == "limit" {
+            continue;
+        }
         if !matches!(
             name.as_str(),
-            "query" | "platform" | "project_id" | "minecraft" | "loader" | "draft_id"
+            "query" | "platform" | "project_id" | "minecraft" | "loader" | "draft_id" | "sort" | "cursor"
         ) {
-            return Err(invalid(
-                "arguments",
-                "Only query, platform, project_id, minecraft, loader and draft_id are supported.",
-            ));
+            return Err(invalid("arguments", "Unsupported mod_search argument."));
         }
         if value.as_str().is_none_or(|v| v.trim().is_empty()) {
             return Err(invalid(name, "Provide a non-blank string or omit the field."));
         }
     }
     let get = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim);
-    let project = match (get("query"), get("platform"), get("project_id")) {
-        (Some(_), None, None) => None,
-        (None, Some(platform), Some(id)) => {
-            let p = match platform {
-                "mr" => Platform::Modrinth,
-                "cf" => Platform::CurseForge,
-                _ => return Err(invalid("platform", "Use mr or cf.")),
-            };
+    let platform = match get("platform") {
+        Some("mr") => Some(Platform::Modrinth),
+        Some("cf") => Some(Platform::CurseForge),
+        None => None,
+        _ => return Err(invalid("platform", "Use mr or cf.")),
+    };
+    let sort = match get("sort") {
+        None | Some("default") => Sort::Relevance,
+        Some("downloads") => Sort::Downloads,
+        Some("updated") => Sort::Updated,
+        _ => return Err(invalid("sort", "Use default, downloads or updated.")),
+    };
+    let project = match (get("query"), platform, get("project_id")) {
+        (Some(_), _, None) => None,
+        (None, Some(p), Some(id)) => {
+            if ["sort", "limit", "cursor"].iter().any(|k| args.get(*k).is_some()) {
+                return Err(invalid(
+                    "sort/limit/cursor",
+                    "Only project searches accept sort, limit and cursor.",
+                ));
+            }
             if !valid_id(p, id) {
                 return Err(error(
                     "invalid_project",
@@ -177,14 +213,26 @@ async fn parse<'a>(ctx: &Context, args: &'a Value) -> Result<Request<'a>, Value>
         _ => {
             return Err(invalid(
                 "query/platform/project_id",
-                "Provide either query alone or both platform and project_id.",
+                "Provide query with optional platform, or both platform and project_id for files.",
             ));
         }
     };
-    let mut t = match (get("minecraft"), get("loader")) {
+    let minecraft = get("minecraft");
+    let mut t = match (minecraft, get("loader")) {
         (Some(mc), Some(l)) => Some(normalize(mc, l)?),
+        (Some(mc), None) if project.is_none() => {
+            if !catalog::lookup::valid_minecraft(mc) {
+                return Err(invalid("minecraft", "Provide a Minecraft version such as 1.20.1."));
+            }
+            None
+        }
         (None, None) => None,
-        _ => return Err(invalid("minecraft/loader", "Provide both minecraft and loader or omit both.")),
+        _ => {
+            return Err(invalid(
+                "minecraft/loader",
+                "A loader requires minecraft. Files require a complete target or draft_id.",
+            ));
+        }
     };
     if let Some(id) = get("draft_id") {
         signed_in(ctx)
@@ -198,7 +246,7 @@ async fn parse<'a>(ctx: &Context, args: &'a Value) -> Result<Request<'a>, Value>
             )
         })?;
         let draft = normalize(scanner::version_label(&mc), &l)?;
-        if t.as_ref().is_some_and(|explicit| explicit != &draft) {
+        if minecraft.is_some_and(|mc| mc != draft.minecraft) || t.as_ref().is_some_and(|explicit| explicit != &draft) {
             return Err(error(
                 "target_conflict",
                 "draft_id",
@@ -212,7 +260,40 @@ async fn parse<'a>(ctx: &Context, args: &'a Value) -> Result<Request<'a>, Value>
             p,
             t.ok_or_else(|| invalid("minecraft/loader", "File queries need minecraft and loader or draft_id."))?,
         )),
-        None => Ok(Request::Projects(get("query").unwrap(), t)),
+        None => {
+            let discovery = Discovery {
+                query: ProjectQuery {
+                    query: get("query").unwrap().to_owned(),
+                    minecraft: t
+                        .as_ref()
+                        .map(|t| t.minecraft.clone())
+                        .or_else(|| minecraft.map(str::to_owned)),
+                    loader: t.map(|t| t.loader.to_ascii_lowercase()),
+                    limit: limit as usize,
+                },
+                sort,
+                platform,
+            };
+            let allowed = |p| platform.is_none_or(|selected| selected == p);
+            let offsets = if let Some(token) = get("cursor") {
+                catalog_cursor::decode::<Offsets>(&discovery, token)
+                    .filter(|offsets| !offsets.is_empty() && offsets.iter().all(|(&p, &n)| allowed(p) && n < search_window(p)))
+                    .ok_or_else(|| {
+                        error(
+                            "invalid_cursor",
+                            "cursor",
+                            "Reuse next_cursor with the same query and filters.",
+                        )
+                    })?
+            } else {
+                [Platform::Modrinth, Platform::CurseForge]
+                    .into_iter()
+                    .filter(|&p| allowed(p))
+                    .map(|p| (p, 0))
+                    .collect()
+            };
+            Ok(Request::Projects(discovery, offsets))
+        }
     }
 }
 fn short(p: Platform) -> &'static str {
@@ -222,7 +303,7 @@ fn short(p: Platform) -> &'static str {
     }
 }
 
-fn response<T>(mode: &str, t: Option<&Target>, sources: &[Source<T>], items: Vec<Value>) -> Value {
+fn response<T>(mode: &str, t: Option<Value>, sources: &[Source<T>], items: Vec<Value>) -> Value {
     let mut issues = vec![];
     let mut rows = vec![];
     for s in sources {
@@ -248,7 +329,7 @@ fn response<T>(mode: &str, t: Option<&Target>, sources: &[Source<T>], items: Vec
     } else {
         "ok"
     };
-    let mut value = json!({"mode":mode,"target":t.map(external),"status":status,
+    let mut value = json!({"mode":mode,"target":t,"status":status,
         "sources":rows,"issues":issues,"truncated":sources.iter().any(|s|s.truncated)});
     value[mode] = Value::Array(items);
     if status == "error" {
@@ -262,16 +343,6 @@ fn response<T>(mode: &str, t: Option<&Target>, sources: &[Source<T>], items: Vec
     value
 }
 
-fn clean(s: &str, limit: usize) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(limit)
-        .collect()
-}
-
 async fn execute(context: &Context, a: &Value) -> Result<Value, Value> {
     let request = parse(context, a).await?;
     let search = context.search.get().await.map_err(|_| {
@@ -282,18 +353,36 @@ async fn execute(context: &Context, a: &Value) -> Result<Value, Value> {
         )
     })?;
     Ok(match request {
-        Request::Projects(q, t) => {
-            let sources = search.projects(q, t.as_ref()).await;
+        Request::Projects(discovery, offsets) => {
+            let q = &discovery.query;
+            let sources = search.projects(q, discovery.sort, &offsets).await;
             let mut rows = vec![];
             for rank in 0..sources.iter().map(|s| s.items.len()).max().unwrap_or(0) {
                 for s in &sources {
-                    if let Some(p) = s.items.get(rank) {
+                    if let Some(hit) = s.items.get(rank) {
+                        let p = &hit.project;
                         rows.push(json!({"platform":short(p.reference.platform),"project_id":p.reference.id,
-                            "name":clean(&p.name,160),"slug":p.slug,"summary":clean(&p.summary,400),"downloads":p.downloads}));
+                            "name":clean(&p.name,160),"slug":p.slug,"summary":clean(&p.summary,400),
+                            "authors":hit.authors,"categories":hit.categories,"downloads":hit.downloads,
+                            "updated_at":hit.updated_at,"url":hit.url}));
                     }
                 }
             }
-            response("projects", t.as_ref(), &sources, rows)
+            let target = q.minecraft.as_ref().map(|mc| json!({"minecraft":mc,"loader":q.loader}));
+            let mut out = response("projects", target, &sources, rows);
+            // Retry failed sources at their original offsets without replaying successful ones.
+            let mut next = Offsets::new();
+            if out["status"] != "error" {
+                for source in &sources {
+                    if source.status() == "error" {
+                        next.insert(source.platform, offsets[&source.platform]);
+                    } else if let Some(offset) = source.next {
+                        next.insert(source.platform, offset);
+                    }
+                }
+            }
+            out["next_cursor"] = json!((!next.is_empty()).then(|| catalog_cursor::encode(&discovery, &next)));
+            out
         }
         Request::Files(p, t) => {
             let source = search.files(&p, &t).await;
@@ -308,7 +397,7 @@ async fn execute(context: &Context, a: &Value) -> Result<Value, Value> {
                     })
                 })
                 .collect();
-            response("files", Some(&t), &[source], rows)
+            response("files", Some(external(&t)), &[source], rows)
         }
     })
 }

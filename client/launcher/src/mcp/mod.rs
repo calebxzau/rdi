@@ -8,9 +8,13 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod tools;
+mod catalog_cursor;
 mod mod_ops;
 mod draft_mods;
 mod mod_catalog;
+mod mod_get;
+#[cfg(test)]
+mod mod_get_tests;
 #[cfg(test)]
 mod mod_search_tests;
 mod preflight;

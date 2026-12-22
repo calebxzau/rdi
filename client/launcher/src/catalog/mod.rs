@@ -2,8 +2,10 @@
 #![allow(dead_code)]
 mod adapter;
 mod cache;
+pub(crate) mod description;
 pub mod disk;
 mod identity;
+pub(crate) mod lookup;
 pub mod models;
 pub mod search;
 pub mod transport;
@@ -628,12 +630,9 @@ impl Catalog {
                 authors: if cf { names("authors") } else { vec![] },
                 categories: names("categories"),
                 source_url: if cf {
-                    string(&v["links"], "websiteUrl")
+                    string(&v["links"], "sourceUrl")
                 } else {
-                    Some(format!(
-                        "https://modrinth.com/mod/{}",
-                        adapter::text(&v, "slug")
-                    ))
+                    string(&v, "source_url")
                 },
                 issues_url: string(
                     if cf { &v["links"] } else { &v },

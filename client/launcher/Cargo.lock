@@ -4589,6 +4589,7 @@ dependencies = [
  "fontique",
  "glam",
  "half",
+ "htmlparser",
  "http-body-util",
  "http-cache-semantics",
  "hyper",

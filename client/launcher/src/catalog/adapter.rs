@@ -90,7 +90,7 @@ pub struct Adapter {
     pub transport: Arc<dyn Transport>,
 }
 impl Adapter {
-    async fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<Value> {
+    pub(super) async fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<Value> {
         self.transport
             .request(self.platform, Method::GET, path, query, None)
             .await
@@ -530,7 +530,8 @@ impl Adapter {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<Project>, Option<usize>, Option<u64>)> {
-        let response = self.search_response(query, Some(target), sort, offset, limit).await?;
+        let filters = (Some(target.minecraft.as_str()), Some(target.loader.as_str()));
+        let response = self.search_response(query, filters, sort, offset, limit).await?;
         let cf = self.platform == Platform::CurseForge;
         let raw = array(&response[if cf { "data" } else { "hits" }]);
         let total = if cf {
@@ -555,7 +556,7 @@ impl Adapter {
     pub(super) async fn search_response(
         &self,
         query: &str,
-        target: Option<&Target>,
+        (minecraft, loader): (Option<&str>, Option<&str>),
         sort: Sort,
         offset: usize,
         limit: usize,
@@ -570,7 +571,7 @@ impl Adapter {
                 (
                     "sortField".into(),
                     match sort {
-                        Sort::Relevance => "1",
+                        Sort::Relevance => "1", // CurseForge Featured
                         Sort::Downloads => "6",
                         Sort::Updated => "3",
                     }
@@ -579,16 +580,20 @@ impl Adapter {
                 ("index".into(), offset.to_string()),
                 ("pageSize".into(), limit.to_string()),
             ];
-            if let Some(target) = target {
-                params.push(("gameVersion".into(), target.minecraft.clone()));
-                params.push(("modLoaderType".into(), cf_loader(&target.loader).to_string()));
+            if let Some(mc) = minecraft {
+                params.push(("gameVersion".into(), mc.to_owned()));
+            }
+            if let Some(loader) = loader {
+                params.push(("modLoaderType".into(), cf_loader(loader).to_string()));
             }
             params
         } else {
             let mut facets = vec![[String::from("project_type:mod")]];
-            if let Some(target) = target {
-                facets.push([format!("versions:{}", target.minecraft)]);
-                facets.push([format!("categories:{}", target.loader.to_lowercase())]);
+            if let Some(mc) = minecraft {
+                facets.push([format!("versions:{mc}")]);
+            }
+            if let Some(loader) = loader {
+                facets.push([format!("categories:{}", loader.to_lowercase())]);
             }
             vec![
                 ("query".into(), query.trim().into()),
@@ -706,7 +711,7 @@ impl Adapter {
         .into())
     }
 }
-fn cf_loader(loader: &str) -> u64 {
+pub(super) fn cf_loader(loader: &str) -> u64 {
     match loader.to_lowercase().as_str() {
         "forge" => 1,
         "fabric" => 4,

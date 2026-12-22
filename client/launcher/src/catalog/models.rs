@@ -262,6 +262,7 @@ pub struct DependencyGraph {
 pub enum CatalogError {
     Timeout,
     InvalidProject,
+    NotFound(Platform),
     Unauthorized(Platform),
     RateLimited(Platform, Option<u64>),
     Network(Platform),
@@ -275,6 +276,7 @@ impl std::fmt::Display for CatalogError {
         match self {
             Self::Timeout => write!(f, "Catalog query timed out"),
             Self::InvalidProject => write!(f, "Expected the exact id of a mod project"),
+            Self::NotFound(p) => write!(f, "{} resource not found", p.db()),
             Self::Unauthorized(p) => write!(f, "{} rejected the credentials", p.db()),
             Self::RateLimited(p, _) => write!(f, "{} rate limit exceeded", p.db()),
             Self::Network(p) => write!(f, "{} request failed", p.db()),

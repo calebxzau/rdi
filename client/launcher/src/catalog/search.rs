@@ -6,14 +6,14 @@ use super::{
     transport::{HttpTransport, Transport},
 };
 use anyhow::{Result, ensure};
+use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{sync::OnceCell, time::Instant};
 
-const PROJECTS: usize = 10;
 const PAGE: usize = 50;
 const MAX_PAGES: usize = 10;
 const DISPLAY: usize = 20;
@@ -59,6 +59,7 @@ pub struct Source<T> {
     pub platform: Platform,
     pub items: Vec<T>,
     pub truncated: bool,
+    pub next: Option<usize>,
     pub skipped: usize,
     pub reason: Option<&'static str>,
     pub retry_after_ms: Option<u64>,
@@ -70,6 +71,7 @@ impl<T> Source<T> {
             platform,
             items: vec![],
             truncated: false,
+            next: None,
             skipped: 0,
             reason: None,
             retry_after_ms: None,
@@ -109,10 +111,91 @@ struct Page<T> {
     unknown_end: bool,
 }
 
-// Search always starts at zero with relevance ordering. Only CF files vary by offset.
+#[derive(Clone, Hash, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectQuery {
+    pub query: String,
+    pub minecraft: Option<String>,
+    pub loader: Option<String>,
+    pub limit: usize,
+}
+
+pub fn search_window(platform: Platform) -> usize {
+    match platform {
+        Platform::CurseForge => 10_000, // index + pageSize
+        Platform::Modrinth => i32::MAX as usize,
+    }
+}
+
+pub fn clean(s: &str, limit: usize) -> String {
+    s.split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+#[derive(Clone)]
+pub struct Hit {
+    pub project: Project,
+    pub authors: Vec<String>,
+    pub categories: Vec<String>,
+    pub downloads: Option<u64>,
+    pub updated_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl Hit {
+    fn new(project: Project, row: &Value) -> Self {
+        let cf = project.reference.platform == Platform::CurseForge;
+        let names = |field: &str| -> Vec<String> {
+            row[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["name"].as_str().or_else(|| v.as_str()))
+                .map(|s| clean(s, 128))
+                .filter(|s| !s.is_empty())
+                .take(32)
+                .collect()
+        };
+        let authors = if cf {
+            names("authors")
+        } else {
+            row["author"]
+                .as_str()
+                .map(|s| clean(s, 128))
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect()
+        };
+        let url = if cf {
+            super::lookup::url(&row["links"]["websiteUrl"])
+                .filter(|url| url.len() <= 2048 && !url.contains(char::is_control))
+                .map(str::to_owned)
+        } else {
+            Some(format!("https://modrinth.com/mod/{}", project.slug))
+        };
+        Self {
+            project,
+            authors,
+            categories: names("categories"),
+            downloads: row[if cf { "downloadCount" } else { "downloads" }].as_u64(),
+            updated_at: row[if cf { "dateModified" } else { "date_modified" }]
+                .as_str()
+                .or_else(|| row["updated"].as_str())
+                .map(|s| clean(s, 64))
+                .filter(|s| !s.is_empty()),
+            url,
+        }
+    }
+}
+
 pub struct Search {
+    pub(crate) get: super::lookup::Lookup,
     transport: Arc<dyn Transport>,
-    queries: MemoryCache<(Platform, String, Option<Target>), Page<Project>>,
+    queries: MemoryCache<(Platform, ProjectQuery, std::mem::Discriminant<Sort>, usize), Page<Hit>>,
     projects: MemoryCache<ProjectRef, Project>,
     files: MemoryCache<(ProjectRef, Target, usize), Page<File>>,
 }
@@ -134,6 +217,7 @@ pub fn valid_id(platform: Platform, id: &str) -> bool {
 impl Search {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
+            get: super::lookup::Lookup::new(transport.clone()),
             transport,
             queries: MemoryCache::new(TTL, Duration::ZERO, 128),
             projects: MemoryCache::new(TTL, Duration::ZERO, 512),
@@ -148,36 +232,45 @@ impl Search {
         }
     }
 
-    pub async fn projects(&self, query: &str, target: Option<&Target>) -> [Source<Project>; 2] {
+    pub async fn projects(&self, query: &ProjectQuery, sort: Sort, offsets: &BTreeMap<Platform, usize>) -> Vec<Source<Hit>> {
         let end = Instant::now() + BUDGET;
-        let (mr, cf) = tokio::join!(
-            self.find(Platform::Modrinth, query, target, end),
-            self.find(Platform::CurseForge, query, target, end)
-        );
-        [mr, cf]
+        let run = |platform| async move {
+            let offset = *offsets.get(&platform)?;
+            Some(self.find(platform, query, sort, offset, end).await)
+        };
+        let (mr, cf) = tokio::join!(run(Platform::Modrinth), run(Platform::CurseForge));
+        mr.into_iter().chain(cf).collect()
     }
 
-    async fn find(&self, platform: Platform, query: &str, target: Option<&Target>, end: Instant) -> Source<Project> {
+    async fn find(&self, platform: Platform, query: &ProjectQuery, sort: Sort, offset: usize, end: Instant) -> Source<Hit> {
         let mut result = Source::new(platform);
         let adapter = self.adapter(platform);
-        let key = (platform, query.to_owned(), target.cloned());
+        let window = search_window(platform);
+        let limit = query.limit.min(window.saturating_sub(offset));
+        let key = (platform, query.clone(), std::mem::discriminant(&sort), offset);
         let page = self
             .queries
             .get_or_load_until(key, Some(end), |p| p.skipped == 0, async {
-                let response = adapter.search_response(query, target, Sort::Relevance, 0, PROJECTS).await?;
+                let filters = (query.minecraft.as_deref(), query.loader.as_deref());
+                let response = adapter.search_response(&query.query, filters, sort, offset, limit).await?;
                 let cf = platform == Platform::CurseForge;
                 let rows = response[if cf { "data" } else { "hits" }]
                     .as_array()
                     .ok_or(CatalogError::InvalidResponse(platform))?;
-                let total = if cf {
-                    &response["pagination"]["totalCount"]
-                } else {
-                    &response["total_hits"]
-                };
+                let pagination = if cf { &response["pagination"] } else { &response };
+                let total = pagination[if cf { "totalCount" } else { "total_hits" }].as_u64();
+                ensure!(
+                    pagination[if cf { "index" } else { "offset" }]
+                        .as_u64()
+                        .is_none_or(|i| i == offset as u64)
+                        && (!cf || pagination["resultCount"].as_u64().is_none_or(|n| n == rows.len() as u64)),
+                    CatalogError::InvalidResponse(platform)
+                );
+                let consumed = rows.len().min(limit);
                 let mut seen = HashSet::new();
                 let mut items = vec![];
                 let mut skipped = 0;
-                for row in rows {
+                for row in &rows[..consumed] {
                     if cf && row["gameId"].as_u64().is_some_and(|id| id != 432) {
                         continue;
                     }
@@ -187,7 +280,7 @@ impl Search {
                     };
                     if !valid_id(platform, &p.reference.id)
                         || p.name.trim().is_empty()
-                        || p.slug.is_empty()
+                        || !super::lookup::valid_slug(&p.slug)
                         || (cf && (!row["gameId"].is_u64() || !row["classId"].is_u64()))
                         || (!cf && !row["project_type"].is_string())
                     {
@@ -195,27 +288,26 @@ impl Search {
                         continue;
                     }
                     if p.kind == ContentType::Mod && seen.insert(p.reference.clone()) {
-                        items.push(p);
+                        items.push(Hit::new(p, row));
                     }
                 }
-                ensure!(
-                    rows.is_empty() || skipped < rows.len(),
-                    CatalogError::InvalidResponse(platform)
-                );
-                let more = total.as_u64().is_none_or(|n| n > rows.len() as u64) || items.len() > PROJECTS;
-                items.truncate(PROJECTS);
+                ensure!(rows.is_empty() || skipped < consumed, CatalogError::InvalidResponse(platform));
+                let next = offset + consumed;
+                let more = rows.len() > consumed || total.is_none_or(|n| n > next as u64);
+                let can_advance = consumed > 0 && next < window;
                 Ok(Some(Page {
                     items,
                     skipped,
-                    next: None,
-                    unknown_end: more,
+                    next: (more && can_advance).then_some(next),
+                    unknown_end: more && !can_advance,
                 }))
             })
             .await;
         match page {
             Ok(Some(p)) => {
                 result.items = p.items;
-                result.truncated = p.unknown_end;
+                result.truncated = p.unknown_end || p.next.is_some();
+                result.next = p.next;
                 result.skipped = p.skipped;
                 if p.skipped > 0 {
                     result.reason = Some("incomplete_metadata");

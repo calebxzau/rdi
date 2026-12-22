@@ -206,7 +206,7 @@ where
         })
     }
 }
-fn mock(respond: impl Fn(&str, Value) -> anyhow::Result<Value> + Send + Sync + 'static) -> tools::Context {
+pub(super) fn mock(respond: impl Fn(&str, Value) -> anyhow::Result<Value> + Send + Sync + 'static) -> tools::Context {
     let (mut ctx, _) = context_with_ui();
     let transport = Arc::new(Mock(respond));
     ctx.search = Handle::new(move || Ok(Search::new(transport.clone())));
@@ -328,16 +328,30 @@ fn invalid_inputs_and_draft_conflicts_stop_before_initialization() {
         json!({"query":"x","extra":true}),
         json!({"query":"x","draft_id":null}),
         json!({"query":"x","draft_id":" "}),
-        json!({"query":"x","platform":"mr"}),
+        json!({"query":"x","platform":"other"}),
+        json!({"query":"x","sort":"relevance"}),
+        json!({"query":"x","limit":0}),
+        json!({"query":"x","limit":51}),
+        json!({"query":"x","limit":1.5}),
+        json!({"query":"x","limit":"1"}),
+        json!({"query":"x","cursor":""}),
+        json!({"query":"x","loader":"forge"}),
+        json!({"query":"x","minecraft":"1.20.1 OR versions:1.21"}),
         json!({"query":"x","project_id":"abc","platform":"cf"}),
         json!({"project_id":"1"}),
         json!({"platform":"cf"}),
-        json!({"query":"x","minecraft":"1.20.1"}),
+        json!({"platform":"mr","project_id":"Ab12","minecraft":"1.20.1"}),
         json!({"project_id":"p","platform":"mr"}),
         json!({"draft_id":id,"query":"x","loader":"forge"}),
     ] {
         check(args, "invalid_arguments");
     }
+    for (field, value) in [("limit", json!(5)), ("sort", json!("default")), ("cursor", json!("x"))] {
+        let mut args = files();
+        args[field] = value;
+        check(args, "invalid_arguments");
+    }
+    check(json!({"query":"x","cursor":"bad"}), "invalid_cursor");
     for (p, id) in [("cf", "0"), ("cf", "-3"), ("cf", "abc"), ("mr", "a-b"), ("mr", "../")] {
         check(
             json!({"platform":p,"project_id":id,"minecraft":"1.20.1","loader":"forge"}),
@@ -351,11 +365,183 @@ fn invalid_inputs_and_draft_conflicts_stop_before_initialization() {
     let server = FakeServer::new(vec![]);
     signed_in(&ui, &server);
     check(json!({"query":"x","draft_id":"gone"}), "draft_unavailable");
+    check(json!({"query":"x","draft_id":id,"minecraft":"1.21.1"}), "target_conflict");
     check(
         json!({"query":"x","draft_id":id,"minecraft":"1.20.1","loader":"Fabric"}),
         "target_conflict",
     );
     assert_eq!(attempts.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn discovery_projects_use_search_metadata_and_version_only_filters() {
+    let ctx = mock(|path, args| {
+        Ok(match path {
+            "search" => {
+                assert_eq!(args["limit"], "50");
+                assert_eq!(args["index"], "updated");
+                assert_eq!(args["facets"], r#"[["project_type:mod"],["versions:1.19.2"]]"#);
+                json!({"hits":[{"project_id":"xyz","slug":"abc.v2","title":"ABC","project_type":"mod","author":" Dev\n Name ",
+                    "categories":["forge"," magic "],"date_modified":"2024-01-01","downloads":12},project()],"total_hits":2})
+            }
+            "mods/search" => {
+                assert_eq!(args["pageSize"], "50");
+                assert_eq!(args["sortField"], "3");
+                assert_eq!(args["gameVersion"], "1.19.2");
+                assert!(args.get("modLoaderType").is_none());
+                json!({"data":[{"gameId":432,"classId":6,"id":2,"slug":"example","name":"Example",
+                    "authors":[{"name":"Alice"},{"name":"Bob"}],"categories":[{"name":"Magic"}],
+                    "dateModified":"2024-03-01","links":{"websiteUrl":"https://www.curseforge.com/minecraft/mc-mods/example"}}],
+                    "pagination":{"totalCount":1}})
+            }
+            _ => panic!("unexpected metadata request {path}"),
+        })
+    });
+    let args = json!({"query":"x","minecraft":"1.19.2","sort":"updated","limit":50});
+    let v = super::mod_catalog::search(&ctx, &args).await;
+    assert_eq!(v["target"], json!({"minecraft":"1.19.2","loader":null}));
+    assert_eq!(v["next_cursor"], Value::Null);
+    let p = &v["projects"];
+    assert_eq!(p[0]["authors"], json!(["Dev Name"]));
+    assert_eq!(p[0]["categories"], json!(["forge", "magic"]));
+    assert_eq!(p[0]["updated_at"], "2024-01-01");
+    assert_eq!(p[0]["url"], "https://modrinth.com/mod/abc.v2");
+    assert_eq!(p[1]["authors"], json!(["Alice", "Bob"]));
+    assert_eq!(p[1]["categories"], json!(["Magic"]));
+    assert_eq!(p[1]["updated_at"], "2024-03-01");
+    assert_eq!(p[1]["url"], "https://www.curseforge.com/minecraft/mc-mods/example");
+    assert!(p[1]["downloads"].is_null());
+    assert!(p[2]["updated_at"].is_null());
+    assert_eq!(p[2]["authors"], json!([]));
+    assert_eq!(p[2]["categories"], json!([]));
+}
+
+#[tokio::test]
+async fn discovery_cf_window_stops_at_cap_and_bounds_metadata() {
+    use crate::catalog::{Sort, search::ProjectQuery};
+    let ctx = mock(|path, args| {
+        assert_eq!(path, "mods/search");
+        assert_eq!(args["index"], "9999");
+        assert_eq!(args["pageSize"], "1");
+        let names = vec![json!({"name":"x".repeat(256)}); 60];
+        Ok(
+            json!({"data":[{"gameId":432,"classId":6,"id":2,"slug":"example","name":"Example",
+            "authors":names,"categories":names}],"pagination":{"index":9999,"totalCount":10050,"resultCount":1}}),
+        )
+    });
+    let search = ctx.search.get().await.unwrap();
+    let query = ProjectQuery {
+        query: "x".into(),
+        minecraft: None,
+        loader: None,
+        limit: 50,
+    };
+    let offsets = [(Platform::CurseForge, 9999)].into();
+    let page = search.projects(&query, Sort::Downloads, &offsets).await;
+    assert!(page[0].truncated && page[0].next.is_none());
+    let hit = &page[0].items[0];
+    for fields in [&hit.authors, &hit.categories] {
+        assert_eq!(fields.len(), 32);
+        assert_eq!(fields[0].len(), 128);
+    }
+}
+
+#[tokio::test]
+async fn discovery_cursor_tracks_raw_rows_and_retries_only_pending_sources() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let ctx = mock(move |path, args| {
+        count.fetch_add(1, SeqCst);
+        match path {
+            "search" => {
+                assert_eq!(args["limit"], "2");
+                assert_eq!(args["index"], "downloads");
+                match args["offset"].as_str().unwrap() {
+                    "0" => Ok(json!({"hits":[project(),null],"total_hits":3})),
+                    "2" => Ok(json!({"hits":[project()],"offset":2,"total_hits":3})),
+                    _ => panic!("{args}"),
+                }
+            }
+            "mods/search" => {
+                assert_eq!(args["pageSize"], "2");
+                assert_eq!(args["sortField"], "6");
+                assert_eq!(args["index"], "0");
+                Err(CatalogError::Timeout.into())
+            }
+            _ => panic!("{path}"),
+        }
+    });
+    let mut args = json!({"query":"x","limit":2,"sort":"downloads"});
+    let first = super::mod_catalog::search(&ctx, &args).await;
+    assert_eq!(first["status"], "partial");
+    assert_eq!(first["sources"][0]["skipped"], 1);
+    assert_eq!(first["truncated"], true);
+    args["cursor"] = first["next_cursor"].clone();
+    assert!(args["cursor"].is_string());
+    for (key, v) in [
+        ("query", json!("y")),
+        ("platform", json!("mr")),
+        ("sort", json!("updated")),
+        ("limit", json!(3)),
+        ("minecraft", json!("1.20.1")),
+    ] {
+        let mut other = args.clone();
+        other[key] = v;
+        let err = super::mod_catalog::search(&ctx, &other).await;
+        assert_eq!(err["error"]["code"], "invalid_cursor");
+    }
+    assert_eq!(calls.load(SeqCst), 2);
+    let second = super::mod_catalog::search(&ctx, &args).await;
+    assert_eq!(second["status"], "partial");
+    assert_eq!(second["projects"].as_array().unwrap().len(), 1);
+    args["cursor"] = second["next_cursor"].clone();
+    let third = super::mod_catalog::search(&ctx, &args).await;
+    assert_eq!(third["status"], "error");
+    assert_eq!(third["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(third["sources"][0]["platform"], "cf");
+    assert!(third["next_cursor"].is_null());
+    assert_eq!(calls.load(SeqCst), 5);
+}
+
+#[tokio::test]
+async fn discovery_single_platform_and_cache_keys_keep_sort_limit_and_offset() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let ctx = mock(move |path, args| {
+        let n = count.fetch_add(1, SeqCst);
+        if n == 0 {
+            assert_eq!(path, "search");
+            assert_eq!(args["index"], "relevance");
+            assert_eq!(args["limit"], "10");
+            return Ok(json!({"hits":[],"total_hits":0}));
+        }
+        assert_eq!(path, "mods/search");
+        assert_eq!(args["sortField"], if n == 1 { "1" } else { "6" });
+        assert_eq!(args["pageSize"], if n < 3 { "10" } else { "1" });
+        let index = if n == 4 { 1 } else { 0 };
+        assert_eq!(args["index"], index.to_string());
+        Ok(
+            json!({"data":[{"gameId":432,"classId":6,"id":index+1,"slug":"example","name":"Example"}],
+            "pagination":{"index":index,"totalCount":2,"resultCount":1}}),
+        )
+    });
+    let mut args = json!({"query":"x","platform":"mr"});
+    let search = super::mod_catalog::search;
+    assert_eq!(search(&ctx, &args).await["status"], "empty");
+    args["platform"] = json!("cf");
+    let first = search(&ctx, &args).await;
+    assert_eq!(first["sources"].as_array().unwrap().len(), 1);
+    args["sort"] = json!("default");
+    assert_eq!(search(&ctx, &args).await, first);
+    args["sort"] = json!("downloads");
+    assert_eq!(search(&ctx, &args).await["status"], "ok");
+    args["limit"] = json!(1);
+    args["cursor"] = search(&ctx, &args).await["next_cursor"].clone();
+    let last = search(&ctx, &args).await;
+    assert_eq!(last["projects"][0]["project_id"], "2");
+    assert_eq!(last["truncated"], false);
+    assert!(last["next_cursor"].is_null());
+    assert_eq!(calls.load(SeqCst), 5);
 }
 
 #[tokio::test]

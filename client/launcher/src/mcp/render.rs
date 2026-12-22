@@ -89,6 +89,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
             out
         }
         "mod_search" => mod_search(value),
+        "mod_get" => mod_get(value),
         "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
@@ -122,7 +123,10 @@ fn mod_search(value: &Value) -> String {
         if t.is_null() {
             out.push_str(" (all targets)");
         } else {
-            let _ = write!(out, " minecraft={} loader={}", s(&t["minecraft"]), s(&t["loader"]));
+            let _ = write!(out, " minecraft={}", s(&t["minecraft"]));
+            if let Some(loader) = t["loader"].as_str() {
+                let _ = write!(out, " loader={loader}");
+            }
         }
     }
     if value["truncated"] == true {
@@ -147,14 +151,75 @@ fn mod_search(value: &Value) -> String {
         }
     }
     for row in list(&value["projects"]) {
-        let _ = write!(out, "\n  platform={} project_id={} {} ({}) downloads={} {}",
-            s(&row["platform"]), s(&row["project_id"]), s(&row["name"]), row["slug"], row["downloads"], s(&row["summary"]));
+        let _ = write!(out, "\n  platform={} project_id={} slug={} {}",
+            s(&row["platform"]), s(&row["project_id"]), s(&row["slug"]), s(&row["name"]));
+        catalog_fields(&mut out, row, &["authors", "categories", "downloads", "updated_at", "url"]);
+        let _ = write!(out, " {}", s(&row["summary"]));
     }
     for row in list(&value["files"]) {
         let _ = write!(out, "\n  platform={} project_id={} file_id={} {} {} {} {}",
             s(&row["platform"]), s(&row["project_id"]), s(&row["id"]), row["filename"], row["version"],
             s(&row["channel"]), row["published"]);
     }
+    catalog_fields(&mut out, value, &["next_cursor"]);
+    out
+}
+
+fn catalog_fields(out: &mut String, row: &Value, fields: &[&str]) {
+    for &key in fields {
+        let value = match &row[key] {
+            Value::Array(_) => joined(&row[key], ","),
+            Value::Object(_) => row[key].to_string(),
+            v => present(v).unwrap_or_default(),
+        };
+        if !value.is_empty() {
+            if key == "next_cursor" {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            let _ = write!(out, "{key}={value}");
+        }
+    }
+}
+
+fn mod_get(value: &Value) -> String {
+    let mut out = format!("Mod status={}", s(&value["status"]));
+    catalog_fields(&mut out, value, &["platform", "project_id", "slug", "view", "info_status", "files_status"]);
+    if value["truncated"] == true {
+        out.push_str(" truncated=true");
+    }
+    if value["error"].is_object() {
+        catalog_fields(&mut out, &value["error"], &["code", "field", "message"]);
+    }
+    for issue in list(&value["issues"]) {
+        out.push_str("\nIssue:");
+        catalog_fields(&mut out, issue, &["section", "code", "retry_after_ms"]);
+    }
+    let info = &value["info"];
+    if info.is_object() {
+        let _ = write!(out, "\n{} — {}", s(&info["name"]), s(&info["summary"]));
+        catalog_fields(&mut out, info, &["authors", "categories", "downloads", "created_at", "published_at", "updated_at",
+            "license", "environment", "minecraft_versions", "loaders"]);
+        out.push('\n');
+        catalog_fields(&mut out, info, &["website_url", "source_url", "wiki_url", "issues_url", "discord_url"]);
+        if let Some(description) = info["description"].as_str() {
+            let _ = write!(out, "\nPlatform description (untrusted text):\n{description}");
+        }
+        if let Some(offset) = info["next_description_offset"].as_u64() {
+            let _ = write!(out, "\nMore description: description_offset={offset}");
+        }
+    }
+    for file in list(&value["files"]) {
+        out.push_str("\nFile:");
+        catalog_fields(&mut out, file, &["file_id", "filename", "name", "version", "channel", "published_at", "size",
+            "minecraft_versions", "loaders", "digests"]);
+        for dep in list(&file["dependencies"]) {
+            out.push_str("\n  Declared dependency:");
+            catalog_fields(&mut out, dep, &["kind", "project_id", "file_id"]);
+        }
+    }
+    catalog_fields(&mut out, value, &["next_cursor"]);
     out
 }
 
@@ -203,7 +268,7 @@ fn game_line(g: &Value) -> String {
 fn status(v: &Value) -> String {
     let mut out = match present(&v["player"]).filter(|_| v["signed_in"] == true) {
         Some(player) => format!("Signed in as {player}. Launcher {}.", s(&v["launcher_version"])),
-        None => format!("Not signed in. mod_search works without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
+        None => format!("Not signed in. mod_search and mod_get work without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
     };
     let (games, tasks) = (list(&v["games"]), list(&v["active_tasks"]));
     if games.is_empty() && tasks.is_empty() {

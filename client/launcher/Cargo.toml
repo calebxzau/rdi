@@ -45,6 +45,7 @@ rdi-session-resume = { path = "../../common/session-resume-rs" }
 rdi-anvilrw = { path = "../../common/anvilrw-rs" }
 glam = "=0.34.3"
 half = "=2.7.1"
+htmlparser = "=0.2.1"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 pollster = "=0.4.0"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-femtovg-wgpu", "renderer-software", "unstable-wgpu-30", "unstable-winit-030"] }

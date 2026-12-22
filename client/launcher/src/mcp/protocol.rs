@@ -83,7 +83,7 @@ pub fn initialize(params: &Value, version: &str) -> Value {
     })
 }
 
-const INSTRUCTIONS: &str = "Tools of the RDI Minecraft launcher. Standalone mod_search needs no sign-in. Account actions use the signed-in player. \
+const INSTRUCTIONS: &str = "Tools of the RDI Minecraft launcher. Public mod_search and mod_get need no sign-in. Account actions use the signed-in player. \
 Call launcher_status_get first. A host (房间) is a multiplayer world of the player and friends; a modpack (整合包) \
 is the mod set a host plays. host_play enters a host and starts the game. Once a game runs, game_tool_list \
 lists what can be done inside it and game_tool_call runs one of those tools. Talk to the player in Chinese \
