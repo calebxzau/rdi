@@ -260,7 +260,7 @@ impl Tests {
             // The agent already has the draft. Do not send it back to draft_get in a loop.
             join["next_action"] = json!({
                 "kind": "confirm_submission",
-                "instruction": "Check the form and mod sides with the player. Submit only after approval.",
+                "instruction": "Check the target, version, form and mod sides with the player. Submit only after approval.",
             });
         }
         json!({"join": join, "server": inner.server.view(),"reusable_server":inner.warm.is_some()})

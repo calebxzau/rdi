@@ -179,7 +179,7 @@ fn a_draft_still_reading_has_no_mod_lines() {
     let preflight = checked.find("modpack_upload_draft_analyze").unwrap();
     assert!(preflight < checked.find("modpack_upload_draft_test").unwrap());
     assert!(checked.contains("loading_configs candidates and related mods"), "{checked}");
-    assert!(checked.contains("player approves the form and mod sides"), "{checked}");
+    assert!(checked.contains("player approves the target, version, form and mod sides"), "{checked}");
     assert!(!checked.contains("Mods:"));
     let rows = render("modpack_upload_draft_get", &json!({"mods": "all"}), &reading);
     assert!(rows.ends_with("\nThe mod rows come once the pack is read."), "{rows}");
@@ -191,12 +191,29 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
     let mut edited = draft();
     edited["sides_changed"] = json!(2);
     let out = text("modpack_upload_draft_edit", edited);
-    assert!(out.starts_with("Updated upload draft draft_id=d9: 2 mod sides changed.\nForm problems:"), "{out}");
+    assert!(out.starts_with("Updated upload draft draft_id=d9: 2 mod sides changed.\nUpload as: a new modpack\nForm:"), "{out}");
     assert!(out.contains("\nThe test results below are from before the side change; a passed test no longer counts.\nTests:"), "{out}");
     assert!(out.contains("log: C:") && !out.contains("boom") && !out.contains("Last 1 line"), "the console was already read: {out}");
     assert!(!out.contains("jei runs on"), "no mod rows");
     let unchanged = text("modpack_upload_draft_edit", draft());
     assert!(unchanged.starts_with("Updated upload draft draft_id=d9.\n") && !unchanged.contains("no longer counts"), "{unchanged}");
+}
+
+#[test]
+fn a_form_edit_shows_the_actual_target_version_and_upload_check() {
+    let mut value = draft();
+    value["upload_as"] = json!({"new_version_of":{"name":"广场包","id":"p42"}});
+    value["form"]["name"] = json!("广场包");
+    value["form"]["version"] = json!("2.1_beta");
+    value["problems"] = json!([]);
+    value["preflight"] = json!("passed");
+    value["tests"]["join"] = json!({"status":"passed","pass_seconds":"30"});
+    let out = text("modpack_upload_draft_edit", value);
+    assert!(out.contains("\nUpload as: a new version of 广场包 (modpack_id=p42)"), "{out}");
+    assert!(out.contains("\nForm: name 广场包; version 2.1_beta; categories tech, magic;"), "{out}");
+    assert!(out.contains("\nForm problems: none\nServer check: passed"), "{out}");
+    assert!(out.contains("\nTests:\n  join test passed (30 s)"), "{out}");
+    assert!(!out.contains("rerun the join test") && !out.contains("no longer counts"), "{out}");
 }
 
 #[test]

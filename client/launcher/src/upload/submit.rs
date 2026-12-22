@@ -58,41 +58,42 @@ pub enum Started {
 /// `submitUpload` from the draft checks on, then `queueUpload`.
 pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     let waived = tests_waived();
-    let (form, summary, update, resume) = drafts.with(id, |draft| {
+    let (snapshot, summary, published) = drafts.with(id, |draft| {
         let update = draft.update.is_some();
         let problems = super::draft::problems(&draft.form, update);
         if let Some(first) = problems.first() {
             bail!("{first}");
         }
-        if draft.published.is_some() {
-            return Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone(), true));
+        if draft.published.is_none() {
+            let attempted = draft.attempted_join;
+            let tests = draft.tests.clone();
+            let pack = draft.pack_mut()?;
+            tests.check_upload(pack.server.is_some() && !attempted, &pack.mods, pack.fabric, waived, false)?;
         }
-        let attempted = draft.attempted_join;
-        let tests = draft.tests.clone();
-        let pack = draft.pack_mut()?;
-        tests.check_upload(pack.server.is_some() && !attempted, &pack.mods, pack.fabric, waived, false)?;
-        Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone(), false))
+        Ok((draft.form_state(), draft.summary.clone(), draft.published.clone()))
     })?;
-    let key = task_key(update.as_ref().map(|t| t.id.as_str()), &form.name, &form.version);
+    let form = &snapshot.form;
+    let update = snapshot.update.as_ref();
+    let key = task_key(update.map(|t| t.id.as_str()), &form.name, &form.version);
     if let Some(running) = needs.deps.tasks.active(&key) {
         return Ok(Started::Running(running));
     }
     check_runtime(&summary.mc_version, &summary.loader)?;
-    if resume {
-        let draft = drafts.take(id, &form, waived)?;
+    if let Some(published) = published.as_deref() {
+        let draft = drafts.take(id, &snapshot, Some(published), waived)?;
         return Ok(Started::Task(queue(drafts.clone(), draft, needs, None, key)));
     }
     // `ensureAudioReady` of the page: the encoders must work before anything is sent.
     let (runtime_dir, tools) = (needs.runtime_dir.clone(), needs.tools.clone());
     let encoders = tokio::task::spawn_blocking(move || load_encoders(&runtime_dir, &tools)).await.context("准备音频处理模块失败")??;
-    let (problems, preflight) = super::validate(&needs.api, &form, &summary, update.as_ref()).await;
+    let (problems, preflight) = super::validate(&needs.api, form, &summary, update).await;
     if let Some(first) = problems.first() {
         bail!("{first}");
     }
     if let Some(Err(message)) = preflight {
         bail!("{message}");
     }
-    let draft = drafts.take(id, &form, waived)?;
+    let draft = drafts.take(id, &snapshot, None, waived)?;
     Ok(Started::Task(queue(drafts.clone(), draft, needs, Some(encoders), key)))
 }
 
@@ -276,8 +277,8 @@ mod tests {
         let dir = crate::test_dir::TestDir::new("draft-checkout");
         let drafts = Drafts::new(dir.join("root"));
         let id = drafts.insert_read(super::super::drafts_tests::loaded("forge", vec![], false), &dir.join("cache"));
-        let form = drafts.with(&id, |d| Ok(d.form.clone())).unwrap();
-        let mut draft = drafts.take(&id, &form, true).unwrap();
+        let form = drafts.with(&id, |d| Ok(d.form_state())).unwrap();
+        let mut draft = drafts.take(&id, &form, None, true).unwrap();
         draft.published = Some("pending".into());
         drop(Checkout { drafts: drafts.clone(), draft: Some(draft) });
         drafts
@@ -287,7 +288,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(drafts.take(&id, &form, false).is_ok());
+        assert!(drafts.take(&id, &form, None, true).is_err());
+        assert!(drafts.take(&id, &form, Some("pending"), false).is_ok());
     }
     #[test]
     fn the_task_key_is_kotlins() {

@@ -109,10 +109,7 @@ pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> 
         None => None,
     };
     if let Some(target) = &update {
-        draft.name = target.name.clone();
-        draft.categories = target.categories.clone();
-        draft.icon_url = target.icon.clone();
-        draft.info = target.info.clone();
+        target.apply_metadata(&mut draft);
     }
     let (problems, preflight) = validate(api, &draft, &summary, update.as_ref()).await;
     Ok(Check { summary, draft, update, problems, preflight })
@@ -149,7 +146,11 @@ pub struct FormChange {
 
 impl FormChange {
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.version.is_none() && self.categories.is_none() && self.icon_url.is_none() && self.source_url.is_none() && self.info.is_none()
+        self.version.is_none() && self.source_url.is_none() && !self.changes_new_metadata()
+    }
+
+    fn changes_new_metadata(&self) -> bool {
+        self.name.is_some() || self.categories.is_some() || self.icon_url.is_some() || self.info.is_some()
     }
 
     /// `updateDraft` and `updateVersionName`. A new version keeps the pack's name, categories,
@@ -177,4 +178,82 @@ impl FormChange {
             form.info = info.trim().to_owned();
         }
     }
+}
+
+#[derive(Debug)]
+pub enum TargetChange {
+    Keep,
+    /// The player has confirmed a separate new pack.
+    New,
+    Update(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormState {
+    pub form: draft::Draft,
+    pub update: Option<api::Target>,
+    /// The first-publication form saved when the player chose an update target.
+    pub new_form: Option<draft::Draft>,
+}
+
+#[derive(Debug)]
+pub struct PreparedForm {
+    pub state: FormState,
+    pub problems: Vec<String>,
+    pub preflight: Option<Result<(), String>>,
+}
+
+/// Prepare the replacement from a snapshot so the caller can commit it after checking that
+/// the draft still matches the snapshot.
+pub async fn prepare_form(
+    api: &crate::api::Client,
+    summary: &source::Summary,
+    current: &FormState,
+    change: &FormChange,
+    target: TargetChange,
+) -> Result<PreparedForm> {
+    let mut state = current.clone();
+    if matches!(&target, TargetChange::New) && state.update.take().is_some() {
+        let mut form = state.new_form.take().unwrap_or_else(|| draft::Draft {
+            name: summary.name.trim().to_owned(),
+            ..Default::default()
+        });
+        form.version = state.form.version;
+        form.source_url = state.form.source_url;
+        state.form = form;
+    }
+
+    let updating = state.update.is_some() || matches!(&target, TargetChange::Update(_));
+    anyhow::ensure!(!updating || !change.changes_new_metadata(),
+        "上传新版本时请通过modpack_edit修改整合包的name、categories、icon_url或info");
+    change.apply(&mut state.form, updating);
+
+    let switching = !matches!(&target, TargetChange::Keep);
+    if switching {
+        state.form.version = draft::version_name(state.form.version.trim());
+        anyhow::ensure!(!state.form.version.is_empty(), "版本号不能为空");
+    }
+    match target {
+        TargetChange::Keep => {}
+        TargetChange::New => api::check_new_name(api, &state.form.name).await?,
+        TargetChange::Update(id) => {
+            let update = api::target(api, &id, summary, &state.form.version).await?;
+            if state.update.is_none() {
+                state.new_form = Some(current.form.clone());
+            }
+            update.apply_metadata(&mut state.form);
+            state.update = Some(update);
+        }
+    }
+
+    let (problems, preflight) = validate(api, &state.form, summary, state.update.as_ref()).await;
+    if switching {
+        if state.update.is_some() && !problems.is_empty() {
+            anyhow::bail!("{}", problems.join("\n"));
+        }
+        if let Some(Err(error)) = &preflight {
+            anyhow::bail!("{error}");
+        }
+    }
+    Ok(PreparedForm { state, problems, preflight })
 }

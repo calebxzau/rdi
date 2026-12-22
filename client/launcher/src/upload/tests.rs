@@ -1,6 +1,7 @@
 //! Stage A1: draft rules, the manifest look and the checks before upload, against fakes.
 use super::draft::{self, Draft};
 use super::source::{self, Kind};
+use super::{FormChange, FormState, TargetChange, prepare_form};
 use crate::mcp::tests::FakeServer;
 use crate::test_dir::TestDir;
 use serde_json::{Value, json};
@@ -220,6 +221,163 @@ fn plaza_match_routes_the_draft_before_asking_for_metadata() {
     let missing = FakeServer::new(vec![]);
     let error = runtime.block_on(super::check(&missing.client(), super::Request { path, ..Default::default() })).unwrap_err();
     assert!(error.to_string().contains("读取整合广场失败"));
+}
+
+const UPDATE_A: &str = "66d000000000000000000003";
+const UPDATE_B: &str = "66d000000000000000000004";
+
+fn form_summary() -> source::Summary {
+    source::Summary {
+        kind: Kind::CurseForge,
+        name: "清单包".into(),
+        version: "1.0".into(),
+        mc_version: "V201".into(),
+        loader: "forge".into(),
+    }
+}
+
+fn upload_detail(name: &str) -> Value {
+    json!({"name": name, "mcVer": "V201", "modloader": "forge", "canUploadVersion": true,
+        "icon": "published icon", "info": "published description", "categories": ["RPG"]})
+}
+
+#[test]
+fn switch_targets_restores_new_form_with_latest_version_and_source() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = FakeServer::new(vec![
+        (format!("/modpack/{UPDATE_A}/detail"), upload_detail("更新甲")),
+        (format!("/modpack/{UPDATE_B}/detail"), upload_detail("更新乙")),
+        ("/modpack/preflight".into(), Value::Null),
+        ("/modpack".into(), json!([])),
+    ]);
+    let summary = form_summary();
+    let mut form = good();
+    form.icon_url.clear();
+    form.source_url = "https://modrinth.com/modpack/original".into();
+    let current = FormState { form: form.clone(), update: None, new_form: None };
+    let api = server.client();
+    let updated = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
+        version: Some(" 2.0 beta ".into()), ..Default::default()
+    }, TargetChange::Update(UPDATE_A.into()))).unwrap();
+    assert_eq!(updated.state.new_form.as_ref(), Some(&form));
+    assert_eq!(updated.state.update.as_ref().unwrap().id, UPDATE_A);
+    assert_eq!(updated.state.form.name, "更新甲");
+    assert_eq!(updated.state.form.icon_url, "published icon");
+    assert_eq!(updated.state.form.version, "2.0_beta");
+    assert_eq!(updated.state.form.source_url, form.source_url);
+    assert_eq!(updated.preflight, Some(Ok(())));
+
+    let new_source = "https://modrinth.com/modpack/new";
+    let updated = runtime.block_on(prepare_form(&api, &summary, &updated.state, &FormChange {
+        source_url: Some(format!(" {new_source} ")), ..Default::default()
+    }, TargetChange::Update(UPDATE_B.into()))).unwrap();
+    assert_eq!(updated.state.new_form.as_ref(), Some(&form));
+    assert_eq!(updated.state.update.as_ref().unwrap().id, UPDATE_B);
+    assert_eq!(updated.state.form.name, "更新乙");
+
+    let change = FormChange { name: Some(" 独立首发 ".into()), version: Some(" 3.0 rc ".into()), ..Default::default() };
+    let restored = runtime.block_on(prepare_form(&api, &summary, &updated.state, &change, TargetChange::New)).unwrap();
+    assert_eq!(restored.state, FormState {
+        form: Draft { name: "独立首发".into(), version: "3.0_rc".into(), source_url: new_source.into(), ..form },
+        update: None,
+        new_form: None,
+    });
+    assert_eq!(restored.problems, ["图标链接不能为空"]);
+    assert_eq!(restored.preflight, None);
+
+    let same = runtime.block_on(prepare_form(&api, &summary, &restored.state, &FormChange::default(), TargetChange::New)).unwrap();
+    assert_eq!(same.state, restored.state);
+    assert_eq!(same.problems, restored.problems);
+}
+
+#[test]
+fn switch_to_new_checks_explicit_name_and_can_start_from_manifest() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let summary = form_summary();
+    let target = super::api::Target {
+        id: UPDATE_A.into(), name: "广场包".into(), categories: vec!["TECH".into()],
+        icon: "published icon".into(), info: "published description".into(),
+    };
+    let mut form = good();
+    target.apply_metadata(&mut form);
+    let current = FormState { form, update: Some(target), new_form: None };
+    let server = FakeServer::new(vec![("/modpack".into(), json!([
+        {"id": UPDATE_A, "name": "广场包", "authorName": "玩家甲"},
+        {"id": UPDATE_B, "name": "清单包扩展", "authorName": "玩家乙"},
+    ]))]);
+    let api = server.client();
+
+    let error = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
+        name: Some(" 广场包 ".into()), ..Default::default()
+    }, TargetChange::New)).unwrap_err().to_string();
+    assert!(error.contains("同名整合包") && error.contains(UPDATE_A));
+    assert_eq!(*server.hits.lock().unwrap(), ["/modpack"]);
+
+    let new = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
+        categories: Some(vec!["ADVENTURE".into()]), ..Default::default()
+    }, TargetChange::New)).unwrap();
+    assert_eq!(new.state.form, Draft {
+        name: summary.name.clone(), version: current.form.version.clone(), categories: vec!["ADVENTURE".into()],
+        ..Default::default()
+    });
+    assert_eq!(new.problems, ["简介不能为空", "图标链接不能为空"]);
+    assert_eq!(new.preflight, None);
+    assert!(new.state.update.is_none());
+
+    let offline = FakeServer::new(vec![]);
+    let error = runtime.block_on(prepare_form(&offline.client(), &summary, &current, &FormChange::default(), TargetChange::New)).unwrap_err();
+    assert!(error.to_string().contains("读取整合广场失败"));
+}
+
+#[test]
+fn switch_to_update_checks_normalized_version_and_rejects_preflight_failure() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let summary = form_summary();
+    let current = FormState { form: good(), update: None, new_form: None };
+    let change = FormChange { version: Some(" 2.0 BETA ".into()), ..Default::default() };
+    for (field, invalid, expected) in [
+        ("versions", json!([{"name": "2.0_beta"}]), "已有版本2.0_BETA"),
+        ("canUploadVersion", json!(false), "权限"),
+        ("modloader", json!("Fabric"), "不兼容"),
+        ("mcVer", json!("V211"), "不兼容"),
+    ] {
+        let mut detail = upload_detail("更新甲");
+        detail[field] = invalid;
+        let server = FakeServer::new(vec![(format!("/modpack/{UPDATE_A}/detail"), detail)]);
+        let error = runtime.block_on(prepare_form(&server.client(), &summary, &current, &change, TargetChange::Update(UPDATE_A.into()))).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(server.hits.lock().unwrap().len(), 1);
+    }
+
+    let server = FakeServer::new(vec![
+        (format!("/modpack/{UPDATE_A}/detail"), upload_detail("更新甲")),
+        ("/modpack/preflight".into(), json!({"__error": "服务器检查失败"})),
+    ]);
+    let api = server.client();
+    let error = runtime.block_on(prepare_form(&api, &summary, &current, &change, TargetChange::Update(UPDATE_A.into()))).unwrap_err();
+    assert!(error.to_string().contains("服务器检查失败"));
+
+    let error = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
+        version: Some(" ".into()), ..Default::default()
+    }, TargetChange::Update(UPDATE_A.into()))).unwrap_err();
+    assert_eq!(error.to_string(), "版本号不能为空");
+    assert_eq!(server.hits.lock().unwrap().len(), 2);
+
+    let target = super::api::Target {
+        id: UPDATE_A.into(), name: "更新甲".into(), categories: vec![], icon: String::new(), info: String::new(),
+    };
+    let mut form = current.form;
+    target.apply_metadata(&mut form);
+    let current = FormState { form, update: Some(target), new_form: None };
+    let kept = runtime.block_on(prepare_form(&api, &summary, &current, &change, TargetChange::Keep)).unwrap();
+    assert_eq!(kept.state.form.version, "2.0_BETA");
+    assert!(matches!(kept.preflight, Some(Err(error)) if error.contains("服务器检查失败")));
+
+    let error = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
+        info: Some("修改现有简介".into()), ..Default::default()
+    }, TargetChange::Keep)).unwrap_err();
+    assert!(error.to_string().contains("modpack_edit"));
+    assert_eq!(server.hits.lock().unwrap().len(), 3);
 }
 
 #[test]

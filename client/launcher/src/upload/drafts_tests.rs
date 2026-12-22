@@ -2,9 +2,12 @@
 use super::drafts::{Drafts, GONE, IDLE, MCA_WARNING, Phase, parse_side};
 use super::reader::Loaded;
 use super::source::{Kind, Summary};
+use super::{FormChange, TargetChange};
 use crate::content_store::cache_file;
+use crate::mcp::tests::FakeServer;
 use crate::pack_install::mods::{Mod, Side};
 use crate::test_dir::TestDir;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -185,6 +188,159 @@ fn a_new_version_keeps_the_pack_fields() {
     assert!(super::FormChange::default().is_empty());
 }
 
+const UPLOAD_A: &str = "664000000000000000000001";
+const UPLOAD_B: &str = "664000000000000000000002";
+
+fn same_name_targets() -> FakeServer {
+    let detail = json!({
+        "name": "广场包", "mcVer": "V201", "modloader": "forge", "canUploadVersion": true,
+        "categories": ["TECH"], "icon": "published icon", "info": "published description",
+    });
+    FakeServer::new(vec![
+        (format!("/modpack/{UPLOAD_A}/detail"), detail.clone()),
+        (format!("/modpack/{UPLOAD_B}/detail"), detail),
+        ("/modpack/preflight".into(), serde_json::Value::Null),
+        ("/modpack".into(), json!([])),
+    ])
+}
+
+#[tokio::test]
+async fn target_switch_preserves_content_and_checkpoints_the_first_publication_form() -> anyhow::Result<()> {
+    use super::testrun::{Status, Target, run_mods, signature};
+    let dir = TestDir::new("upload-target-restore");
+    let root = dir.join("root");
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(root.clone());
+    let m = mr("a", 1, Side::Both);
+    let id = drafts.insert_read(loaded("forge", vec![m], false), &cache);
+    let form = super::draft::Draft {
+        name: "独立整合包".into(), version: "1.1".into(), categories: vec!["ADVENTURE".into()],
+        info: "用于测试的独立整合包简介".into(), ..Default::default()
+    };
+    let analysis = json!({"summary": {"high": 0}});
+    let (revision, tests, run) = drafts.with(&id, |d| {
+        let source = d.work_dir.join("pack-local");
+        std::fs::create_dir(&source)?;
+        d.pack_mut()?.loaded.source_dir = source;
+        d.form = form.clone();
+        d.set_sides(&[("a".into(), Side::Client)])?;
+        d.analysis = Some(analysis.clone());
+        let pack = d.pack_mut()?;
+        let sig = signature(&run_mods(&pack.mods, pack.fabric));
+        let run = d.tests.begin(Target::Join, sig)?;
+        d.attempted_join = true;
+        Ok((d.revision, d.tests.clone(), run))
+    })?;
+
+    let server = same_name_targets();
+    let api = server.client();
+    drafts.edit_form(&id, &api, FormChange::default(), TargetChange::Update(UPLOAD_A.into())).await?;
+    assert!(tests.running(Target::Join));
+    tests.pass(Target::Join, run);
+    tests.end(Target::Join, run, None, None);
+    let switched = drafts.with(&id, |d| {
+        let state = d.form_state();
+        assert_eq!(state.new_form.as_ref(), Some(&form));
+        assert_eq!(state.update.as_ref().unwrap().id, UPLOAD_A);
+        assert_eq!(d.preflight, Some(Ok(())));
+        assert_eq!(d.revision, revision);
+        assert_eq!(d.analysis.as_ref(), Some(&analysis));
+        assert_eq!(d.pack_mut()?.mods[0].side, Side::Client);
+        assert!(d.attempted_join);
+        assert_eq!(d.tests.state(Target::Join).status, Status::Passed);
+        Ok(state)
+    })?;
+    drafts.with(&id, |d| {
+        d.undo()?;
+        assert_eq!(d.pack_mut()?.mods[0].side, Side::Both);
+        Ok(())
+    })?;
+    drop(drafts);
+
+    let restored = Drafts::new(root);
+    restored.restore(&cache);
+    assert_eq!(restored.with(&id, |d| Ok(d.form_state()))?, switched);
+    restored.edit_form(&id, &api, FormChange::default(), TargetChange::New).await?;
+    restored.with(&id, |d| {
+        assert_eq!(d.form, form);
+        assert!(d.update.is_none() && d.form_state().new_form.is_none());
+        assert_eq!(d.problems, ["图标链接不能为空"]);
+        assert_eq!(d.preflight, None);
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn stale_form_edit_and_submit_both_detect_a_same_name_target_change() -> anyhow::Result<()> {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    let dir = TestDir::new("upload-target-race");
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
+    let server = same_name_targets();
+    let api = server.client();
+    let version = FormChange { version: Some("1.1".into()), ..Default::default() };
+    drafts.edit_form(&id, &api, version, TargetChange::Update(UPLOAD_A.into())).await?;
+    let before = drafts.with(&id, |d| Ok(d.form_state()))?;
+
+    let mut stale = std::pin::pin!(drafts.edit_form(&id, &api, FormChange::default(), TargetChange::Update(UPLOAD_A.into())));
+    poll_fn(|cx| {
+        assert!(stale.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    drafts.edit_form(&id, &api, FormChange::default(), TargetChange::Update(UPLOAD_B.into())).await?;
+    let latest = drafts.with(&id, |d| Ok(d.form_state()))?;
+    assert_eq!(latest.form, before.form);
+    assert_eq!(latest.update.as_ref().unwrap().id, UPLOAD_B);
+    assert_eq!(stale.await.unwrap_err().to_string(), "上传信息已更改，请重新编辑");
+    let error = drafts.take(&id, &before, None, true).err().unwrap();
+    assert_eq!(error.to_string(), "上传信息已更改，请重新提交");
+    assert_eq!(drafts.take(&id, &latest, None, true)?.form_state(), latest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_and_pending_drafts_reject_form_edits_before_contacting_master() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-target-locked");
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
+    let server = same_name_targets();
+    let api = server.client();
+    let edit = || drafts.edit_form(&id, &api, FormChange::default(), TargetChange::Update(UPLOAD_A.into()));
+    drafts.set_phase(Phase::Failed("坏包".into()));
+    assert!(edit().await.unwrap_err().to_string().contains("读取整合包失败：坏包"));
+    drafts.set_phase(Phase::Ready);
+    for (published, message) in [("pending", "发布结果待确认"), (UPLOAD_A, "仅可重试安装")] {
+        drafts.inspect(&id, |d| d.published = Some(published.into()));
+        assert!(edit().await.unwrap_err().to_string().contains(message));
+    }
+    assert!(server.hits.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_checkpoint_blocks_upload_handoff_until_it_can_be_saved() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-target-checkpoint");
+    let drafts = Drafts::new(dir.join("root"));
+    let id = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
+    let checkpoint = drafts.work_dir_of(&id).join("draft.json");
+    std::fs::create_dir(&checkpoint)?;
+    let form = drafts.inspect(&id, |d| {
+        d.form.version = "1.1".into();
+        d.dirty = true;
+        d.form_state()
+    });
+
+    let error = drafts.take(&id, &form, None, true).err().unwrap();
+    assert!(error.to_string().contains("无法保存上传草稿"));
+    assert!(drafts.inspect(&id, |d| d.dirty));
+    std::fs::remove_dir(&checkpoint)?;
+    assert!(drafts.take(&id, &form, None, true).is_ok());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(checkpoint)?)?;
+    assert_eq!(saved["form"]["version"], "1.1");
+    Ok(())
+}
+
 #[test]
 fn replacing_a_draft_mod_invalidates_passes_and_updates_the_test_input() {
     use super::testrun::{Target, Status};
@@ -341,8 +497,11 @@ fn restores_ready_draft_without_a_test_pass_and_rejects_foreign_paths() -> anyho
         Ok(())
     })?;
     let restored = Drafts::new(root.clone());
+    let checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(drafts.work_dir_of(&id).join("draft.json"))?)?;
+    assert!(checkpoint.get("new_form").is_none());
     restored.restore(&cache);
     restored.with(&id, |d| {
+        assert!(d.form_state().new_form.is_none());
         assert!(d.attempted_join && d.analysis.is_none());
         assert_eq!(d.tests.state(super::testrun::Target::Join).status, super::testrun::Status::NotRun);
         d.pack_mut()?.loaded.source_dir = dir.to_path_buf();

@@ -181,7 +181,7 @@ impl Slot {
             Status::Passed => action(
                 "review_draft",
                 format!(
-                    "Use modpack_upload_draft_get draft_id={draft_id} mods=review to verify the current form and mod sides. Confirm them with the player before submission."
+                    "Use modpack_upload_draft_get draft_id={draft_id} mods=review to verify the current target, version, form and mod sides. Confirm them with the player before submission."
                 ),
                 "modpack_upload_draft_get",
                 json!({"draft_id": draft_id, "mods": "review"}),

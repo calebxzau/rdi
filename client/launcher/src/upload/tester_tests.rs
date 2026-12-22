@@ -459,14 +459,14 @@ fn the_upload_needs_the_join_test_passed_with_the_current_sides() {
     drafts.with(&id, |d| d.set_sides(&[("beta".into(), Side::Both)])).unwrap();
     assert_eq!(gate(false).as_deref(), Some("请先完成进服测试并通过"));
     assert!(gate(true).is_some());
-    let form = drafts.with(&id, |d| Ok(d.form.clone())).unwrap();
-    assert!(drafts.take(&id, &form, false).is_err(), "handoff rechecks the changed sides");
+    let form = drafts.with(&id, |d| Ok(d.form_state())).unwrap();
+    assert!(drafts.take(&id, &form, None, false).is_err(), "handoff rechecks the changed sides");
     let current = drafts.with(&id, |d| Ok(d.pack.as_ref().unwrap().mods.clone())).unwrap();
     let run = tests.begin(Target::Join, signature(&current)).unwrap();
     tests.pass(Target::Join, run);
     tests.end(Target::Join, run, None, None);
     assert_eq!(gate(true), None);
-    assert!(drafts.take(&id, &form, false).is_ok());
+    assert!(drafts.take(&id, &form, None, false).is_ok());
     assert!(tests.begin(Target::Join, signature(&current)).is_err(), "a pending start cannot reopen the handed-off draft");
     assert_eq!(tests.state(Target::Server).status, Status::NotRun);
 }
@@ -476,13 +476,13 @@ fn a_draft_with_a_running_test_neither_expires_nor_uploads() {
     let dir = TestDir::new("rdi-a6d-busy");
     let drafts = Drafts::new(dir.join("root"));
     let id = drafts.insert_read(loaded("forge", vec![]), &dir.join("cache"));
-    let (tests, form) = drafts.with(&id, |d| Ok((d.tests.clone(), d.form.clone()))).unwrap();
+    let (tests, form) = drafts.with(&id, |d| Ok((d.tests.clone(), d.form_state()))).unwrap();
     let run = tests.begin(Target::Server, "sig".into()).unwrap();
     drafts.age(super::drafts::IDLE + Duration::from_secs(1));
     assert!(drafts.with(&id, |_| Ok(())).is_ok(), "not expired while the test runs");
-    assert_eq!(drafts.take(&id, &form, true).err().unwrap().to_string(), "服务端测试进行中");
+    assert_eq!(drafts.take(&id, &form, None, true).err().unwrap().to_string(), "服务端测试进行中");
     tests.end(Target::Server, run, Some(Some(0)), None);
-    assert!(drafts.take(&id, &form, true).is_ok());
+    assert!(drafts.take(&id, &form, None, true).is_ok());
 }
 
 /// Reads a pack, downloads its jars and runs the join test with the real server and game, without

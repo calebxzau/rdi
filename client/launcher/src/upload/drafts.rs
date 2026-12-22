@@ -6,7 +6,7 @@ use super::server_pack::LoadedServer;
 use super::source::Summary;
 use super::tester::{self, Tests};
 use super::testrun::Target;
-use super::{api, draft, jar_meta, manifest, platform, prepare, sides};
+use super::{FormChange, FormState, TargetChange, api, draft, jar_meta, manifest, platform, prepare, sides};
 use crate::pack_install::Deps;
 use crate::pack_install::mods::{Mod, Side};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -119,6 +119,10 @@ pub struct Draft {
     pub summary: Summary,
     pub form: draft::Draft,
     pub update: Option<api::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_form: Option<draft::Draft>,
+    #[serde(skip)]
+    form_revision: u64,
     pub problems: Vec<String>,
     pub preflight: Option<Result<(), String>>,
     pub work_dir: PathBuf,
@@ -167,6 +171,22 @@ pub fn parse_side(text: &str) -> Result<Side> {
 }
 
 impl Draft {
+    pub(super) fn form_state(&self) -> FormState {
+        FormState { form: self.form.clone(), update: self.update.clone(), new_form: self.new_form.clone() }
+    }
+
+    fn check_form_edit(&self) -> Result<()> {
+        match self.published.as_deref() {
+            Some("pending") => bail!("发布结果待确认，请重试提交以核实发布结果"),
+            Some(_) => bail!("整合包已发布，仅可重试安装"),
+            None => {}
+        }
+        if let Phase::Failed(reason) = &self.phase {
+            bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_create");
+        }
+        Ok(())
+    }
+
     pub(super) fn pack_mut(&mut self) -> Result<&mut Pack> {
         ensure!(self.published.is_none(), "整合包已发布，仅可重试安装");
         match &self.phase {
@@ -556,20 +576,24 @@ impl Drafts {
         }
     }
 
-    pub(super) fn checkpoint(d: &mut Draft) {
+    fn save(d: &mut Draft) -> Result<()> {
         if !d.dirty || d.pack.is_none() || d.phase != Phase::Ready {
-            return;
+            return Ok(());
         }
-        let result = || -> Result<()> {
-            let path = d.work_dir.join("draft.json");
-            let tmp = d.work_dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
-            std::fs::write(&tmp, serde_json::to_vec(d)?)?;
-            std::fs::rename(tmp, path)?;
-            Ok(())
-        };
-        match result() {
-            Ok(()) => d.dirty = false,
-            Err(e) => tracing::warn!(%e,"无法保存上传草稿"),
+        let bytes = serde_json::to_vec(d)?;
+        let path = d.work_dir.join("draft.json");
+        let tmp = d.work_dir.join(format!("{}.tmp", uuid::Uuid::now_v7()));
+        if let Err(error) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        d.dirty = false;
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(d: &mut Draft) {
+        if let Err(e) = Self::save(d) {
+            tracing::warn!(%e,"无法保存上传草稿");
         }
     }
 
@@ -634,6 +658,8 @@ impl Drafts {
             summary: check.summary,
             form: check.draft,
             update: check.update,
+            new_form: None,
+            form_revision: 0,
             problems: check.problems,
             preflight: check.preflight,
             phase: Phase::Ready,
@@ -667,18 +693,37 @@ impl Drafts {
         }
     }
 
-    /// Hands a ready draft to the upload task, which owns its work folder from then on. `form`
-    /// is the form the caller checked (`isCurrentUploadSubmission`).
-    pub fn take(&self, id: &str, form: &draft::Draft, waived: bool) -> Result<Draft> {
+    pub async fn edit_form(&self, id: &str, api: &crate::api::Client, change: FormChange, target: TargetChange) -> Result<()> {
+        let (summary, current, revision) = self.with(id, |draft| {
+            draft.check_form_edit()?;
+            Ok((draft.summary.clone(), draft.form_state(), draft.form_revision))
+        })?;
+        let prepared = super::prepare_form(api, &summary, &current, &change, target).await?;
+        self.with(id, |draft| {
+            draft.check_form_edit()?;
+            ensure!(draft.form_revision == revision, "上传信息已更改，请重新编辑");
+            draft.form = prepared.state.form;
+            draft.update = prepared.state.update;
+            draft.new_form = prepared.state.new_form;
+            draft.problems = prepared.problems;
+            draft.preflight = prepared.preflight;
+            draft.form_revision += 1;
+            draft.dirty = true;
+            Ok(())
+        })
+    }
+
+    /// Hands the checked draft to the upload task, which owns its work folder from then on.
+    pub fn take(&self, id: &str, form: &FormState, published: Option<&str>, waived: bool) -> Result<Draft> {
         let mut slot = self.lock();
         match slot.get_mut(id) {
             Some(draft) if draft.id == id => {
-                if draft.form != *form {
-                    bail!("上传信息已更改，请重新提交");
-                }
-                if draft.published.is_some() {
+                ensure!(draft.form_state() == *form && draft.published.as_deref() == published, "上传信息已更改，请重新提交");
+                if published.is_some() {
                     return Ok(slot.remove(id).expect("checked above"));
                 }
+                // A restart must recover the same upload target if publication is pending.
+                Self::save(draft).context("无法保存上传草稿，请重试提交")?;
                 let tests = draft.tests.clone();
                 let attempted_join = draft.attempted_join;
                 let pack = draft.pack_mut()?;

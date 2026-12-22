@@ -549,7 +549,7 @@ fn capitalized(text: &str) -> String {
 }
 
 /// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: let the automatic downloads and preflight finish. Review modpack_upload_draft_analyze, including loading_configs candidates and related mods, before modpack_upload_draft_test. Retest changes, then use modpack_upload_draft_submit once the player approves the form and mod sides.";
+const UPLOAD_FLOW: &str = "Steps: let the automatic downloads and preflight finish. Review modpack_upload_draft_analyze, including loading_configs candidates and related mods, before modpack_upload_draft_test. Use modpack_upload_draft_edit to change the target or form in this draft. Retest after content or side changes. Use modpack_upload_draft_submit once the player approves the target, version, form and mod sides.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -688,15 +688,18 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
     }
 }
 
+fn upload_target(out: &mut String, v: &Value) {
+    let target = &v["upload_as"];
+    if target == "new_modpack" {
+        out.push_str("\nUpload as: a new modpack");
+    } else if let Some(target) = target.get("new_version_of") {
+        let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={})", s(&target["name"]), s(&target["id"]));
+    }
+}
+
 /// The draft without its mod rows: what `modpack_upload_draft_get` shows by default, polling included.
 fn draft_summary(out: &mut String, v: &Value) {
-    match &v["upload_as"] {
-        Value::String(_) => out.push_str("\nUpload as: a new modpack"),
-        other => {
-            let target = &other["new_version_of"];
-            let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={})", s(&target["name"]), s(&target["id"]));
-        }
-    }
+    upload_target(out, v);
     let pack = &v["pack"];
     let _ = write!(
         out,
@@ -866,6 +869,8 @@ fn edited(v: &Value) -> String {
         Some(count) => { let _ = write!(out, ": {} changed.", plural(count as usize, "mod side", "mod sides")); }
         None => out.push('.'),
     }
+    upload_target(&mut out, v);
+    let _ = write!(out, "\nForm: {}", form_line(&v["form"]));
     problems_and_check(&mut out, v);
     if let Some(counts) = mod_counts(v) {
         let _ = write!(out, "\n{counts}");

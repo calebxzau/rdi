@@ -199,6 +199,8 @@ fn upload_edit_schema() -> Value {
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_create."},
+        "update_modpack_id": {"type": "string", "minLength": 1, "description": "Switch to uploading a version of this plaza modpack. May include version and source_url. Mutually exclusive with confirmed_new=true."},
+        "confirmed_new": {"type": "boolean", "default": false, "description": "Switch to a new modpack after the player confirms it is distinct. Provide its name and other new-pack fields as needed. An existing modpack with the same name blocks the switch."},
         "name": {"type": "string", "description": "Modpack name of a new pack."},
         "version": {"type": "string", "description": "Version name. Spaces become underscores."},
         "categories": {"type": "array", "items": {"type": "string"}, "description": format!("1 to 4 category names for a new pack: {}", categories.join(", "))},
@@ -370,7 +372,10 @@ Disable only supported startup-video or loading-animation settings in the draft.
     },
     Tool {
         name: "modpack_upload_draft_edit",
-        description: "Edit one operation per call: form fields, mod_changes, mod_sides, server_pack_path, or undo=true. Use mod_changes to add, delete, change versions or edit mod fields. Mod changes invalidate passed tests. Review modpack_upload_draft_analyze after edits and retest. Returns updated form problems, server check, mod counts and tests.",
+        description: "Edit one of the following per call: the form (including the upload target), mod_changes, mod_sides, server_pack_path, or undo=true. \
+Switch the current draft with update_modpack_id or confirmed_new=true after the player chooses its target. Form and target edits preserve content test results. \
+Use mod_changes to add, delete, change versions or edit mod fields. Content or side changes invalidate passed tests. Review modpack_upload_draft_analyze and retest when content or sides change. \
+Returns the current target, form, upload check and tests.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -398,7 +403,7 @@ Retest fixes. After two ineffective fixes for the same symptom, stop guessing an
     },
     Tool {
         name: "modpack_upload_draft_submit",
-        description: "Publish the draft and install it locally after the player approves the form and mod sides. A draft with a server pack may skip the join test only if no join test has started. \
+        description: "Publish the draft and install it locally after the player approves the target, version, form and mod sides. A draft with a server pack may skip the join test only if no join test has started. \
 Otherwise the current draft must pass the join test. Follow task_get. Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list. \
 If the task fails, inspect the retained draft. After publication, retry only local installation.",
         schema: draft_id_schema,
@@ -1107,11 +1112,25 @@ fn mod_sides(items: &[Value], properties: &Value) -> Result<Vec<(String, crate::
 }
 
 async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Value> {
+    use crate::upload::TargetChange;
+
     let schema = upload_edit_schema();
     let properties = &schema["properties"];
     check_edit_fields(arguments, properties, "modpack_upload_draft_edit")?;
     let id = draft_id(arguments)?.to_owned();
     let undo = bool_arg(arguments, "undo")?;
+    let update_id = arguments.get("update_modpack_id").filter(|value| !value.is_null()).map(|value| {
+        value.as_str().map(str::trim).filter(|id| !id.is_empty()).context("update_modpack_id must be a non-empty string.")
+    }).transpose()?;
+    let target = match (update_id, bool_arg(arguments, "confirmed_new")?) {
+        (Some(_), true) => bail!("Choose either update_modpack_id or confirmed_new=true."),
+        (Some(id), false) => TargetChange::Update(id.to_owned()),
+        (None, true) => TargetChange::New,
+        (None, false) => TargetChange::Keep,
+    };
+    if arguments["version"].as_str().is_some_and(|version| version.trim().is_empty()) {
+        bail!("版本号不能为空");
+    }
     let change = crate::upload::FormChange {
         name: optional_string(arguments, "name")?.map(str::to_owned),
         version: optional_string(arguments, "version")?.map(str::to_owned),
@@ -1123,7 +1142,8 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     let sides = edit_list(arguments, "mod_sides")?;
     let changes = edit_list(arguments, "mod_changes")?;
     let server_pack = optional_string(arguments, "server_pack_path")?.map(std::path::PathBuf::from);
-    let operation_count = [!change.is_empty(), !sides.is_empty(), !changes.is_empty(), server_pack.is_some(), undo]
+    let edit_form = !change.is_empty() || !matches!(&target, TargetChange::Keep);
+    let operation_count = [edit_form, !sides.is_empty(), !changes.is_empty(), server_pack.is_some(), undo]
         .into_iter().filter(|present| *present).count();
     if operation_count != 1 {
         bail!("Choose exactly one operation per call: form fields, mod_changes, mod_sides, server_pack_path, or undo=true.");
@@ -1154,26 +1174,9 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     }
     let sides = mod_sides(sides, &properties["mod_sides"]["items"]["properties"])?;
     let changed_sides = if sides.is_empty() { None } else { Some(context.drafts.with(&id, |draft| draft.set_sides(&sides))?) };
-    if !change.is_empty() {
+    if edit_form {
         let account = signed_in(context).await?;
-        let (form, summary, update) = context.drafts.with(&id, |draft| {
-            if draft.published.is_some() {
-                bail!("整合包已发布");
-            }
-            draft.dirty = true;
-            change.apply(&mut draft.form, draft.update.is_some());
-            Ok((draft.form.clone(), draft.summary.clone(), draft.update.clone()))
-        })?;
-        let (problems, preflight) = crate::upload::validate(&account.api, &form, &summary, update.as_ref()).await;
-        context.drafts.with(&id, |draft| {
-            // A later edit may have changed the form while the server answered.
-            if draft.form == form {
-                draft.problems = problems;
-                draft.preflight = preflight;
-                draft.dirty = true;
-            }
-            Ok(())
-        })?;
+        context.drafts.edit_form(&id, &account.api, change, target).await?;
     }
     let server_task = match server_pack {
         Some(file) => {

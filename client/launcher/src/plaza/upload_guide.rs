@@ -30,7 +30,8 @@ pub fn request(target: &Target) -> String {
 Call launcher_status_get first. Reuse a matching upload draft if one exists. Otherwise call modpack_upload_draft_create with the path I provided and any selected pack ID as update_modpack_id. \
 Ask where {location} is only if I have not given a path (a CurseForge or Modrinth export .zip or its unpacked folder). Let the tool match the plaza by name when I have not selected a pack. \
 Tell me the target and version, ask me to choose among similar names, and request an introduction, categories and an icon only for a new pack. \
-Edit only the draft and preserve the original export. Follow the draft's preflight and test guidance, retest changes, and get my approval for the form and mod sides before publishing. Report publication and local installation separately. \
+If the existing draft has a different target from the one I choose, use modpack_upload_draft_edit on the existing draft with update_modpack_id or confirmed_new=true. Preserve the original export. \
+Follow the draft's preflight and test guidance. Retest after content or side changes, and get my approval for the target, version, form and mod sides before publishing. Report publication and local installation separately. \
 Tell me whenever you need me to do something.\n{}",
         crate::mcp::MANDARIN
     )
@@ -54,7 +55,8 @@ mod tests {
         assert!(text.contains("Reuse a matching upload draft"));
         assert!(text.contains("with the path I provided"));
         assert!(text.contains("Ask where the modpack is only if I have not given a path"));
-        assert!(text.contains("get my approval for the form and mod sides before publishing"));
+        assert!(text.contains("modpack_upload_draft_edit on the existing draft with update_modpack_id or confirmed_new=true"));
+        assert!(text.contains("get my approval for the target, version, form and mod sides before publishing"));
         assert!(text.ends_with(crate::mcp::MANDARIN));
         assert!(text.contains("match the plaza by name"));
         assert_eq!(title(&Target::NewPack), "上传整合包");

@@ -263,8 +263,15 @@ fn upload_tool_descriptions_guide_evidence_based_testing() {
     let evidence = description("modpack_upload_test_diagnose");
     assert!(evidence.contains("specific JAR, class or call path for bytecode_inspect or mod_file_inspect"), "{evidence}");
 
+    let edit = tool("modpack_upload_draft_edit");
+    let properties = &edit["inputSchema"]["properties"];
+    assert_eq!(properties["update_modpack_id"]["type"], "string");
+    assert_eq!(properties["confirmed_new"]["type"], "boolean");
+    let edit = edit["description"].as_str().unwrap();
+    assert!(edit.contains("Form and target edits preserve content test results"), "{edit}");
+
     let submit = description("modpack_upload_draft_submit");
-    assert!(submit.contains("after the player approves the form and mod sides"), "{submit}");
+    assert!(submit.contains("after the player approves the target, version, form and mod sides"), "{submit}");
     assert!(submit.contains("only if no join test has started"), "{submit}");
     assert!(submit.contains("Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list"), "{submit}");
 }
@@ -290,6 +297,44 @@ fn draft_edit_fixture(context: &mut tools::Context, dir: &crate::test_dir::TestD
         contains_mca: false,
     };
     context.drafts.insert_read(pack, &dir.join("cache"))
+}
+
+#[test]
+fn upload_draft_edit_reports_the_target_checked_by_master_and_keeps_it_on_conflict() {
+    let runtime = runtime();
+    let (mut context, ui) = context_with_ui();
+    let dir = temp();
+    let id = draft_edit_fixture(&mut context, &dir);
+    let server = FakeServer::new(vec![
+        ("/modpack".into(), json!([{"id": PACK, "name": "原版包", "authorName": "甲"}])),
+        (format!("/modpack/{PACK}/detail"), json!({"name": "原版包", "mcVer": "V201", "modloader": "forge",
+            "categories": ["TECH"], "canUploadVersion": true})),
+        ("/modpack/preflight".into(), Value::Null),
+    ]);
+    signed_in(&ui, &server);
+    let edit = |args| call_text(&context, &runtime, "modpack_upload_draft_edit", args);
+    let get = || call(&context, &runtime, "modpack_upload_draft_get", json!({"draft_id": id})).1;
+
+    let (error, text) = edit(json!({"draft_id": id, "name": "原版包", "version": "1", "info": "保留这份未填完的新包简介"}));
+    assert!(!error, "{text}");
+    let (error, text) = edit(json!({"draft_id": id, "update_modpack_id": PACK, "version": "2 rc"}));
+    assert!(!error && text.contains(PACK) && text.contains("2_rc"), "{text}");
+    let requests = server.requests.lock().unwrap().clone();
+    let body: Value = serde_json::from_str(requests.last().unwrap().strip_prefix("POST /modpack/preflight ").unwrap()).unwrap();
+    assert_eq!(body["modpackId"], PACK);
+    assert_eq!(body["verName"], "2_rc");
+
+    let (error, text) = edit(json!({"draft_id": id, "confirmed_new": true}));
+    assert!(error && text.contains("name"), "{text}");
+    assert_eq!(get()["upload_as"]["new_version_of"]["id"], PACK);
+
+    let (error, text) = edit(json!({"draft_id": id, "confirmed_new": true, "name": "原版包改编"}));
+    assert!(!error && text.contains("原版包改编"), "{text}");
+    let saved = get();
+    assert_eq!(saved["upload_as"], "new_modpack");
+    assert_eq!(saved["form"]["info"], "保留这份未填完的新包简介");
+    assert_eq!(saved["form"]["version"], "2_rc");
+    assert_eq!(saved["preflight"], "not_run");
 }
 
 #[test]
@@ -340,6 +385,36 @@ fn draft_edit_requires_one_known_operation_before_changing_the_draft() {
     let (error, result) = edit(json!({"undo":true,"mod_sides":null}));
     assert!(!error, "{result}");
     assert_eq!(get(), before);
+}
+
+#[test]
+fn draft_edit_checks_target_selection_as_one_form_operation() {
+    let runtime = runtime();
+    let (context, _ui) = context_with_ui();
+    let edit = |mut args: Value| {
+        args["draft_id"] = json!("draft");
+        call(&context, &runtime, "modpack_upload_draft_edit", args)
+    };
+    for (args, expected) in [
+        (json!({"update_modpack_id":"target","confirmed_new":true}), "Choose either update_modpack_id or confirmed_new=true"),
+        (json!({"update_modpack_id":"  "}), "update_modpack_id must be a non-empty string"),
+        (json!({"update_modpack_id":42}), "update_modpack_id must be a non-empty string"),
+        (json!({"update_modpack_id":"target","version":" "}), "版本号不能为空"),
+        (json!({"confirmed_new":false,"update_modpack_id":null}), "Choose exactly one operation"),
+        (json!({"update_modpack_id":"target","mod_changes":[{"op":"delete","mod":"test-mod"}]}), "Choose exactly one operation"),
+        (json!({"confirmed_new":true,"mod_sides":[{"mod":"test-mod","side":"client"}]}), "Choose exactly one operation"),
+        (json!({"confirmed_new":true,"undo":true}), "Choose exactly one operation"),
+    ] {
+        let (error, message) = edit(args);
+        assert!(error && message.as_str().unwrap().contains(expected), "{message}");
+    }
+    for args in [
+        json!({"update_modpack_id":"target","version":"2","source_url":"https://example.org/pack","confirmed_new":false}),
+        json!({"confirmed_new":true,"name":"My pack","categories":["tech"],"update_modpack_id":null}),
+        json!({"version":"2","confirmed_new":null}),
+    ] {
+        assert_eq!(edit(args), (true, json!(tools::NOT_SIGNED_IN)));
+    }
 }
 
 #[test]

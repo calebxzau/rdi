@@ -57,9 +57,19 @@ struct PlazaPack {
     author_name: String,
 }
 
-pub async fn match_plaza(api: &Client, name: &str, confirmed_new: bool) -> Result<Option<String>> {
+impl PlazaPack {
+    fn choice(&self) -> String {
+        format!("{}（作者{}，update_modpack_id={}）", self.name, self.author_name, self.id)
+    }
+}
+
+async fn plaza(api: &Client, name: &str) -> Result<Vec<PlazaPack>> {
     anyhow::ensure!(!name.is_empty(), "整合包清单缺少名称，请填写name再检查广场");
-    let packs: Vec<PlazaPack> = api.get("/modpack").await.context("读取整合广场失败，请重试")?;
+    api.get("/modpack").await.context("读取整合广场失败，请重试")
+}
+
+pub async fn match_plaza(api: &Client, name: &str, confirmed_new: bool) -> Result<Option<String>> {
+    let packs = plaza(api, name).await?;
     let exact: Vec<_> = packs.iter().filter(|pack| pack.name == name).collect();
     if let [pack] = exact.as_slice() {
         return Ok(Some(pack.id.clone()));
@@ -79,10 +89,16 @@ pub async fn match_plaza(api: &Client, name: &str, confirmed_new: bool) -> Resul
     if candidates.is_empty() {
         return Ok(None);
     }
-    let choices = candidates.iter().map(|pack| {
-        format!("{}（作者{}，update_modpack_id={}）", pack.name, pack.author_name, pack.id)
-    }).collect::<Vec<_>>().join("\n");
+    let choices = candidates.into_iter().map(PlazaPack::choice).collect::<Vec<_>>().join("\n");
     bail!("请玩家确认目标整合包：\n{choices}\n更新已有包时传对应的update_modpack_id。仅在名称不同且玩家确认独立首发时传confirmed_new=true。")
+}
+
+/// A player who explicitly chooses a new pack may use a similar name.
+pub(super) async fn check_new_name(api: &Client, name: &str) -> Result<()> {
+    let packs = plaza(api, name).await?;
+    let matches = packs.iter().filter(|pack| pack.name == name).map(PlazaPack::choice).collect::<Vec<_>>();
+    anyhow::ensure!(matches.is_empty(), "整合广场已有同名整合包，请更改name或选择对应的update_modpack_id：\n{}", matches.join("\n"));
+    Ok(())
 }
 
 /// The pack a new version goes to (`loadUpdateTarget`).
@@ -93,6 +109,15 @@ pub struct Target {
     pub categories: Vec<String>,
     pub icon: String,
     pub info: String,
+}
+
+impl Target {
+    pub(super) fn apply_metadata(&self, form: &mut Draft) {
+        form.name.clone_from(&self.name);
+        form.categories.clone_from(&self.categories);
+        form.icon_url.clone_from(&self.icon);
+        form.info.clone_from(&self.info);
+    }
 }
 
 #[derive(Deserialize)]

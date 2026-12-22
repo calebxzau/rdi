@@ -88,6 +88,7 @@ Call launcher_status_get first. A host (房间) is a multiplayer world of the pl
 is the mod set a host plays. host_play enters a host and starts the game. Once a game runs, game_tool_list \
 lists what can be done inside it and game_tool_call runs one of those tools. \
 For uploads, reuse a matching draft or call modpack_upload_draft_create with the supplied path, without repacking the export. \
+Use modpack_upload_draft_edit to change the existing draft's target with update_modpack_id or confirmed_new=true after the player chooses. Publish after the player approves the target, version, form and mod sides. \
 Talk to the player in Chinese and use the words 房间, 整合包 and 游戏.";
 
 /// A tool result as MCP expects it: text content, optionally marked as an error.
