@@ -58,10 +58,10 @@ impl Position {
 
 pub(super) type Key = (ProjectRef, Option<String>, Option<String>, usize);
 
-pub(super) struct Page {
-    rows: Vec<Option<Value>>,
-    next: Option<usize>,
-    incomplete: bool,
+pub(in crate::catalog) struct Page {
+    pub raw: Vec<Value>,
+    pub next: Option<usize>,
+    pub incomplete_pagination: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +73,43 @@ pub(crate) struct Listing {
 }
 
 impl Lookup {
+    pub(in crate::catalog) async fn file_page(
+        &self,
+        p: &ProjectRef,
+        filters: &Filters,
+        offset: usize,
+        end: Instant,
+    ) -> Result<Arc<Page>> {
+        ensure!(
+            p.id.len() <= 64 && valid_id(p.platform, &p.id),
+            CatalogError::InvalidProject
+        );
+        ensure!(
+            if p.platform == Platform::CurseForge { offset < CF_LIMIT } else { offset == 0 },
+            CatalogError::InvalidResponse(p.platform)
+        );
+        let adapter = self.adapter(p.platform);
+        let key = (p.clone(), filters.minecraft.clone(), filters.loader.clone(), offset);
+        self.pages
+            .get_or_load_until(
+                key,
+                Some(end),
+                |page| {
+                    !page.incomplete_pagination && page.raw.iter().all(|raw| {
+                        let mut incomplete = false;
+                        normalize(&adapter, p, raw, &mut incomplete).is_ok() && !incomplete
+                    })
+                },
+                async {
+                    fetch(&adapter, p, filters, offset)
+                        .await
+                        .map(|page| Some(Arc::new(page)))
+                },
+            )
+            .await?
+            .ok_or_else(|| CatalogError::InvalidResponse(p.platform).into())
+    }
+
     pub(crate) async fn files(
         &self,
         p: &ProjectRef,
@@ -85,35 +122,32 @@ impl Lookup {
         let mut out = Listing::default();
         let mut seen = HashSet::new();
         for _ in 0..10 {
-            let key = (p.clone(), filters.minecraft.clone(), filters.loader.clone(), pos.offset);
-            let page = self
-                .pages
-                .get_or_load_until(
-                    key,
-                    Some(end),
-                    |page| !page.incomplete && page.rows.iter().all(Option::is_some),
-                    async {
-                        fetch(&adapter, p, filters, pos.offset)
-                            .await
-                            .map(|page| Some(Arc::new(page)))
-                    },
-                )
-                .await;
-            let page = match page {
-                Ok(Some(page)) => page,
-                Ok(None) => unreachable!(),
+            let page = match self.file_page(p, filters, pos.offset, end).await {
+                Ok(page) => page,
                 Err(error) => {
                     out.error = Some(error);
                     return out;
                 }
             };
-            out.incomplete |= page.incomplete;
-            if pos.skip > 0 && pos.skip >= page.rows.len() {
+            out.incomplete |= page.incomplete_pagination;
+            let mut rows: Vec<_> = page.raw.iter().map(|raw| {
+                normalize(&adapter, p, raw, &mut out.incomplete).ok()
+            }).collect();
+            if p.platform == Platform::Modrinth {
+                rows.sort_by_cached_key(|row| {
+                    std::cmp::Reverse(
+                        row.as_ref().and_then(|v| {
+                            chrono::DateTime::parse_from_rfc3339(text(v, "published_at")).ok()
+                        }),
+                    )
+                });
+            }
+            if pos.skip > 0 && pos.skip >= rows.len() {
                 out.incomplete = true;
                 return out;
             }
             let previous = seen.len();
-            for (index, row) in page.rows.iter().enumerate().skip(pos.skip) {
+            for (index, row) in rows.iter().enumerate().skip(pos.skip) {
                 let Some(row) = row else {
                     out.incomplete = true;
                     continue;
@@ -134,7 +168,7 @@ impl Lookup {
                 }
             }
             let Some(offset) = page.next else { return out };
-            if previous > 0 && seen.len() == previous && page.rows.iter().any(Option::is_some) {
+            if previous > 0 && seen.len() == previous && rows.iter().any(Option::is_some) {
                 out.incomplete = true;
                 return out;
             }
@@ -178,40 +212,33 @@ async fn fetch(adapter: &Adapter, p: &ProjectRef, f: &Filters, offset: usize) ->
             ("loaders".into(), json!([loader]).to_string())
         });
     }
-    let v = adapter.get(&path, query).await?;
+    let mut v = adapter.get(&path, query).await?;
     let invalid = CatalogError::InvalidResponse(p.platform);
-    let list = if cf { &v["data"] } else { &v };
-    let rows = list.as_array().ok_or_else(|| invalid.clone())?;
+    let list = if cf { v.get_mut("data") } else { Some(&mut v) };
+    let rows = std::mem::take(
+        list.and_then(Value::as_array_mut).ok_or_else(|| invalid.clone())?,
+    );
     ensure!(
         rows.len() <= if cf { PAGE.min(CF_LIMIT - offset) } else { MAX_OFFSET },
         invalid
     );
     let mut page = Page {
-        rows: Vec::with_capacity(rows.len()),
+        raw: rows,
         next: None,
-        incomplete: false,
+        incomplete_pagination: false,
     };
     if cf {
         let paging = &v["pagination"];
         ensure!(paging["index"].as_u64().is_none_or(|i| i == offset as u64), invalid);
-        let after = offset + rows.len();
+        page.incomplete_pagination = paging["resultCount"]
+            .as_u64()
+            .is_some_and(|count| count != page.raw.len() as u64);
+        let after = offset + page.raw.len();
         match paging["totalCount"].as_u64() {
             Some(total) if total == after as u64 => {}
-            Some(total) if total > after as u64 && !rows.is_empty() && after < CF_LIMIT => page.next = Some(after),
-            _ => page.incomplete = true,
+            Some(total) if total > after as u64 && !page.raw.is_empty() && after < CF_LIMIT => page.next = Some(after),
+            _ => page.incomplete_pagination = true,
         }
-    }
-    for raw in rows {
-        let row = normalize(adapter, p, raw, &mut page.incomplete);
-        page.rows.push(row.ok());
-    }
-    if !cf {
-        page.rows.sort_by_cached_key(|row| {
-            std::cmp::Reverse(
-                row.as_ref()
-                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(text(v, "published_at")).ok()),
-            )
-        });
     }
     Ok(page)
 }

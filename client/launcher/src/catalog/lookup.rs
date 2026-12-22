@@ -28,6 +28,7 @@ pub(crate) struct Details {
     pub project: Project,
     pub info: Value,
     pub body: Option<String>,
+    pub distribution_restricted: bool,
 }
 
 pub(crate) fn valid_slug(s: &str) -> bool {
@@ -128,6 +129,7 @@ impl Lookup {
                     project: p,
                     info,
                     body: v["body"].as_str().map(str::to_owned),
+                    distribution_restricted: cf && v["allowModDistribution"] == false,
                 })))
             })
             .await?
@@ -139,12 +141,18 @@ impl Lookup {
     pub(crate) async fn release(&self, file: FileRef, end: Instant) -> Result<Option<Arc<Value>>> {
         let platform = file.platform;
         let invalid = CatalogError::InvalidResponse(platform);
-        self.releases.get_or_load_until(file.clone(), Some(end), |_| true, async {
+        ensure!(file.id.len() <= 64 && valid_id(platform, &file.id), invalid);
+        let matches_id = |row: &Value| match platform {
+            Platform::CurseForge => row["id"].as_u64().is_some_and(|id| id.to_string() == file.id),
+            Platform::Modrinth => row["id"] == file.id.as_str(),
+        };
+        self.releases.get_or_load_until(file.clone(), Some(end), |row| matches_id(row), async {
             let mut rows = match platform {
                 Platform::CurseForge => {
                     let id = file.id.parse::<u64>()?;
                     self.transport.request(platform, reqwest::Method::POST, "mods/files", vec![],
-                        Some(json!({"fileIds":[id]}))).await?["data"].take()
+                        Some(json!({"fileIds":[id]}))).await?.get_mut("data")
+                        .map(Value::take).ok_or_else(|| invalid.clone())?
                 }
                 Platform::Modrinth => {
                     self.adapter(platform).get("versions", vec![("ids".into(), json!([file.id]).to_string())]).await?

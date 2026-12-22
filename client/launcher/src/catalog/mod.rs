@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 mod adapter;
 mod cache;
+pub(crate) mod dependency;
 pub(crate) mod description;
 pub mod disk;
 mod identity;
@@ -40,6 +41,11 @@ pub struct Catalog {
     disk: Option<disk::ProjectDiskCache>,
     http: transport::HttpTransport,
 }
+fn catalog_path() -> PathBuf {
+    crate::paths::choose(None, crate::paths::runtime_dir().map(|dir| dir.join("mod_catalog.db")), || {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../mod-catalog/src/main/resources/mod_catalog.db")
+    })
+}
 impl Catalog {
     pub fn new(http: reqwest::Client, data: &Path) -> Self {
         let mut http = transport::HttpTransport::new(
@@ -53,10 +59,7 @@ impl Catalog {
         let mut catalog = Self::with_transport(
             tr,
             http,
-            // J6a: `<install>/runtime/mod_catalog.db` in the release layout.
-            crate::paths::choose(None, crate::paths::runtime_dir().map(|dir| dir.join("mod_catalog.db")), || {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../mod-catalog/src/main/resources/mod_catalog.db")
-            }),
+            catalog_path(),
         );
         catalog.disk = match disk::ProjectDiskCache::open(&disk::path(data)) {
             Ok(cache) => Some(cache),

@@ -12,10 +12,13 @@ mod catalog_cursor;
 mod mod_ops;
 mod draft_mods;
 mod mod_catalog;
+mod mod_dependency;
 mod mod_get;
 mod inspect;
 #[cfg(test)]
 mod inspect_tests;
+#[cfg(test)]
+mod mod_dependency_tests;
 #[cfg(test)]
 mod mod_get_tests;
 #[cfg(test)]

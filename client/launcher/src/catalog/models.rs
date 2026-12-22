@@ -93,7 +93,7 @@ pub enum DependencyRequirement {
     Tool,
     Included,
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum DependencyTarget {
     Project(ProjectRef),
     File(FileRef),

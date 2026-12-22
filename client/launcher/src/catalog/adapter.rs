@@ -47,6 +47,46 @@ fn requirement(s: &str) -> Requirement {
         _ => Requirement::Unknown,
     }
 }
+pub(super) fn file_channel(platform: Platform, v: &Value) -> Result<Channel> {
+    let channel = if platform == Platform::CurseForge {
+        match v["releaseType"].as_u64() {
+            Some(1) => Some(Channel::Release),
+            Some(2) => Some(Channel::Beta),
+            Some(3) => Some(Channel::Alpha),
+            _ => None,
+        }
+    } else {
+        match text(v, "version_type") {
+            "release" => Some(Channel::Release),
+            "beta" => Some(Channel::Beta),
+            "alpha" => Some(Channel::Alpha),
+            _ => None,
+        }
+    };
+    channel.ok_or_else(|| CatalogError::InvalidResponse(platform).into())
+}
+pub(super) fn file_relation(platform: Platform, v: &Value) -> Option<DependencyRequirement> {
+    use DependencyRequirement::*;
+    if platform == Platform::CurseForge {
+        match v["relationType"].as_u64()? {
+            1 => Some(Embedded),
+            2 => Some(Optional),
+            3 => Some(Required),
+            4 => Some(Tool),
+            5 => Some(Incompatible),
+            6 => Some(Included),
+            _ => None,
+        }
+    } else {
+        match v["dependency_type"].as_str()? {
+            "required" => Some(Required),
+            "optional" => Some(Optional),
+            "incompatible" => Some(Incompatible),
+            "embedded" => Some(Embedded),
+            _ => None,
+        }
+    }
+}
 fn valid_url(value: &str, p: Platform) -> Result<String> {
     let url = reqwest::Url::parse(value).map_err(|_| CatalogError::InvalidResponse(p))?;
     ensure!(
@@ -215,21 +255,7 @@ impl Adapter {
             !digests.is_empty(),
             CatalogError::InvalidResponse(self.platform)
         );
-        let channel = if cf {
-            match v["releaseType"].as_u64() {
-                Some(1) => Channel::Release,
-                Some(2) => Channel::Beta,
-                Some(3) => Channel::Alpha,
-                _ => return Err(CatalogError::InvalidResponse(self.platform).into()),
-            }
-        } else {
-            match text(v, "version_type") {
-                "release" => Channel::Release,
-                "beta" => Channel::Beta,
-                "alpha" => Channel::Alpha,
-                _ => return Err(CatalogError::InvalidResponse(self.platform).into()),
-            }
-        };
+        let channel = file_channel(self.platform, v)?;
         let versions = strings(&v[if cf { "gameVersions" } else { "game_versions" }]);
         let loaders = if cf {
             versions.iter().filter_map(|s| loader(s)).collect()
@@ -241,24 +267,8 @@ impl Adapter {
         };
         let mut dependencies = vec![];
         for dep in array(&v["dependencies"]) {
-            let requirement = if cf {
-                match dep["relationType"].as_u64() {
-                    Some(1) => DependencyRequirement::Embedded,
-                    Some(2) => DependencyRequirement::Optional,
-                    Some(3) => DependencyRequirement::Required,
-                    Some(4) => DependencyRequirement::Tool,
-                    Some(5) => DependencyRequirement::Incompatible,
-                    Some(6) => DependencyRequirement::Included,
-                    _ => continue,
-                }
-            } else {
-                match text(dep, "dependency_type") {
-                    "required" => DependencyRequirement::Required,
-                    "optional" => DependencyRequirement::Optional,
-                    "incompatible" => DependencyRequirement::Incompatible,
-                    "embedded" => DependencyRequirement::Embedded,
-                    _ => continue,
-                }
+            let Some(requirement) = file_relation(self.platform, dep) else {
+                continue;
             };
             let target = if cf {
                 let id = string(&dep["modId"]);

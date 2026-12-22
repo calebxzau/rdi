@@ -90,6 +90,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         }
         "mod_search" => mod_search(value),
         "mod_get" => mod_get(value),
+        "mod_dependency_resolve" => mod_dependency(value),
         "mod_file_inspect" | "bytecode_inspect" => super::inspect::render(value),
         "modpack_edit" => format!("Updated {} (modpack_id={}).", s(&value["updated"]["name"]), s(&value["modpack_id"])),
         "modpack_upload_draft_create" => checked(value),
@@ -228,6 +229,40 @@ fn mod_get(value: &Value) -> String {
     out
 }
 
+fn mod_dependency(value: &Value) -> String {
+    let mut out = format!("Declared dependency coverage={}", s(&value["status"]));
+    catalog_fields(&mut out, &value["target"], &["minecraft", "loader"]);
+    if let Some(error) = value.get("error") {
+        catalog_fields(&mut out, error, &["code", "field", "message"]);
+    }
+    for (field, label, keys) in [
+        ("resolved_inputs", "Resolved inputs", &["platform", "project_id", "file_id", "selected_by"][..]),
+        ("required", "Required mods", &["platform", "project_id", "file_id", "required_by"]),
+        ("conflicts", "Conflicts", &["code", "platform", "project_id", "source", "target"]),
+        ("unresolved", "Unresolved", &["code", "platform", "project_id", "file_id", "retry_after_ms"]),
+        ("warnings", "Warnings", &["code", "files"]),
+    ] {
+        let rows = list(&value[field]);
+        let _ = write!(out, "\n{label}: {}", rows.len());
+        for row in rows.iter().take(6) {
+            out.push_str("\n ");
+            catalog_fields(&mut out, row, keys);
+            if matches!(field, "resolved_inputs" | "required") {
+                for key in ["name", "version"] {
+                    if let Some(text) = row[key].as_str().filter(|s| !s.trim().is_empty()) {
+                        let label: String = text.escape_debug().take(100).collect();
+                        let _ = write!(out, " {key}=\"{label}\"");
+                    }
+                }
+            }
+        }
+        if rows.len() > 6 {
+            out.push_str("\n  See structuredContent for the full list.");
+        }
+    }
+    out
+}
+
 /// A string field, empty when missing.
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -273,7 +308,7 @@ fn game_line(g: &Value) -> String {
 fn status(v: &Value) -> String {
     let mut out = match present(&v["player"]).filter(|_| v["signed_in"] == true) {
         Some(player) => format!("Signed in as {player}. Launcher {}.", s(&v["launcher_version"])),
-        None => format!("Not signed in. mod_search and mod_get work without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
+        None => format!("Not signed in. mod_search, mod_get and mod_dependency_resolve work without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
     };
     let (games, tasks) = (list(&v["games"]), list(&v["active_tasks"]));
     if games.is_empty() && tasks.is_empty() {
