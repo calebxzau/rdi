@@ -208,7 +208,7 @@ fn upload_edit_schema() -> Value {
         "undo":{"type":"boolean","description":"Undo the previous Mod list or side edit in this session. Use alone."},
         "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. Use embed alone with mod to move a recognized client or both-side mod into a private draft copy only when required. Never embed for loading screen changes. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
             "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
-        "mod_sides": {"type": "array", "description": "Sides to set. Mods whose side_locked is true cannot change.",
+        "mod_sides": {"type": "array", "minItems": 1, "description": "Sides to set. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
                 "mod": {"type": "string", "description": "The mod as the mod column of modpack_upload_draft_get names it: its slug, or its full id when slugs repeat."},
                 "side": {"type": "string", "enum": ["client", "server", "both"], "description": "client: only players' games load it; server: only the host (房间) server; both: both."}},
@@ -370,7 +370,7 @@ Disable only supported startup-video or loading-animation settings in the draft.
     },
     Tool {
         name: "modpack_upload_draft_edit",
-        description: "Change the draft form, recognized mods and their sides, or attach a server pack. Use mod_changes to add, delete, change versions or edit mod fields. Mod changes invalidate passed tests. Review modpack_upload_draft_analyze after edits and retest. Returns updated form problems, server check, mod counts and tests.",
+        description: "Edit one operation per call: form fields, mod_changes, mod_sides, server_pack_path, or undo=true. Use mod_changes to add, delete, change versions or edit mod fields. Mod changes invalidate passed tests. Review modpack_upload_draft_analyze after edits and retest. Returns updated form problems, server check, mod counts and tests.",
         schema: upload_edit_schema,
     },
     Tool {
@@ -1077,15 +1077,28 @@ async fn get_upload_draft(context: &Context, arguments: &Value) -> Result<Value>
     Ok(v)
 }
 
-fn mod_sides(arguments: &Value) -> Result<Vec<(String, crate::pack_install::mods::Side)>> {
-    let items = match arguments.get("mod_sides") {
-        None | Some(Value::Null) => return Ok(vec![]),
-        Some(Value::Array(items)) => items,
-        Some(_) => bail!("参数mod_sides必须是数组"),
-    };
+fn check_edit_fields(value: &Value, properties: &Value, scope: &str) -> Result<()> {
+    let fields = value.as_object().with_context(|| format!("{scope} must be an object."))?;
+    if let Some(name) = fields.keys().find(|name| properties.get(name.as_str()).is_none()) {
+        bail!("Unknown field {name} in {scope}.");
+    }
+    Ok(())
+}
+
+fn edit_list<'a>(arguments: &'a Value, name: &str) -> Result<&'a [Value]> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) if !items.is_empty() => Ok(items),
+        Some(Value::Array(_)) => bail!("{name} must contain at least one entry."),
+        Some(_) => bail!("{name} must be an array."),
+    }
+}
+
+fn mod_sides(items: &[Value], properties: &Value) -> Result<Vec<(String, crate::pack_install::mods::Side)>> {
     items
         .iter()
         .map(|item| {
+            check_edit_fields(item, properties, "mod_sides entry")?;
             let name = item.get("mod").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("mod_sides的每一项都需要mod")?;
             let side = item.get("side").and_then(Value::as_str).context("mod_sides的每一项都需要side")?;
             Ok((name.to_owned(), crate::upload::drafts::parse_side(side)?))
@@ -1094,14 +1107,11 @@ fn mod_sides(arguments: &Value) -> Result<Vec<(String, crate::pack_install::mods
 }
 
 async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Value> {
+    let schema = upload_edit_schema();
+    let properties = &schema["properties"];
+    check_edit_fields(arguments, properties, "modpack_upload_draft_edit")?;
     let id = draft_id(arguments)?.to_owned();
-    if bool_arg(arguments, "undo")? {
-        if arguments.as_object().map_or(0, |v| v.len()) != 2 {
-            bail!("请单独提交undo");
-        }
-        context.drafts.with(&id, |d| d.undo())?;
-        return draft_view(context, &id).await;
-    }
+    let undo = bool_arg(arguments, "undo")?;
     let change = crate::upload::FormChange {
         name: optional_string(arguments, "name")?.map(str::to_owned),
         version: optional_string(arguments, "version")?.map(str::to_owned),
@@ -1110,16 +1120,28 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
         source_url: optional_string(arguments, "source_url")?.map(str::to_owned),
         info: optional_string(arguments, "info")?.map(str::to_owned),
     };
-    let sides = mod_sides(arguments)?;
+    let sides = edit_list(arguments, "mod_sides")?;
+    let changes = edit_list(arguments, "mod_changes")?;
     let server_pack = optional_string(arguments, "server_pack_path")?.map(std::path::PathBuf::from);
+    let operation_count = [!change.is_empty(), !sides.is_empty(), !changes.is_empty(), server_pack.is_some(), undo]
+        .into_iter().filter(|present| *present).count();
+    if operation_count != 1 {
+        bail!("Choose exactly one operation per call: form fields, mod_changes, mod_sides, server_pack_path, or undo=true.");
+    }
+    if undo {
+        context.drafts.with(&id, |d| d.undo())?;
+        return draft_view(context, &id).await;
+    }
     if server_pack.as_ref().is_some_and(|p| !p.is_absolute()) {
         bail!("请提供服务端整合包的完整路径");
     }
-    if let Some(changes) = arguments.get("mod_changes").filter(|v| !v.is_null()) {
-        if !sides.is_empty() || !change.is_empty() || server_pack.is_some() {
-            bail!("请单独提交mod_changes，可在其中同时指定运行端");
+    if !changes.is_empty() {
+        let fields = &properties["mod_changes"]["items"]["properties"];
+        let mut changes = changes.to_vec();
+        for item in &mut changes {
+            check_edit_fields(item, fields, "mod_changes entry")?;
+            item.as_object_mut().unwrap().retain(|_, value| !value.is_null());
         }
-        let changes = changes.as_array().context("mod_changes必须是数组")?.clone();
         let deps =
             if changes.iter().any(|c| c.get("jar_path").is_some() || c["op"] == "upgrade") { Some(install_deps(context).await?) } else { None };
         let drafts = context.drafts.clone();
@@ -1130,6 +1152,7 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
         view["mods_changed"] = json!(changed);
         return Ok(view);
     }
+    let sides = mod_sides(sides, &properties["mod_sides"]["items"]["properties"])?;
     let changed_sides = if sides.is_empty() { None } else { Some(context.drafts.with(&id, |draft| draft.set_sides(&sides))?) };
     if !change.is_empty() {
         let account = signed_in(context).await?;

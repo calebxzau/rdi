@@ -269,6 +269,79 @@ fn upload_tool_descriptions_guide_evidence_based_testing() {
     assert!(submit.contains("Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list"), "{submit}");
 }
 
+fn draft_edit_fixture(context: &mut tools::Context, dir: &crate::test_dir::TestDir) -> String {
+    context.drafts = crate::upload::drafts::Drafts::new(dir.join("drafts"));
+    let pack = crate::upload::reader::Loaded {
+        summary: crate::upload::source::Summary {
+            kind: crate::upload::source::Kind::Modrinth,
+            name: "test".into(),
+            version: "1".into(),
+            mc_version: "V201".into(),
+            loader: "forge".into(),
+        },
+        source_dir: dir.join("work"),
+        mods: vec![serde_json::from_value(json!({
+            "slug":"test-mod", "platform":"cf", "projectId":"42", "fileId":"101", "hash":"101"
+        })).unwrap()],
+        embedded_names: Default::default(),
+        embedded_mods: vec![],
+        extras: vec![],
+        embedded_extras: vec![],
+        contains_mca: false,
+    };
+    context.drafts.insert_read(pack, &dir.join("cache"))
+}
+
+#[test]
+fn draft_edit_requires_one_known_operation_before_changing_the_draft() {
+    let runtime = runtime();
+    let (mut context, _ui) = context_with_ui();
+    let dir = temp();
+    let id = draft_edit_fixture(&mut context, &dir);
+    let edit = |mut args: Value| {
+        args["draft_id"] = json!(id);
+        call(&context, &runtime, "modpack_upload_draft_edit", args)
+    };
+    let get = || call(&context, &runtime, "modpack_upload_draft_get", json!({"draft_id":id})).1;
+    let before = get();
+    let sides = json!([{"mod":"test-mod","side":"client"}]);
+    let operations = [
+        json!({"version":"2"}),
+        json!({"mod_changes":[{"op":"delete","mod":"test-mod"}]}),
+        json!({"mod_sides":sides}),
+        json!({"server_pack_path":dir.join("server.zip")}),
+        json!({"undo":true}),
+    ];
+    for (index, first) in operations.iter().enumerate() {
+        for second in &operations[index + 1..] {
+            let mut args = first.as_object().unwrap().clone();
+            args.extend(second.as_object().unwrap().clone());
+            let (error, message) = edit(Value::Object(args));
+            assert!(error && message.as_str().unwrap().contains("Choose exactly one operation"), "{message}");
+            assert_eq!(get(), before);
+        }
+    }
+    for (args, expected) in [
+        (json!({}), "Choose exactly one operation"),
+        (json!({"version":null,"undo":false}), "Choose exactly one operation"),
+        (json!({"mod_sides":[]}), "mod_sides must contain at least one entry"),
+        (json!({"mod_changes":[],"undo":true}), "mod_changes must contain at least one entry"),
+        (json!({"mod_sides":sides,"typo":null}), "Unknown field typo"),
+        (json!({"mod_sides":[{"mod":"test-mod","side":"client","typo":null}]}), "Unknown field typo"),
+        (json!({"mod_changes":[{"op":"delete","mod":"test-mod","typo":null}]}), "Unknown field typo"),
+    ] {
+        let (error, message) = edit(args);
+        assert!(error && message.as_str().unwrap().contains(expected), "{message}");
+        assert_eq!(get(), before);
+    }
+    let (error, result) = edit(json!({"mod_sides":sides,"version":null,"mod_changes":null,"server_pack_path":null,"undo":false}));
+    assert!(!error, "{result}");
+    assert_eq!(result["sides_changed"], 1);
+    let (error, result) = edit(json!({"undo":true,"mod_sides":null}));
+    assert!(!error, "{result}");
+    assert_eq!(get(), before);
+}
+
 #[test]
 fn stopping_closes_kept_alive_connections() {
     let mut live = Live::start();
