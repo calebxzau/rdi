@@ -6,6 +6,8 @@ Slint启动器和Minecraft共用一份原生库。启动器通过[ABI 2的C接�
 
 在本目录运行。需要Rust 2024、CMake、Perl、curl、Python 3.12+、Meson、Ninja、NASM（仅x64）、JDK17+和本机C/C++编译器。Windows从PowerShell运行，使用x64 MSVC及Visual Studio C++构建工具。Linux和macOS可用python3代替python。
 
+Windows可用`python -m pip install --target build/win-tools meson==1.7.2 ninja==1.11.1.4`代替下面的全局安装。构建脚本优先使用该目录下的两项工具，缺少任一可执行文件时沿用系统环境。路径只对本次构建及其子进程生效。
+
 ```sh
 python -m pip install meson==1.7.2 ninja==1.11.1.4
 python native/build.py

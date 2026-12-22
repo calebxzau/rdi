@@ -117,7 +117,19 @@ def build_dav1d(src, out, host):
     return dest
 
 
+def use_local_windows_tools():
+    # pip --target puts the command wrappers in bin and their Python modules in the parent.
+    tools = BUILD / "win-tools"
+    if not all((tools / "bin" / exe).is_file() for exe in ("meson.exe", "ninja.exe")):
+        return
+    for key, path in (("PATH", tools / "bin"), ("PYTHONPATH", tools)):
+        current = os.environ.get(key)
+        os.environ[key] = str(path) + (os.pathsep + current if current else "")
+
+
 def main():
+    if os.name == "nt":
+        use_local_windows_tools()
     host = next(line.split()[1] for line in subprocess.check_output(
         ["rustc", "-vV"], text=True).splitlines() if line.startswith("host:"))
     if host.endswith("msvc") and not shutil.which("perl"):
