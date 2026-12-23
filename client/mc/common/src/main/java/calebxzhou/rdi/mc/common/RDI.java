@@ -1,8 +1,5 @@
 package calebxzhou.rdi.mc.common;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -48,21 +45,23 @@ public class RDI {
         return IHQ_URL + "/mc-profile/" + profileId + "/clothes?authlibVer=" + authlibVer;
     }
 
+    @FunctionalInterface
+    public interface WindowIconHandler {
+        void apply(String path) throws IOException;
+    }
+
     /** Called on the client thread after game loading. Window APIs stay in the client adapter. */
     public static void applyWindowProperties(
-            Consumer<BufferedImage> setIcon,
+            WindowIconHandler setIcon,
             Consumer<String> setTitle,
             BiConsumer<String, Throwable> logError
     ) {
         String iconPath = System.getProperty("rdi.window.icon");
         if (iconPath != null) {
-            BufferedImage icon = readWindowIcon(iconPath, logError);
-            if (icon != null) {
-                try {
-                    setIcon.accept(icon);
-                } finally {
-                    icon.flush();
-                }
+            try {
+                setIcon.apply(iconPath);
+            } catch (IOException | RuntimeException | LinkageError exception) {
+                logError.accept("无法设置rdi.window.icon图标：" + iconPath, exception);
             }
         }
 
@@ -74,19 +73,6 @@ public class RDI {
             } else {
                 setTitle.accept(title+" @ rdi多人房间");
             }
-        }
-    }
-
-    private static BufferedImage readWindowIcon(String path, BiConsumer<String, Throwable> logError) {
-        try {
-            BufferedImage image = ImageIO.read(new File(path));
-            if (image == null) {
-                throw new IOException("Unsupported or undecodable window icon image");
-            }
-            return image;
-        } catch (IOException | RuntimeException exception) {
-            logError.accept("无法读取或解码rdi.window.icon图标：" + path, exception);
-            return null;
         }
     }
 }

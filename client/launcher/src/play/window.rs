@@ -1,7 +1,7 @@
 //! J5b: the room game's window title (`GameWindowService` / `gameWindowTitle`). Lengths count
 //! UTF-16 units like Kotlin, and a cut never splits a surrogate pair.
 //! `protocol/fixtures/j5b-window.json` (Kotlin `J5bWindowTitleFixtureTest`) guards it.
-//! GJ5b2: the window icon, `<version>/icon.png`, which Compose reads and writes too.
+//! Window icons keep downloaded AVIF bytes and support legacy PNG caches.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -57,16 +57,13 @@ pub fn icon_jvm_arg(icon: &Path) -> String {
 /// Kotlin's download timeout for the pack icon.
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One writer per icon file at a time (`iconLocks`).
+/// Serialize both icon formats for a version.
 fn icon_lock(icon: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
     LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(icon.to_owned()).or_default().clone()
 }
 
-/// `GameWindowService.prepareIcon`: `<version>/icon.png`, shared with Compose. A readable file is
-/// used as it is; otherwise the pack icon is downloaded (AVIF or any image format the launcher
-/// reads), stored as PNG and used. `Ok(None)` when there is neither a file nor an icon address.
-/// `launcher_dir` is where an undecodable old icon is archived, under `DEL/`.
+/// Reuse a readable local icon. Keep AVIF downloads intact and normalize other formats to PNG.
 pub async fn prepare_icon<F, Fut>(version_dir: &Path, launcher_dir: &Path, icon_url: Option<&str>, download: F) -> Result<Option<PathBuf>>
 where
     F: FnOnce(String) -> Fut,
@@ -80,32 +77,45 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>>>,
 {
-    let icon = std::path::absolute(version_dir)?.join("icon.png");
-    let lock = icon_lock(&icon);
+    let version = std::path::absolute(version_dir)?;
+    let lock = icon_lock(&version);
     let _guard = lock.lock().await;
-    let existing = icon.clone();
-    let (exists, readable) = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
-        let exists = existing.symlink_metadata().is_ok();
-        Ok((exists, exists && is_readable_icon(&existing)?))
-    })
-    .await??;
-    if readable {
-        return Ok(Some(icon));
+    let existing = version.clone();
+    let (cached, invalid) = tokio::task::spawn_blocking(move || cached_icon(&existing)).await??;
+    if cached.is_some() {
+        return Ok(cached);
     }
     let Some(url) = icon_url.map(str::trim).filter(|u| !u.is_empty()) else {
-        if exists {
-            bail!("本地图标无法解码，且未提供整合包图标地址：{}", icon.display());
+        if let Some(path) = invalid.first() {
+            bail!("本地图标无法解码，且未提供整合包图标地址：{}", path.display());
         }
         return Ok(None);
     };
     let bytes = tokio::time::timeout(timeout, download(url.to_owned())).await.map_err(|_| anyhow!("整合包图标下载超时"))??;
-    let (target, launcher_dir) = (icon.clone(), launcher_dir.to_owned());
+    let launcher_dir = launcher_dir.to_owned();
     tokio::task::spawn_blocking(move || {
-        let png = encode_png(&bytes)?;
-        publish_icon(&target, &launcher_dir, &png)
+        if crate::avif::is_avif(&bytes) {
+            publish_icon(&version, &launcher_dir, "icon.avif", &bytes)
+        } else {
+            publish_icon(&version, &launcher_dir, "icon.png", &encode_png(&bytes)?)
+        }
     })
-    .await??;
-    Ok(Some(icon))
+    .await?
+    .map(Some)
+}
+
+fn cached_icon(version: &Path) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
+    let mut invalid = Vec::new();
+    for name in ["icon.avif", "icon.png"] {
+        let path = version.join(name);
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) if is_readable_icon(&path)? => return Ok((Some(path), invalid)),
+            Ok(_) => invalid.push(path),
+        }
+    }
+    Ok((None, invalid))
 }
 
 /// `isReadableIcon`: a path that is not a regular file and read errors are errors; only a file
@@ -127,20 +137,21 @@ fn encode_png(bytes: &[u8]) -> Result<Vec<u8>> {
 
 /// `publishIcon`: write a private scratch file, check it, then move it into place. A readable icon
 /// another launcher put there meanwhile is kept; an undecodable one is archived first.
-fn publish_icon(icon: &Path, launcher_dir: &Path, png: &[u8]) -> Result<()> {
-    let parent = icon.parent().context("图标路径无效")?;
-    let staging = parent.join(format!(".rdi-window-icon-{}.tmp", uuid::Uuid::now_v7()));
+fn publish_icon(version: &Path, launcher_dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let staging = version.join(format!(".rdi-window-icon-{}.tmp", uuid::Uuid::now_v7()));
     let result = (|| {
-        std::fs::write(&staging, png)?;
-        ensure!(is_readable_icon(&staging)?, "转换后的整合包图标无法解码");
-        if icon.symlink_metadata().is_ok() {
-            if is_readable_icon(icon)? {
-                return Ok(());
-            }
-            archive_invalid_icon(icon, launcher_dir)?;
+        std::fs::write(&staging, bytes)?;
+        ensure!(is_readable_icon(&staging)?, "下载的整合包图标无法解码");
+        let (cached, invalid) = cached_icon(version)?;
+        if let Some(path) = cached {
+            return Ok(path);
         }
-        std::fs::rename(&staging, icon)?;
-        Ok(())
+        for path in invalid {
+            archive_invalid_icon(&path, launcher_dir)?;
+        }
+        let icon = version.join(name);
+        std::fs::rename(&staging, &icon)?;
+        Ok(icon)
     })();
     // Only the scratch file created above is removed, never an existing pack file.
     if staging.exists()
@@ -216,14 +227,26 @@ mod tests {
     }
 
     #[test]
-    fn an_avif_download_becomes_a_png_icon() {
+    fn avif_is_preserved_and_reused_by_content() {
         let root = scratch();
         let avif = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons/mouse_left.avif")).unwrap();
-        let icon = prepare(&root, Some("https://example.invalid/i.avif"), Ok(avif)).unwrap().unwrap();
+        let icon = prepare(&root, Some("https://example.invalid/i.png"), Ok(avif.clone())).unwrap().unwrap();
         let bytes = std::fs::read(&icon).unwrap();
-        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Png);
+        assert_eq!(bytes, avif);
+        assert!(icon.ends_with("icon.avif"));
+        assert!(!icon.with_extension("png").exists());
+        assert_eq!(prepare(&root, None, Err(anyhow!("unused"))).unwrap(), Some(icon.clone()));
         let leftovers: Vec<_> = std::fs::read_dir(icon.parent().unwrap()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn broken_avif_falls_back_to_legacy_png() {
+        let root = scratch();
+        let version = root.join("versions/pack");
+        std::fs::write(version.join("icon.avif"), b"broken").unwrap();
+        std::fs::write(version.join("icon.png"), png(4)).unwrap();
+        assert_eq!(prepare(&root, None, Err(anyhow!("unused"))).unwrap(), Some(version.join("icon.png")));
     }
 
     #[test]

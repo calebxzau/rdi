@@ -1,8 +1,10 @@
 package calebxzau.rdi.mc.v20.fabric
 
+import calebxzau.mc.common2021.readWindowIcon
+import calebxzau.rdi.media.Avif
 import calebxzhou.rdi.mc.common.RDI
-import org.junit.jupiter.api.io.TempDir
 import java.awt.image.BufferedImage
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
@@ -10,9 +12,11 @@ import javax.imageio.ImageIO
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.junit.jupiter.api.io.TempDir
 
 class RdiWindowPropertiesTest {
     @TempDir
@@ -81,6 +85,41 @@ class RdiWindowPropertiesTest {
     }
 
     @Test
+    fun `square AVIF preserves straight RGBA including transparency regardless of extension`() {
+        val bytes = Files.readAllBytes(Path.of("../../../launcher/assets/icons/mouse_left.avif"))
+        val path = Files.write(directory.resolve("icon.png"), bytes)
+        val icon = readWindowIcon(path.toString())
+        val decoded = Avif.decode(bytes, 8192, Avif.Source.STANDARD)
+        assertEquals(decoded.width(), icon.size)
+        assertContentEquals(decoded.pixels(), icon.rgba)
+        assertTrue((3 until icon.rgba.size step 4).any { icon.rgba[it] == 0.toByte() })
+    }
+
+    @Test
+    fun `landscape AVIF is cropped to the center square`() {
+        val path = Path.of("../../../launcher/protocol/fixtures/avif/synthetic-709-full.avif")
+        val source = Avif.decode(Files.readAllBytes(path), 8192, Avif.Source.STANDARD)
+        val icon = readWindowIcon(path.toString())
+        assertEquals(48, icon.size)
+        for (row in 0 until 48) {
+            val start = (64 * row + 8) * 4
+            assertContentEquals(source.pixels().copyOfRange(start, start + 192), icon.rgba.copyOfRange(row * 192, (row + 1) * 192))
+        }
+    }
+
+    @Test
+    fun `truncated AVIF still allows a valid title`() {
+        val bytes = Files.readAllBytes(Path.of("../../../launcher/assets/icons/mouse_left.avif"))
+        val path = Files.write(directory.resolve("icon.avif"), bytes.copyOf(64))
+        System.setProperty("rdi.window.icon", path.toString())
+        System.setProperty("rdi.window.title", "有效标题")
+        applyProperties()
+        assertTrue(icons.isEmpty())
+        assertEquals(listOf("有效标题 @ rdi多人房间"), titles)
+        assertTrue(errors.single().first.contains("rdi.window.icon"))
+    }
+
+    @Test
     fun `undecodable and truncated images log errors and still apply title`() {
         val textFile = directory.resolve("not-an-image.png")
         Files.writeString(textFile, "not an image")
@@ -130,7 +169,7 @@ class RdiWindowPropertiesTest {
 
     private fun applyProperties() {
         RDI.applyWindowProperties(
-            { image -> icons.add(image.getRGB(0, 0)) },
+            { path -> icons.add(ByteBuffer.wrap(readWindowIcon(path).rgba).int.rotateRight(8)) },
             { title -> titles.add(title) },
             { message, error -> errors.add(message to assertNotNull(error)) }
         )
