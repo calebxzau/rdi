@@ -84,11 +84,6 @@ impl Status {
     pub fn disabled() -> Self {
         Self(Arc::new(Mutex::new(State::UpToDate)), None)
     }
-
-    /// The check has ended, one way or another.
-    pub fn settled(&self) -> bool {
-        matches!(self.get(), State::UpToDate | State::Updated { .. } | State::Failed(_))
-    }
 }
 
 /// Before the UI. `Some(launcher)`: the old launcher is back in place; the caller releases the

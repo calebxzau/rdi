@@ -818,8 +818,12 @@ export component AppWindow inherits Window {
         title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : "与朋友一起冒险";
         message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
         confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
-        cancel-visible: root.action-error == "";
-        dismissed => {root.update-restart = ""; root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.gallery-dialog = false;}
+        cancel-visible: root.update-restart == "" && root.action-error == "";
+        dismissed => {
+            if root.update-restart == "" {
+                root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.gallery-dialog = false;
+            }
+        }
         confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.gallery-dialog = false;} }
     }
     if Rooms.modal: RoomDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }

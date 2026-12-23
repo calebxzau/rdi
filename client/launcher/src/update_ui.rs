@@ -1,4 +1,4 @@
-//! J6c: the launcher update as an entry in the task list, then the restart question
+//! J6c: the launcher update as an entry in the task list, then the restart prompt
 //! (J6-PLAN.md section 6, "UX"). The work runs on the update thread; this only shows it.
 use crate::update::{State, Status};
 use crate::AppWindow;
@@ -26,6 +26,7 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
     });
     let weak = ui.as_weak();
     let task = RefCell::new(None::<crate::tasks::Context>);
+    let waiting = Cell::new(false);
     let settled = Cell::new(false);
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
@@ -33,8 +34,14 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
             return;
         }
         let Some(ui) = weak.upgrade() else { return };
+        // Restarting terminates games and tasks. Wait for idle without replacing another dialog.
+        let busy = || ui.get_game_running() || tasks.running() || ui.get_modal_open();
+        if waiting.get() && busy() {
+            return;
+        }
         match status.get() {
-            State::Idle | State::Checking | State::UpToDate => settled.set(status.settled()),
+            State::Idle | State::Checking => {}
+            State::UpToDate => settled.set(true),
             State::Downloading { version, done, total } => {
                 let mut task = task.borrow_mut();
                 if task.is_none() {
@@ -49,20 +56,20 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
                 }
             }
             State::Updated { version, restart } => {
-                settled.set(true);
                 let texts = Texts::new(&version, env!("RDI_APP_VERSION"), restart);
                 if let Some(task) = task.borrow_mut().take() {
                     task.finish(texts.task);
                     task.complete(Ok(()));
                 }
                 if restart {
-                    // A restart now would end running games and tasks, so only offer it when idle.
-                    if ui.get_game_running() || tasks.running() {
+                    if busy() {
+                        waiting.set(true);
                         ui.invoke_notify(texts.notice.into());
-                    } else {
-                        ui.set_update_restart(texts.question.into());
+                        return;
                     }
+                    ui.set_update_restart(texts.prompt.into());
                 }
+                settled.set(true);
             }
             State::Failed(message) => {
                 settled.set(true);
@@ -80,8 +87,8 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
 #[derive(Debug, PartialEq)]
 struct Texts {
     task: String,
-    /// The restart question when nothing runs.
-    question: String,
+    /// The restart prompt when nothing runs.
+    prompt: String,
     /// The toast when a game or task runs.
     notice: String,
 }
@@ -93,14 +100,14 @@ impl Texts {
         if version == running {
             return Self {
                 task: if restart { "下载完成，重启后生效".into() } else { "下载完成".into() },
-                question: "游戏运行库已下载完成，重启启动器后生效。现在重启吗？".into(),
-                notice: "游戏运行库已下载完成，重启启动器后生效".into(),
+                prompt: "游戏运行库已下载完成，请立即重启启动器。".into(),
+                notice: "游戏运行库已下载完成，稍后将提示重启启动器".into(),
             };
         }
         Self {
             task: if restart { format!("已更新到{version}，重启后生效") } else { format!("已更新到{version}") },
-            question: format!("启动器已更新到{version}，重启后生效。现在重启吗？"),
-            notice: format!("启动器已更新到{version}，下次启动时生效"),
+            prompt: format!("启动器已更新到{version}，请立即重启启动器。"),
+            notice: format!("启动器已更新到{version}，稍后将提示重启启动器"),
         }
     }
 }
@@ -129,8 +136,8 @@ mod tests {
     #[test]
     fn a_new_version_says_the_launcher_was_updated() {
         let texts = Texts::new("6.8.1", "6.8.0", true);
-        assert_eq!(texts.question, "启动器已更新到6.8.1，重启后生效。现在重启吗？");
-        assert_eq!(texts.notice, "启动器已更新到6.8.1，下次启动时生效");
+        assert_eq!(texts.prompt, "启动器已更新到6.8.1，请立即重启启动器。");
+        assert_eq!(texts.notice, "启动器已更新到6.8.1，稍后将提示重启启动器");
         assert_eq!(texts.task, "已更新到6.8.1，重启后生效");
         assert_eq!(Texts::new("6.8.1", "6.8.0", false).task, "已更新到6.8.1");
     }
@@ -138,8 +145,8 @@ mod tests {
     #[test]
     fn filling_the_running_version_says_the_files_were_downloaded() {
         let texts = Texts::new("6.8.0", "6.8.0", true);
-        assert_eq!(texts.question, "游戏运行库已下载完成，重启启动器后生效。现在重启吗？");
-        assert_eq!(texts.notice, "游戏运行库已下载完成，重启启动器后生效");
+        assert_eq!(texts.prompt, "游戏运行库已下载完成，请立即重启启动器。");
+        assert_eq!(texts.notice, "游戏运行库已下载完成，稍后将提示重启启动器");
         assert_eq!(texts.task, "下载完成，重启后生效");
     }
 }
