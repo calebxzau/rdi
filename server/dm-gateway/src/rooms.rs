@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PONG_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const LEAVING_DRAIN_LIMIT: Duration = Duration::from_secs(120);
 const GATEWAY_INSTANCE_HEADER: &str = "x-dm-gateway-instance";
 
 const AUTH_CAPACITY: usize = 64;
@@ -95,6 +96,8 @@ enum GatewayEvent {
         host: Uuid,
         session: Uuid,
     },
+    Rejected(Vec<RejectedSession>),
+    DrainComplete,
 }
 
 struct Room {
@@ -104,6 +107,7 @@ struct Room {
 
 struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
+    actor: tokio::task::AbortHandle,
 }
 
 enum SessionCommand {
@@ -142,6 +146,21 @@ struct ApiResponse<T> {
 struct HeartbeatData {
     #[serde(rename = "syncRequired")]
     sync_required: bool,
+    #[serde(rename = "leavingCount")]
+    leaving_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotData {
+    rejected: Vec<RejectedSession>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RejectedSession {
+    host_id: Uuid,
+    session_id: Uuid,
+    reason: String,
 }
 
 #[derive(Serialize)]
@@ -169,6 +188,7 @@ struct SnapshotRequest {
 
 enum GatewayWake {
     Shutdown(std::io::Result<()>),
+    DrainTimeout,
     TunnelAccepted(std::io::Result<(TcpStream, SocketAddr)>),
     Event(Option<GatewayEvent>),
     ChildCompleted(Option<std::result::Result<(), tokio::task::JoinError>>),
@@ -178,11 +198,44 @@ enum GatewayWake {
 // DELETE or snapshot for that same session may reopen it.
 type PendingOffline = Arc<StdMutex<HashMap<Uuid, Uuid>>>;
 
+fn is_loopback_http(url: &reqwest::Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
 pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
-    let gateway_instance = Uuid::now_v7();
     let tunnel = TcpListener::bind(config.tunnel_listen)
         .await
         .context("bind tunnel listener")?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let terminate = async {
+        #[cfg(unix)]
+        terminate.recv().await;
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    run_until(config, tunnel, async {
+        tokio::select! {
+            _ = terminate => Ok(()),
+            signal = tokio::signal::ctrl_c() => signal,
+        }
+    })
+    .await
+}
+
+async fn run_until(
+    config: crate::config::ServeConfig,
+    tunnel: TcpListener,
+    signal: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<()> {
+    let gateway_instance = Uuid::now_v7();
     tracing::info!(
         address = %config.tunnel_listen,
         %gateway_instance,
@@ -191,6 +244,7 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
     let mut events = mpsc::channel(EVENT_CAPACITY);
     let (presence_tx, presence_rx) = mpsc::channel(EVENT_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (drain_tx, drain_rx) = watch::channel(false);
     let (synced_tx, synced_rx) = watch::channel(false);
     let pending_offline_hosts: PendingOffline = Arc::default();
     let pending_auth = PendingAuth::default();
@@ -208,7 +262,12 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
         reqwest::header::HeaderName::from_static(GATEWAY_INSTANCE_HEADER),
         instance_header,
     );
-    let http = Client::builder()
+    let url = reqwest::Url::parse(&config.master_url)?;
+    let mut builder = Client::builder();
+    if is_loopback_http(&url) {
+        builder = builder.no_proxy();
+    }
+    let http = builder
         .default_headers(default_headers)
         .timeout(Duration::from_secs(5))
         .build()
@@ -220,26 +279,23 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
         shutdown_rx.clone(),
         synced_tx,
         pending_offline_hosts.clone(),
+        events.0.clone(),
+        drain_rx,
     ));
     let mut rooms: HashMap<Uuid, Room> = HashMap::new();
     let mut sessions: HashMap<Uuid, SessionHandle> = HashMap::new();
     let mut routes = HashMap::new();
     let mut next_port = 1;
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let terminate = async {
-        #[cfg(unix)]
-        terminate.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    tokio::pin!(terminate);
+    tokio::pin!(signal);
+    let mut draining = false;
+    let drain_timeout = time::sleep(LEAVING_DRAIN_LIMIT);
+    tokio::pin!(drain_timeout);
 
     loop {
         let wake = tokio::select! {
-            _ = &mut terminate => GatewayWake::Shutdown(Ok(())),
-            signal = tokio::signal::ctrl_c() => GatewayWake::Shutdown(signal),
-            accepted = tunnel.accept() => GatewayWake::TunnelAccepted(accepted),
+            result = &mut signal, if !draining => GatewayWake::Shutdown(result),
+            _ = &mut drain_timeout, if draining => GatewayWake::DrainTimeout,
+            accepted = tunnel.accept(), if !draining => GatewayWake::TunnelAccepted(accepted),
             event = events.1.recv() => GatewayWake::Event(event),
             completed = tasks.join_next(), if !tasks.is_empty() => GatewayWake::ChildCompleted(completed),
         };
@@ -248,6 +304,19 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                 if let Err(error) = signal {
                     tracing::warn!(%error, "failed to listen for Ctrl-C");
                 }
+                // Keep the port reserved until the final snapshot is complete. A replacement
+                // gateway could otherwise take over at master and invalidate a pending upload.
+                draining = true;
+                if rooms.is_empty() || drain_tx.send(true).is_err() {
+                    break;
+                }
+                tracing::info!("checking for hosts saving their final checkpoints");
+                drain_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + LEAVING_DRAIN_LIMIT);
+            }
+            GatewayWake::DrainTimeout => {
+                tracing::warn!("timed out waiting for final checkpoints");
                 break;
             }
             GatewayWake::TunnelAccepted(accepted) => match accepted {
@@ -270,6 +339,14 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                 let Some(event) = event else {
                     break;
                 };
+                if draining {
+                    match event {
+                        GatewayEvent::DrainComplete => break,
+                        GatewayEvent::SessionEnded { .. } | GatewayEvent::Rejected(_) => {}
+                        // Handshakes and registration checks started before the signal may still finish.
+                        _ => continue,
+                    }
+                }
                 handle_event(
                     event,
                     &config,
@@ -286,6 +363,9 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
                     &pending_offline_hosts,
                     &pending_auth,
                 );
+                if draining && rooms.is_empty() {
+                    break;
+                }
             }
             GatewayWake::ChildCompleted(completed) => {
                 if let Some(Err(error)) = completed {
@@ -312,6 +392,7 @@ pub async fn run(config: crate::config::ServeConfig) -> Result<()> {
         )
         .await;
     }
+    drop(tunnel);
     Ok(())
 }
 
@@ -332,13 +413,17 @@ async fn tunnel_handshake(
                     claim,
                     base,
                     ticket,
-                } => GatewayEvent::Register {
-                    host,
-                    claim,
-                    base,
-                    ticket,
-                    stream,
-                },
+                } => {
+                    rdi_proxy_rs::configure_socket(&stream)
+                        .context("configure host control stream")?;
+                    GatewayEvent::Register {
+                        host,
+                        claim,
+                        base,
+                        ticket,
+                        stream,
+                    }
+                }
                 TunnelHandshake::Attach {
                     session,
                     connection,
@@ -388,6 +473,7 @@ fn handle_event(
     pending_auth: &PendingAuth,
 ) {
     match event {
+        GatewayEvent::DrainComplete => unreachable!("drain completion only follows shutdown"),
         GatewayEvent::Register {
             host,
             claim,
@@ -490,10 +576,9 @@ fn handle_event(
             let actor_tx = tx.clone();
             rooms.insert(host, Room { session, port });
             routes.insert(port, session);
-            sessions.insert(session, SessionHandle { tx });
             tracing::info!(%host, %session, port, "host registered");
             let (ack, registered) = oneshot::channel();
-            tasks.spawn(session_actor(
+            let actor = tasks.spawn(session_actor(
                 registered,
                 host,
                 session,
@@ -504,6 +589,7 @@ fn handle_event(
                 gateway_tx.clone(),
                 shutdown_rx.clone(),
             ));
+            sessions.insert(session, SessionHandle { tx, actor });
             online.send(PresenceCommand::Online(
                 PresenceSession {
                     host,
@@ -551,6 +637,11 @@ fn handle_event(
                 tracing::warn!(%session, connection, "dropping attach because host queue is full");
             }
         }
+        GatewayEvent::Rejected(rejected) => {
+            for entry in rejected {
+                close_rejected(entry, rooms, sessions, routes);
+            }
+        }
         GatewayEvent::SessionEnded { host, session } => {
             sessions.remove(&session);
             if rooms.get(&host).map(|r| r.session) == Some(session) {
@@ -573,6 +664,30 @@ fn handle_event(
             tracing::info!(%host, %session, "host session ended");
         }
     }
+}
+
+fn close_rejected(
+    entry: RejectedSession,
+    rooms: &mut HashMap<Uuid, Room>,
+    sessions: &mut HashMap<Uuid, SessionHandle>,
+    routes: &mut HashMap<u16, Uuid>,
+) {
+    let RejectedSession {
+        host_id: host,
+        session_id: session,
+        reason,
+    } = entry;
+    let Some(room) = rooms.get(&host).filter(|room| room.session == session) else {
+        return;
+    };
+    if routes.get(&room.port) == Some(&session) {
+        routes.remove(&room.port);
+    }
+    rooms.remove(&host);
+    if let Some(handle) = sessions.remove(&session) {
+        handle.actor.abort();
+    }
+    tracing::warn!(%host, %session, %reason, "master rejected host session during sync");
 }
 
 fn allocate_port(routes: &HashMap<u16, Uuid>, next: &mut u16) -> Option<u16> {
@@ -849,72 +964,57 @@ async fn presence_reporter(
     mut shutdown: watch::Receiver<bool>,
     synced_tx: watch::Sender<bool>,
     pending_offline_hosts: PendingOffline,
+    gateway_tx: mpsc::Sender<GatewayEvent>,
+    mut draining: watch::Receiver<bool>,
 ) {
     let mut desired: HashMap<Uuid, PresenceSession> = HashMap::new();
-    let mut pending_offline: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut pending_offline = VecDeque::new();
     let mut initial_sync_pending = true;
-    let mut resync_pending = false;
+    let mut resync_pending = true;
+    let mut offline_retry_pending = false;
     let mut next_tick = tokio::time::Instant::now();
     loop {
-        if !pending_offline.is_empty() {
-            next_tick = next_tick.min(tokio::time::Instant::now() + SYNC_RETRY_INTERVAL);
-        }
-        let timer = time::sleep_until(next_tick);
-        tokio::pin!(timer);
         tokio::select! {
-            command = commands.recv() => match command {
-                Some(PresenceCommand::Online(session, ack)) => {
-                    let host = session.host;
-                    if !ack.is_closed() {
-                        match send_online(&client, &master_url, &session).await {
-                            Ok(()) if ack.send(()).is_ok() => {
-                                desired.insert(host, session);
-                                continue;
-                            }
-                            result => tracing::warn!(%host, ?result, "registration unconfirmed"),
-                        }
-                    }
-                    // A lost PUT response can still mean the session was committed.
-                    pending_offline_hosts.lock().unwrap().insert(host, session.session);
-                    pending_offline.insert(host, session.session);
-                    flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
-                }
-                Some(PresenceCommand::Offline { host, session }) => {
-                    if desired.get(&host).is_some_and(|current| current.session == session) {
-                        desired.remove(&host);
-                        pending_offline.insert(host, session);
-                        flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
-                    } else if !pending_offline.contains_key(&host) {
-                        // Failed registration was already withdrawn before SessionEnded.
-                        offline_confirmed(&pending_offline_hosts, host, session);
-                    }
-                }
-                None => break,
-            },
-            _ = &mut timer => {
-                if !initial_sync_pending {
-                    flush_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await;
-                }
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+            changed = draining.changed() => {
+                if changed.is_err() { break; }
+                next_tick = tokio::time::Instant::now();
+            }
+            _ = time::sleep_until(next_tick) => {
+                // Only a heartbeat started after shutdown can authorize the final empty snapshot.
+                let checking_leaving = *draining.borrow_and_update();
+                offline_retry_pending = false;
                 match send_heartbeat(&client, &master_url, initial_sync_pending).await {
-                    Ok(sync_required) if sync_required || initial_sync_pending || resync_pending => {
+                    Ok(status) if status.sync_required || resync_pending => {
+                        synced_tx.send_if_modified(|synced| std::mem::replace(synced, false));
                         match send_snapshot(&client, &master_url, desired.values().cloned().collect()).await {
-                            Ok(()) => {
+                            Ok(mut rejected) => {
+                                rejected.retain(|entry| remove_desired(&mut desired, entry.host_id, entry.session_id));
+                                if !rejected.is_empty() && gateway_tx.send(GatewayEvent::Rejected(rejected)).await.is_err() {
+                                    break;
+                                }
                                 if initial_sync_pending {
                                     tracing::info!(sessions = desired.len(), "completed initial DM gateway presence sync");
                                 }
                                 initial_sync_pending = false;
                                 resync_pending = false;
-                                let _ = synced_tx.send(true);
-                                for (host, session) in pending_offline.drain() {
+                                for (host, session) in pending_offline.drain(..) {
                                     offline_confirmed(&pending_offline_hosts, host, session);
                                 }
+                                synced_tx.send_replace(true);
                             }
                             Err(error) => {
-                                synced_tx.send_replace(false);
                                 resync_pending = true;
                                 tracing::warn!(%error, "master presence snapshot failed; will retry");
                             }
                         }
+                    }
+                    Ok(status) if checking_leaving && status.leaving_count.unwrap_or(0) == 0 => {
+                        let _ = gateway_tx.send(GatewayEvent::DrainComplete).await;
+                        break;
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -923,17 +1023,59 @@ async fn presence_reporter(
                         resync_pending = true;
                     }
                 }
-                let delay = if initial_sync_pending || resync_pending || !pending_offline.is_empty() {
-                    SYNC_RETRY_INTERVAL
-                } else {
-                    HEARTBEAT_INTERVAL
-                };
+                let delay = if resync_pending || checking_leaving { SYNC_RETRY_INTERVAL } else { HEARTBEAT_INTERVAL };
                 next_tick = tokio::time::Instant::now() + delay;
             }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { break; }
+            command = commands.recv() => match command {
+                Some(PresenceCommand::Online(session, ack)) => {
+                    let host = session.host;
+                    if !*draining.borrow() && !resync_pending && !ack.is_closed() {
+                        match send_online(&client, &master_url, &session).await {
+                            Ok(()) if ack.send(()).is_ok() => {
+                                desired.insert(host, session);
+                                continue;
+                            }
+                            result => {
+                                tracing::warn!(%host, ?result, "registration unconfirmed");
+                                offline_retry_pending = true;
+                                next_tick = next_tick.min(tokio::time::Instant::now() + SYNC_RETRY_INTERVAL);
+                            }
+                        }
+                    }
+                    // A lost PUT response can still mean the session was committed.
+                    pending_offline_hosts.lock().unwrap().insert(host, session.session);
+                    pending_offline.push_back((host, session.session));
+                }
+                Some(PresenceCommand::Offline { host, session }) => {
+                    if remove_desired(&mut desired, host, session) {
+                        pending_offline.push_back((host, session));
+                    } else if !pending_offline.contains(&(host, session)) {
+                        // Failed registration was already withdrawn before SessionEnded.
+                        offline_confirmed(&pending_offline_hosts, host, session);
+                    }
+                }
+                None => break,
+            },
+            _ = std::future::ready(()), if !resync_pending && !offline_retry_pending && !pending_offline.is_empty() => {
+                if let Err(error) = flush_one_offline(&client, &master_url, &mut pending_offline, &pending_offline_hosts).await {
+                    tracing::warn!(%error, "master offline report failed; will retry after heartbeat");
+                    offline_retry_pending = true;
+                    next_tick = next_tick.min(tokio::time::Instant::now() + SYNC_RETRY_INTERVAL);
+                }
             }
         }
+    }
+}
+
+fn remove_desired(desired: &mut HashMap<Uuid, PresenceSession>, host: Uuid, session: Uuid) -> bool {
+    if desired
+        .get(&host)
+        .is_some_and(|current| current.session == session)
+    {
+        desired.remove(&host);
+        true
+    } else {
+        false
     }
 }
 
@@ -944,23 +1086,24 @@ fn offline_confirmed(blocked: &PendingOffline, host: Uuid, session: Uuid) {
     }
 }
 
-async fn flush_offline(
+// Return to the select loop after each DELETE so due heartbeats and commands
+// take priority. Failed and unattempted entries stay blocked until acknowledged.
+async fn flush_one_offline(
     client: &Client,
     master_url: &str,
-    pending: &mut HashMap<Uuid, Uuid>,
+    pending: &mut VecDeque<(Uuid, Uuid)>,
     blocked: &PendingOffline,
-) {
-    let mut failed = HashMap::new();
-    for (host, session) in pending.drain() {
-        match send_offline(client, master_url, host, session).await {
-            Ok(()) => offline_confirmed(blocked, host, session),
-            Err(error) => {
-                tracing::warn!(%host, %error, "master offline report failed");
-                failed.insert(host, session);
-            }
+) -> Result<()> {
+    if let Some(&(host, session)) = pending.front() {
+        if let Err(error) = send_offline(client, master_url, host, session).await {
+            // Retry after the next heartbeat, behind the other hosts already waiting.
+            pending.rotate_left(1);
+            return Err(error).with_context(|| format!("report offline host {host}"));
         }
+        pending.pop_front();
+        offline_confirmed(blocked, host, session);
     }
-    *pending = failed;
+    Ok(())
 }
 
 async fn send_online(client: &Client, master_url: &str, session: &PresenceSession) -> Result<()> {
@@ -1007,7 +1150,11 @@ async fn send_change(request: reqwest::RequestBuilder) -> Result<()> {
     }
 }
 
-async fn send_heartbeat(client: &Client, master_url: &str, starting: bool) -> Result<bool> {
+async fn send_heartbeat(
+    client: &Client,
+    master_url: &str,
+    starting: bool,
+) -> Result<HeartbeatData> {
     let url = format!("{master_url}/gateway/heartbeat");
     let mut response = client
         .post(&url)
@@ -1036,7 +1183,7 @@ async fn send_heartbeat(client: &Client, master_url: &str, starting: bool) -> Re
         .await
         .context("decode master heartbeat response")?;
     if body.code == 0 {
-        Ok(body.data.context("missing heartbeat data")?.sync_required)
+        body.data.context("missing heartbeat data")
     } else {
         Err(anyhow!("master rejected heartbeat: {}", body.msg))
     }
@@ -1046,7 +1193,7 @@ async fn send_snapshot(
     client: &Client,
     master_url: &str,
     sessions: Vec<PresenceSession>,
-) -> Result<()> {
+) -> Result<Vec<RejectedSession>> {
     let body: Vec<SessionReport> = sessions
         .into_iter()
         .map(|session| SessionReport {
@@ -1063,12 +1210,12 @@ async fn send_snapshot(
         .context("send master presence snapshot")?
         .error_for_status()
         .context("master returned an HTTP error")?;
-    let body: ApiResponse<serde_json::Value> = response
+    let body: ApiResponse<SnapshotData> = response
         .json()
         .await
         .context("decode master snapshot response")?;
     if body.code == 0 {
-        Ok(())
+        Ok(body.data.map_or_else(Vec::new, |data| data.rejected))
     } else {
         Err(anyhow!("master rejected presence snapshot: {}", body.msg))
     }
@@ -1092,6 +1239,16 @@ async fn write_outbound<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_http_bypasses_the_system_proxy() {
+        let local = |url| is_loopback_http(&reqwest::Url::parse(url).unwrap());
+        assert!(local("http://127.0.0.1:15568"));
+        assert!(local("http://[::1]:15568"));
+        assert!(local("http://localhost:15568"));
+        assert!(!local("http://localhost.example:15568"));
+        assert!(!local("https://127.0.0.1:15568"));
+    }
 
     #[tokio::test]
     async fn authorization_is_bounded_and_invalidated_by_resync() {
@@ -1251,28 +1408,76 @@ mod registration_tests {
     }
 
     #[tokio::test]
-    async fn reporter_forces_initial_sync_retries_failures_and_gates_synced() {
-        use std::sync::Mutex;
+    async fn rejection_only_closes_the_matching_session_and_route() {
+        let host = Uuid::now_v7();
+        let current = Uuid::now_v7();
+        let stale = Uuid::now_v7();
+        let mut desired = HashMap::from([(
+            host,
+            PresenceSession {
+                host,
+                session: current,
+                game_port: 1,
+            },
+        )]);
+        let mut rooms = HashMap::from([(
+            host,
+            Room {
+                session: current,
+                port: 1,
+            },
+        )]);
+        let mut routes = HashMap::from([(1, current)]);
+        let (tx, _rx) = mpsc::channel(1);
+        let actor = tokio::spawn(std::future::pending::<()>());
+        let mut sessions = HashMap::from([(
+            current,
+            SessionHandle {
+                tx,
+                actor: actor.abort_handle(),
+            },
+        )]);
+        let rejected = |session_id| RejectedSession {
+            host_id: host,
+            session_id,
+            reason: "NotMember".into(),
+        };
+
+        assert!(!remove_desired(&mut desired, host, stale));
+        close_rejected(rejected(stale), &mut rooms, &mut sessions, &mut routes);
+        assert_eq!(routes.get(&1), Some(&current));
+        assert_eq!(rooms[&host].session, current);
+        assert!(sessions.contains_key(&current));
+        assert!(!actor.is_finished());
+
+        assert!(remove_desired(&mut desired, host, current));
+        close_rejected(rejected(current), &mut rooms, &mut sessions, &mut routes);
+        assert!(rooms.is_empty() && sessions.is_empty() && routes.is_empty() && desired.is_empty());
+        assert!(actor.await.unwrap_err().is_cancelled());
+    }
+
+    #[derive(Default)]
+    struct MockMaster {
+        fail_first_heartbeats: usize,
+        fail_first_snapshots: usize,
+        fail_first_deletes: usize,
+        fail_delete_for: Option<Uuid>,
+        sync_required: bool,
+        leaving_count: Option<usize>,
+        snapshot_reply: Option<serde_json::Value>,
+        requests: Vec<String>,
+        last_snapshot: serde_json::Value,
+        heartbeats: usize,
+        snapshots: usize,
+        sessions: HashMap<Uuid, (Uuid, u16)>,
+        instances_seen: Vec<String>,
+    }
+
+    async fn mock_master(
+        state: Arc<StdMutex<MockMaster>>,
+    ) -> (String, Client, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        #[derive(Default)]
-        struct MockMaster {
-            fail_first_heartbeats: usize,
-            fail_first_snapshots: usize,
-            heartbeats: usize,
-            snapshots: usize,
-            sessions: HashMap<Uuid, (Uuid, u16)>,
-            instances_seen: Vec<String>,
-        }
-
-        let host = Uuid::now_v7();
-        let old_session = Uuid::now_v7();
-        let state = Arc::new(Mutex::new(MockMaster {
-            fail_first_heartbeats: 1,
-            fail_first_snapshots: 1,
-            sessions: HashMap::from([(host, (old_session, 4))]),
-            ..Default::default()
-        }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_state = state.clone();
@@ -1314,6 +1519,7 @@ mod registration_tests {
                         let path = parts.next().unwrap_or("");
                         let (status_line, resp_body) = {
                             let mut s = st.lock().unwrap();
+                            s.requests.push(format!("{method} {path}"));
                             if let Some(i) = inst {
                                 s.instances_seen.push(i);
                             }
@@ -1330,13 +1536,17 @@ mod registration_tests {
                                         // Initial sync is mandatory even if the heartbeat did not request it.
                                         (
                                             "200 OK",
-                                            r#"{"code":0,"msg":"","data":{"syncRequired":false}}"#
-                                                .to_string(),
+                                            serde_json::json!({"code":0,"msg":"","data":{"syncRequired":s.sync_required,"leavingCount":s.leaving_count}}).to_string(),
                                         )
                                     }
                                 }
+                                ("POST", path) if path.ends_with("/registration") => (
+                                    "200 OK",
+                                    r#"{"code":0,"msg":"","data":{"allowed":true}}"#.to_string(),
+                                ),
                                 ("PUT", "/gateway/sessions") => {
                                     s.snapshots += 1;
+                                    s.last_snapshot = serde_json::from_slice(&body).unwrap();
                                     if s.fail_first_snapshots > 0 {
                                         s.fail_first_snapshots -= 1;
                                         (
@@ -1345,8 +1555,33 @@ mod registration_tests {
                                         )
                                     } else {
                                         s.sessions.clear();
-                                        ("200 OK", r#"{"code":0,"msg":""}"#.to_string())
+                                        (
+                                            "200 OK",
+                                            s.snapshot_reply
+                                                .take()
+                                                .unwrap_or_else(
+                                                    || serde_json::json!({"code":0,"msg":""}),
+                                                )
+                                                .to_string(),
+                                        )
                                     }
+                                }
+                                ("DELETE", _)
+                                    if s.fail_delete_for.is_some_and(|host| {
+                                        path == format!("/gateway/hosts/{host}")
+                                    }) =>
+                                {
+                                    (
+                                        "503 Service Unavailable",
+                                        r#"{"code":-1,"msg":"busy"}"#.to_string(),
+                                    )
+                                }
+                                ("DELETE", _) if s.fail_first_deletes > 0 => {
+                                    s.fail_first_deletes -= 1;
+                                    (
+                                        "503 Service Unavailable",
+                                        r#"{"code":-1,"msg":"busy"}"#.to_string(),
+                                    )
                                 }
                                 _ => ("200 OK", r#"{"code":0,"msg":""}"#.to_string()),
                             }
@@ -1370,21 +1605,255 @@ mod registration_tests {
             reqwest::header::HeaderValue::from_str(&Uuid::now_v7().to_string()).unwrap(),
         );
         let client = Client::builder()
+            .no_proxy()
             .default_headers(headers)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
+        (format!("http://{addr}"), client, server)
+    }
+
+    #[tokio::test]
+    async fn repeated_delete_failure_does_not_block_another_host() {
+        let failed = (Uuid::now_v7(), Uuid::now_v7());
+        let healthy = (Uuid::now_v7(), Uuid::now_v7());
+        let state = Arc::new(StdMutex::new(MockMaster {
+            fail_delete_for: Some(failed.0),
+            ..Default::default()
+        }));
+        let (url, client, server) = mock_master(state).await;
+        let mut pending = VecDeque::from([failed, healthy]);
+        let blocked = PendingOffline::default();
+        blocked.lock().unwrap().extend([failed, healthy]);
+
+        assert!(
+            flush_one_offline(&client, &url, &mut pending, &blocked)
+                .await
+                .is_err()
+        );
+        assert_eq!(blocked.lock().unwrap().len(), 2);
+        flush_one_offline(&client, &url, &mut pending, &blocked)
+            .await
+            .unwrap();
+        assert!(
+            flush_one_offline(&client, &url, &mut pending, &blocked)
+                .await
+                .is_err()
+        );
+        assert_eq!(pending, VecDeque::from([failed]));
+        assert_eq!(*blocked.lock().unwrap(), HashMap::from([failed]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_reserves_the_port_until_leaving_hosts_finish() {
+        use tokio::io::AsyncWriteExt;
+
+        let state = Arc::new(StdMutex::new(MockMaster::default()));
+        let (url, _, server) = mock_master(state.clone()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = crate::config::ServeConfig {
+            tunnel_listen: address,
+            master_url: url,
+            master_token: "test".into(),
+        };
+        let (stop, signal) = oneshot::channel();
+        let gateway = tokio::spawn(run_until(config, listener, async move {
+            signal.await.unwrap();
+            Ok(())
+        }));
+        let mut request = protocol::PREFACE.to_vec();
+        request.push(protocol::ROLE_CONTROL);
+        request.extend_from_slice(Uuid::now_v7().as_bytes());
+        request.extend_from_slice(b"\x00\x06ticket");
+        request.extend_from_slice(&[1; 37]);
+        let mut host = timeout(IO_TIMEOUT, async {
+            loop {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                stream.write_all(&request).await.unwrap();
+                match stream.read_u8().await.unwrap() {
+                    protocol::READY => break stream,
+                    protocol::MASTER_UNAVAILABLE => time::sleep(Duration::from_millis(10)).await,
+                    status => panic!("unexpected registration status {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut ready = [0; 18];
+        host.read_exact(&mut ready).await.unwrap();
+        state.lock().unwrap().leaving_count = Some(1);
+        stop.send(()).unwrap();
+        timeout(IO_TIMEOUT, async {
+            while state.lock().unwrap().heartbeats < 2 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            TcpListener::bind(address).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            timeout(IO_TIMEOUT, host.read_u8()).await.unwrap().unwrap(),
+            protocol::PING
+        );
+        host.write_u8(protocol::PONG).await.unwrap();
+        let mut late = TcpStream::connect(address).await.unwrap();
+        late.write_all(&request).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), late.read_u8())
+                .await
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().snapshots, 1);
+        state.lock().unwrap().leaving_count = Some(0);
+        timeout(IO_TIMEOUT, gateway)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(TcpListener::bind(address).await.is_ok());
+        let s = state.lock().unwrap();
+        assert_eq!(s.heartbeats, 3);
+        assert_eq!(s.snapshots, 2);
+        assert_eq!(s.last_snapshot["sessions"], serde_json::json!([]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_offline_batch_waits_for_heartbeat_and_snapshot_ack() {
+        let state = Arc::new(StdMutex::new(MockMaster::default()));
+        let (url, client, server) = mock_master(state.clone()).await;
+        let (commands, rx) = mpsc::channel(8);
+        let (stop, shutdown) = watch::channel(false);
+        let (_drain_tx, drain_rx) = watch::channel(false);
+        let (synced_tx, mut synced_rx) = watch::channel(false);
+        let (gateway_tx, mut events) = mpsc::channel(8);
+        let blocked = PendingOffline::default();
+        let reporter = tokio::spawn(presence_reporter(
+            url,
+            client,
+            rx,
+            shutdown,
+            synced_tx,
+            blocked.clone(),
+            gateway_tx,
+            drain_rx,
+        ));
+        timeout(IO_TIMEOUT, synced_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut active = Vec::new();
+        for game_port in 1..=4 {
+            let session = PresenceSession {
+                host: Uuid::now_v7(),
+                session: Uuid::now_v7(),
+                game_port,
+            };
+            let (ack, ready) = oneshot::channel();
+            commands
+                .send(PresenceCommand::Online(session.clone(), ack))
+                .await
+                .unwrap();
+            timeout(IO_TIMEOUT, ready).await.unwrap().unwrap();
+            active.push(session);
+        }
+        let rejected = &active[2];
+        let retained = &active[3];
+        {
+            let mut s = state.lock().unwrap();
+            s.requests.clear();
+            s.fail_first_deletes = 1;
+            s.fail_first_heartbeats = 1;
+            s.snapshot_reply = Some(serde_json::json!({"code":0,"msg":"","data":{"rejected":[
+                {"hostId":rejected.host,"sessionId":rejected.session,"reason":"HostNotFound"},
+                {"hostId":retained.host,"sessionId":Uuid::now_v7(),"reason":"NotMember"}
+            ]}}));
+        }
+        for session in &active[..2] {
+            blocked
+                .lock()
+                .unwrap()
+                .insert(session.host, session.session);
+            commands
+                .send(PresenceCommand::Offline {
+                    host: session.host,
+                    session: session.session,
+                })
+                .await
+                .unwrap();
+        }
+        timeout(IO_TIMEOUT, synced_rx.wait_for(|v| !*v))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.lock().unwrap().len(), 2);
+        timeout(IO_TIMEOUT, synced_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(blocked.lock().unwrap().is_empty());
+        let Some(GatewayEvent::Rejected(entries)) =
+            timeout(IO_TIMEOUT, events.recv()).await.unwrap()
+        else {
+            panic!("missing rejection")
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].host_id, rejected.host);
+        assert_eq!(entries[0].session_id, rejected.session);
+        {
+            let s = state.lock().unwrap();
+            assert!(s.requests[0].starts_with("DELETE /gateway/hosts/"));
+            assert_eq!(
+                s.requests[1..],
+                [
+                    "POST /gateway/heartbeat",
+                    "POST /gateway/heartbeat",
+                    "PUT /gateway/sessions"
+                ]
+            );
+            let sessions = s.last_snapshot["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 2);
+            assert!(
+                sessions
+                    .iter()
+                    .any(|entry| entry["sessionId"] == retained.session.to_string())
+            );
+        }
+        stop.send(true).unwrap();
+        reporter.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reporter_forces_initial_sync_retries_failures_and_gates_synced() {
+        let host = Uuid::now_v7();
+        let old_session = Uuid::now_v7();
+        let state = Arc::new(StdMutex::new(MockMaster {
+            fail_first_heartbeats: 1,
+            fail_first_snapshots: 1,
+            sessions: HashMap::from([(host, (old_session, 4))]),
+            ..Default::default()
+        }));
+        let (url, client, server) = mock_master(state.clone()).await;
         let (_tx, rx) = mpsc::channel(8);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (_drain_tx, drain_rx) = watch::channel(false);
         let (synced_tx, mut synced_rx) = watch::channel(false);
         let pending_hosts = Arc::new(StdMutex::new(HashMap::new()));
         let rep = tokio::spawn(presence_reporter(
-            format!("http://{addr}"),
+            url,
             client,
             rx,
             stop_rx,
             synced_tx,
             pending_hosts,
+            mpsc::channel(8).0,
+            drain_rx,
         ));
 
         // Must stay unsynced while first heartbeat and first snapshot fail!

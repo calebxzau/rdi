@@ -372,7 +372,7 @@ pub fn load_favicon(path: &Path) -> Option<String> {
     }
 }
 
-fn configure_socket(stream: &TcpStream) -> Result<()> {
+pub fn configure_socket(stream: &TcpStream) -> Result<()> {
     stream.set_nodelay(true)?;
     socket2::SockRef::from(stream).set_keepalive(true)?;
     Ok(())
@@ -670,7 +670,30 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    relay_within(client, backend, SERVER_FINISH_LIMIT, PLAYER_CLOSE_LIMIT).await
+    relay_within(
+        client,
+        backend,
+        SERVER_FINISH_LIMIT,
+        PLAYER_CLOSE_LIMIT,
+        false,
+    )
+    .await
+}
+
+/// Keep forwarding server data after the player half-closes its write side.
+pub async fn relay_half_closed<C, B>(client: C, backend: B) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_within(
+        client,
+        backend,
+        SERVER_FINISH_LIMIT,
+        PLAYER_CLOSE_LIMIT,
+        true,
+    )
+    .await
 }
 
 /// A server sends its disconnect reason and closes at once, usually while the player is still
@@ -680,6 +703,7 @@ async fn relay_within<C, B>(
     backend: B,
     server_finish_limit: Duration,
     player_close_limit: Duration,
+    forward_player_eof: bool,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -690,24 +714,36 @@ where
     let mut c2b = [0u8; COPY_BUFFER_SIZE];
     let mut b2c = [0u8; COPY_BUFFER_SIZE];
     let server_ended = {
-        let to_server = copy_direction(&mut client_read, &mut backend_write, &mut c2b);
+        let to_server = async {
+            let end = copy_direction(&mut client_read, &mut backend_write, &mut c2b).await;
+            if forward_player_eof
+                && matches!(end, CopyEnd::Source(Ok(())))
+                && let Err(error) = backend_write.shutdown().await
+            {
+                return CopyEnd::Target(anyhow!(error).context("relay shutdown failed"));
+            }
+            end
+        };
         let to_player = copy_direction(&mut backend_read, &mut client_write, &mut b2c);
         tokio::pin!(to_server, to_player);
-        tokio::select! {
+        let end = tokio::select! {
             end = &mut to_server => match end {
-                // The player left, so nobody is waiting for the rest.
+                CopyEnd::Source(Ok(())) if forward_player_eof => {
+                    timeout(server_finish_limit, &mut to_player).await.context("relay waiting for server EOF")?
+                }
                 CopyEnd::Source(result) => return result,
                 CopyEnd::Target(error) => {
                     if let Ok(CopyEnd::Target(_)) = timeout(server_finish_limit, &mut to_player).await {
                         return Err(error);
                     }
-                    Err(error)
+                    CopyEnd::Source(Err(error))
                 }
             },
-            end = &mut to_player => match end {
-                CopyEnd::Source(result) => result,
-                CopyEnd::Target(error) => return Err(error),
-            },
+            end = &mut to_player => end,
+        };
+        match end {
+            CopyEnd::Source(result) => result,
+            CopyEnd::Target(error) => return Err(error),
         }
     };
     close_player(&mut client_read, &mut client_write, player_close_limit).await;
@@ -1341,7 +1377,7 @@ mod tests {
         let (server, mut feeder, gate) = fake_server();
         drop(gate);
         let (mut player, client) = tokio::io::duplex(1024);
-        let relay_task = tokio::spawn(relay_within(client, server, LONG, LONG));
+        let relay_task = tokio::spawn(relay_within(client, server, LONG, LONG, false));
         player.write_all(b"keepalive").await.unwrap();
         tokio::time::sleep(SHORT).await;
         assert!(!relay_task.is_finished());
@@ -1363,7 +1399,7 @@ mod tests {
         let (server, _feeder, gate) = fake_server();
         drop(gate);
         let (mut player, client) = tokio::io::duplex(1024);
-        let relay_task = tokio::spawn(relay_within(client, server, SHORT, SHORT));
+        let relay_task = tokio::spawn(relay_within(client, server, SHORT, SHORT, false));
         player.write_all(b"keepalive").await.unwrap();
         let mut received = Vec::new();
         timeout(TEST_LIMIT, player.read_to_end(&mut received))
@@ -1384,7 +1420,7 @@ mod tests {
     async fn player_can_still_send_after_server_data_ended() {
         let (server, mut feeder, _gate) = fake_server();
         let (mut player, client) = tokio::io::duplex(1024);
-        let relay_task = tokio::spawn(relay_within(client, server, LONG, LONG));
+        let relay_task = tokio::spawn(relay_within(client, server, LONG, LONG, false));
         feeder.write_all(b"version mismatch").await.unwrap();
         drop(feeder);
         let mut received = Vec::new();
@@ -1411,7 +1447,11 @@ mod tests {
         let (server, feeder, _gate) = fake_server();
         drop(feeder);
         let (_player, client) = tokio::io::duplex(1024);
-        let result = timeout(TEST_LIMIT, relay_within(client, server, SHORT, SHORT)).await;
+        let result = timeout(
+            TEST_LIMIT,
+            relay_within(client, server, SHORT, SHORT, false),
+        )
+        .await;
         assert!(result.unwrap().is_ok());
     }
 
@@ -1453,11 +1493,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn half_closed_player_cannot_hold_a_silent_server_forever() {
+        let (server, _feeder, _gate) = fake_server();
+        let (mut player, client) = tokio::io::duplex(1024);
+        player.shutdown().await.unwrap();
+        let result = timeout(TEST_LIMIT, relay_within(client, server, SHORT, SHORT, true)).await;
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test]
     async fn player_leaving_ends_the_relay_at_once() {
         let (server, _feeder, _gate) = fake_server();
         let (player, client) = tokio::io::duplex(1024);
         drop(player);
-        let result = timeout(TEST_LIMIT, relay_within(client, server, LONG, LONG)).await;
+        let result = timeout(TEST_LIMIT, relay_within(client, server, LONG, LONG, false)).await;
         assert!(result.unwrap().is_ok());
     }
 
