@@ -56,7 +56,7 @@ class SyncChunkMessagesTest {
 
     @Test
     fun showMessageTellsWhetherTheListHasArrived() {
-        assertEquals("已开启同步区块显示（绿色框），当前维度3个", SyncChunkMessages.showOn(3))
-        assertEquals("已开启同步区块显示（绿色框），暂未收到同步区块名单", SyncChunkMessages.showOn(null))
+        assertEquals("绿框内是已标记区域，当前维度共3个", SyncChunkMessages.showOn(3))
+        assertEquals("已开启绿框显示，正在等待标记列表", SyncChunkMessages.showOn(null))
     }
 }

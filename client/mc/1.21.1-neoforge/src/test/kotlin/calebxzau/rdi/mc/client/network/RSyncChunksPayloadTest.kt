@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.syncchunk.network
 
+import calebxzau.rdi.mc.client.syncchunk.DmBuildCount
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import calebxzau.rdi.mc.syncchunk.SyncChunkList
 import io.netty.buffer.Unpooled
@@ -23,6 +24,17 @@ class RSyncChunksPayloadTest {
     @Test
     fun usesTheSyncChunksChannel(): Unit {
         assertEquals("rdi:sync_chunks", RSyncChunksPayload.TYPE.id().toString())
+    }
+
+    @Test
+    fun pauseReminderUsesItsOwnChannelAndOnlySendsACount(): Unit = withBuffer { buffer ->
+        assertEquals("rdi:dm_build_count", DmBuildCount.TYPE.id().toString())
+        for (count in listOf(0, 1, 2048)) {
+            DmBuildCount.codec.encode(buffer, DmBuildCount(count))
+            assertEquals(if (count < 128) 1 else 2, buffer.readableBytes())
+            assertEquals(count, DmBuildCount.codec.decode(buffer).count)
+            assertEquals(0, buffer.readableBytes())
+        }
     }
 
     @Test

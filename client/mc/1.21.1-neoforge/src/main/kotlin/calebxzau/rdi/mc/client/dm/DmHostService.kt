@@ -44,7 +44,9 @@ object DmHostService {
         var preparation: Future<*>? = null
         var state: State = State.Connecting
         @Volatile var tunnel: DmHostTunnel? = null
-        var keepNoticeShown = false
+        val startedAt = System.nanoTime()
+        var openingShown = false
+        var opened = false
         @Volatile var sessionId: UUID? = null
         /** Set when the player saves and quits; the session stays up for the final checkpoint. */
         @Volatile var leaving = false
@@ -52,12 +54,12 @@ object DmHostService {
 
     fun start(hostId: UUID): Result<Unit> {
         val minecraft = Minecraft.getInstance()
-        if (active != null) return Result.failure(IllegalStateException("DM房主连接已经存在"))
+        if (active != null) return Result.failure(IllegalStateException("已经在开放房间"))
         if (!minecraft.hasSingleplayerServer() || minecraft.player == null) {
             return Result.failure(IllegalStateException("请先进入单人世界"))
         }
         val config = DmConfig.fromSystemProperty().getOrElse { return Result.failure(it) } ?:
-            return Result.failure(IllegalStateException("DM服务器未配置"))
+            return Result.failure(IllegalStateException("未配置房间服务"))
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
         if (retiredRooms.containsKey(server)) return Result.failure(IllegalStateException("请重新打开房间"))
@@ -72,7 +74,6 @@ object DmHostService {
         val hosting = Hosting(generationCounter.incrementAndGet(), server, hostId, config, cache, mods)
         active = hosting
         return runCatching {
-            sendMessage(minecraft, Component.literal("正在连接DM房间 ").append(copyableHostId(hostId)))
             prepare(minecraft, hosting) {
                 val cancelled = { active !== hosting || hosting.leaving || Thread.currentThread().isInterrupted }
                 val client = DmHttpClient(config, cancelled = cancelled)
@@ -82,7 +83,7 @@ object DmHostService {
                     }
                 }
                 check(room.id == hostId && room.state == "Offline") { "房间当前不可托管，请稍后重试" }
-                check(room.version() == opened) { "房间已由其他玩家接管，这个世界已过期。请通过「加入DM房间」进入" }
+                check(room.version() == opened) { "房间已由其他玩家接管，这个世界已过期。请通过「加入房间」进入" }
                 val recorded = client.getHostMods(hostId).getOrThrow()
                 val difference = recorded?.let { DmModFingerprint.diff(it.fingerprint, mods) }
                 if (recorded != null && difference != null && !difference.isEmpty) {
@@ -139,10 +140,10 @@ object DmHostService {
     /** Only the client thread can publish, after the room, mods and gateway have been checked. */
     private fun connect(minecraft: Minecraft, hosting: Hosting, client: DmHttpClient) {
         val info = client.info().getOrThrow()
-        check(info.worldCheckpointApiVersion == 3) { "DM世界同步版本不匹配" }
+        check(info.worldCheckpointApiVersion == 3) { "房间存档同步版本不匹配" }
         val publicHost = info.publicHost ?: hosting.config.baseUri.host
         val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${info.tunnelPort}")
-            .getOrElse { error -> throw IllegalArgumentException("DM网关地址无效：${error.message}", error) }
+            .getOrElse { error -> throw IllegalArgumentException("房间地址无效：${error.message}", error) }
         onClient(minecraft, hosting) {
             check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
             info.serverTimeSeconds?.let(DmJoinGate::syncClock)
@@ -173,7 +174,7 @@ object DmHostService {
             .onFailure { logger.error("Failed to disconnect the DM level", it) }
         runCatching {
             minecraft.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
-            minecraft.setScreen(DisconnectedScreen(TitleScreen(), Component.literal("DM托管已停止"), Component.literal(message)))
+            minecraft.setScreen(DisconnectedScreen(TitleScreen(), Component.literal("房间已关闭"), Component.literal(message)))
         }.onFailure { error ->
             logger.error("Failed to close the published DM world", error)
             if (minecraft.getSingleplayerServer() === hosting.owner) hosting.owner.halt(false)
@@ -221,18 +222,19 @@ object DmHostService {
             override fun onReady(session: UUID, gamePort: Int) {
                 onClient(minecraft, hosting) {
                     if (hosting.tunnel?.isReady(session) != true) return@onClient
-                    check(gamePort in 1..65535) { "DM网关返回了无效游戏端口" }
-                    if (!hosting.keepNoticeShown) {
+                    check(gamePort in 1..65535) { "房间端口无效" }
+                    if (!hosting.opened) {
                         check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
                     }
                     SyncChunkService.begin(hosting.hostId, session, hosting.owner)
                     DmWorldCheckpointService.begin(hosting.hostId, session, hosting.owner, hosting.config, hosting.mods, DmModFingerprints.playerId())
                     hosting.state = State.Connected
                     hosting.sessionId = session
-                    sendMessage(minecraft, Component.literal("DM房间已上线：").append(copyableHostId(hosting.hostId)))
-                    if (!hosting.keepNoticeShown) {
-                        sendMessage(minecraft, DmSyncUi.keepNotice)
-                        hosting.keepNoticeShown = true
+                    if (hosting.opened) {
+                        sendMessage(minecraft, "房间已重新连接")
+                    } else {
+                        sendMessage(minecraft, Component.literal("房间已开放，好友可以从RDI加入了！").withStyle(ChatFormatting.GREEN))
+                        hosting.opened = true
                         DmTakeoverService.onHostingReady(hosting.hostId)
                     }
                 }
@@ -240,11 +242,12 @@ object DmHostService {
 
             override fun onRetry(attempt: Int, reason: String) {
                 onClient(minecraft, hosting) {
-                    if (hosting.state != State.Retrying) sendMessage(minecraft, "DM网关连接中断，正在重试")
+                    if (hosting.state == State.Retrying) return@onClient
+                    sendMessage(minecraft, "房间连接中断，正在重新连接…")
                     hosting.sessionId = null
                     hosting.state = State.Retrying
-                    DmWorldCheckpointService.pause(hosting.owner, "DM网关连接中断，世界同步暂时不可用")
-                    SyncChunkService.pause(hosting.owner, "DM网关连接中断，世界同步暂时不可用")
+                    DmWorldCheckpointService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
+                    SyncChunkService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
                 }
             }
 
@@ -305,18 +308,25 @@ object DmHostService {
     fun onTick() {
         val current = active ?: return
         val minecraft = Minecraft.getInstance()
-        if (!current.leaving && (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner)) stop()
+        if (current.leaving) return
+        if (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner) {
+            stop()
+        } else if (current.state == State.Connecting && !current.openingShown &&
+            System.nanoTime() - current.startedAt >= 2_000_000_000L) {
+            current.openingShown = true
+            minecraft.gui.setOverlayMessage(Component.literal("正在开放房间…"), false)
+        }
     }
 
-    /** `/dm status`; the room ID in it can be clicked to copy. */
+    /** `/rdi host status`; the room ID in it can be clicked to copy. */
     fun status(): Component {
-        val current = active ?: return Component.literal("DM房主：未运行")
+        val current = active ?: return Component.literal("房主连接：未运行")
         val state = when (current.state) {
             State.Connecting -> "连接中"
             State.Retrying -> "重试中"
             State.Connected -> "已连接"
         }
-        return Component.literal("DM房主：${state}，房间：")
+        return Component.literal("房主连接：${state}，房间：")
             .append(copyableHostId(current.hostId))
             .append("；${DmWorldCheckpointService.status(current.hostId, current.sessionId)}")
     }
@@ -328,7 +338,7 @@ object DmHostService {
 
     /**
      * The room ID underlined, then a green 「[点此复制]」; a click on either copies the ID that guests
-     * type into 「加入DM房间」. The parts hang off an unstyled root, because appended parts take on
+     * type into 「加入房间」. The parts hang off an unstyled root, because appended parts take on
      * the style of the part they are appended to.
      */
     private fun copyableHostId(hostId: UUID): Component {

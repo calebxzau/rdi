@@ -42,8 +42,8 @@ class DmClientEvents {
             return Commands.literal("host")
                 .then(Commands.literal("create").executes { context ->
                     val result = DmHostCreationService.create()
-                    result.onFailure { context.source.sendFailure(Component.literal(it.message ?: "无法创建DM房间")) }
-                    result.onSuccess { context.source.sendSuccess({ Component.literal("DM房间创建中") }, false) }
+                    result.onFailure { context.source.sendFailure(Component.literal(it.message ?: "无法创建房间")) }
+                    result.onSuccess { context.source.sendSuccess({ Component.literal("房间创建中") }, false) }
                     if (result.isSuccess) 1 else 0
                 })
                 .then(Commands.literal("status").executes { context ->

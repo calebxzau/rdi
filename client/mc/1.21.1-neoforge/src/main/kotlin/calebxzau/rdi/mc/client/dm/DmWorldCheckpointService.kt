@@ -161,7 +161,7 @@ object DmWorldCheckpointService {
         val pause = current.lastPauseMs?.let { "${it}毫秒" } ?: "未测量"
         val success = current.lastSuccess?.let { "，最近成功：$it" } ?: ""
         val error = current.lastError?.let { "，错误：$it" } ?: ""
-        return "世界同步：${snapshot.status}，同步区块$count，最近确认：$age，间隔${snapshot.intervalSeconds}秒，暂停$pause${success}${error}"
+        return "世界同步：${snapshot.status}，已标记区域$count，最近确认：$age，间隔${snapshot.intervalSeconds}秒，暂停$pause${success}${error}"
     }
 
     fun onPlayerLoggedOut(player: ServerPlayer) {
@@ -183,7 +183,7 @@ object DmWorldCheckpointService {
     private fun keepSet(current: Binding): Result<Set<SyncChunkKey>> {
         current.owner.playerList.players.forEach(current.players::update)
         val selection = if (current.paused) {
-            runCatching { checkNotNull(current.selected) { "尚未取得同步区块列表" } }
+            runCatching { checkNotNull(current.selected) { "尚未取得标记列表" } }
         } else {
             SyncChunkService.backupSnapshot(current.owner, current.hostId, current.sessionId).map { it.chunks }
         }
@@ -223,7 +223,7 @@ object DmWorldCheckpointService {
             val keep = current.finalKeep
             val result = current.session.health.finalResult(saveTasks, deadline, keep)
             check(result == FinalSaveResult.Success) { "最终保存失败，保留上次同步的世界 ($result)" }
-            val job = Job(current, saveTasks, checkNotNull(keep) { "同步区块列表不可用" })
+            val job = Job(current, saveTasks, checkNotNull(keep) { "标记列表不可用" })
             synchronized(monitor) { current.running = job }
             current.status = "正在上传最终存档"
             logger.info("Uploading the final DM checkpoint for {} before going offline", current.hostId)
@@ -281,7 +281,7 @@ object DmWorldCheckpointService {
     private fun readScope(current: Binding): Set<SyncChunkKey>? {
         val keep = keepSet(current).getOrElse { error ->
             logger.debug("DM checkpoint waiting for the sync chunk list", error)
-            defer(current, "同步区块列表暂不可用")
+            defer(current, "标记列表暂不可用")
             return null
         }
         current.session.keep = keep
@@ -326,7 +326,7 @@ object DmWorldCheckpointService {
                     }
                 } else readScope(current) ?: return
                 prep.start(now, due, scope)
-                if (now >= due) current.status = "正在准备同步区块"
+                if (now >= due) current.status = "正在准备已标记区域"
             }
             if (!prep.ready(now, due) { prep.prepare(current.owner, it) }) return
             prep.finish()

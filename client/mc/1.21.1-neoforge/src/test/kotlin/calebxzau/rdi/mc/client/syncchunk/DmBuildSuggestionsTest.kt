@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.syncchunk
 
 import calebxzau.rdi.mc.client.syncchunk.DmBuildSuggestions.Signal
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -9,6 +10,19 @@ import kotlin.test.assertTrue
 
 class DmBuildSuggestionsTest {
     private val base = SyncChunkKey("minecraft:overworld", -1, 0)
+
+    @Test
+    fun remindersArePerPlayerAndPauseCountMatchesTheUnmarkedList() {
+        val suggestions = DmBuildSuggestions()
+        assertTrue(suggestions.firstHintFor(UUID(0, 1)))
+        assertFalse(suggestions.firstHintFor(UUID(0, 1)))
+        assertTrue(suggestions.firstHintFor(UUID(0, 2)))
+        suggestions.placed(base, 1, Signal.Bed)
+        suggestions.placed(base.copy(chunkX = 0), 2, null)
+        assertEquals(1, suggestions.unmarkedCount(emptySet()))
+        assertEquals(0, suggestions.unmarkedCount(setOf(base)))
+        assertEquals("主世界 X=-8 Z=8", SyncChunkIntegratedCommands.location(base))
+    }
 
     @Test
     fun onlyDistinctConstructionPositionsTriggerOnce() {

@@ -38,16 +38,16 @@ class DmHostTunnel internal constructor(
     }
 
     enum class TerminalFailure(val message: String) {
-        Internal("DM网关连接无法继续，请重新打开房间"),
-        HostNotFound("DM房间不存在"),
-        Busy("DM房间正在使用"),
-        NoPort("DM网关没有可用游戏端口"),
+        Internal("无法重新连接房间，请重新打开房间"),
+        HostNotFound("房间不存在"),
+        Busy("房间正在使用"),
+        NoPort("当前开放的房间太多，请稍后再试"),
         ClaimRefused("接管资格已失效，或其他玩家正在接管这个房间"),
         TicketRefused("账号验证失败，请重启RDI启动器后再试"),
         LoginExpired("登录已过期，请重启RDI启动器后再试"),
         VersionOutdated("房间存档已更新，请退出后重新打开房间"),
-        NotOwner("房间已由其他玩家接管，请通过「加入DM房间」进入"),
-        TakenOver("房间已由其他玩家接管，你断线后的改动不会进入房间。请保存并退出，再通过「加入DM房间」进入"),
+        NotOwner("房间已由其他玩家接管，请通过「加入房间」进入"),
+        TakenOver("房间已由其他玩家接管，你断线后的改动不会进入房间。请保存并退出，再通过「加入房间」进入"),
     }
 
     private class TerminalException(val failure: TerminalFailure) : IOException(failure.message)

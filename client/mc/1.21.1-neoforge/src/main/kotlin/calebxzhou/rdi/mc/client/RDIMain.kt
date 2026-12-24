@@ -18,7 +18,6 @@ import net.minecraft.client.gui.screens.ConnectScreen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.multiplayer.resolver.ServerAddress
-import net.minecraft.client.player.LocalPlayer
 import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener
@@ -101,6 +100,19 @@ class RDIMain {
         @JvmStatic
         fun registerClientCommands(event: RegisterClientCommandsEvent) {
             val rdi = Commands.literal("rdi")
+                .then(Commands.literal("mcp").executes { context ->
+                    val port = StandardMcpServer.port
+                    if (port == null) {
+                        context.source.sendFailure(Component.literal("游戏MCP服务未启动"))
+                        return@executes 0
+                    }
+                    val url = StandardMcpServer.url(port)
+                    context.source.sendSuccess({
+                        Component.literal("点击复制游戏MCP地址").withStyle(ChatFormatting.UNDERLINE)
+                            .withStyle { it.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, url)) }
+                    }, false)
+                    1
+                })
                 .then(Commands.literal("preview")
                     .then(Commands.literal("export").executes { context ->
                         ItemPreviewExporter.forceExport()
@@ -137,24 +149,12 @@ class RDIMain {
         @JvmStatic
         fun onClientJoinServer(event: ClientPlayerNetworkEvent.LoggingIn) {
             ItemPreviewExporter.onWorldEntered()
-            StandardMcpServer.port?.let { port -> sendMcpUrlMessage(event.player, port) }
 
             Minecraft.getInstance().gui.apply {
                 setTimes(10, 200, 20)
                 setSubtitle(Component.literal("请务必阅读 公告置顶说明书"))
                 setTitle(Component.empty())
             }
-        }
-
-        private fun sendMcpUrlMessage(player: LocalPlayer, port: Int) {
-            val url = StandardMcpServer.url(port)
-            player.displayClientMessage(
-                Component.literal("点此复制AI MCP URL").withStyle(ChatFormatting.UNDERLINE)
-                    .withStyle { style ->
-                        style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, url))
-                    },
-                false,
-            )
         }
 
         @SubscribeEvent

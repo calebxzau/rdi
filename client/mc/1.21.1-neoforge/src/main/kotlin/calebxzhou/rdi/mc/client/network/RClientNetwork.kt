@@ -1,6 +1,7 @@
 package calebxzhou.rdi.mc.client.network
 
 import calebxzhou.rdi.mc.common.RGlobalPlayerList
+import calebxzau.rdi.mc.client.syncchunk.DmBuildCount
 import calebxzau.rdi.mc.syncchunk.client.SyncChunkClientState
 import calebxzau.rdi.mc.syncchunk.network.RSyncChunksPayload
 import com.google.gson.Gson
@@ -24,6 +25,7 @@ object RClientNetwork {
         calebxzau.rdi.mc.zstdcodec.v21.RdiExtensionChannels21.register(event, client = true)
         RClientPersistentPackets.register(event)
         RClientIdle.register(event)
+        DmBuildCount.register(event)
         event.registrar("1")
             .optional()
             .playToClient(

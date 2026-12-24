@@ -21,7 +21,7 @@ class DmJoinScreen(
     private var autoJoin: Boolean = false,
     initialMessage: String = "",
     private val waitForHost: Boolean = false,
-) : Screen(Component.literal("加入DM房间")) {
+) : Screen(Component.literal("加入房间")) {
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
     private lateinit var hostIdBox: EditBox
@@ -37,6 +37,7 @@ class DmJoinScreen(
     override fun init() {
         val previousId = if (::hostIdBox.isInitialized) hostIdBox.value else initialHostId?.toString()
         hostIdBox = EditBox(font, width / 2 - 120, height / 2 - 30, 240, 20, Component.literal("房间ID"))
+        hostIdBox.visible = initialHostId == null
         hostIdBox.setMaxLength(36)
         previousId?.let { hostIdBox.value = it }
         hostIdBox.setResponder {
@@ -65,10 +66,10 @@ class DmJoinScreen(
             return
         }
         val config = DmConfig.fromSystemProperty().getOrElse {
-            message = Component.literal("DM服务器配置无效")
+            message = Component.literal("房间服务配置无效")
             return
         } ?: run {
-            message = Component.literal("DM服务器未配置")
+            message = Component.literal("未配置房间服务")
             return
         }
         val token = generation.incrementAndGet()
@@ -219,7 +220,8 @@ class DmJoinScreen(
         guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 86, 0xFFFFFF)
         MultiLineLabel.create(font, Component.literal(DmSyncUi.keepNotice), width - 24)
             .renderCentered(guiGraphics, width / 2, height / 2 - 65, font.lineHeight, 0xFFCC66)
-        MultiLineLabel.create(font, message, width - 40).renderCentered(guiGraphics, width / 2, height / 2 + 90)
+        val messageY = if (hostIdBox.visible) height / 2 + 90 else height / 2 - 30
+        MultiLineLabel.create(font, message, width - 40).renderCentered(guiGraphics, width / 2, messageY)
     }
 
     private data class OfflineRoom(val hostId: UUID, val config: DmConfig)

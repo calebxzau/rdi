@@ -77,7 +77,7 @@ class DmJoinTicketVerifier(
     }
 
     private object Refused {
-        val NO_TICKET = DmJoinCheck.Refused("请通过「加入DM房间」进入")
+        val NO_TICKET = DmJoinCheck.Refused("请通过「加入房间」进入")
         val BAD_TICKET = DmJoinCheck.Refused("账号验证失败，请重新进入房间")
         val EXPIRED = DmJoinCheck.Refused("进入房间的凭证已失效，请重新进入房间")
     }

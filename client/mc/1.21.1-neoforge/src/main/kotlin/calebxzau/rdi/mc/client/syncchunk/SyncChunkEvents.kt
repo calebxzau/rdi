@@ -1,10 +1,7 @@
 package calebxzau.rdi.mc.client.syncchunk
 
-import calebxzau.rdi.mc.client.dm.DmSyncUi
 import calebxzau.rdi.mc.client.syncchunk.DmBuildSuggestions.Signal
-import net.minecraft.client.server.IntegratedServer
 import net.minecraft.core.registries.BuiltInRegistries
-import net.minecraft.network.chat.Component
 import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.block.BedBlock
 import net.minecraft.world.level.block.state.BlockState
@@ -23,14 +20,7 @@ object SyncChunkEvents {
     @JvmStatic
     fun onPlayerJoin(event: PlayerEvent.PlayerLoggedInEvent) {
         val player = event.entity as? ServerPlayer ?: return
-        val server = player.server as? IntegratedServer ?: return
-        if (SyncChunkService.hasSnapshot(server)) {
-            SyncChunkService.sendSyncChunksTo(player)
-            val snapshot = SyncChunkService.backupSnapshot(server).getOrElse { return }
-            val notice = if (snapshot.chunks.isEmpty()) DmSyncUi.emptyNotice
-                else "当前已标记${snapshot.chunks.size}个同步区块。换房主或重开后只保留标记区块和每位玩家最后位置周围3×3区块。"
-            player.sendSystemMessage(Component.literal(notice))
-        }
+        SyncChunkService.onJoin(player)
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)

@@ -18,7 +18,7 @@ object DmUi {
 
     @JvmStatic
     fun createJoinButton(screenWidth: Int): Button = Button.builder(
-        net.minecraft.network.chat.Component.literal("加入DM房间"),
+        net.minecraft.network.chat.Component.literal("加入房间"),
     ) {
         val current = Minecraft.getInstance().screen
         if (current != null) Minecraft.getInstance().setScreen(DmJoinScreen(current))

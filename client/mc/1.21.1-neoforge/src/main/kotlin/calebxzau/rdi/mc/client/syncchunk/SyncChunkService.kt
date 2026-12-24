@@ -1,13 +1,14 @@
 package calebxzau.rdi.mc.client.syncchunk
-import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 
 import calebxzau.rdi.mc.client.dm.DmConfig
 import calebxzau.rdi.mc.client.dm.DmSyncUi
 import calebxzau.rdi.mc.client.dm.DmHttpClient
+import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import calebxzau.rdi.mc.syncchunk.SyncChunkList
 import calebxzau.rdi.mc.syncchunk.network.RSyncChunksPayload
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.core.BlockPos
+import net.minecraft.network.Connection
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
@@ -15,13 +16,16 @@ import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.ChunkPos
 import net.neoforged.neoforge.network.PacketDistributor
 import org.slf4j.LoggerFactory
+import java.util.Collections
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 object SyncChunkService {
+    const val CONNECTION_PAUSED = "房间连接中断，世界同步已暂停"
     private val logger = LoggerFactory.getLogger(SyncChunkService::class.java)
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
@@ -38,6 +42,7 @@ object SyncChunkService {
         val owner: IntegratedServer,
         val controller: DmSyncChunkSessionController,
         val suggestions: DmBuildSuggestions,
+        val welcomed: MutableSet<Connection>,
     )
 
     fun begin(hostId: UUID, sessionId: UUID, integratedServer: IntegratedServer) {
@@ -45,15 +50,16 @@ object SyncChunkService {
         integratedServer.execute {
             if (lifecycle.get() != epoch) return@execute
             val previous = binding
-            val retained = previous?.takeIf { it.owner === integratedServer && it.hostId == hostId }?.controller?.currentSnapshot()
+            val retained = previous?.takeIf { it.owner === integratedServer && it.hostId == hostId }
+            val snapshot = retained?.controller?.currentSnapshot()
             previous?.controller?.stop()
             binding = null
             val config = DmConfig.fromSystemProperty().getOrElse { error ->
-                notifyAll(integratedServer, "同步区块无法连接DM服务器：${error.message ?: "配置无效"}")
+                notifyAll(integratedServer, "无法加载标记列表：${error.message ?: "配置无效"}")
                 sendPayload(integratedServer, emptyList())
                 return@execute
             } ?: run {
-                notifyAll(integratedServer, "同步区块无法连接DM服务器：DM服务器未配置")
+                notifyAll(integratedServer, "未配置房间服务，无法加载标记列表")
                 sendPayload(integratedServer, emptyList())
                 return@execute
             }
@@ -71,16 +77,15 @@ object SyncChunkService {
                 retryLater = { task -> scheduler.schedule(task, 2, TimeUnit.SECONDS) },
                 dispatch = { task -> integratedServer.execute(task) },
                 listener = listenerFor(integratedServer, epoch),
-                initialSnapshot = retained,
+                initialSnapshot = snapshot,
             )
-            val suggestions = previous?.takeIf { it.owner === integratedServer && it.hostId == hostId }?.suggestions
-                ?: DmBuildSuggestions()
-            binding = Binding(epoch, epoch, hostId, sessionId, integratedServer, controller, suggestions)
+            binding = Binding(epoch, epoch, hostId, sessionId, integratedServer, controller,
+                retained?.suggestions ?: DmBuildSuggestions(), retained?.welcomed ?: Collections.newSetFromMap(WeakHashMap()))
             controller.begin(hostId, sessionId)
         }
     }
 
-    fun pause(owner: IntegratedServer, message: String = "同步区块连接暂时中断") {
+    fun pause(owner: IntegratedServer, message: String = "区域标记暂时不可用") {
         val epoch = lifecycle.incrementAndGet()
         owner.execute {
             if (lifecycle.get() != epoch) return@execute
@@ -108,7 +113,21 @@ object SyncChunkService {
         it.owner === player.server && it.epoch == lifecycle.get() && it.controller.canEdit()
     } == true
 
-    fun hasSnapshot(owner: IntegratedServer): Boolean = binding?.takeIf { it.owner === owner }?.controller?.currentSnapshot() != null
+    fun onJoin(player: ServerPlayer) {
+        val current = binding?.takeIf { it.owner === player.server } ?: return
+        if (current.controller.currentSnapshot() != null) sendSyncChunksTo(player)
+        welcomeWhenReady(player)
+    }
+
+    // The host and early guests can be present before the first list arrives.
+    private fun welcomeWhenReady(player: ServerPlayer) {
+        if (isReady(player) && binding?.welcomed?.add(player.connection.connection) == true) {
+            player.sendSystemMessage(DmSyncUi.welcome())
+        }
+    }
+
+    internal fun suggestionCount(player: ServerPlayer): Int? =
+        if (isReady(player)) binding?.suggestions?.unmarkedCount(all(player.server).toHashSet()) else null
 
     internal fun suggestions(player: ServerPlayer): List<DmBuildSuggestions.Suggestion>? {
         if (!isReady(player)) return null
@@ -122,9 +141,9 @@ object SyncChunkService {
         val key = target(player.serverLevel(), pos)
         if (!current.suggestions.placed(key, pos.asLong(), signal)) return
         if (!isReady(player) || current.controller.currentSnapshot()?.chunks?.any { it.key == key } != false) return
-        if (current.suggestions.hintShown) return
-        current.suggestions.hintShown = true
-        notifyAll(current.owner, "发现尚未标记的施工区块。输入/rdi host chunk suggest查看本次托管的建议，建议不会自动保存区块。")
+        if (current.suggestions.firstHintFor(player.uuid)) {
+            player.sendSystemMessage(DmSyncUi.constructionHint(key == target(player.serverLevel(), player.blockPosition())))
+        }
     }
 
     fun add(player: ServerPlayer): Boolean = request(player, DmSyncChunkOperationKind.Add, target(player.serverLevel(), player.blockPosition()))
@@ -144,52 +163,43 @@ object SyncChunkService {
     data class BackupSnapshot(val revision: Long, val chunks: List<SyncChunkKey>)
 
     fun backupSnapshot(owner: IntegratedServer, expectedHostId: UUID? = null, expectedSessionId: UUID? = null): Result<BackupSnapshot> = runCatching {
-        val current = binding ?: error("同步区块资料尚未加载")
+        val current = binding ?: error("标记列表尚未加载")
         check(current.owner === owner) { "当前世界不是DM房主世界" }
-        expectedHostId?.let { check(current.hostId == it) { "DM同步区块房间已变化" } }
-        expectedSessionId?.let { check(current.sessionId == it) { "DM同步区块会话已变化" } }
-        check(current.epoch == lifecycle.get()) { "DM同步区块会话已变化" }
-        check(current.controller.canEdit()) { "DM同步区块资料暂时不可用" }
-        val snapshot = current.controller.currentSnapshot() ?: error("同步区块资料尚未加载")
+        expectedHostId?.let { check(current.hostId == it) { "房间已变化" } }
+        expectedSessionId?.let { check(current.sessionId == it) { "房间连接已变化" } }
+        check(current.epoch == lifecycle.get()) { "房间连接已变化" }
+        check(current.controller.canEdit()) { "DM标记列表暂时不可用" }
+        val snapshot = current.controller.currentSnapshot() ?: error("标记列表尚未加载")
         BackupSnapshot(snapshot.revision, snapshot.chunks.map { it.key })
     }
 
-    fun sendSyncChunksTo(player: ServerPlayer) {
+    private fun sendSyncChunksTo(player: ServerPlayer) {
         if (player.server !is IntegratedServer) return
         payload(entries(player.server))?.let { PacketDistributor.sendToPlayer(player, it) }
     }
 
     private fun request(player: ServerPlayer, kind: DmSyncChunkOperationKind, key: SyncChunkKey): Boolean {
-        val server = player.server as? IntegratedServer ?: return false.also { player.sendSystemMessage(Component.literal("同步区块仅能在DM房间中使用")) }
+        val server = player.server as? IntegratedServer ?: return false
         val current = binding
         if (current?.owner !== server || current.epoch != lifecycle.get() || !current.controller.canEdit()) return false
         return current.controller.request(DmSyncChunkOperation(kind, player.uuid, key))
     }
 
     private fun listenerFor(server: IntegratedServer, scopeId: Long) = object : DmSyncChunkSessionController.Listener {
-        private var emptyNotified = false
         private fun active() = lifecycle.get() == binding?.epoch && binding?.owner === server && scopeId == binding?.scopeId
 
         override fun onSnapshot(snapshot: DmSyncChunkSnapshot, loading: Boolean) {
             if (!active()) return
             calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
-            if (!loading) {
-                if (snapshot.chunks.isEmpty() && !emptyNotified) notifyAll(server, DmSyncUi.emptyNotice)
-                emptyNotified = snapshot.chunks.isEmpty()
-            }
             sendPayload(server, snapshot.chunks)
+            if (!loading) server.playerList.players.forEach(::welcomeWhenReady)
         }
 
         override fun onOperationAccepted(operation: DmSyncChunkOperation, mutation: DmSyncChunkMutation) {
             if (!active()) return
             val player = server.playerList.getPlayer(operation.playerId) ?: return
-            val text = when (mutation.outcome) {
-                DmSyncChunkMutation.Outcome.Added -> "已加入同步区块：${label(operation.chunk)}"
-                DmSyncChunkMutation.Outcome.AlreadyPresent -> "这个区块已经在同步列表中"
-                DmSyncChunkMutation.Outcome.Removed -> "已取消同步区块：${label(operation.chunk)}"
-                DmSyncChunkMutation.Outcome.AlreadyAbsent -> "这个区块不在同步列表中"
-            }
-            player.sendSystemMessage(Component.literal("$text（总计：${mutation.snapshot.chunks.size}/${mutation.snapshot.limits.maxTotal}）"))
+            val underfoot = operation.chunk == target(player.serverLevel(), player.blockPosition())
+            player.sendSystemMessage(DmSyncUi.confirmation(mutation, underfoot))
         }
 
         override fun onOperationFailed(operation: DmSyncChunkOperation, message: String) {
@@ -197,13 +207,19 @@ object SyncChunkService {
         }
 
         override fun onOperationReconciled(operation: DmSyncChunkOperation, achieved: Boolean) {
-            if (active()) server.playerList.getPlayer(operation.playerId)?.sendSystemMessage(Component.literal(if (achieved) "同步区块操作已在DM服务器生效" else "同步区块操作未生效"))
+            if (active()) server.playerList.getPlayer(operation.playerId)?.sendSystemMessage(Component.literal(if (achieved) "区域标记已更新" else "标记未生效，请重试"))
         }
 
         override fun onUnavailable(message: String) {
             if (!active()) return
             calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
-            notifyAll(server, message)
+            // The host already saw the reconnect notice. Guests still need to know why marking stopped.
+            if (message == CONNECTION_PAUSED) {
+                server.playerList.players.filterNot { it.connection.connection.isMemoryConnection }
+                    .forEach { it.sendSystemMessage(Component.literal(message)) }
+            } else {
+                notifyAll(server, message)
+            }
         }
     }
 
@@ -226,5 +242,4 @@ object SyncChunkService {
     }
 
     private fun notifyAll(server: MinecraftServer, message: String) = server.playerList.players.forEach { it.sendSystemMessage(Component.literal(message)) }
-    private fun label(key: SyncChunkKey) = "${key.dimensionId},${key.chunkX},${key.chunkZ}"
 }

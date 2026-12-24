@@ -17,6 +17,21 @@ class DmSyncChunkSessionControllerTest {
     private val key = SyncChunkKey("minecraft:overworld", -3, 8)
 
     @Test
+    fun rejectedMarksExplainOwnershipAndQuotaWithoutReportingSuccess() {
+        for ((reason, explanation) in listOf("OwnedByOther" to "其他玩家", "TotalLimitReached" to "上限")) {
+            val fixture = Fixture()
+            fixture.transport.getResults += Result.success(snapshot(0))
+            fixture.beginAndLoad()
+            fixture.transport.addResults += Result.failure(SyncChunkRequestError(reason, "raw server message"))
+            fixture.controller.request(operation())
+            fixture.background.runNext()
+            assertTrue(explanation in fixture.listener.failed.single())
+            assertTrue(fixture.listener.accepted.isEmpty())
+            assertEquals(0L, fixture.controller.currentSnapshot()?.revision)
+        }
+    }
+
+    @Test
     fun doesNotChangeConfirmedSnapshotBeforeMasterAcknowledges(): Unit {
         val fixture = Fixture()
         fixture.transport.getResults += Result.success(snapshot(0))

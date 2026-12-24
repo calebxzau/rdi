@@ -1,5 +1,25 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkEntry
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkLimits
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkMutation
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkSnapshot
+import calebxzau.rdi.mc.client.syncchunk.SyncChunkClientEvents
+import calebxzau.rdi.mc.client.syncchunk.SyncChunkIntegratedCommands
+import calebxzau.rdi.mc.syncchunk.SyncChunkKey
+import com.mojang.brigadier.CommandDispatcher
+import net.minecraft.SharedConstants
+import net.minecraft.commands.CommandBuildContext
+import net.minecraft.commands.CommandSourceStack
+import net.minecraft.commands.Commands
+import net.minecraft.core.RegistryAccess
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.server.Bootstrap
+import net.minecraft.world.flag.FeatureFlags
+import net.neoforged.fml.loading.LoadingModList
+import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent
+import net.neoforged.neoforge.event.RegisterCommandsEvent
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -69,12 +89,52 @@ class DmJoinScreenTest {
     @Test
     fun pauseMenuDistinguishesUnloadedEmptyAndConfirmedLists() {
         assertTrue(DmSyncUi.chunkLabel(null, null).contains("未加载"))
-        assertTrue(DmSyncUi.chunkLabel(0, false).contains("警告"))
-        assertTrue(DmSyncUi.chunkLabel(0, false).contains("/rdi host chunk add"))
-        assertTrue(DmSyncUi.chunkLabel(7, true).contains("脚下区块已标记"))
-        assertTrue(DmSyncUi.chunkLabel(7, false).contains("脚下区块未标记"))
+        assertTrue(DmSyncUi.chunkLabel(0, false).contains("还没有标记"))
+        assertTrue(DmSyncUi.chunkLabel(7, true).contains("脚下区域已标记"))
+        assertTrue(DmSyncUi.chunkLabel(7, false).contains("脚下区域未标记"))
         assertTrue(DmSyncUi.chunkLabel(7, null).contains("状态未知"))
         assertTrue(DmSyncUi.confirmationLabel(null).contains("尚未确认"))
         assertTrue(DmSyncUi.confirmationLabel(0).contains("0秒前"))
+    }
+
+    @Test
+    fun welcomeOffersActionsAndKeepsDetailsInHelp() {
+        // HoverEvent initializes the item and entity codecs, even for text-only hints.
+        if (LoadingModList.get() == null) LoadingModList.of(emptyList(), emptyList(), emptyList(), emptyList(), emptyMap())
+        SharedConstants.tryDetectVersion()
+        Bootstrap.bootStrap()
+        val build = CommandBuildContext.simple(RegistryAccess.EMPTY, FeatureFlags.DEFAULT_FLAGS)
+        val client = CommandDispatcher<CommandSourceStack>()
+        val server = CommandDispatcher<CommandSourceStack>()
+        SyncChunkClientEvents.registerCommands(RegisterClientCommandsEvent(client, build))
+        SyncChunkIntegratedCommands.register(RegisterCommandsEvent(server, Commands.CommandSelection.INTEGRATED, build))
+        fun actions(message: Component) = message.siblings.mapNotNull { part ->
+            part.style.clickEvent?.let {
+                assertEquals(ClickEvent.Action.RUN_COMMAND, it.action)
+                assertTrue(part.style.hoverEvent != null)
+                val dispatcher = if (it.value.startsWith("/syncchunk ")) client else server
+                assertTrue(dispatcher.findNode(it.value.removePrefix("/").split(' '))?.command != null, it.value)
+                it.value
+            }
+        }
+        val welcome = DmSyncUi.welcome()
+        assertEquals(listOf("/rdi host chunk add", "/syncchunk show", "/rdi host chunk help"), actions(welcome))
+        assertTrue(welcome.string.contains("可能会消失"))
+        for (detail in listOf("单人", "同步区块", "3×3", "DM", "/rdi", "房间ID")) assertFalse(detail in welcome.string)
+        val help = DmSyncUi.help()
+        assertTrue("周围8个" in help.string && "16×16" in help.string)
+        assertEquals(listOf("/syncchunk here", "/rdi host chunk add", "/syncchunk show"), actions(help))
+        assertTrue("先走到那里" in DmSyncUi.constructionHint(false).string)
+        assertEquals(listOf("/rdi host chunk add"), actions(DmSyncUi.constructionHint(true)))
+        assertTrue(server.findNode(listOf("rdi", "host", "chunk", "suggest"))?.command != null)
+    }
+
+    @Test
+    fun confirmationUsesActualQuotaAndAccountsForMovingDuringRequest() {
+        val key = SyncChunkKey("minecraft:overworld", 1, -2)
+        val snapshot = DmSyncChunkSnapshot(2, listOf(DmSyncChunkEntry(key, id)), DmSyncChunkLimits(19))
+        val result = DmSyncChunkMutation(snapshot, DmSyncChunkMutation.Outcome.Added)
+        assertEquals("已标记脚下区域，换房主后也会保留。已标记1/19个区域。", DmSyncUi.confirmation(result, true).string)
+        assertFalse("脚下" in DmSyncUi.confirmation(result, false).string)
     }
 }

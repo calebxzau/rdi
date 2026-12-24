@@ -51,8 +51,8 @@ class DmJoinTicketVerifierTest {
 
     @Test
     fun aGuestWithoutATicketIsToldHowToJoin() {
-        assertEquals(DmJoinCheck.Refused("请通过「加入DM房间」进入"), verifier.check(null, room))
-        assertEquals(DmJoinCheck.Refused("请通过「加入DM房间」进入"), verifier.check("", room))
+        assertEquals(DmJoinCheck.Refused("请通过「加入房间」进入"), verifier.check(null, room))
+        assertEquals(DmJoinCheck.Refused("请通过「加入房间」进入"), verifier.check("", room))
     }
 
     @Test

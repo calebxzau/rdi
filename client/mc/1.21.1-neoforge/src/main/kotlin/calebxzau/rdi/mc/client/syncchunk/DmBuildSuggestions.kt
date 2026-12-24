@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.client.syncchunk
 
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
+import java.util.UUID
 
 /**
  * Server-thread observations for this hosting session. A suggestion carries no
@@ -19,7 +20,8 @@ internal class DmBuildSuggestions(private val capacity: Int = 2048) {
         val positions = HashSet<Long>()
     }
 
-    var hintShown = false
+    private val reminded = mutableSetOf<UUID>()
+    fun firstHintFor(playerId: UUID) = reminded.add(playerId)
     private val byChunk = LinkedHashMap<SyncChunkKey, Observations>(16, 0.75f, true)
 
     fun placed(key: SyncChunkKey, position: Long, signal: Signal?): Boolean {
@@ -33,6 +35,9 @@ internal class DmBuildSuggestions(private val capacity: Int = 2048) {
         }
         return first && entry.reasons.isNotEmpty()
     }
+
+    fun unmarkedCount(marked: Set<SyncChunkKey>): Int =
+        byChunk.count { (key, entry) -> entry.reasons.isNotEmpty() && key !in marked }
 
     fun unmarked(marked: Set<SyncChunkKey>): List<Suggestion> = byChunk.entries
         .filter { (key, entry) -> entry.reasons.isNotEmpty() && key !in marked }

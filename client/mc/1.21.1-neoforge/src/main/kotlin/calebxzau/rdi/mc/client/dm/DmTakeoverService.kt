@@ -181,7 +181,7 @@ object DmTakeoverService {
                     Step.Claim -> return true
                     Step.Abort -> {
                         logger.info("DM host {} is still online; not taking over", current.participant.hostId)
-                        finish(current, "房主仍在线，是你和房间的连接中断了。请通过「加入DM房间」重新进入")
+                        finish(current, "房主仍在线，是你和房间的连接中断了。请通过「加入房间」重新进入")
                         return false
                     }
                     else -> {}
@@ -190,7 +190,7 @@ object DmTakeoverService {
             Thread.sleep(POLL_MILLIS)
         }
         if (isCurrent(current)) logger.info("DM host {} was not reported offline in time; not taking over", current.participant.hostId)
-        finish(current, "没能确认房主是否离线，请稍后通过「加入DM房间」重新进入")
+        finish(current, "没能确认房主是否离线，请稍后通过「加入房间」重新进入")
         return false
     }
 
@@ -259,7 +259,7 @@ object DmTakeoverService {
                 else -> {}
             }
         }
-        finish(current, "等待新房主超时，请稍后从「加入DM房间」重新进入")
+        finish(current, "等待新房主超时，请稍后从「加入房间」重新进入")
         return false
     }
 

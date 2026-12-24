@@ -46,7 +46,7 @@ object DmHostCreationService {
 
     fun create(): Result<Unit> {
         val pack = DmPackContext.fromSystemProperty().getOrElse { return Result.failure(it) }
-        if (job != null) return Result.failure(IllegalStateException("DM房间创建正在进行"))
+        if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
         val minecraft = Minecraft.getInstance()
         if (!minecraft.hasSingleplayerServer() || minecraft.player == null) {
             return Result.failure(IllegalStateException("请先进入单人世界"))
@@ -54,10 +54,10 @@ object DmHostCreationService {
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
         if (server.isPublished) {
-            return Result.failure(IllegalStateException("世界已开放联机，无法使用原版暂停创建DM房间"))
+            return Result.failure(IllegalStateException("世界已开放联机，无法使用原版暂停创建房间"))
         }
         val config = DmConfig.fromSystemProperty().getOrElse { return Result.failure(it) }
-            ?: return Result.failure(IllegalStateException("DM服务器未配置"))
+            ?: return Result.failure(IllegalStateException("未配置房间服务"))
         // LevelResource.ROOT is "."; resolve it before choosing a sibling staging directory.
         val root = runCatching { server.getWorldPath(LevelResource.ROOT).toRealPath() }
             .getOrElse { return Result.failure(IllegalStateException("无法定位当前世界目录", it)) }
@@ -70,7 +70,7 @@ object DmHostCreationService {
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
         val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods)
-        if (job != null) return Result.failure(IllegalStateException("DM房间创建正在进行"))
+        if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
         // Opening the pause screen itself triggers an autosave before the explicit flush.
         DmStrictCaptureGuard.begin(server)
         job = next
@@ -118,7 +118,7 @@ object DmHostCreationService {
         try {
             val pauseDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
             while (!current.minecraft.isPaused || !serverPauseState(current)) {
-                check(!current.cancelled.get()) { "已取消DM房间创建" }
+                check(!current.cancelled.get()) { "已取消房间创建" }
                 check(current.minecraft.getSingleplayerServer() === current.server) { "已离开原世界" }
                 check(System.nanoTime() < pauseDeadline) { "等待世界暂停超时" }
                 Thread.sleep(25)
@@ -147,7 +147,7 @@ object DmHostCreationService {
             }
             val result = guard.health.saveResult(saved.get(2, TimeUnit.MINUTES), deadline)
             check(result == FinalSaveResult.Success) { "建房保存失败：$result" }
-            check(!current.cancelled.get()) { "已取消DM房间创建" }
+            check(!current.cancelled.get()) { "已取消房间创建" }
             checkCurrentWorld(current)
 
             val lease = DmDiskCleanup.create(dm)
@@ -215,7 +215,7 @@ object DmHostCreationService {
             } else {
                 ""
             }
-            val message = "DM房间创建失败：${error.message ?: "未知错误"}${uncertainty}"
+            val message = "房间创建失败：${error.message ?: "未知错误"}${uncertainty}"
             if (current.createdHost == null) finishWithoutHost(current, message)
             else showFailure(current, message, current.createdHost, error)
         } finally {
@@ -229,9 +229,9 @@ object DmHostCreationService {
     private fun finishCancelled(current: Job) {
         val hostId = current.createdHost
         when {
-            hostId != null -> showFailure(current, "房间已创建：${hostId}；已取消切换，可从房间列表重新打开", hostId)
+            hostId != null -> showFailure(current, "房间已创建。已取消切换，可从房间列表重新打开", hostId)
             current.uploadStarted -> finishWithoutHost(current, "上传已取消，创建结果可能未知；不会自动重试")
-            else -> finishWithoutHost(current, "已取消DM房间创建")
+            else -> finishWithoutHost(current, "已取消房间创建")
         }
     }
 

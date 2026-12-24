@@ -8,7 +8,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 import java.util.UUID
 
-class DmHostCreationScreen : Screen(Component.literal("创建DM房间")) {
+class DmHostCreationScreen : Screen(Component.literal("创建房间")) {
     private lateinit var cancelButton: Button
     private lateinit var returnButton: Button
     private lateinit var copyButton: Button
@@ -51,8 +51,7 @@ class DmHostCreationScreen : Screen(Component.literal("创建DM房间")) {
         val barWidth = 220
         guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 + barWidth / 2, height / 2 + 3, 0xFF444444.toInt())
         guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 - barWidth / 2 + (barWidth * stateProgress.coerceIn(0f, 1f)).toInt(), height / 2 + 3, 0xFF55AA55.toInt())
-        stateHostId?.let { guiGraphics.drawCenteredString(font, it.toString(), width / 2, height / 2 + 10, 0xFFFFFF) }
-        MultiLineLabel.create(font, Component.literal(DmSyncUi.keepNotice), width - 24)
+        MultiLineLabel.create(font, Component.literal(DmSyncUi.creationNotice), width - 24)
             .renderCentered(guiGraphics, width / 2, height / 2 + 86, font.lineHeight, 0xFFCC66)
     }
 

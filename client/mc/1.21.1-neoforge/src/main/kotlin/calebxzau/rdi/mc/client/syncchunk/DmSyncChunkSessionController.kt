@@ -39,8 +39,8 @@ class DmSyncChunkSessionController(
     private val queue = ArrayDeque<DmSyncChunkOperation>()
 
     fun begin(host: UUID, session: UUID) {
-        cancelQueued("DM会话已切换，操作未提交")
-        inFlight?.let { listener.onOperationFailed(it.operation, "DM会话已切换，操作结果未知") }
+        cancelQueued("房间连接已切换，操作未提交")
+        inFlight?.let { listener.onOperationFailed(it.operation, "房间连接已切换，操作结果未知") }
         inFlight = null
         recovering = null
         hostId = host
@@ -53,7 +53,7 @@ class DmSyncChunkSessionController(
         load(token)
     }
 
-    fun pause(message: String = "同步区块暂时不可用") {
+    fun pause(message: String = "区域标记暂时不可用") {
         token++
         cancelQueued(message)
         inFlight?.let { listener.onOperationFailed(it.operation, "操作结果未知：$message") }
@@ -66,8 +66,8 @@ class DmSyncChunkSessionController(
 
     fun stop() {
         token++
-        cancelQueued("DM房间已停止")
-        inFlight?.let { listener.onOperationFailed(it.operation, "DM房间已停止，操作结果未知") }
+        cancelQueued("房间已关闭")
+        inFlight?.let { listener.onOperationFailed(it.operation, "房间已关闭，操作结果未知") }
         inFlight = null
         recovering = null
         hostId = null
@@ -84,12 +84,12 @@ class DmSyncChunkSessionController(
 
     fun request(operation: DmSyncChunkOperation): Boolean {
         if (!canEdit()) {
-            listener.onOperationFailed(operation, "同步区块资料仍在加载中或暂时不可用")
+            listener.onOperationFailed(operation, "标记列表仍在加载中或暂时不可用")
             return false
         }
         val occupied = queue.size + if (inFlight == null) 0 else 1
         if (occupied >= MAX_QUEUE) {
-            listener.onOperationFailed(operation, "同步区块操作过多，请稍后再试")
+            listener.onOperationFailed(operation, "标记操作过多，请稍后再试")
             return false
         }
         queue.addLast(operation)
@@ -137,18 +137,18 @@ class DmSyncChunkSessionController(
                 else -> {
                     loading = false
                     paused = true
-                    notifyUnavailable("同步区块版本回退，暂时无法确认操作")
+                    notifyUnavailable("标记列表版本回退，暂时无法确认操作")
                 }
             }
         }.onFailure { error ->
             if ((error as? SyncChunkRequestError)?.reason == "HostNotFound") {
                 loading = false
                 paused = true
-                notifyUnavailable(error.message ?: "同步区块暂时不可用")
+                notifyUnavailable("找不到房间，区域标记暂时不可用")
                 return@onFailure
             }
             loading = true
-            notifyUnavailable(error.message ?: "无法加载同步区块")
+            notifyUnavailable(error.message ?: "无法加载标记列表")
             retryLater(Runnable { dispatch(Runnable { if (expectedToken == token) load(expectedToken) }) })
         }
     }
@@ -160,7 +160,7 @@ class DmSyncChunkSessionController(
         val session = sessionId
         val revision = snapshot?.revision
         if (host == null || session == null || revision == null) {
-            listener.onOperationFailed(operation, "同步区块资料尚未加载")
+            listener.onOperationFailed(operation, "标记列表尚未加载")
             return
         }
         val pending = Pending(operation, revision)
@@ -193,7 +193,7 @@ class DmSyncChunkSessionController(
         if (expectedToken != token || inFlight != pending) return
         result.onSuccess { mutation ->
             if (mutation.snapshot.revision != pending.revision + 1) {
-                beginRecovery(pending, "DM服务器返回的同步区块版本无效")
+                beginRecovery(pending, "标记列表版本异常，正在重新确认")
                 return@onSuccess
             }
             inFlight = null
@@ -212,35 +212,40 @@ class DmSyncChunkSessionController(
                         load(token)
                     } else {
                         inFlight = null
-                        cancelQueued("同步区块版本已变化，操作已取消")
+                        cancelQueued("标记列表有更新，操作已取消")
                         loading = true
-                        listener.onOperationFailed(pending.operation, "同步区块版本已变化，操作未执行")
+                        listener.onOperationFailed(pending.operation, "标记列表有更新，操作未执行")
                         load(token)
                     }
                 }
                 "OwnedByOther", "TotalLimitReached", "InvalidRequest" -> {
                     inFlight = null
                     recovering = null
-                    listener.onOperationFailed(pending.operation, error.message ?: "同步区块操作失败")
+                    val message = when (error.reason) {
+                        "OwnedByOther" -> "这里已由其他玩家标记，只有标记者能取消"
+                        "TotalLimitReached" -> "已达到房间的区域标记上限，请先取消不需要的标记"
+                        else -> "无法修改这里的标记，请换个位置重试"
+                    }
+                    listener.onOperationFailed(pending.operation, message)
                     pump()
                 }
                 "SessionUnavailable", "HostNotFound" -> {
                     inFlight = null
                     recovering = null
-                    cancelQueued("DM会话已失效，操作未提交")
+                    cancelQueued("房间连接已失效，操作未提交")
                     loading = false
                     paused = true
-                    listener.onOperationFailed(pending.operation, error.message ?: "同步区块操作失败")
-                    notifyUnavailable("DM会话已失效，同步区块暂时不可用")
+                    listener.onOperationFailed(pending.operation, "房间连接已失效，请重新加入后检查标记")
+                    notifyUnavailable("房间连接已失效，区域标记暂时不可用")
                 }
-                else -> beginRecovery(pending, "同步区块结果未知，正在重新确认")
+                else -> beginRecovery(pending, "标记结果未知，正在重新确认")
             }
         }
     }
 
     private fun beginRecovery(pending: Pending, message: String) {
         recovering = pending
-        cancelQueued("操作已暂停，正在确认同步区块状态")
+        cancelQueued("操作已暂停，正在确认标记状态")
         loading = true
         notifyUnavailable(message)
         load(token)
