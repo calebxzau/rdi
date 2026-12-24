@@ -445,13 +445,13 @@ impl Manifest {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.check()?;
-        let mut w = Limited(Vec::new(), MAX_MANIFEST as u64);
+        let mut w = Limited::new(Vec::new(), MAX_MANIFEST as u64);
         w.write_all(b"DMMF\x01")?;
         w.write_all(self.host.as_bytes())?;
         w.var(self.sequence)?;
         w.write_all(self.cycle.as_bytes())?;
         self.records.write(&mut w, false, false)?;
-        Ok(w.0)
+        Ok(w.writer)
     }
     pub fn decode(mut r: &[u8]) -> Result<Self> {
         ensure!(
@@ -488,10 +488,10 @@ impl Delta {
         Ok(h.finalize().into())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut w = Limited(Vec::new(), MAX_MANIFEST as u64);
+        let mut w = Limited::new(Vec::new(), MAX_MANIFEST as u64);
         w.write_all(b"DMDL\x01")?;
         self.write(&mut w, false)?;
-        Ok(w.0)
+        Ok(w.writer)
     }
     pub fn decode(mut r: &[u8]) -> Result<Self> {
         ensure!(

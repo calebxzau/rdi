@@ -257,6 +257,8 @@ pub struct SessionRequest {
 pub struct HeartbeatData {
     #[serde(rename = "syncRequired")]
     pub sync_required: bool,
+    #[serde(rename = "leavingCount")]
+    pub leaving_count: usize,
 }
 
 #[derive(Debug, Serialize)]

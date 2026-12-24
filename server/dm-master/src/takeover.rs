@@ -390,15 +390,35 @@ impl Takeovers {
         owns
     }
 
-    /// Whether a new host session may start: the elected winner must present its claim, and
-    /// nobody else may start while a winner holds the lease. An accepted claim gets a full lease
-    /// so it cannot expire before the session is reported online.
+    /// A retry during a pending registration must still reject a lost or foreign claim.
+    pub fn registration_allowed(
+        &self,
+        host: Uuid,
+        claim: Option<Uuid>,
+        player: Uuid,
+        now: Instant,
+    ) -> bool {
+        self.check_registration(host, claim, player, now, false)
+    }
+
+    /// An accepted claim gets a full lease until the session is reported online.
     pub fn authorize_registration(
         &self,
         host: Uuid,
         claim: Option<Uuid>,
         player: Uuid,
         now: Instant,
+    ) -> bool {
+        self.check_registration(host, claim, player, now, true)
+    }
+
+    fn check_registration(
+        &self,
+        host: Uuid,
+        claim: Option<Uuid>,
+        player: Uuid,
+        now: Instant,
+        extend: bool,
     ) -> bool {
         let mut hosts = self.hosts.lock().expect("takeover registry poisoned");
         let Some(entry) = hosts.get_mut(&host) else {
@@ -412,7 +432,9 @@ impl Takeovers {
         match (claim, winner) {
             (None, None) => true,
             (Some(claim), Some(winner)) if winner.claim_id == claim && winner.player == player => {
-                winner.expires_at = now + CLAIM_LEASE;
+                if extend {
+                    winner.expires_at = now + CLAIM_LEASE;
+                }
                 true
             }
             _ => false,
@@ -760,6 +782,12 @@ mod tests {
         let chosen = start + ELECTION_WINDOW;
         let claim = granted(takeovers.claim(host, candidate, PLAYER, 0, None, chosen));
 
+        let late = chosen + CLAIM_LEASE - Duration::from_secs(1);
+        assert!(takeovers.registration_allowed(host, Some(claim), PLAYER, late));
+        assert!(!takeovers.registration_allowed(host, Some(claim), PLAYER, chosen + CLAIM_LEASE));
+        takeovers.claim(host, candidate, PLAYER, 0, None, chosen + CLAIM_LEASE);
+        let chosen = chosen + CLAIM_LEASE + ELECTION_WINDOW;
+        let claim = granted(takeovers.claim(host, candidate, PLAYER, 0, None, chosen));
         let late = chosen + CLAIM_LEASE - Duration::from_secs(1);
         assert!(takeovers.authorize_registration(host, Some(claim), PLAYER, late));
         assert!(

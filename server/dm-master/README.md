@@ -58,8 +58,12 @@ Each guest login verifies membership through
 Takeover candidates may report `downloadBps` in bytes per second from a
 successful checkpoint or initial world download during this join. A cache hit
 omits the field and the master estimates 1,000,000 bytes per second. There is
-no dedicated download probe. The client still measures latency via `GET /info`
-and upload throughput via the authenticated `POST /speedtest/upload`.
+no dedicated download probe. The client measures latency via `GET /info`.
+It reuses the most recent upload speed for up to 24 hours on the same account,
+DM endpoint and network. Successful checkpoint uploads of at least 512KiB
+lasting at least 100ms refresh the estimate. Without a usable estimate the client
+sends a 512KiB probe to the authenticated `POST /speedtest/upload`. The master
+counts bytes as they arrive and accepts up to 4MiB for compatibility.
 
 The active DM session uses `X-DM-Session: UUID` for roster and checkpoint requests.
 `PUT` and `DELETE /hosts/{hostId}/sync-chunks` accept:
@@ -106,14 +110,20 @@ SHA-1. The gateway must submit all three during registration. A stale base is
 refused. Members with no cache receive a streaming DMWD. A returning member
 can use a shared DMPT chain or a manifest followed by missing entries.
 The master schedules an anchor on a commit at least 180 seconds after the
-previous anchor and keeps up to 32MiB of patches per host.
+previous anchor and keeps up to 32MiB of patches per host on disk. A patch
+that exceeds the limit after compression advances the anchor with a manifest
+fallback. The in-memory index holds metadata. Each transfer checks the chain
+before streaming it and uses the manifest if a patch is missing or damaged.
+Anchor updates verify new objects and check stored lengths for reused objects.
 
 Under `master.data_dir/hosts/<hostId>/`, `objects/` stores independent immutable
 entries in 16 buckets. `manifests/` contains compressed manifests, `anchor.bin`
 selects the distribution version, and `history/` contains reusable patches.
 The PostgreSQL receipt identifies the authoritative version. During startup
 the master replays validated `journal/<sequence>.bin` uploads before garbage
-collection. Back up the database and host data together while writes are stopped.
+collection. Hosts without pending uploads load on demand. The first read
+of a cold world verifies the stored objects. Back up the database and host
+data together while writes are stopped.
 
 The protocol caps uploads at 512MiB and expanded worlds at 8192MiB. Operators
 can lower these with `master.max_upload_mib` and `master.max_world_mib`.

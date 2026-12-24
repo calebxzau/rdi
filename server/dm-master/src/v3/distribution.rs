@@ -1,15 +1,18 @@
 //! Readers and builders hold Arc<Revision> without holding the registry mutex.
 //! Retired revisions remain reachable by GC through Weak until their last reader exits.
 use super::{binary::*, storage::*, *};
-use crate::snapshot_io::atomic_write;
+use crate::snapshot_io::{atomic_write, cleanup_staging};
 use anyhow::{Context, Result, ensure};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io::Write,
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -64,13 +67,24 @@ pub fn between(old: &Revision, new: &Revision) -> Delta {
     }
 }
 
-#[derive(Clone)]
-struct Patch {
+pub struct Patch {
     from: Version,
     to: Version,
-    bytes: Arc<Vec<u8>>,
+    len: usize,
+    digest: Digest20,
     path: PathBuf,
+    retired: AtomicBool,
 }
+
+impl Drop for Patch {
+    fn drop(&mut self) {
+        if self.retired.load(Ordering::Relaxed) {
+            let path = std::mem::take(&mut self.path);
+            cleanup_staging(move || fs::remove_file(path));
+        }
+    }
+}
+
 impl Patch {
     fn build(root: &Path, a: &Revision, b: &Revision) -> Result<Self> {
         let store = ObjectStore::open(root)?;
@@ -87,43 +101,111 @@ impl Patch {
                 }
             },
         )?;
+        let digest: Digest20 = Sha1::digest(&bytes).into();
         let path = root.join("history").join(format!(
             "{}_{}_{}_{}.patch",
             a.id.sequence,
             b.id.sequence,
             b.id.cycle,
-            hex::encode(Sha1::digest(&bytes))
+            hex::encode(digest)
         ));
         fs::create_dir_all(path.parent().unwrap())?;
         atomic_write(&path, &bytes)?;
         Ok(Self {
             from: a.id,
             to: b.id,
-            bytes: Arc::new(bytes),
+            len: bytes.len(),
+            digest,
             path,
+            retired: AtomicBool::new(false),
         })
     }
+    fn build_for_anchor(
+        root: &Path,
+        a: &Revision,
+        b: &Revision,
+        retry_delay: impl FnOnce(),
+    ) -> Result<Option<Self>> {
+        let store = ObjectStore::open(root)?;
+        // Revisions reference immutable objects verified at publication. Recheck shared
+        // lengths without inflating the entire world; verify every newly introduced key.
+        for (&key, &len) in &b.sizes {
+            ensure!(
+                fs::metadata(store.0.join(name(key)))?.len() == len,
+                "object length changed"
+            );
+            if let Some(&known) = a.sizes.get(&key) {
+                ensure!(known == len, "inconsistent object length");
+            } else {
+                store.get(key)?;
+            }
+        }
+        let mut delay = Some(retry_delay);
+        loop {
+            match Self::build(root, a, b) {
+                Ok(patch) => return Ok(Some(patch)),
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(|e| e.get_ref())
+                        .is_some_and(|e| e.is::<PatchTooLarge>()) =>
+                {
+                    tracing::info!(host = %b.manifest.host, "encoded patch exceeds history limit, using manifest");
+                    store.verify(&b.manifest)?;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if let Some(wait) = delay.take() {
+                        tracing::warn!(host = %b.manifest.host, %err, "patch build failed, retrying");
+                        wait();
+                        continue;
+                    }
+                    tracing::warn!(host = %b.manifest.host, %err, "falling back to manifest");
+                    store.verify(&b.manifest)?;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn checked_file(path: &Path) -> Result<(fs::File, usize, Digest20)> {
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        ensure!(len <= MAX_HISTORY as u64, "patch size");
+        let mut digest = Sha1::new();
+        let actual = io::copy(&mut (&mut file).take(len + 1), &mut digest)?;
+        ensure!(actual == len, "patch size changed");
+        file.rewind()?;
+        Ok((file, len as usize, digest.finalize().into()))
+    }
+
     fn read(path: &Path, host: Uuid) -> Result<Self> {
-        ensure!(path.metadata()?.len() <= MAX_HISTORY as u64, "patch size");
-        let bytes = fs::read(path)?;
+        let (mut file, len, digest) = Self::checked_file(path)?;
         ensure!(
             path.file_stem()
                 .unwrap()
                 .to_string_lossy()
-                .ends_with(&hex::encode(Sha1::digest(&bytes))),
+                .ends_with(&hex::encode(digest)),
             "patch checksum"
         );
-        let Envelope::Patch(d) = Envelope::read_header(&mut bytes.as_slice(), StreamType::Patch)?
-        else {
+        let Envelope::Patch(d) = Envelope::read_header(&mut file, StreamType::Patch)? else {
             anyhow::bail!("patch header")
         };
         ensure!(d.host == host, "patch host");
         Ok(Self {
             from: d.base,
             to: d.target,
-            bytes: Arc::new(bytes),
+            len,
+            digest,
             path: path.into(),
+            retired: AtomicBool::new(false),
         })
+    }
+
+    fn open(&self) -> Result<fs::File> {
+        let (file, len, digest) = Self::checked_file(&self.path)?;
+        ensure!(len == self.len && digest == self.digest, "patch changed");
+        Ok(file)
     }
 }
 
@@ -132,7 +214,7 @@ pub struct View {
     anchor: Arc<Revision>,
     building: Option<Arc<Revision>>,
     retired: Vec<Weak<Revision>>,
-    history: VecDeque<Patch>,
+    history: VecDeque<Arc<Patch>>,
     // For each known intermediate version, accumulate all newly introduced bytes after it.
     heads: Vec<(Version, u64)>,
     gap: u64,
@@ -152,13 +234,14 @@ impl Registry {
     }
     pub fn publish(&self, id: Uuid, root: &Path, r: Arc<Revision>) -> Result<()> {
         if let Some(view) = self.0.lock().unwrap().get_mut(&id) {
-            if r.id != view.latest.id {
-                view.advance(r);
-            }
-            return Ok(());
+            return view.publish(r);
         }
-        let view = View::restore(root, r)?;
-        self.0.lock().unwrap().insert(id, view);
+        let restored = View::restore(root, r)?;
+        let mut map = self.0.lock().unwrap();
+        if let Some(view) = map.get_mut(&id) {
+            return view.publish(restored.latest);
+        }
+        map.insert(id, restored);
         Ok(())
     }
     pub fn gc(&self, host: Uuid, root: &Path) -> Result<()> {
@@ -189,22 +272,9 @@ impl Registry {
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
             let outcome = (|| -> Result<_> {
-                ObjectStore::open(&root)?.verify(&b.manifest)?;
-                let patch = match Patch::build(&root, &a, &b) {
-                    Ok(p) => Some(p),
-                    Err(err) => {
-                        tracing::warn!(%host,%err,"patch build failed, retrying");
-                        std::thread::sleep(Duration::from_secs(15));
-                        match Patch::build(&root, &a, &b) {
-                            Ok(p) => Some(p),
-                            Err(err) => {
-                                tracing::warn!(%host,%err,"falling back to manifest");
-                                ObjectStore::open(&root)?.verify(&b.manifest)?;
-                                None
-                            }
-                        }
-                    }
-                };
+                let patch = Patch::build_for_anchor(&root, &a, &b, || {
+                    std::thread::sleep(Duration::from_secs(15));
+                })?;
                 write_anchor(&root, b.id)?;
                 Ok(patch)
             })();
@@ -220,11 +290,8 @@ impl Registry {
                     }
                 }
             };
-            for p in obsolete {
-                if let Err(err) = fs::remove_file(p) {
-                    tracing::warn!(%err,"history cleanup");
-                }
-            }
+            // Drop outside the registry mutex. Plans keep their files alive until the last reader exits.
+            drop(obsolete);
         });
     }
 }
@@ -232,7 +299,7 @@ pub enum Plan {
     Current,
     Manifest(Arc<Revision>),
     World(Arc<Revision>),
-    Patch(Version, Vec<Arc<Vec<u8>>>),
+    Patch(Version, Vec<Arc<Patch>>, Arc<Revision>),
     Ahead(u32),
 }
 impl Plan {
@@ -248,10 +315,21 @@ impl Plan {
                 Reply::World(r.id).write(&mut out, poll)?;
                 write_world(out, &r.manifest, |k| store.get(k))?;
             }
-            Self::Patch(target, chain) => {
+            Self::Patch(target, chain, fallback) => {
+                // Verify the whole chain before committing a reply. Keep the same open files
+                // for the transfer, even if a concurrent promotion retires the index.
+                let files = match chain.iter().map(|p| p.open()).collect::<Result<Vec<_>>>() {
+                    Ok(files) => files,
+                    Err(err) => {
+                        tracing::warn!(%err, "history unavailable, sending manifest");
+                        return Self::Manifest(fallback).send(store, out);
+                    }
+                };
                 Reply::Patch(target, chain.len() as u8).write(&mut out, poll)?;
-                for data in chain {
-                    out.blob(&data, MAX_HISTORY)?;
+                for (patch, file) in chain.iter().zip(files) {
+                    out.var(patch.len as u32)?;
+                    let copied = io::copy(&mut file.take(patch.len as u64), &mut out)?;
+                    ensure!(copied == patch.len as u64, "truncated patch");
                 }
             }
             Self::Ahead(_) => anyhow::bail!("client ahead"),
@@ -302,12 +380,12 @@ impl View {
         for path in files {
             if let Ok(p) = Patch::read(&path, latest.manifest.host)
                 && p.to == target
-                && bytes + p.bytes.len() <= MAX_HISTORY
+                && bytes + p.len <= MAX_HISTORY
                 && history.len() < 64
             {
-                bytes += p.bytes.len();
+                bytes += p.len;
                 target = p.from;
-                history.push_front(p);
+                history.push_front(Arc::new(p));
             } else {
                 fs::remove_file(path)?;
             }
@@ -342,6 +420,18 @@ impl View {
                 }
             || (!Arc::ptr_eq(&self.latest, &self.anchor) && Arc::strong_count(&self.anchor) > 1)
     }
+    fn publish(&mut self, revision: Arc<Revision>) -> Result<()> {
+        if revision.id == self.latest.id {
+            return Ok(());
+        }
+        ensure!(
+            revision.id.sequence > self.latest.id.sequence,
+            "stale or conflicting world revision"
+        );
+        self.advance(revision);
+        Ok(())
+    }
+
     fn advance(&mut self, new: Arc<Revision>) {
         let added = new.added(&self.latest);
         for (_, n) in &mut self.heads {
@@ -354,7 +444,7 @@ impl View {
         self.gap = new.added(&self.anchor);
         self.latest = new;
     }
-    fn promote(&mut self, b: Arc<Revision>, patch: Option<Patch>) -> Vec<PathBuf> {
+    fn promote(&mut self, b: Arc<Revision>, patch: Option<Patch>) -> Vec<Arc<Patch>> {
         self.retired.push(Arc::downgrade(&self.anchor));
         self.anchor = b;
         self.gap = self.latest.added(&self.anchor);
@@ -363,26 +453,24 @@ impl View {
         self.since = std::time::Instant::now();
         let mut obsolete = vec![];
         if let Some(p) = patch {
-            self.history.push_back(p)
+            self.history.push_back(Arc::new(p))
         } else {
-            obsolete.extend(self.history.drain(..).map(|p| p.path))
+            obsolete.extend(self.history.drain(..))
         }
         while self.history.len() > 64
-            || self.history.iter().map(|p| p.bytes.len()).sum::<usize>() > MAX_HISTORY
+            || self.history.iter().map(|p| p.len).sum::<usize>() > MAX_HISTORY
         {
-            obsolete.push(self.history.pop_front().unwrap().path);
+            obsolete.push(self.history.pop_front().unwrap());
+        }
+        for patch in &obsolete {
+            patch.retired.store(true, Ordering::Relaxed);
         }
         obsolete
     }
-    fn chain(&self, base: Version) -> Option<(u64, Vec<Arc<Vec<u8>>>)> {
+    fn chain(&self, base: Version) -> Option<(u64, Vec<Arc<Patch>>)> {
         let i = self.history.iter().position(|p| p.from == base)?;
-        let parts: Vec<_> = self
-            .history
-            .iter()
-            .skip(i)
-            .map(|p| p.bytes.clone())
-            .collect();
-        Some((parts.iter().map(|b| b.len() as u64).sum(), parts))
+        let parts: Vec<_> = self.history.iter().skip(i).cloned().collect();
+        Some((parts.iter().map(|b| b.len as u64).sum(), parts))
     }
     pub fn remaining(&self, base: Option<Version>, staged: Option<(Version, u64)>) -> u64 {
         let world = self.latest.bytes();
@@ -436,7 +524,7 @@ impl View {
             && let Some((n, chain)) = self.chain(base)
             && n + if takeover { self.gap } else { 0 } < target.bytes()
         {
-            return Plan::Patch(a.id, chain);
+            return Plan::Patch(a.id, chain, target.clone());
         }
         Plan::Manifest(target.clone())
     }
@@ -477,6 +565,26 @@ mod tests {
             candidate: Uuid::now_v7(),
         }
     }
+    #[test]
+    fn registry_rejects_delayed_and_conflicting_revisions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let host = Uuid::now_v7();
+        let old = revision(root, host, 1, b"old")?;
+        let new = revision(root, host, 2, b"new")?;
+        let conflict = revision(root, host, 2, b"conflict")?;
+        let registry = Registry::default();
+        registry.publish(host, root, old.clone())?;
+        registry.publish(host, root, new.clone())?;
+        registry.publish(host, root, new.clone())?;
+        assert!(registry.publish(host, root, old).is_err());
+        assert!(registry.publish(host, root, conflict).is_err());
+        assert_eq!(registry.latest(host).unwrap().id, new.id);
+        registry.gc(host, root)?;
+        assert_eq!(Revision::load(root, host, new.id)?.id, new.id);
+        Ok(())
+    }
+
     #[test]
     fn intermediate_heads_no_downgrade_and_recovery() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -536,7 +644,7 @@ mod tests {
         let mut view = View::restore(dir, old.clone())?;
         view.advance(anchor.clone());
         let patch = Patch::build(dir, &old, &anchor)?;
-        let size = patch.bytes.len() as u64;
+        let size = patch.len as u64;
         view.promote(anchor.clone(), Some(patch));
         write_anchor(dir, anchor.id)?;
         let mut view = View::restore(dir, anchor.clone())?;
@@ -552,13 +660,20 @@ mod tests {
         });
         view.advance(latest.clone());
         assert_eq!(view.remaining(Some(old.id), None), size);
-        let Plan::Patch(target, chain) = view.plan(&req(old.id, Mode::Takeover)) else {
+        let plan = view.plan(&req(old.id, Mode::Takeover));
+        let Plan::Patch(target, _, _) = &plan else {
             panic!("missing patch")
         };
-        assert_eq!(target, anchor.id);
+        assert_eq!(*target, anchor.id);
         let pool = ObjectStore::open(dir)?;
+        let mut wire = Vec::new();
+        plan.send(&pool, &mut wire)?;
+        let mut wire = wire.as_slice();
+        assert!(matches!(Reply::read(&mut wire)?, (Reply::Patch(id, 1), 180) if id == anchor.id));
+        let patch = wire.blob(MAX_HISTORY)?;
+        wire.end()?;
         let decoded = Envelope::decode(
-            chain[0].as_slice(),
+            patch.as_slice(),
             StreamType::Patch,
             Some(&old.manifest),
             |k| pool.get(k),
@@ -584,6 +699,78 @@ mod tests {
         registry.gc(host, dir)?;
         assert!(!pool.exists(key)?);
         assert!(pool.verify(&anchor.manifest).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn readers_keep_retired_files_until_the_last_plan_finishes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let host = Uuid::now_v7();
+        let mut raw: Vec<_> = (0..1000)
+            .flat_map(|i| Sha1::digest(i32::to_le_bytes(i)))
+            .collect();
+        let a = revision(dir, host, 1, &raw)?;
+        raw[0] ^= 1;
+        let b = revision(dir, host, 2, &raw)?;
+        let c = revision(dir, host, 3, &raw)?;
+        let mut view = View::restore(dir, a.clone())?;
+        view.advance(b.clone());
+        let patch = Patch::build(dir, &a, &b)?;
+        let path = patch.path.clone();
+        view.promote(b, Some(patch));
+        let first = view.plan(&req(a.id, Mode::Prefetch));
+        let last = view.plan(&req(a.id, Mode::Prefetch));
+        view.advance(c.clone());
+        drop(view.promote(c, None));
+        assert!(path.exists());
+        let mut wire = Vec::new();
+        first.send(&ObjectStore::open(dir)?, &mut wire)?;
+        assert!(matches!(
+            Reply::read(&mut wire.as_slice())?,
+            (Reply::Patch(_, 1), 180)
+        ));
+        assert!(path.exists());
+        drop(last);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_corrupt_chain_falls_back_before_writing_a_reply() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let host = Uuid::now_v7();
+        let mut raw: Vec<_> = (0..1000)
+            .flat_map(|i| Sha1::digest(i32::to_le_bytes(i)))
+            .collect();
+        let a = revision(dir, host, 1, &raw)?;
+        raw[0] ^= 1;
+        let b = revision(dir, host, 2, &raw)?;
+        let c = revision(dir, host, 3, &raw)?;
+        let mut view = View::restore(dir, a.clone())?;
+        view.advance(b.clone());
+        view.promote(b.clone(), Some(Patch::build(dir, &a, &b)?));
+        view.advance(c.clone());
+        let patch = Patch::build(dir, &b, &c)?;
+        let path = patch.path.clone();
+        let len = patch.len;
+        view.promote(c.clone(), Some(patch));
+        let store = ObjectStore::open(dir)?;
+        for damaged in [true, false] {
+            let plan = view.plan(&req(a.id, Mode::Takeover));
+            assert!(matches!(&plan, Plan::Patch(_, chain, _) if chain.len() == 2));
+            if damaged {
+                fs::write(&path, vec![0; len])?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            let mut wire = Vec::new();
+            plan.send(&store, &mut wire)?;
+            let mut wire = wire.as_slice();
+            assert!(matches!(Reply::read(&mut wire)?, (Reply::Manifest(id), 180) if id == c.id));
+            assert_eq!(read_manifest_body(&mut wire, c.id)?, c.manifest);
+        }
         Ok(())
     }
 
@@ -617,15 +804,17 @@ mod tests {
         let b = revision(tmp.path(), host, 2, b"new")?;
         let c = revision(tmp.path(), host, 3, b"last")?;
         let mut view = View::restore(tmp.path(), a.clone())?;
-        let bytes = Arc::new(vec![0; MAX_HISTORY / 2 + 1]);
+        let len = MAX_HISTORY / 2 + 1;
         view.advance(b.clone());
         view.promote(
             b.clone(),
             Some(Patch {
                 from: a.id,
                 to: b.id,
-                bytes: bytes.clone(),
-                path: "old".into(),
+                len,
+                digest: [0; 20],
+                retired: AtomicBool::new(false),
+                path: tmp.path().join("old"),
             }),
         );
         view.advance(c.clone());
@@ -634,13 +823,101 @@ mod tests {
             Some(Patch {
                 from: b.id,
                 to: c.id,
-                bytes,
-                path: "new".into(),
+                len,
+                digest: [0; 20],
+                retired: AtomicBool::new(false),
+                path: tmp.path().join("new"),
             }),
         );
-        assert_eq!(removed, vec![PathBuf::from("old")]);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].path, tmp.path().join("old"));
         assert!(view.chain(a.id).is_none());
         assert_eq!(view.chain(b.id).unwrap().1.len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn temporary_history_io_failure_retries_patch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let host = Uuid::now_v7();
+        let a = revision(root, host, 1, b"old")?;
+        let b = revision(root, host, 2, b"new")?;
+        let history = root.join("history");
+        fs::write(&history, b"blocks directory creation")?;
+        let patch = Patch::build_for_anchor(root, &a, &b, || {
+            fs::remove_file(&history).unwrap();
+        })?
+        .context("temporary I/O should produce a patch on retry")?;
+        assert_eq!(patch.to, b.id);
+        assert!(patch.path.is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_object_does_not_advance_the_anchor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let host = Uuid::now_v7();
+        let a = revision(root, host, 1, b"old")?;
+        let b = revision(root, host, 2, b"new")?;
+        let registry = Registry::default();
+        registry.publish(host, root, a.clone())?;
+        registry.publish(host, root, b.clone())?;
+        let key = Key(Kind::Nbt, Object::of(b"new")?);
+        fs::write(root.join("objects").join(name(key)), b"damaged")?;
+        registry.0.lock().unwrap().get_mut(&host).unwrap().since -= Duration::from_secs(200);
+        registry.schedule(host, root.into());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.with(host, |v| v.building.is_some()).unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(read_anchor(root)?, a.id);
+        assert_eq!(registry.with(host, |v| v.anchor.id), Some(a.id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encoded_patch_limit_falls_back_without_retrying() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let host = Uuid::now_v7();
+        let a = revision(root, host, 1, b"old")?;
+        let compressed = revision(root, host, 2, &vec![12; 33 << 20])?;
+        let small = Patch::build_for_anchor(root, &a, &compressed, || panic!("unexpected retry"))?
+            .context("compressible patch should fit history")?;
+        assert!(small.len < MAX_HISTORY);
+        fs::remove_file(&small.path)?;
+        let mut data = vec![0u8; 33 << 20];
+        let mut n = 7919u64;
+        for chunk in data.chunks_exact_mut(8) {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            chunk.copy_from_slice(&n.to_le_bytes());
+        }
+        let b = revision(root, host, 3, &data)?;
+        let reg = Registry::default();
+        reg.publish(host, root, a.clone())?;
+        reg.publish(host, root, b.clone())?;
+        reg.0.lock().unwrap().get_mut(&host).unwrap().since -= Duration::from_secs(200);
+        reg.schedule(host, root.into());
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while reg.with(host, |v| v.building.is_some()).unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        reg.with(host, |v| {
+            assert_eq!(v.anchor.id, b.id);
+            assert!(v.history.is_empty());
+            assert!(
+                matches!(v.plan(&req(a.id, Mode::Prefetch)), Plan::Manifest(m) if m.id == b.id)
+            );
+        })
+        .unwrap();
+        assert_eq!(read_anchor(root)?, b.id);
         Ok(())
     }
 }

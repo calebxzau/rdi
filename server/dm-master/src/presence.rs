@@ -1,4 +1,4 @@
-use crate::model::{PresenceState, SessionRequest};
+use crate::model::{HeartbeatData, PresenceState, SessionRequest};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -50,9 +50,20 @@ impl State {
 }
 
 impl Presence {
+    #[cfg(test)]
+    pub async fn heartbeat(&self, instance: Uuid, previous: Option<Uuid>) -> Result<bool, Uuid> {
+        self.heartbeat_status(instance, previous)
+            .await
+            .map(|status| status.sync_required)
+    }
+
     /// A replacement must have observed the instance it is replacing. A delayed
     /// first heartbeat cannot displace a running gateway, even after clock rollback.
-    pub async fn heartbeat(&self, instance: Uuid, previous: Option<Uuid>) -> Result<bool, Uuid> {
+    pub async fn heartbeat_status(
+        &self,
+        instance: Uuid,
+        previous: Option<Uuid>,
+    ) -> Result<HeartbeatData, Uuid> {
         let mut state = self.state.lock().await;
         if let Some(active) = state.gateway_instance
             && active != instance
@@ -67,7 +78,10 @@ impl Presence {
         expire(&mut state);
         state.gateway_healthy = true;
         state.last_heartbeat = Some(Instant::now());
-        Ok(state.sync_required)
+        Ok(HeartbeatData {
+            sync_required: state.sync_required,
+            leaving_count: state.leaving.len(),
+        })
     }
 
     pub async fn sync(&self, instance: Uuid, sessions: Vec<SessionRequest>) -> Result<(), String> {
@@ -228,6 +242,14 @@ mod tests {
             (PresenceState::Leaving, None)
         ));
         assert!(presence.has_active_session(host_id, first).await);
+        assert_eq!(
+            presence
+                .heartbeat_status(GW, None)
+                .await
+                .unwrap()
+                .leaving_count,
+            1
+        );
         // A gateway resync that still lists the session keeps the mark.
         presence
             .sync(GW, vec![session(host_id, first)])
@@ -238,6 +260,14 @@ mod tests {
             PresenceState::Leaving
         ));
         presence.offline(GW, host_id, first).await.unwrap();
+        assert_eq!(
+            presence
+                .heartbeat_status(GW, None)
+                .await
+                .unwrap()
+                .leaving_count,
+            0
+        );
         assert!(matches!(
             presence.state_for(host_id).await.0,
             PresenceState::Offline

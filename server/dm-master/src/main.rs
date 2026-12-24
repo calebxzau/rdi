@@ -38,7 +38,10 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     };
-    let mut config = Config::from_settings(dm_config::Settings::load(&path)?)?;
+    let mut config = tokio::task::spawn_blocking(move || {
+        Config::from_settings(dm_config::Settings::load(&path)?)
+    })
+    .await??;
     let listen = config.http_listen;
     let tls = match config.tls.take() {
         None => None,

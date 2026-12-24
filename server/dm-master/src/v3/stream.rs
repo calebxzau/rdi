@@ -191,14 +191,11 @@ impl Envelope {
         let records = self.records(base)?;
         let patch = matches!(self, Self::Patch(_));
         let mut w = Hashed(
-            Limited(
-                out,
-                if patch {
-                    MAX_HISTORY as u64
-                } else {
-                    MAX_UPLOAD
-                },
-            ),
+            if patch {
+                Limited::patch(out)
+            } else {
+                Limited::new(out, MAX_UPLOAD)
+            },
             Sha1::new(),
         );
         self.write_header(&mut w)?;

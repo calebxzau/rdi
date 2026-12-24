@@ -2,15 +2,20 @@
 //! HTTP caller cannot drop a writer's permit halfway through a durable commit.
 use super::*;
 use crate::{
-    model::{PresenceState, VersionData},
+    model::{HostRecord, PresenceState, VersionData},
+    mods::ModFingerprint,
     snapshot_io::{self, TempFile},
+    store::validate_name,
     v3::{self, Envelope, StreamType, Version, distribution::Plan, storage::*},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
+use sha1::{Digest, Sha1};
 use std::{fs, io::BufReader, path::PathBuf};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::io::InspectReader;
+use tokio_util::io::ReaderStream;
 
 fn fail(code: StatusCode, reason: &str) -> HttpResponse {
     let mut res = (code, Json(json!({"code":-1,"msg":reason,"reason":reason}))).into_response();
@@ -105,7 +110,7 @@ async fn idle_upload_removes_staged_file() {
     let req = Request::new(Body::from_stream(ReaderStream::new(server)));
     let result = receive_body(&state, req, Duration::from_millis(100)).await;
     assert!(matches!(result, Err(response) if response.status()==408));
-    assert_eq!(state.store.staging_path().read_dir().unwrap().count(), 0);
+    super::tests::assert_staging_empty(&state).await;
 }
 
 async fn receive_body(
@@ -266,13 +271,20 @@ async fn create_received(
     {
         return business_error(e);
     }
-    if let Err(e) = state.worlds.publish(host, &root, r.clone()) {
-        return recovering(e);
+    let id = r.id;
+    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        state.worlds.publish(host, &root, r)?;
+        if let Err(e) = state.store.finish_creation(host, true) {
+            tracing::warn!(%e,"creation cleanup")
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => response(host, id),
+        Ok(Err(e)) => recovering(e),
+        Err(e) => recovering(e),
     }
-    if let Err(e) = state.store.finish_creation(host, true) {
-        tracing::warn!(%e,"creation cleanup")
-    }
-    response(host, r.id)
 }
 
 fn upload_meta(p: &Prepared) -> Result<(v3::Upload, Option<ModFingerprint>)> {
@@ -288,6 +300,19 @@ fn upload_meta(p: &Prepared) -> Result<(v3::Upload, Option<ModFingerprint>)> {
     };
     Ok((info.clone(), mods))
 }
+pub(super) fn has_pending_journal(root: &std::path::Path) -> Result<bool> {
+    let dir = root.join("journal");
+    if !dir.try_exists()? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.path().extension().is_some_and(|s| s == "bin") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn journal_dir(root: &std::path::Path) -> Result<PathBuf> {
     let dir = root.join("journal");
     if !dir.try_exists()? {
@@ -302,7 +327,51 @@ fn clear_journal(p: &std::path::Path) -> Result<()> {
     fs::remove_file(p.with_extension("sha1"))?;
     Ok(())
 }
+fn journal_files(root: &std::path::Path) -> Result<Vec<PathBuf>> {
+    let mut files = fs::read_dir(journal_dir(root)?)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|p| p.extension().is_some_and(|s| s == "bin"));
+    files.sort_by_key(|p| {
+        p.file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .parse::<u32>()
+            .unwrap_or_default()
+    });
+    Ok(files)
+}
+
 impl AppState {
+    // Called under host_gate after membership validation. A cold download must
+    // verify the committed revision and recover its journal before taking a reader.
+    async fn ensure_world_loaded(&self, host: Uuid) -> Result<(), HttpResponse> {
+        if self.worlds.latest(host).is_some() {
+            return Ok(());
+        }
+        let slot = self
+            .host_upload_slot(host)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        self.reconcile_checkpoint(host, slot)
+            .await
+            .map_err(recovering)
+    }
+
+    // Keep the host exclusive even when the caller disconnects during disk I/O.
+    pub(super) async fn reconcile_checkpoint(
+        &self,
+        host: Uuid,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            state.flush_checkpoint(host).await
+        })
+        .await?
+    }
+
     // Requires host_upload_slot (or exclusive startup). An unpublished revision
     // remains protected by the same permit as GC until the database commits.
     pub(super) async fn flush_checkpoint(&self, host: Uuid) -> Result<()> {
@@ -312,26 +381,20 @@ impl AppState {
         let starting = self.worlds.latest(host).is_none();
         if self.worlds.latest(host).is_none_or(|v| v.id != id) {
             let path = root.clone();
-            let rev =
-                tokio::task::spawn_blocking(move || Revision::load(&path, host, id)).await??;
-            self.worlds.publish(host, &root, rev)?;
+            let worlds = self.worlds.clone();
+            tokio::task::spawn_blocking(move || {
+                let rev = Revision::load(&path, host, id)?;
+                worlds.publish(host, &path, rev)
+            })
+            .await??;
         }
-        let mut files = fs::read_dir(journal_dir(&root)?)?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        files.retain(|p| p.extension().is_some_and(|s| s == "bin"));
-        files.sort_by_key(|p| {
-            p.file_stem()
-                .unwrap()
-                .to_string_lossy()
-                .parse::<u32>()
-                .unwrap_or_default()
-        });
+        let dir = root.clone();
+        let files = tokio::task::spawn_blocking(move || journal_files(&dir)).await??;
         for path in files {
             let seq = path.file_stem().unwrap().to_string_lossy().parse::<u32>()?;
-            let sha = fs::read_to_string(path.with_extension("sha1"))?;
+            let sha = tokio::fs::read_to_string(path.with_extension("sha1")).await?;
             if seq == id.sequence && receipt.upload_sha1.as_deref() == Some(&sha) {
-                clear_journal(&path)?;
+                tokio::task::spawn_blocking(move || clear_journal(&path)).await??;
                 continue;
             }
             let base = self.worlds.latest(host).context("missing base")?;
@@ -388,9 +451,11 @@ impl AppState {
             .commit_world(prior, &r, &info, sha, mods.as_ref())
             .await?;
         let id = r.id;
-        self.worlds.publish(host, &root, r)?;
+        let worlds = self.worlds.clone();
+        let dir = root.clone();
+        tokio::task::spawn_blocking(move || worlds.publish(host, &dir, r)).await??;
         self.worlds.schedule(host, root);
-        if let Err(e) = clear_journal(&path) {
+        if let Err(e) = tokio::task::spawn_blocking(move || clear_journal(&path)).await? {
             tracing::warn!(%e,"journal cleanup pending")
         } else {
             self.sweep(host).await;
@@ -415,22 +480,29 @@ pub(super) async fn world_checkpoint_status(
     SafePath(id): SafePath<Uuid>,
     headers: HeaderMap,
 ) -> HttpResponse {
-    if let Err(e) = checkpoint_session(&state, id, &headers).await {
-        return e;
-    }
-    let Ok(_slot) = state.host_upload_slot(id).try_acquire_owned() else {
+    let session = match checkpoint_session(&state, id, &headers).await {
+        Ok(session) => session,
+        Err(e) => return e,
+    };
+    let Ok(slot) = state.host_upload_slot(id).try_acquire_owned() else {
         return busy();
     };
-    if let Err(e) = state.flush_checkpoint(id).await {
+    if let Err(e) = state.reconcile_checkpoint(id, slot).await {
         return recovering(e);
     }
-    match state.repo.receipt(id).await {
-        Ok(r) => match r.version() {
-            Ok(v) => json(Response::ok(
-                json!({"version":VersionData::from(v),"uploadSha1":r.upload_sha1,"sessionId":r.upload_session_id}),
-            )),
-            Err(e) => recovering(e),
-        },
+    let receipt = match state.repo.receipt(id).await {
+        Ok(receipt) => receipt,
+        Err(e) => return recovering(e),
+    };
+    // A replacement session may have committed while this read was waiting.
+    if !state.presence.has_active_session(id, session).await {
+        return fail(StatusCode::CONFLICT, "SessionUnavailable");
+    }
+    match receipt.version() {
+        Ok(version) => json(Response::ok(json!({
+            "version": VersionData::from(version),
+            "uploadSha1": receipt.upload_sha1,
+        }))),
         Err(e) => recovering(e),
     }
 }
@@ -522,10 +594,17 @@ pub(super) async fn upload_world_checkpoint(
             {
                 return unavailable();
             }
-            if let Err(e) = snapshot_io::atomic_write(&path.with_extension("sha1"), sha.as_bytes())
-                .and_then(|_| snapshot_io::publish_file(file.path(), &path))
-            {
-                return recovering(e);
+            let dest = path.clone();
+            let checksum = sha.clone();
+            let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                snapshot_io::atomic_write(&dest.with_extension("sha1"), checksum.as_bytes())?;
+                snapshot_io::publish_file(file.path(), &dest)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return recovering(e),
+                Err(e) => return recovering(e),
             }
         }
         match state.apply_journal(host, base, p, path, &sha).await {
@@ -663,12 +742,14 @@ pub(super) async fn sync_world(
         {
             return fail(StatusCode::CONFLICT, "ClaimRequired");
         }
-        let Ok(_slot) = state.host_upload_slot(id).try_acquire_owned() else {
+        let Ok(slot) = state.host_upload_slot(id).try_acquire_owned() else {
             return busy();
         };
-        if let Err(e) = state.flush_checkpoint(id).await {
+        if let Err(e) = state.reconcile_checkpoint(id, slot).await {
             return recovering(e);
         }
+    } else if let Err(e) = state.ensure_world_loaded(id).await {
+        return e;
     }
     let Some(plan) = state.worlds.with(id, |v| v.plan(&req)) else {
         return busy();
@@ -707,6 +788,9 @@ pub(super) async fn entries(
     };
     let _gate = state.host_gate(id).await;
     if let Err(e) = member(&state, id, player.id).await {
+        return e;
+    }
+    if let Err(e) = state.ensure_world_loaded(id).await {
         return e;
     }
     let Some(r) = state.worlds.with(id, |v| v.target(req.target)).flatten() else {

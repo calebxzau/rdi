@@ -119,28 +119,66 @@ pub trait WriteWire: Write {
 }
 impl<W: Write + ?Sized> WriteWire for W {}
 
-pub(super) struct Limited<W>(pub W, pub u64);
+#[derive(Debug)]
+pub(super) struct PatchTooLarge;
+
+impl std::fmt::Display for PatchTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("encoded patch exceeds history limit")
+    }
+}
+
+impl std::error::Error for PatchTooLarge {}
+
+pub(super) struct Limited<W> {
+    pub writer: W,
+    remaining: u64,
+    patch: bool,
+}
+
+impl<W> Limited<W> {
+    pub fn new(writer: W, max: u64) -> Self {
+        Self {
+            writer,
+            remaining: max,
+            patch: false,
+        }
+    }
+
+    pub fn patch(writer: W) -> Self {
+        Self {
+            writer,
+            remaining: MAX_HISTORY as u64,
+            patch: true,
+        }
+    }
+}
+
 impl<W: Write> Write for Limited<W> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if b.len() as u64 > self.1 {
-            return Err(io::Error::other("DM size limit"));
+        if b.len() as u64 > self.remaining {
+            return Err(if self.patch {
+                io::Error::other(PatchTooLarge)
+            } else {
+                io::Error::other("DM size limit")
+            });
         }
-        let n = self.0.write(b)?;
-        self.1 -= n as u64;
+        let n = self.writer.write(b)?;
+        self.remaining -= n as u64;
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.writer.flush()
     }
 }
 
 pub(super) fn pack(raw: &[u8], level: i32, dict: &[u8], max: usize) -> Result<Vec<u8>> {
     let mut enc =
-        zstd::stream::Encoder::with_dictionary(Limited(Vec::new(), max as u64), level, dict)?;
+        zstd::stream::Encoder::with_dictionary(Limited::new(Vec::new(), max as u64), level, dict)?;
     enc.include_checksum(true)?;
     enc.window_log(23)?;
     enc.write_all(raw)?;
-    Ok(enc.finish()?.0)
+    Ok(enc.finish()?.writer)
 }
 pub(super) fn unpack(frame: &[u8], dict: &[u8], max: usize) -> Result<Vec<u8>> {
     ensure!(

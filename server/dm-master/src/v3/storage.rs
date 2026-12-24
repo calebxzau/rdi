@@ -175,11 +175,8 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir_all(&self.0)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%e,"DM staging cleanup failed")
-        }
+        let path = std::mem::take(&mut self.0);
+        crate::snapshot_io::cleanup_staging(move || fs::remove_dir_all(path));
     }
 }
 
