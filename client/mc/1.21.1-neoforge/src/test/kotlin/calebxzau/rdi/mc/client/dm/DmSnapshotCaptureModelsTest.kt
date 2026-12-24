@@ -13,13 +13,6 @@ import kotlin.test.assertFailsWith
 
 class DmSnapshotCaptureModelsTest {
     @Test
-    fun modeParsingKeepsDefaultAndExplicitWireValuesStable(): Unit {
-        assertEquals(DmSnapshotMode.Disk, DmSnapshotMode.parse("disk"))
-        assertEquals(DmSnapshotMode.Memory, DmSnapshotMode.parse("memory"))
-        assertEquals(null, DmSnapshotMode.parse("other"))
-    }
-
-    @Test
     fun sourceClassificationIsExclusive(): Unit {
         assertEquals("memory", DmSnapshotMemoryHelpers.classifyColumn(false, false, false))
         assertEquals("stored", DmSnapshotMemoryHelpers.classifyColumn(true, true, true))
@@ -37,22 +30,6 @@ class DmSnapshotCaptureModelsTest {
         assertTrue(DmSnapshotMemoryHelpers.isFullChunkReady(FullChunkStatus.ENTITY_TICKING))
         assertFalse(DmSnapshotMemoryHelpers.isFullChunkReady(FullChunkStatus.INACCESSIBLE))
         assertFalse(DmSnapshotMemoryHelpers.isFullChunkReady(null))
-    }
-
-    @Test
-    fun readinessKeepsOnlyTheCurrentDistinctBlockersAndClears(): Unit {
-        val readiness = DmSnapshotReadiness()
-        val source = mutableListOf("B: pendingUnload=true", "B: pendingUnload=true")
-
-        readiness.update(source)
-        source += "A: fullStatus=INACCESSIBLE"
-
-        assertEquals(listOf("B: pendingUnload=true"), readiness.blockers)
-        assertEquals("B: pendingUnload=true", readiness.describe())
-
-        readiness.clear()
-        assertTrue(readiness.blockers.isEmpty())
-        assertEquals("未观察到就绪检查结果", readiness.describe())
     }
 
     @Test

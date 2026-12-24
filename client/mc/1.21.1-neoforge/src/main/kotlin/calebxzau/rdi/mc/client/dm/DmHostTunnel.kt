@@ -38,6 +38,7 @@ class DmHostTunnel internal constructor(
     }
 
     enum class TerminalFailure(val message: String) {
+        Internal("DM网关连接无法继续，请重新打开房间"),
         HostNotFound("DM房间不存在"),
         Busy("DM房间正在使用"),
         NoPort("DM网关没有可用游戏端口"),
@@ -63,8 +64,27 @@ class DmHostTunnel internal constructor(
     private val lifecycleLock = Any()
 
     fun start() {
-        supervisorFuture.value = supervisorExecutor.submit { supervise() }
+        synchronized(lifecycleLock) {
+            check(!closed.get() && supervisorFuture.value == null) { "DM隧道已启动或关闭" }
+            supervisorFuture.value = supervisorExecutor.submit {
+                try {
+                    supervise()
+                } catch (error: Throwable) {
+                    if (!closed.get()) {
+                        logger.error("DM tunnel failed for host {}", hostId, error)
+                        runCatching { listener.onTerminal(TerminalFailure.Internal) }
+                            .onFailure { logger.error("DM terminal callback failed for host {}", hostId, it) }
+                    }
+                } finally {
+                    supervisorExecutor.shutdown()
+                }
+            }
+        }
     }
+
+    /** A queued ready callback can run after the connection that produced it has ended. */
+    internal fun isReady(session: UUID): Boolean =
+        currentAttempt.get()?.let { it.isOpen() && it.session == session } == true
 
     fun close() {
         val attempt = synchronized(lifecycleLock) {
@@ -100,6 +120,9 @@ class DmHostTunnel internal constructor(
                         listener.onTerminal(afterRefusal(error.failure, wasReady))
                         break
                     }
+                    val temporary = error is DmHttpStatusException &&
+                        (error.status == 408 || error.status == 429 || error.status in 500..599)
+                    if (error !is IOException && !temporary) throw error
                     retry = if (attempt.session != null) 1 else retry + 1
                     logger.warn("DM host connection failed for host {} (attempt {})", hostId, retry, error)
                     listener.onRetry(retry, error.message ?: error.javaClass.simpleName)
@@ -113,8 +136,9 @@ class DmHostTunnel internal constructor(
             if (closed.get()) break
             try {
                 Thread.sleep(reconnectDelay(retry, claimId != null))
-            } catch (_: InterruptedException) {
+            } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
+                if (!closed.get()) throw error
                 break
             }
         }
@@ -148,7 +172,11 @@ class DmHostTunnel internal constructor(
                 wasReady = true
                 control.soTimeout = CONTROL_SILENCE_MILLIS.toInt()
                 attempt.lastControlActivity.set(System.nanoTime())
-                listener.onReady(reply.session, reply.gamePort)
+                try {
+                    listener.onReady(reply.session, reply.gamePort)
+                } catch (error: Throwable) {
+                    throw IllegalStateException("DM上线回调失败", error)
+                }
             }
             DmProtocol.RegistrationReply.Busy -> throw TerminalException(TerminalFailure.Busy)
             DmProtocol.RegistrationReply.NoPort -> throw TerminalException(TerminalFailure.NoPort)

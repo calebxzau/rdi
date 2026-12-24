@@ -29,7 +29,7 @@ public abstract class mDmEntities {
         }
     }
 
-    @Inject(method = "lambda$storeEntities$1", at = @At(value = "INVOKE", target = "Lorg/slf4j/Logger;error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V"))
+    @Inject(method = "name=/^lambda[$]storeEntities[$][0-9]+$/", require = 1, allow = 1, at = @At(value = "INVOKE", target = "Lorg/slf4j/Logger;error(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V"))
     private static void rdi$error(CallbackInfo ci) {
         DmStrictCaptureGuard.error(true);
     }

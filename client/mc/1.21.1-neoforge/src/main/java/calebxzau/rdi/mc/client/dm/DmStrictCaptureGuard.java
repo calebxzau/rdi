@@ -73,7 +73,7 @@ public final class DmStrictCaptureGuard implements AutoCloseable {
     private final SaveKey key;
     private long generation;
     private CompletableFuture<?> submitted;
-    private boolean failed, serialization, returned;
+    private boolean failed, serialization, otherFailure, returned;
 
     private DmStrictCaptureGuard(Session session, SaveKey key) {
         this.session = session;
@@ -87,6 +87,7 @@ public final class DmStrictCaptureGuard implements AutoCloseable {
         if (scope != null) {
             scope.failed = true;
             scope.serialization |= serialization;
+            scope.otherFailure |= !serialization;
         }
     }
 
@@ -124,8 +125,11 @@ public final class DmStrictCaptureGuard implements AutoCloseable {
             if (ok) return;
             generation = session.health.begin(key);
         }
-        if (submitted == null) session.health.finish(key, generation, ok, serialization);
+        // A codec error can accompany a failed write or an exceptional return.
+        // Only a positively identified serialization-only failure can be scoped to a slot.
+        boolean serializationOnly = returned && serialization && !otherFailure;
+        if (submitted == null) session.health.finish(key, generation, ok, serializationOnly);
         else submitted.whenComplete((unused, failure) ->
-            session.health.finish(key, generation, ok && failure == null, serialization));
+            session.health.finish(key, generation, ok && failure == null, serializationOnly && failure == null));
     }
 }

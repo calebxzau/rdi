@@ -4,7 +4,6 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.client.Minecraft
-import net.minecraft.client.gui.screens.ConfirmScreen
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.Screen
@@ -70,6 +69,7 @@ object DmTakeoverService {
 
     /** [parent] is set for a manual takeover: its screen is already shown and returns there. */
     private class Flow(val generation: Long, val participant: DmParticipantSession.Participant, val parent: Screen? = null) {
+        @Volatile var back: Screen? = parent
         @Volatile var attempt: Attempt? = null
         @Volatile var finished = false
     }
@@ -198,6 +198,7 @@ object DmTakeoverService {
         val participant = current.participant
         val mc = Minecraft.getInstance()
         val cache = DmWorldCache(mc.gameDirectory.toPath(), participant.hostId, participant.config, mc.user.profileId)
+        DmDiskCleanup.sweep(cache.dm, cache.config, cache.account)
         fun completed() = runCatching {
             cache.access(replace = true, cancelled = { !isCurrent(current) }) { it.current()?.version() }
         }.getOrElse { logger.warn("Cache progress unavailable", it); null }
@@ -267,14 +268,22 @@ object DmTakeoverService {
         val hostId = current.participant.hostId
         val attempt = Attempt(claimId)
         current.attempt = attempt
+        if (!isCurrent(current)) {
+            release(current, client, claimId)
+            return false
+        }
         val renewer = executor.submit { renewLoop(current, client, attempt) }
         try {
             status = "正在下载最新世界…"
             val mc = Minecraft.getInstance()
             val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.user.profileId)
-            val host = client.getHost(hostId).getOrThrow()
-            if (host.state != "Offline") return onClaimLost(current, hostId)
             val cancelled = { !isCurrent(current) || attempt.claimLost }
+            val host = readClaimedHost(cancelled, { Thread.sleep(250) }) { client.getHost(hostId).getOrThrow() }
+            if (host.state != "Offline") {
+                logger.info("DM host {} reported {} after granting a takeover", hostId, host.state)
+                release(current, client, claimId)
+                return onClaimLost(current, hostId)
+            }
             cache.session.prepareWithPrompt(
                 acquire = { prepare ->
                     cache.sync(client, current.participant.candidateId, calebxzau.rdi.mc.client.dm.v3.Mode.Takeover,
@@ -326,14 +335,40 @@ object DmTakeoverService {
         } catch (error: Throwable) {
             renewer.cancel(true)
             if (!isCurrent(current) || current.attempt !== attempt) return false
+            if (error is DmWorldSession.RecoveryCancelled) {
+                onClient(current) {
+                    cancel()
+                    val mc = Minecraft.getInstance()
+                    if (mc.screen is DmTakeoverScreen || mc.screen is DmRecoveryScreen) {
+                        mc.setScreen(current.back ?: TitleScreen())
+                    }
+                }
+                return false
+            }
             if (!attempt.opening && shouldReclaim(error, attempt.claimLost)) {
-                if (error is VersionChanged) release(current, client, claimId)
+                release(current, client, claimId)
                 return onClaimLost(current, hostId)
             }
             release(current, client, claimId)
             throw error
         } finally {
             renewer.cancel(true)
+        }
+    }
+
+    // Another participant polling an older master can briefly occupy the checkpoint slot.
+    // Keep renewing our claim during this short wait. Never open a world on an uncertain state.
+    internal fun readClaimedHost(
+        cancelled: () -> Boolean,
+        wait: () -> Unit,
+        read: () -> DmHostInfo,
+    ): DmHostInfo {
+        var retries = 0
+        while (true) {
+            if (cancelled()) throw java.util.concurrent.CancellationException("接管已取消")
+            val host = read()
+            if (host.state != "Unavailable" || retries++ >= 8) return host
+            wait()
         }
     }
 
@@ -347,38 +382,42 @@ object DmTakeoverService {
         else -> false
     }
 
-    private fun chooseRecovery(current: Flow, choice: DmWorldSession.Choice, cancelled: () -> Boolean): Boolean {
-        val complete = choice == DmWorldSession.Choice.CompleteUpload
-        val answer = CompletableFuture<Boolean>()
+    private fun chooseRecovery(
+        current: Flow, choice: DmWorldSession.Choice, cancelled: () -> Boolean,
+    ): DmWorldSession.Decision {
+        val answer = CompletableFuture<DmWorldSession.Decision>()
         val mc = Minecraft.getInstance()
-        var dialog: ConfirmScreen? = null
+        var dialog: DmRecoveryScreen? = null
         var previous: Screen? = null
         onClient(current) {
             if (answer.isDone || cancelled()) return@onClient
             previous = mc.screen
-            dialog = ConfirmScreen({ yes ->
-                if (!cancelled()) answer.complete(if (complete) yes else !yes)
-            }, Component.literal("发现上次未同步的存档"),
-                Component.literal(if (complete) "上次退出时已完整保存，是否恢复并上传进度？"
-                    else "上次保存可能不完整。建议使用房间存档。抢救本机副本可能导致物品异常或部分回档。"),
-                Component.literal(if (complete) "恢复并上传（推荐）" else "使用房间存档（推荐）"),
-                Component.literal(if (complete) "使用房间存档" else "尝试抢救本机副本"))
+            dialog = DmRecoveryScreen(choice) { answer.complete(it) }
             mc.setScreen(dialog)
         }
         try {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
-            while (!cancelled()) {
-                try {
-                    return answer.get(100, TimeUnit.MILLISECONDS)
-                } catch (timeout: TimeoutException) {
-                    if (System.nanoTime() >= deadline) throw timeout
-                }
-            }
-            throw java.util.concurrent.CancellationException("接管已取消")
+            return awaitRecovery(answer, TimeUnit.SECONDS.toNanos(120), cancelled)
         } finally {
             answer.cancel(false)
             mc.execute { if (dialog != null && mc.screen === dialog) mc.setScreen(previous) }
         }
+    }
+
+    internal fun awaitRecovery(
+        answer: CompletableFuture<DmWorldSession.Decision>, timeoutNanos: Long, cancelled: () -> Boolean,
+    ): DmWorldSession.Decision {
+        val deadline = System.nanoTime() + timeoutNanos
+        while (!cancelled()) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) return DmWorldSession.Decision.Cancel
+            try {
+                return answer.get(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                // Poll the lease while waiting for the client thread.
+            }
+        }
+        if (answer.getNow(null) == DmWorldSession.Decision.Cancel) return DmWorldSession.Decision.Cancel
+        throw java.util.concurrent.CancellationException("接管已取消")
     }
 
     private fun onClaimLost(current: Flow, hostId: UUID): Boolean {
@@ -451,7 +490,8 @@ object DmTakeoverService {
                 abandon(current)
                 return@onClient
             }
-            minecraft.setScreen(DmTakeoverScreen(minecraft.screen ?: TitleScreen()))
+            current.back = minecraft.screen ?: TitleScreen()
+            minecraft.setScreen(DmTakeoverScreen(requireNotNull(current.back)))
         }
     }
 

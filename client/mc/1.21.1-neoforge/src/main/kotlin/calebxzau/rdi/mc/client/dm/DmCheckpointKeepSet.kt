@@ -50,6 +50,18 @@ object DmCheckpointKeepSet {
     /** True when slot [index] of [region] belongs on the master; files that are not vanilla chunk regions always do. */
     fun keeps(keep: Set<SyncChunkKey>, region: String, index: Int): Boolean = chunkOf(region, index)?.let { it in keep } ?: true
 
+    /** A final save may skip a failed slot only if its path has an unambiguous vanilla address. */
+    internal fun outsideFinalKeep(keep: Set<SyncChunkKey>, key: SaveKey.Chunk): Boolean {
+        val chunk = chunkOf(key.region, key.slot) ?: return false
+        if (chunk in keep || !chunk.dimensionId.matches(DIMENSION)) return false
+        if (chunk.dimensionId.substringBefore(':') in setOf(".", "..")) return false
+        if (chunk.dimensionId.substringAfter(':').split('/').any { it.isEmpty() || it == "." || it == ".." }) return false
+        // Reject noncanonical paths and region coordinates that overflowed when converted to chunks.
+        return slotsOf(chunk).any { (region, slot) -> region == key.region && slot == key.slot }
+    }
+
+    private val DIMENSION = Regex("[a-z0-9_.-]+:[a-z0-9_./-]+")
+
     private fun locate(region: String): Triple<String, Int, Int>? {
         val parts = region.split('/')
         if (parts.size < 2 || parts[parts.size - 2] !in CHUNK_FOLDERS) return null

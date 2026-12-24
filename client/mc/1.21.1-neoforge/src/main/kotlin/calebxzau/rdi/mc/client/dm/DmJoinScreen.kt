@@ -10,6 +10,7 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.multiplayer.resolver.ServerAddress
 import net.minecraft.network.chat.Component
+import org.slf4j.LoggerFactory
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -19,7 +20,7 @@ class DmJoinScreen(
     private val initialHostId: UUID? = null,
     private var autoJoin: Boolean = false,
     initialMessage: String = "",
-    private val waiting: Boolean = false,
+    private val waitForHost: Boolean = false,
 ) : Screen(Component.literal("加入DM房间")) {
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
@@ -27,19 +28,25 @@ class DmJoinScreen(
     private var message = Component.literal(initialMessage)
     private var joinButton: Button? = null
     private var takeoverButton: Button? = null
+    private var joining = false
     /** The room last found without a host; the takeover button acts on it until the ID or the query changes. */
     private var offlineRoom: OfflineRoom? = null
     /** The room fingerprint whose version differences the player chose to join anyway. */
     @Volatile private var acceptedMods: String? = null
 
     override fun init() {
+        val previousId = if (::hostIdBox.isInitialized) hostIdBox.value else initialHostId?.toString()
         hostIdBox = EditBox(font, width / 2 - 120, height / 2 - 30, 240, 20, Component.literal("房间ID"))
         hostIdBox.setMaxLength(36)
-        initialHostId?.let { hostIdBox.value = it.toString() }
-        hostIdBox.setResponder { forgetOfflineRoom() }
+        previousId?.let { hostIdBox.value = it }
+        hostIdBox.setResponder {
+            forgetOfflineRoom()
+            acceptedMods = null
+        }
+        hostIdBox.setEditable(!joining)
         addRenderableWidget(hostIdBox)
         joinButton = addRenderableWidget(Button.builder(Component.literal("加入/重连")) { join() }
-            .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build()).also { it.active = !waiting }
+            .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build()).also { it.active = !joining }
         takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
             .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
             .also { it.visible = offlineRoom != null }
@@ -47,13 +54,12 @@ class DmJoinScreen(
             .bounds(width / 2 - 120, height / 2 + 59, 240, 20).build())
         if (autoJoin) {
             autoJoin = false
-            join()
+            join(waitForHost)
         }
     }
 
-    internal fun showMessage(text: String) { message = Component.literal(text) }
-
-    private fun join() {
+    private fun join(wait: Boolean = false) {
+        if (joining) return
         val id = runCatching { UUID.fromString(hostIdBox.value.trim()) }.getOrElse {
             message = Component.literal("房间ID格式无效")
             return
@@ -67,32 +73,39 @@ class DmJoinScreen(
         }
         val token = generation.incrementAndGet()
         forgetOfflineRoom()
-        joinButton?.active = false
+        setJoining(true)
         message = Component.literal("正在查询房间…")
         executor.submit {
             runCatching {
                 val client = DmHttpClient(config)
-                val room = client.getHost(id).getOrThrow()
-                val mods = checkMods(client, id, room)
-                // An offline room cannot be joined anyway, and its takeover may update the room's mods.
-                if (room.gamePort != null) {
-                    joinBlocker(mods, room)?.let { text ->
-                        update(token, text)
-                        return@runCatching null
-                    }
+                val host = if (wait) {
+                    DmAutoOpenService.waitForHost({ client.getHost(id) }, { update(token, it) })
+                } else {
+                    client.getHost(id).getOrThrow()
                 }
-                val host = room
-                if (host.gamePort == null || host.gamePort !in 1..65535) {
-                    if (DmTakeoverService.canStartManually(host)) {
-                        update(token, if (mods.detail == null) {
+                val gamePort = host.joinPort()
+                if (gamePort == null) {
+                    if (host.canOfferTakeover()) {
+                        if (wait) {
+                            Minecraft.getInstance().execute {
+                                if (generation.get() == token) DmTakeoverService.beginManual(id, config, parent)
+                            }
+                            return@runCatching null
+                        }
+                        val detail = checkMods(client, id, host).detail
+                        update(token, if (detail == null) {
                             "房主当前离线，可以接管房间，由你来当房主"
                         } else {
-                            "房主当前离线，可以接管房间。你的Mod和房间不一致，接管时要确认按你的Mod更新房间。${mods.detail}"
+                            "房主当前离线，可以接管房间。你的Mod和房间不一致，接管时要确认按你的Mod更新房间。$detail"
                         })
                         offerTakeover(token, OfflineRoom(id, config))
                     } else {
-                        update(token, "房主当前离线")
+                        update(token, host.waitMessage())
                     }
+                    return@runCatching null
+                }
+                joinBlocker(checkMods(client, id, host), host)?.let { text ->
+                    update(token, text)
                     return@runCatching null
                 }
                 update(token, "正在连接房间…")
@@ -101,14 +114,14 @@ class DmJoinScreen(
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
                 val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
                 JoinTarget(
-                    id, config, endpoint.host, endpoint.port, host.gamePort, host.name,
-                    endpoint.gameAddress(host.gamePort), joinTicket, null,
+                    id, config, endpoint.host, endpoint.port, gamePort, host.name,
+                    endpoint.gameAddress(gamePort), joinTicket, null,
                 )
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
                     if (generation.get() != token) return@execute
                     if (target == null) {
-                        joinButton?.active = true
+                        setJoining(false)
                         return@execute
                     }
                     DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
@@ -122,14 +135,20 @@ class DmJoinScreen(
                     )
                 }
             }.onFailure { error ->
+                if (generation.get() != token) return@onFailure
+                logger.warn("Unable to open DM host {}", id, error)
                 update(token, "加入失败：${error.message ?: "未知错误"}")
                 Minecraft.getInstance().execute {
-                    if (generation.get() == token) {
-                        joinButton?.active = true
-                    }
+                    if (generation.get() == token) setJoining(false)
                 }
             }
         }
+    }
+
+    private fun setJoining(value: Boolean) {
+        joining = value
+        hostIdBox.setEditable(!value)
+        joinButton?.active = !value
     }
 
     /** Compares the static registries with the room's; [ModCheck.detail] names the differing mods. */
@@ -185,7 +204,7 @@ class DmJoinScreen(
 
     override fun onClose() {
         generation.incrementAndGet()
-        super.onClose()
+        Minecraft.getInstance().setScreen(parent)
     }
 
     override fun removed() {
@@ -197,7 +216,9 @@ class DmJoinScreen(
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
-        guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 65, 0xFFFFFF)
+        guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 86, 0xFFFFFF)
+        MultiLineLabel.create(font, Component.literal(DmSyncUi.keepNotice), width - 24)
+            .renderCentered(guiGraphics, width / 2, height / 2 - 65, font.lineHeight, 0xFFCC66)
         MultiLineLabel.create(font, message, width - 40).renderCentered(guiGraphics, width / 2, height / 2 + 90)
     }
 
@@ -219,12 +240,24 @@ class DmJoinScreen(
     )
 
     companion object {
+        private val logger = LoggerFactory.getLogger(DmJoinScreen::class.java)
         private fun formatHost(value: String): String = when {
             value.startsWith("[") && value.endsWith("]") -> value
             value.contains(':') -> "[$value]"
             else -> value
         }
     }
+}
+
+internal fun DmHostInfo.joinPort(): Int? = gamePort?.takeIf { state == "Online" && it in 1..65535 }
+
+internal fun DmHostInfo.canOfferTakeover(): Boolean =
+    DmTakeoverService.canStartManually(this) && (takeover == null || takeover == "Electing")
+
+internal fun DmHostInfo.waitMessage(): String = when {
+    state == "Leaving" -> "房主正在保存，请稍后重试"
+    takeover != null -> "正在接管房间，请稍后重试"
+    else -> "暂时无法确认房间状态，请稍后重试"
 }
 
 /** Carries the logical port through the login attempt, including asynchronous DNS and TCP setup. */

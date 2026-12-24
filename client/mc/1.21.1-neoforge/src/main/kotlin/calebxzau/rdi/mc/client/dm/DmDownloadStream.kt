@@ -13,6 +13,9 @@ internal class DmDownloadStream(
     private val cancelled: () -> Boolean = { false },
     private val idleNanos: Long = TimeUnit.SECONDS.toNanos(30),
 ) : FilterInputStream(input) {
+    private val reader = Thread.currentThread()
+    private fun stopped() = cancelled() || reader.isInterrupted
+
     @Volatile private var readingSince: Long? = null
     @Volatile private var timedOut = false
     private val watchdog = Thread.startVirtualThread {
@@ -20,7 +23,7 @@ internal class DmDownloadStream(
             while (true) {
                 Thread.sleep(250)
                 val since = readingSince ?: continue
-                if (cancelled() || System.nanoTime() - since >= idleNanos) {
+                if (stopped() || System.nanoTime() - since >= idleNanos) {
                     timedOut = true
                     input.close()
                     break
@@ -32,7 +35,7 @@ internal class DmDownloadStream(
     }
 
     private inline fun readWithDeadline(block: () -> Int): Int {
-        if (cancelled()) throw CancellationException("存档下载已取消")
+        if (stopped()) throw CancellationException("存档下载已取消")
         readingSince = System.nanoTime()
         try {
             return block()
@@ -40,10 +43,8 @@ internal class DmDownloadStream(
             throw DmTransferRetry.Temporary("存档下载中断", cause = e)
         } finally {
             readingSince = null
-            if (timedOut) {
-                if (cancelled()) throw CancellationException("存档下载已取消")
-                throw SocketTimeoutException("存档下载超时")
-            }
+            if (stopped()) throw CancellationException("存档下载已取消")
+            if (timedOut) throw SocketTimeoutException("存档下载超时")
         }
     }
 

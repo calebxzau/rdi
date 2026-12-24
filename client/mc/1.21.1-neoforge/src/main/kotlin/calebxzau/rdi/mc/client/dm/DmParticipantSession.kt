@@ -2,12 +2,15 @@
 
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.Mode
+import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import org.slf4j.LoggerFactory
 import java.lang.management.ManagementFactory
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -32,14 +35,14 @@ object DmParticipantSession {
     )
 
     private var expected: Expected? = null
-    private var active: Participant? = null
+    private var active: Session? = null
+    private var pendingTakeover: Participant? = null
     @Volatile private var helloTicket: String? = null
-    private var reporter: Future<*>? = null
-    private var prefetch: Future<*>? = null
     @Volatile private var startupMillis: Long? = null
 
     /** Called on the client thread right before connecting to a DM room at [address]. */
     fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String, downloadBps: Long?) {
+        pendingTakeover = null
         expected = Expected(hostId, config, address, joinTicket, downloadBps)
     }
 
@@ -81,46 +84,33 @@ object DmParticipantSession {
     fun onLoggingIn(minecraft: Minecraft) {
         val joining = expected
         expected = null
-        stopReporting()
+        pendingTakeover = null
+        active?.cancel()
         active = null
         // A failed DM connection leaves the expectation behind, so only the same address counts.
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
-        active = participant
-        // The first real download usually finishes after the initial report. Wake
-        // this participant's reporter immediately instead of waiting five minutes.
-        val samples = ArrayBlockingQueue<Long>(1)
         val cache = DmWorldCache(minecraft.gameDirectory.toPath(), joining.hostId, joining.config, minecraft.user.profileId)
-        prefetch = executor.submit {
-            val client = DmHttpClient(joining.config)
-            while (!Thread.currentThread().isInterrupted) {
-                val poll = try {
-                    val sample = cache.sync(client, participant.candidateId, calebxzau.rdi.mc.client.dm.v3.Mode.Prefetch, { false })
-                    sample.speed?.let { samples.offer(it) }
-                    sample.poll
-                } catch (_: InterruptedException) {
-                    return@submit
-                } catch (_: java.util.concurrent.CancellationException) {
-                    return@submit
-                } catch (e: Exception) {
-                    logger.warn("DM background sync paused", e)
-                    if (e is calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError &&
-                        e.reason in setOf("ClientAhead", "NotMember", "HostNotFound", "MembershipRevoked")) return@submit
-                    60
-                }
-                TimeUnit.SECONDS.sleep((poll + kotlin.random.Random.nextInt(16)).coerceAtMost(900).toLong())
-            }
+        val session = Session(participant, cache)
+        active = session
+        try {
+            session.start(joining.downloadBps)
+        } catch (error: Throwable) {
+            session.cancel()
+            logger.error("Failed to start DM background tasks for {}", joining.hostId, error)
         }
-        reporter = executor.submit { reportLoop(participant, joining.downloadBps, samples) }
     }
 
     fun onLoggingOut(minecraft: Minecraft) {
-        val participant = active ?: return
+        val session = active ?: return
         active = null
-        stopReporting()
-        // The disconnect screen is set after this event. execute() would run right away on this
-        // thread, so queue the check; the disconnect runs queued tasks once that screen is shown.
+        session.cancel()
+        val participant = session.participant
+        pendingTakeover = participant
+        // The disconnect screen is set after this event. A new connection invalidates this queued check.
         minecraft.tell {
+            if (pendingTakeover !== participant) return@tell
+            pendingTakeover = null
             if (minecraft.screen is DisconnectedScreen) DmTakeoverService.begin(participant)
         }
     }
@@ -128,42 +118,95 @@ object DmParticipantSession {
     fun stop() {
         expected = null
         helloTicket = null
+        pendingTakeover = null
+        active?.cancel()
         active = null
-        stopReporting()
     }
 
-    private fun stopReporting() {
-        prefetch?.cancel(true)
-        prefetch = null
-        reporter?.cancel(true)
-        reporter = null
-    }
+    private class Session(val participant: Participant, val cache: DmWorldCache) {
+        @Volatile private var cancelled = false
+        private val client = DmHttpClient(participant.config, cancelled = ::stopped)
+        private val samples = ArrayBlockingQueue<Long>(1)
+        private var reporter: Future<*>? = null
+        private var prefetch: Future<*>? = null
 
-    private fun reportLoop(participant: Participant, initial: Long?, samples: ArrayBlockingQueue<Long>) {
-        var downloadBps = initial
-        val client = DmHttpClient(participant.config)
-        val uploadBps = client.measureUploadBps().getOrElse { error ->
-            logger.warn("DM upload speed test failed", error)
-            null
+        private fun stopped() = cancelled || Thread.currentThread().isInterrupted
+
+        private fun checkFailure(error: Throwable) {
+            if (stopped() || error is InterruptedException || error is CancellationException) throw error
         }
-        while (!Thread.currentThread().isInterrupted) {
-            val rttMs = client.measureRttMillis().getOrElse { error ->
-                logger.warn("DM latency measurement failed", error)
+
+        fun start(initial: Long?) {
+            prefetch = submit(::prefetchLoop)
+            reporter = submit { reportLoop(initial) }
+        }
+
+        fun cancel() {
+            cancelled = true
+            prefetch?.cancel(true)
+            reporter?.cancel(true)
+        }
+
+        private fun submit(task: () -> Unit): Future<*> = executor.submit {
+            try {
+                if (!stopped()) task()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: CancellationException) {
+                logger.debug("DM background task cancelled for {}", participant.hostId)
+            } catch (error: Throwable) {
+                if (!stopped()) logger.error("DM background task failed for {}", participant.hostId, error)
+            }
+        }
+
+        private fun prefetchLoop() {
+            while (!stopped()) {
+                val poll = try {
+                    val sample = cache.sync(client, participant.candidateId, Mode.Prefetch, ::stopped)
+                    if (stopped()) return
+                    sample.speed?.let { samples.offer(it) }
+                    sample.poll
+                } catch (error: Exception) {
+                    checkFailure(error)
+                    logger.warn("DM background sync paused", error)
+                    if (error is SyncChunkRequestError &&
+                        error.reason in setOf("ClientAhead", "NotMember", "HostNotFound", "MembershipRevoked")) return
+                    60
+                }
+                if (stopped()) return
+                TimeUnit.SECONDS.sleep((poll + kotlin.random.Random.nextInt(16)).coerceAtMost(900).toLong())
+            }
+        }
+
+        private fun reportLoop(initial: Long?) {
+            var downloadBps = initial
+            val uploadBps = DmUploadSpeedCache(cache).resolve(::stopped) { client.measureUploadBps() }.getOrElse { error ->
+                checkFailure(error)
+                logger.warn("DM upload speed test failed", error)
                 null
             }
-            samples.poll()?.let { downloadBps = it }
-            val runtime = Runtime.getRuntime()
-            val metrics = DmCandidateMetrics(
-                startupMillis, runtime.maxMemory(), runtime.availableProcessors(), rttMs, downloadBps, uploadBps,
-                DmModFingerprints.registries().overall,
-            )
-            client.reportCandidate(participant.hostId, participant.candidateId, metrics)
-                .onSuccess { logger.info("Reported DM takeover metrics for {}: {}", participant.hostId, metrics) }
-                .onFailure { error -> logger.warn("Failed to report DM takeover metrics for {}", participant.hostId, error) }
-            try {
+            while (!stopped()) {
+                val rttMs = client.measureRttMillis().getOrElse { error ->
+                    checkFailure(error)
+                    logger.warn("DM latency measurement failed", error)
+                    null
+                }
+                if (stopped()) return
+                samples.poll()?.let { downloadBps = it }
+                val runtime = Runtime.getRuntime()
+                val metrics = DmCandidateMetrics(
+                    startupMillis, runtime.maxMemory(), runtime.availableProcessors(), rttMs, downloadBps, uploadBps,
+                    DmModFingerprints.registries().overall,
+                )
+                if (stopped()) return
+                client.reportCandidate(participant.hostId, participant.candidateId, metrics)
+                    .onSuccess { logger.info("Reported DM takeover metrics for {}: {}", participant.hostId, metrics) }
+                    .onFailure { error ->
+                        checkFailure(error)
+                        logger.warn("Failed to report DM takeover metrics for {}", participant.hostId, error)
+                    }
+                if (stopped()) return
                 samples.poll(REPORT_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)?.let { downloadBps = it }
-            } catch (_: InterruptedException) {
-                return
             }
         }
     }

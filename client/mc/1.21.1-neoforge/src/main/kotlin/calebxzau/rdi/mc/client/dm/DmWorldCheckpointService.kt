@@ -53,16 +53,18 @@ object DmWorldCheckpointService {
         @Volatile var paused = false
         @Volatile var worker: Thread? = null
         @Volatile var selected: List<SyncChunkKey>? = null
-        var deferredSince: Long? = null
-        var intervalNanos = config.worldSyncIntervalNanos
+        @Volatile var syncChunkCount: Int? = null
+        @Volatile var intervalNanos = config.worldSyncIntervalNanos
         var nextDue = System.nanoTime()
         @Volatile var preparation = if (System.getProperty("rdi.dm.terrainCache", "true").toBoolean()) DmTerrainPreparation() else null
         val invalidateTerrain = AtomicBoolean()
         @Volatile var running: Job? = null
-        var status = "等待首次世界同步"
+        @Volatile var status = "等待首次世界同步"
+        val alerts = DmCheckpointAlerts(playerId)
+        var confirmedAt: Long? = null
         var lastSuccess: String? = null
         var lastError: String? = null
-        var lastPauseMs: Long? = null
+        @Volatile var lastPauseMs: Long? = null
         var lowPauseCount = 0
         var firstCapture = true
         val players = DmPlayerPositions()
@@ -85,14 +87,18 @@ object DmWorldCheckpointService {
                 .onSuccess { count -> logger.info("Loaded {} saved DM player positions", count) }
                 .onFailure { error -> logger.error("Failed to load saved DM player positions", error) }
             check(created.root == created.cache.world) { "只能同步房间副本" }
-            created.recovering = created.cache.session.read().upload != null
+            val pending = created.cache.session.read().upload
+            created.recovering = pending != null
             binding = created
             owner.execute { if (binding === created) refreshProtection(owner) }
-            if (created.recovering) executor.submit {
+            if (pending != null) executor.submit {
                 created.worker = Thread.currentThread()
                 runCatching {
                     created.cache.access(cancelled = { binding !== created || created.paused }) { pool ->
                         created.cache.session.submit(pool, DmHttpClient(resolved), sessionId, retry = true, clean = false)
+                        if (created.cache.session.read().confirmed == pending.target) {
+                            confirmed(created, "版本${pending.target.sequence}")
+                        }
                     }
                 }.onFailure { finishFailure(created, it) }
                 created.worker = null
@@ -114,6 +120,7 @@ object DmWorldCheckpointService {
         synchronized(monitor) {
             val current = binding?.takeIf { it.owner === owner } ?: return
             current.paused = true
+            current.syncChunkCount = null
             retire(current)
             current.status = "已暂停：$reason"
         }
@@ -131,13 +138,30 @@ object DmWorldCheckpointService {
         current.worker?.interrupt()
     }
 
-    fun status(): String {
-        val current = binding ?: return "世界同步：未运行"
-        val interval = current.intervalNanos / DmWorldSyncTiming.NANOS_PER_SECOND
-        val pause = current.lastPauseMs?.toString() ?: "未测量"
+    fun snapshot(hostId: UUID, sessionId: UUID): DmCheckpointStatus? = synchronized(monitor) {
+        binding?.takeIf { it.hostId == hostId && it.sessionId == sessionId }?.snapshot()
+    }
+
+    private fun Binding.snapshot() = DmCheckpointStatus(
+        status, syncChunkCount, confirmedAt?.let { TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - it) },
+        TimeUnit.NANOSECONDS.toSeconds(intervalNanos), lastError,
+    )
+
+    fun status(): String = synchronized(monitor) { formatStatus(binding) }
+
+    fun status(hostId: UUID, sessionId: UUID?): String = synchronized(monitor) {
+        formatStatus(binding?.takeIf { it.hostId == hostId && it.sessionId == sessionId })
+    }
+
+    private fun formatStatus(current: Binding?): String {
+        if (current == null) return "世界同步：未运行"
+        val snapshot = current.snapshot()
+        val count = snapshot.syncChunkCount?.toString() ?: "未加载"
+        val age = snapshot.secondsSinceConfirmation?.let { "${it}秒前" } ?: "本次连接尚未确认"
+        val pause = current.lastPauseMs?.let { "${it}毫秒" } ?: "未测量"
         val success = current.lastSuccess?.let { "，最近成功：$it" } ?: ""
         val error = current.lastError?.let { "，错误：$it" } ?: ""
-        return "世界同步：${current.status}，间隔${interval}秒，暂停${pause}毫秒${success}${error}"
+        return "世界同步：${snapshot.status}，同步区块$count，最近确认：$age，间隔${snapshot.intervalSeconds}秒，暂停$pause${success}${error}"
     }
 
     fun onPlayerLoggedOut(player: ServerPlayer) {
@@ -163,8 +187,10 @@ object DmWorldCheckpointService {
         } else {
             SyncChunkService.backupSnapshot(current.owner, current.hostId, current.sessionId).map { it.chunks }
         }
+        if (selection.isFailure) current.syncChunkCount = null
         return selection.map { chunks ->
             current.selected = chunks
+            if (!current.paused) current.syncChunkCount = chunks.size
             DmCheckpointKeepSet.build(chunks, current.players.all())
         }
     }
@@ -194,10 +220,10 @@ object DmWorldCheckpointService {
             while ((current.running != null || current.recovering) && System.nanoTime() < deadline) Thread.sleep(50)
             check(current.running == null && !current.recovering) { "上次同步尚未完成" }
             val saveTasks = AccessorIOUtilities.`rdi$getSaveDataTasks`()
-            val result = current.session.health.finalResult(saveTasks, deadline)
+            val keep = current.finalKeep
+            val result = current.session.health.finalResult(saveTasks, deadline, keep)
             check(result == FinalSaveResult.Success) { "最终保存失败，保留上次同步的世界 ($result)" }
-            val keep = checkNotNull(current.finalKeep) { "同步区块列表不可用" }
-            val job = Job(current, saveTasks, keep)
+            val job = Job(current, saveTasks, checkNotNull(keep) { "同步区块列表不可用" })
             synchronized(monitor) { current.running = job }
             current.status = "正在上传最终存档"
             logger.info("Uploading the final DM checkpoint for {} before going offline", current.hostId)
@@ -240,11 +266,22 @@ object DmWorldCheckpointService {
         binding?.invalidateTerrain?.set(true)
     }
 
+    private fun defer(current: Binding, reason: String) {
+        val now = System.nanoTime()
+        current.status = reason
+        current.nextDue = now + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
+        send(current, current.alerts.deferred(now, reason))
+    }
+
+    private fun retryAfterFailure(current: Binding, error: Exception) {
+        finishFailure(current, error)
+        current.nextDue = System.nanoTime() + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
+    }
+
     private fun readScope(current: Binding): Set<SyncChunkKey>? {
         val keep = keepSet(current).getOrElse { error ->
-            current.status = "世界同步等待同步区块列表"
-            current.lastError = error.message ?: "同步区块列表不可用"
-            current.nextDue = System.nanoTime() + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
+            logger.debug("DM checkpoint waiting for the sync chunk list", error)
+            defer(current, "同步区块列表暂不可用")
             return null
         }
         current.session.keep = keep
@@ -259,14 +296,25 @@ object DmWorldCheckpointService {
         if (current.running != null || current.recovering) return
         val now = System.nanoTime()
         val due = current.nextDue
-        if (now < due && prep?.inWindow(now, due) != true) return
+        if (now < due && !current.alerts.waitingForSlots && prep?.inWindow(now, due) != true) return
         if (current.owner.allLevels.any { it.noSave }) {
-            if (now >= due) {
+            if (now >= due || current.alerts.waitingForSlots) {
                 prep?.finish()
-                current.nextDue = DmWorldSyncTiming.nextDue(due, now, current.intervalNanos)
-                current.status = "世界同步暂停：自动保存已关闭"
+                defer(current, "自动保存已关闭")
             }
             return
+        }
+        if (current.alerts.waitingForSlots) {
+            // Observe every tick between retries so a brief release resets the player's 30-second timer.
+            val players = try {
+                DmSnapshotMemoryCapture.temporarySlotBlockers(current.owner)
+            } catch (error: Exception) {
+                retryAfterFailure(current, error)
+                return
+            }
+            send(current, current.alerts.observe(now, players))
+            current.status = if (players.isEmpty()) "等待重新同步" else DmSnapshotMemoryCapture.slotMessage(players)
+            if (now < due) return
         }
         if (prep != null) {
             if (prep.needsScope(now, due)) {
@@ -295,17 +343,18 @@ object DmWorldCheckpointService {
                 current.confirmed, prep?.cache,
             )
         } catch (wait: DmSnapshotMemoryCapture.Deferred) {
-            val since = current.deferredSince ?: saveStarted.also { current.deferredSince = it }
-            current.status = if (saveStarted - since >= 30_000_000_000L && wait.blockers.isEmpty())
-                "等待玩家关闭临时槽位以完成存档同步" else "正在等待世界保存"
+            if (wait.players.isEmpty()) {
+                defer(current, "区块仍在加载、卸载或保存中")
+                return
+            }
+            current.status = wait.message.orEmpty()
+            send(current, current.alerts.observe(saveStarted, wait.players))
             current.nextDue = System.nanoTime() + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
             return
         } catch (error: Exception) {
-            finishFailure(current, error)
-            current.nextDue = System.nanoTime() + DmWorldSyncTiming.KEEP_SET_RETRY_NANOS
+            retryAfterFailure(current, error)
             return
         }
-        current.deferredSince = null
         val pauseMs = (System.nanoTime() - saveStarted) / 1_000_000L
         current.lastPauseMs = pauseMs
         if (prep != null) logger.debug("DM terrain cache hit {} palettes, {} bytes retained", prep.cache.hits(), prep.cache.bytes())
@@ -339,9 +388,11 @@ object DmWorldCheckpointService {
             checkActive(job)
             cache.access(cancelled = { job.cancelled.get() || binding !== current }) { pool ->
                 val session = cache.session
-                if (session.read().upload != null) {
+                val pending = session.read().upload
+                if (pending != null) {
                     check(!current.paused) { "断线前的上传尚未确认，已保留上传包及本地世界" }
                     session.submit(pool, client, current.sessionId, retry = true, clean = false)
+                    if (session.read().confirmed == pending.target) confirmed(current, "版本${pending.target.sequence}")
                     current.confirmed = DmConfirmedColumns()
                     // Reused slots were chosen against the old base. Recapture before any further delta.
                     if (job.tick != null) {
@@ -368,10 +419,9 @@ object DmWorldCheckpointService {
                         checkActive(job)
                         session.submit(pool, client, current.sessionId, retry = retry, clean = final)
                     }
+                    check(session.read().confirmed == builder.target.version()) { "存档上传尚未确认" }
                     current.confirmed = DmConfirmedColumns(job.tick?.cutoff ?: 0L, builder.hashes, job.tick?.disk.orEmpty())
-                    current.lastSuccess = "版本${builder.target.sequence}，${bytes}字节"
-                    current.lastError = null
-                    current.status = "世界已同步"
+                    confirmed(current, "版本${builder.target.sequence}，${bytes}字节")
                     logger.info("DM world {} sequence {} uploaded {} bytes in {} ms", current.hostId,
                         builder.target.sequence, bytes, (System.nanoTime() - started) / 1_000_000L)
                 } finally {
@@ -392,5 +442,40 @@ object DmWorldCheckpointService {
         check(!job.cancelled.get() && binding === job.binding && !Thread.currentThread().isInterrupted) { "世界同步已取消" }
     }
 
-    private fun finishFailure(current: Binding, error: Throwable) { current.lastError = error.message ?: error::class.simpleName ?: "未知错误"; current.status = "世界同步失败"; logger.error("DM世界checkpoint失败", error) }
+    private fun confirmed(current: Binding, details: String) {
+        synchronized(monitor) {
+            if (binding !== current || current.paused) return
+            current.confirmedAt = System.nanoTime()
+            current.lastSuccess = details
+            current.lastError = null
+            current.status = "世界已同步"
+        }
+        onActiveServer(current) { current.alerts.confirmed() }
+    }
+
+    private fun finishFailure(current: Binding, error: Throwable) {
+        logger.error("DM世界checkpoint失败", error)
+        val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        synchronized(monitor) {
+            if (binding !== current || current.paused) return
+            current.lastError = reason
+            current.status = "世界同步失败"
+        }
+        onActiveServer(current) { current.alerts.failure(System.nanoTime(), reason.take(120)) }
+    }
+
+    private fun onActiveServer(current: Binding, messages: () -> Map<UUID, String>) {
+        current.owner.execute {
+            if (binding === current && !current.paused && !current.session.health.stopping) {
+                send(current, messages())
+            }
+        }
+    }
+
+    private fun send(current: Binding, messages: Map<UUID, String>) {
+        if (binding !== current || current.paused) return
+        for ((playerId, message) in messages) {
+            current.owner.playerList.getPlayer(playerId)?.sendSystemMessage(Component.literal(message))
+        }
+    }
 }

@@ -9,6 +9,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.HexFormat
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.*
 
@@ -80,7 +81,10 @@ class DmV3RecoveryTest {
     fun finalSaveTimeoutRebuildsTheWorldAndUsesTheNewTunnel() = withWorld { cache, pool, base, target, body ->
         stage(cache, target, body, final = true)
         val session = cache.session
-        session.prepare(pool, base, { assertEquals(DmWorldSession.Choice.CompleteUpload, it); true }, { fail(it) })
+        session.prepare(pool, base, {
+            assertEquals(DmWorldSession.Choice.CompleteUpload, it)
+            DmWorldSession.Decision.RestoreUpload
+        }, { fail(it) })
         assertEquals("new", Files.readString(cache.world.resolve("data/test")))
         assertEquals(base, pool.current(true))
         assertFalse(pool.store.exists(Key(Kind.Raw, ObjectRef("new".encodeToByteArray()))))
@@ -121,7 +125,10 @@ class DmV3RecoveryTest {
         val rescue = cache.dm.resolve("rescue/$host/world/tag")
         Files.writeString(cache.world.resolve("tag"), "torn")
         session.failed()
-        session.prepare(pool, base, { assertEquals(DmWorldSession.Choice.DamagedWorld, it); false }, {})
+        session.prepare(pool, base, {
+            assertEquals(DmWorldSession.Choice.DamagedWorld, it)
+            DmWorldSession.Decision.UseHost
+        }, {})
         assertEquals("torn", Files.readString(rescue))
         assertFalse(Files.exists(cache.world.resolve("tag")))
         Files.writeString(cache.world.resolve("tag"), "stale")
@@ -130,6 +137,7 @@ class DmV3RecoveryTest {
         pool.publish(target)
         session.prepare(pool, target, { fail("newer authority wins") }, {})
         assertEquals("stale", Files.readString(rescue))
+        assertEquals(1L, Files.list(rescue.parent.parent.parent).use { it.count() })
         assertEquals(target.version(), session.read().confirmed)
         assertFails { session.prepare(pool, base, { fail("ahead") }, {}) }
         assertEquals("new", Files.readString(cache.world.resolve("data/test")))
@@ -157,10 +165,145 @@ class DmV3RecoveryTest {
             }, {
                 assertFalse(locked)
                 cache.session.failed()
-                true
+                DmWorldSession.Decision.RescueLocal
             }, {})
         }
         assertEquals(DmWorldSession.State.FinalSaveFailed, cache.session.read().state)
+    }
+
+    @Test
+    fun escapeAndTimeoutCancelInsteadOfSelectingTheOtherButton() {
+        for (choice in DmWorldSession.Choice.entries) {
+            val answer = CompletableFuture<DmWorldSession.Decision>()
+            val screen = DmRecoveryScreen(choice) { answer.complete(it) }
+            assertTrue(screen.keyPressed(256, 0, 0))
+            assertEquals(DmWorldSession.Decision.Cancel, answer.getNow(null))
+        }
+        assertEquals(DmWorldSession.Decision.Cancel, DmTakeoverService.awaitRecovery(CompletableFuture(), 0) { false })
+        assertFailsWith<java.util.concurrent.CancellationException> {
+            DmTakeoverService.awaitRecovery(CompletableFuture(), 1_000_000_000L) { true }
+        }
+    }
+
+    @Test
+    fun cancelLeavesBothTypesOfRecoveryUntouched() = withWorld { cache, pool, base, target, body ->
+        val session = cache.session
+        val marker = Files.writeString(cache.world.resolve("tag"), "local")
+        val original = Files.readAllBytes(cache.world.resolve("level.dat"))
+        fun cancel(choice: DmWorldSession.Choice) {
+            val before = session.read()
+            val metadata = cache.directory.resolve("session-meta.json")
+            val originalMetadata = Files.readAllBytes(metadata)
+            var acquisitions = 0
+            assertFailsWith<DmWorldSession.RecoveryCancelled> {
+                session.prepareWithPrompt({ run ->
+                    acquisitions++
+                    run(pool, base)
+                }, {
+                    assertEquals(choice, it)
+                    DmWorldSession.Decision.Cancel
+                }, { fail(it) })
+            }
+            assertEquals(1, acquisitions)
+            assertEquals(before, session.read())
+            assertContentEquals(originalMetadata, Files.readAllBytes(metadata))
+            assertEquals("local", Files.readString(marker))
+            assertContentEquals(original, Files.readAllBytes(cache.world.resolve("level.dat")))
+            assertFalse(Files.exists(cache.dm.resolve("rescue")))
+            assertFalse(Files.exists(cache.world.resolve("data/test")))
+        }
+        cancel(DmWorldSession.Choice.DamagedWorld)
+        val originalUpload = Files.readAllBytes(body)
+        stage(cache, target, body, final = true)
+        cancel(DmWorldSession.Choice.CompleteUpload)
+        assertContentEquals(originalUpload, Files.readAllBytes(cache.directory.resolve("pending-upload/upload.dmup")))
+    }
+
+    @Test
+    fun changedArchiveAfterPromptCannotTriggerFallback() = withWorld { cache, pool, base, target, body ->
+        stage(cache, target, body, final = true)
+        val session = cache.session
+        assertFailsWith<IllegalStateException> {
+            session.prepareWithPrompt({ it(pool, base) }, {
+                Files.writeString(cache.directory.resolve("pending-upload/upload.dmup"), "damaged")
+                DmWorldSession.Decision.RestoreUpload
+            }, { fail(it) })
+        }
+        assertTrue(Files.exists(cache.world.resolve("level.dat")))
+        assertFalse(Files.exists(cache.dm.resolve("rescue")))
+        assertEquals(target.version(), session.read().upload?.target)
+    }
+
+    @Test
+    fun interruptedRotationKeepsOldCopyUntilNewCopyIsPublished() = withWorld { cache, pool, base, _, _ ->
+        val session = cache.session
+        val rescue = cache.dm.resolve("rescue/$host")
+        Files.writeString(cache.world.resolve("tag"), "old")
+        session.prepare(pool, base, { DmWorldSession.Decision.UseHost }, {})
+        Files.writeString(cache.world.resolve("tag"), "fresh")
+        var checks = 0
+        assertFailsWith<java.util.concurrent.CancellationException> {
+            DmDiskCleanup.rescue(cache) {
+                if (++checks == 2) throw java.util.concurrent.CancellationException()
+            }
+        }
+        val rotated = Files.list(rescue.parent).use { it.toList().single() }
+        assertEquals("old", Files.readString(rotated.resolve("world/tag")))
+        assertEquals("fresh", Files.readString(cache.world.resolve("tag")))
+        session.prepare(pool, base, { DmWorldSession.Decision.UseHost }, {})
+        assertEquals("fresh", Files.readString(rescue.resolve("world/tag")))
+        assertFalse(Files.exists(rotated))
+    }
+
+    @Test
+    fun rotationPreservesOtherOwnersAndUnconfirmedUploads() = withWorld { cache, pool, base, _, _ ->
+        val rescue = cache.dm.resolve("rescue/$host")
+        cache.session.prepare(pool, base, { DmWorldSession.Decision.UseHost }, {})
+        val foreign = rescue.resolveSibling("$host-${newCycle()}")
+        val pending = rescue.resolveSibling("$host-${newCycle()}")
+        val unrelated = rescue.resolveSibling("$host-${newCycle()}")
+        for (dir in listOf(foreign, pending, unrelated)) {
+            Files.createDirectories(dir)
+            Files.copy(rescue.resolve("session-meta.json"), dir.resolve("session-meta.json"))
+        }
+        val meta = foreign.resolve("session-meta.json")
+        Files.writeString(meta, Files.readString(meta).replace(account.toString(), newCycle().toString()))
+        val origin = unrelated.resolve("session-meta.json")
+        Files.writeString(origin, Files.readString(origin).replace(cache.origin, "https://other.example/"))
+        Files.createDirectories(pending.resolve("pending-upload"))
+        cache.session.prepare(pool, base, { DmWorldSession.Decision.UseHost }, {})
+        assertEquals(setOf(rescue, foreign, pending, unrelated), Files.list(rescue.parent).use { it.toList().toSet() })
+    }
+
+    @Test
+    fun damagedPeriodicUploadCannotBlockNextSaveAfterExplicitLocalRescue() =
+        periodicRescue(missing = false)
+
+    @Test
+    fun missingPeriodicUploadCannotBlockNextSaveAfterExplicitLocalRescue() =
+        periodicRescue(missing = true)
+
+    private fun periodicRescue(missing: Boolean) = withWorld { cache, pool, base, target, body ->
+        val session = cache.session
+        val nextUpload = Files.copy(body, body.resolveSibling("next"))
+        val pending = cache.directory.resolve("pending-upload/upload.dmup")
+        val marker = Files.writeString(cache.world.resolve("tag"), "local")
+        stage(cache, target, body, final = false)
+        val originalMetadata = Files.readAllBytes(cache.directory.resolve("session-meta.json"))
+        if (missing) deleteTree(pending.parent) else Files.writeString(pending, "damaged")
+        session.prepareWithPrompt({ it(pool, base) }, {
+            assertEquals(DmWorldSession.Choice.DamagedWorld, it)
+            DmWorldSession.Decision.RescueLocal
+        }, { fail(it) })
+        assertNull(session.read().upload)
+        assertEquals(base.version(), session.read().confirmed)
+        assertEquals("local", Files.readString(marker))
+        val archive = Files.list(cache.dm.resolve("rescue")).use { it.toList().single() }
+        assertContentEquals(originalMetadata, Files.readAllBytes(archive.resolve("session-meta.json")))
+        stage(cache, target, nextUpload, final = true)
+        assertEquals(target.version(), session.read().upload?.target)
+        assertTrue(Files.isRegularFile(pending))
+        if (!missing) assertEquals("damaged", Files.readString(archive.resolve("pending-upload/upload.dmup")))
     }
 
     @Test

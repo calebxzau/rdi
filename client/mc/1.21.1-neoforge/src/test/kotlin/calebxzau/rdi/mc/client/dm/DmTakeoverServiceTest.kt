@@ -23,6 +23,26 @@ class DmTakeoverServiceTest {
         DmHostInfo(id, "room", state, gamePort, takeover = takeover)
 
     @Test
+    fun grantedClaimWaitsOnlyForBrieflyUnavailableCheckpoints() {
+        var waits = 0
+        val offline = DmTakeoverService.readClaimedHost({ false }, { waits++ }) {
+            host(if (waits < 2) "Unavailable" else "Offline")
+        }
+        assertEquals("Offline", offline.state)
+        assertEquals(2, waits)
+        for (state in listOf("Online", "Leaving")) {
+            assertEquals(state, DmTakeoverService.readClaimedHost({ false }, { error("unexpected retry") }) { host(state) }.state)
+        }
+        waits = 0
+        val busy = DmTakeoverService.readClaimedHost({ false }, { waits++ }) { host("Unavailable") }
+        assertEquals("Unavailable", busy.state)
+        assertEquals(8, waits)
+        kotlin.test.assertFailsWith<java.util.concurrent.CancellationException> {
+            DmTakeoverService.readClaimedHost({ true }, { error("unexpected retry") }) { error("cancelled") }
+        }
+    }
+
+    @Test
     fun takesOverOnlyWhenTheHostIsReportedOffline(): Unit {
         assertEquals(DmTakeoverService.Step.Claim, DmTakeoverService.afterDisconnect(host("Offline"), 0))
         assertEquals(DmTakeoverService.Step.WaitForHost, DmTakeoverService.afterDisconnect(host("Unavailable"), 0))

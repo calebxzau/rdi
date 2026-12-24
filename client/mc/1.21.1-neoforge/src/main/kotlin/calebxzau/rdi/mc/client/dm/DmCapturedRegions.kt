@@ -7,6 +7,8 @@ import java.nio.file.Path
 import java.util.Optional
 import java.util.concurrent.CompletableFuture
 
+data class DmRegionChunkKey(val region: String, val index: Int)
+
 /** Raw NBT for the selected columns. An absent value clears the corresponding manifest slot. */
 internal class DmCapturedRegions {
     private val terrain = DmTerrainHash()
@@ -20,7 +22,7 @@ internal class DmCapturedRegions {
         keep: Set<SyncChunkKey>,
         tick: DmTickCapture?,
         confirmed: Map<DmRegionChunkKey, Long>,
-        remote: Map<String, DmRegionTable>,
+        remote: Map<String, Set<Int>>,
         deadline: Long,
         finalHealth: DmSaveHealthTracker? = null,
         checkActive: () -> Unit,
@@ -37,7 +39,7 @@ internal class DmCapturedRegions {
             for ((region, slot) in DmCheckpointKeepSet.slotsOf(column)) {
                 checkActive()
                 val key = DmRegionChunkKey(region, slot)
-                val present = (remote[region]?.slots?.get(slot)?.sectors ?: 0) > 0
+                val present = remote[region]?.contains(slot) == true
                 if (tick != null && key in tick.reused) {
                     check(present) { "已确认区块在远端缺失 $key" }
                     hashes[key] = confirmed.getValue(key)
@@ -75,9 +77,9 @@ internal class DmCapturedRegions {
                 changes += Change(key, raw)
             }
         }
-        remote.forEach { (region, table) ->
-            if (DmCheckpointKeepSet.isChunkRegion(region)) table.slots.forEachIndexed { index, slot ->
-                if (slot.sectors > 0 && !DmCheckpointKeepSet.keeps(keep, region, index)) {
+        remote.forEach { (region, slots) ->
+            if (DmCheckpointKeepSet.isChunkRegion(region)) slots.forEach { index ->
+                if (!DmCheckpointKeepSet.keeps(keep, region, index)) {
                     changes += Change(DmRegionChunkKey(region, index), null)
                 }
             }

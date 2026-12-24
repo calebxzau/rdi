@@ -9,6 +9,7 @@ import net.minecraft.util.DirectoryLock
 import org.slf4j.LoggerFactory
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.*
 import java.security.MessageDigest
@@ -24,11 +25,15 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
     private val logger = LoggerFactory.getLogger(DmWorldSession::class.java)
     enum class State { Hosting, FinalUploadTimedOut, FinalSaveFailed, Clean }
     enum class Choice { CompleteUpload, DamagedWorld }
+    enum class Decision { RestoreUpload, RescueLocal, UseHost, Cancel }
+    class RecoveryCancelled : java.util.concurrent.CancellationException("已取消接管")
     data class Pending(val target: Version, val sha: String, val final: Boolean)
     data class Meta(val opened: Version, val confirmed: Version, val state: State, val upload: Pending? = null)
 
-    fun read(): Meta {
-        val json = JsonParser.parseString(Files.readString(metadata)).asJsonObject
+    fun read(): Meta = readFrom(dir)
+
+    internal fun readFrom(directory: Path): Meta {
+        val json = JsonParser.parseString(Files.readString(directory.resolve(metadata.fileName))).asJsonObject
         // Only the official HTTPS backup node used by older launchers is an alias.
         // Keep the original metadata until normal recovery confirms the world.
         val origin = json["origin"].asString
@@ -100,13 +105,15 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
 
     /** A tunnel can drop after the server committed a checkpoint but before our receipt arrived.
      * Only the exact staged target proves that the active world includes that version. */
-    fun registrationBase(latest: () -> Version): Version {
+    fun registrationBase(cancelled: () -> Boolean = { false }, latest: () -> Version): Version {
         val meta = read()
         if (meta.upload == null) return meta.confirmed
-        return cache.access { pool ->
+        return cache.access(cancelled = cancelled) { pool ->
             val current = read()
             val upload = current.upload ?: return@access current.confirmed
-            if (latest() == upload.target) confirm(pool, current, clean = false)
+            val version = latest()
+            pool.active()
+            if (version == upload.target) confirm(pool, current, clean = false)
             read().confirmed
         }
     }
@@ -132,6 +139,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
         var sha = upload.sha
         if (retry) {
             val (latest, receipt) = client.worldStatus(cache.hostId, session).getOrThrow()
+            pool.active()
             if (latest == upload.target) {
                 require(receipt == sha || meta.upload.final)
                 return confirm(pool, meta, clean)
@@ -148,101 +156,130 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
             } finally { deleteTree(tmp) }
         }
         pool.active()
+        val uploadBytes = Files.size(file)
+        val started = System.nanoTime()
         val receipt = client.worldUpload(cache.hostId, session, file, sha).getOrThrow()
+        val elapsedNanos = System.nanoTime() - started
         require(receipt == upload.target) { "房间存档回执不匹配" }
+        pool.active()
+        DmUploadSpeedCache.recordUpload(cache, uploadBytes, elapsedNanos)
         pool.active()
         confirm(pool, meta, clean)
     }
 
     fun cleanup() {
-        if (read().state != State.Clean) return
-        runCatching {
-            if (!Files.isDirectory(world) || !DirectoryLock.isLocked(world)) deleteTree(dir)
-        }.onFailure { logger.warn("DM cleanup deferred until next open", it) }
+        runCatching { DmDiskCleanup.cleanHosting(cache) }
+            .onFailure { logger.warn("DM cleanup deferred until next open", it) }
     }
 
-    private fun rescue() {
-        val dest = cache.dm.resolve("rescue/${cache.hostId}")
-        Files.createDirectories(dest.parent)
-        if (Files.exists(dest)) moveAtomic(dest, dest.resolveSibling("${cache.hostId}-${newCycle()}"))
-        moveAtomic(dir, dest)
-    }
-
-    private class Prompt(val choice: Choice, val meta: Meta, val version: Version) : RuntimeException()
+    private class Prompt(val choice: Choice, val meta: ByteArray, val version: Version) : RuntimeException()
 
     /** Release both locks during user input. Recheck authority, metadata and archive after reacquiring. */
     fun prepareWithPrompt(
         acquire: ((WorldPool, Manifest) -> Unit) -> Unit,
-        choose: (Choice) -> Boolean,
+        choose: (Choice) -> Decision,
         notify: (String) -> Unit,
     ) {
         try {
             acquire { pool, latest ->
-                prepare(pool, latest, { throw Prompt(it, read(), latest.version()) }, notify)
+                prepare(pool, latest, { throw Prompt(it, Files.readAllBytes(metadata), latest.version()) }, notify)
             }
         } catch (prompt: Prompt) {
             val decision = choose(prompt.choice)
+            if (decision == Decision.Cancel) throw RecoveryCancelled()
             acquire { pool, latest ->
                 pool.active()
-                check(latest.version() == prompt.version && read() == prompt.meta) { "存档已变化，请重新接管" }
+                check(latest.version() == prompt.version && Files.readAllBytes(metadata).contentEquals(prompt.meta)) {
+                    "存档已变化，请重新接管"
+                }
                 prepare(pool, latest, {
                     check(it == prompt.choice) { "本机存档状态已变化" }
                     decision
-                }, notify)
+                }, notify, expected = prompt.choice)
             }
         }
     }
 
     /** Invoked with an offline lease after the cache has converged to the authoritative version. */
-    fun prepare(pool: WorldPool, latest: Manifest, choose: (Choice) -> Boolean, notify: (String) -> Unit) {
-        fun confirmChoice(choice: Choice): Boolean {
+    fun prepare(
+        pool: WorldPool, latest: Manifest, choose: (Choice) -> Decision, notify: (String) -> Unit,
+        expected: Choice? = null,
+    ) {
+        fun confirmChoice(choice: Choice): Decision {
             pool.active()
-            return choose(choice).also { pool.active() }
+            val decision = choose(choice)
+            if (decision == Decision.Cancel) throw RecoveryCancelled()
+            check(decision == Decision.UseHost || decision == when (choice) {
+                Choice.CompleteUpload -> Decision.RestoreUpload
+                Choice.DamagedWorld -> Decision.RescueLocal
+            }) { "恢复选项与本机存档状态不符" }
+            pool.active()
+            return decision
         }
         val id = latest.version()
-        if (Files.isDirectory(world)) check(!DirectoryLock.isLocked(world)) { "房间存档正由其他游戏进程使用" }
-        if (Files.exists(dir)) {
+        if (!Files.notExists(dir, NOFOLLOW_LINKS)) {
+            DmDiskCleanup.checkTree(dir)
+            if (Files.isDirectory(world)) check(!DirectoryLock.isLocked(world)) { "房间存档正由其他游戏进程使用" }
             val meta = if (Files.isRegularFile(metadata)) read() else null
             check(meta == null || meta.confirmed.sequence <= id.sequence) { "本地存档版本比房间新，已停止以保留进度" }
             pool.active()
             when {
                 meta == null && Files.list(dir).use { paths -> paths.allMatch { it.fileName.toString() == "opening" } } ->
                     deleteTree(dir)
-                meta?.state == State.Clean || (meta?.upload?.final == true && meta.upload.target == id) -> deleteTree(dir)
+                meta?.state == State.Clean && meta.upload == null && Files.notExists(pending, NOFOLLOW_LINKS) ->
+                    DmDiskCleanup.cleanHosting(cache)
+                meta?.upload?.final == true && meta.upload.target == id -> deleteTree(dir)
                 meta != null && meta.confirmed == id && meta.state == State.FinalUploadTimedOut && meta.upload?.final == true -> {
                     val scratch = Files.createTempDirectory(dir, "recover-")
+                    val previous = scratch.resolve("previous")
+                    var installed = false
                     try {
                         val overlay = FileObjects(scratch.resolve("objects"), pool.active)
                         val verified = runCatching { decode(pool, latest, meta.upload, overlay) }
                             .onFailure { logger.warn("DM pending upload did not verify", it) }
                         pool.active()
-                        if (verified.isSuccess && confirmChoice(Choice.CompleteUpload)) {
+                        check(expected == null || verified.isSuccess) { "本机上传包已变化" }
+                        if (verified.isSuccess && confirmChoice(Choice.CompleteUpload) == Decision.RestoreUpload) {
                             val target = verified.getOrThrow().delta.applyTo(latest).getOrThrow()
                             val fresh = scratch.resolve("world")
                             materialize(target, fresh, pool.store, overlay, pool.active)
                             DmWorldCache.removeLevelPlayer(fresh).getOrThrow()
                             pool.active()
-                            if (Files.exists(world)) moveAtomic(world, scratch.resolve("previous"))
+                            if (Files.exists(world)) moveAtomic(world, previous)
                             moveAtomic(fresh, world)
                             save(meta.copy(opened = id))
+                            installed = true
                             return
                         }
                         if (verified.isFailure) notify("上次保存的上传包已损坏，已保留本机副本并改用房间存档")
-                    } finally { deleteTree(scratch) }
+                    } finally {
+                        if (installed || Files.notExists(previous)) deleteTree(scratch)
+                    }
                     pool.active()
-                    rescue()
+                    DmDiskCleanup.rescue(cache, pool.active)
                 }
                 else -> {
-                    if (meta?.confirmed == id && Files.isRegularFile(world.resolve("level.dat")) && confirmChoice(Choice.DamagedWorld)) {
+                    val recoverable = meta?.confirmed == id && Files.isRegularFile(world.resolve("level.dat"))
+                    check(expected == null || recoverable) { "本机存档已变化" }
+                    if (recoverable && confirmChoice(Choice.DamagedWorld) == Decision.RescueLocal) {
                         val data = NbtIo.readCompressed(world.resolve("level.dat"), NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES))
                         require(data.contains("Data", 10))
                         pool.active()
                         DmWorldCache.removeLevelPlayer(world).getOrThrow()
-                        open(id)
+                        val local = requireNotNull(meta)
+                        // A new session recaptures periodic changes from the rescued world.
+                        // The verified remote base is still current, so no old periodic body is needed.
+                        if (local.upload?.final == false) {
+                            DmDiskCleanup.archivePeriodic(cache, pool.active)
+                            pool.active()
+                            open(id)
+                        } else {
+                            save(local.copy(opened = id, state = State.Hosting))
+                        }
                         return
                     }
                     pool.active()
-                    rescue()
+                    DmDiskCleanup.rescue(cache, pool.active)
                     notify("已保留上次未确认的本机副本，使用房间最新存档")
                 }
             }

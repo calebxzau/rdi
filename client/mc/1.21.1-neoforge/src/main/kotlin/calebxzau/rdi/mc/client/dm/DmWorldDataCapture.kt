@@ -19,6 +19,18 @@ import java.util.EnumSet
 import java.util.Locale
 import java.nio.file.FileVisitOption
 
+data class DmWorldFileEntry(val path: String, val bytes: Long, val sha1: String)
+
+/** Per-room WorldData exclusion policy. Exact paths only; the first version has no globs. */
+data class DmWorldSyncPolicy(
+    val excludedFiles: Set<String> = emptySet(),
+    val excludedDirectories: Set<String> = emptySet(),
+) {
+    companion object {
+        val EMPTY = DmWorldSyncPolicy()
+    }
+}
+
 /**
  * Background WorldData scan, staging copy, and digest pass.
  *

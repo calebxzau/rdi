@@ -3,6 +3,7 @@ package calebxzau.rdi.mc.client.dm
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.TitleScreen
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -21,44 +22,44 @@ object DmAutoOpenService {
             minecraft.setScreen(DmJoinScreen(title, initialMessage = "房间ID无效"))
             return
         }
-        val screen = DmJoinScreen(title, id, initialMessage = "正在查询房间…", waiting = true)
-        minecraft.setScreen(screen)
-        Thread.startVirtualThread {
-            runCatching {
-                val config = DmConfig.fromSystemProperty().getOrThrow() ?: error("DM服务器未配置")
-                val client = DmHttpClient(config)
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
-                while (minecraft.screen === screen) {
-                    val host = client.getHost(id).getOrThrow()
-                    when {
-                        host.state == "Online" && host.gamePort in 1..65535 -> {
-                            minecraft.execute {
-                                if (minecraft.screen === screen) minecraft.setScreen(DmJoinScreen(title, id, autoJoin = true))
-                            }
-                            return@startVirtualThread
-                        }
-                        host.state == "Leaving" || host.takeover != null -> {
-                            check(System.nanoTime() < deadline) { "等待房主保存或接管超时，请稍后重试" }
-                            minecraft.execute { screen.showMessage("正在等待房主保存或接管…") }
-                            Thread.sleep(1000)
-                        }
-                        host.state == "Offline" -> {
-                            minecraft.execute {
-                                if (minecraft.screen === screen) DmTakeoverService.beginManual(id, config, title)
-                            }
-                            return@startVirtualThread
-                        }
-                        else -> error("暂时无法确认房间状态，请稍后重试")
-                    }
-                }
-            }.onFailure { error ->
-                logger.warn("Unable to open DM host {}", id, error)
-                minecraft.execute {
-                    if (minecraft.screen === screen) minecraft.setScreen(
-                        DmJoinScreen(title, id, initialMessage = error.message ?: "无法打开房间，请稍后重试")
-                    )
-                }
+        minecraft.setScreen(DmJoinScreen(title, id, autoJoin = true, waitForHost = true))
+    }
+
+    /** The join screen owns the worker and interrupts it when the player goes back. */
+    internal fun waitForHost(
+        query: () -> Result<DmHostInfo>,
+        showMessage: (String) -> Unit,
+        nanoTime: () -> Long = System::nanoTime,
+        sleep: () -> Unit = { Thread.sleep(1000) },
+    ): DmHostInfo {
+        val deadline = nanoTime() + TimeUnit.SECONDS.toNanos(120)
+        var lastMessage: String? = null
+        while (nanoTime() < deadline) {
+            val host = query().getOrElse { error ->
+                if (!isTemporary(error)) throw error
+                logger.debug("Temporary DM host lookup failure", error)
+                null
             }
+            val message = when {
+                host == null -> "房间服务暂时不可用，正在重试…"
+                host.state == "Leaving" -> "房主正在保存，等待保存完成…"
+                host.joinPort() != null -> return host
+                host.takeover != null -> "正在等待接管完成…"
+                host.state == "Offline" -> return host
+                else -> "暂时无法确认房间状态，正在重试…"
+            }
+            if (message != lastMessage) {
+                showMessage(message)
+                lastMessage = message
+            }
+            sleep()
         }
+        error("等待房间超时，请稍后重试")
+    }
+
+    private fun isTemporary(error: Throwable): Boolean = when (error) {
+        is IOException -> true
+        is DmHttpStatusException -> error.status == 429 || error.status in 500..599
+        else -> false
     }
 }

@@ -8,44 +8,21 @@ import net.minecraft.world.level.chunk.storage.RegionFileVersion
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 object DmSnapshotArchive {
     private const val SECTOR_BYTES = 4096L
     private const val HEADER_BYTES = 8192L
     private const val MAX_RECORD_BYTES = 64L * 1024L * 1024L
-    private const val MAX_ARCHIVE_FILES = 1024
-    private const val MAX_ARCHIVE_SOURCE_BYTES = 257L * 1024L * 1024L
-    private const val NAMESPACE_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_.-"
-    private const val PATH_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789/._-"
-
     data class Column(val dimensionId: String, val chunkX: Int, val chunkZ: Int)
 
     fun columns(chunks: Collection<SyncChunkKey>): List<Column> = chunks
         .map { Column(it.dimensionId, it.chunkX, it.chunkZ) }
         .distinct()
         .sortedWith(compareBy<Column> { it.dimensionId }.thenBy { it.chunkX }.thenBy { it.chunkZ })
-
-    fun dimensionPath(dimensionId: String): String {
-        val separator = dimensionId.indexOf(':')
-        require(separator > 0 && separator == dimensionId.lastIndexOf(':')) { "dimensionId must contain exactly one ':'" }
-        val namespace = dimensionId.substring(0, separator)
-        val path = dimensionId.substring(separator + 1)
-        require(namespace != "." && namespace != "..") { "dimension namespace must not be '.' or '..'" }
-        require(namespace.all { it in NAMESPACE_CHARS }) { "dimension namespace contains invalid characters" }
-        require(path.isNotEmpty() && path.all { it in PATH_CHARS }) { "dimension path contains invalid characters" }
-        require(path.split('/').all { it.isNotEmpty() && it != "." && it != ".." }) {
-            "dimension path contains an empty or dot segment"
-        }
-        return "$namespace/$path"
-    }
 
     fun readRecord(directory: Path, x: Int, z: Int): Result<CompoundTag?> = readRecord(directory, x, z, null)
 
@@ -55,109 +32,6 @@ object DmSnapshotArchive {
         onSuccess = { Result.success(it) },
         onFailure = { Result.failure(IllegalStateException("Failed to read chunk ($x,$z): ${it.message}", it)) },
     )
-
-    fun prepareTerrain(source: CompoundTag): CompoundTag {
-        val copy = source.copy()
-        copy.remove("Heightmaps")
-        copy.remove("isLightOn")
-        val sections = copy.getList("sections", 10)
-        for (index in 0 until sections.size) {
-            sections.getCompound(index).remove("BlockLight")
-            sections.getCompound(index).remove("SkyLight")
-        }
-        return copy
-    }
-
-    fun writeRecord(
-        staging: Path,
-        column: Column,
-        kind: String,
-        tag: CompoundTag,
-        maxBytesRemaining: Long? = null,
-    ): Result<Long> = runCatching {
-        require(kind == "terrain" || kind == "entities" || kind == "poi") { "Unsupported snapshot record kind: $kind" }
-        require(column.dimensionId.isNotEmpty()) { "dimensionId must not be empty" }
-        val recordLimit = minOf(MAX_RECORD_BYTES, maxBytesRemaining ?: MAX_RECORD_BYTES)
-        require(recordLimit > 0L) { "Snapshot staging aggregate limit exhausted" }
-        val target = staging.resolve("dimensions")
-            .resolve(dimensionPath(column.dimensionId))
-            .resolve(kind)
-            .resolve("${column.chunkX}.${column.chunkZ}.nbt")
-            .toAbsolutePath()
-            .normalize()
-        val stagingRoot = staging.toAbsolutePath().normalize()
-        require(target.startsWith(stagingRoot)) { "Snapshot record path escapes staging" }
-        Files.createDirectories(target.parent)
-        Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { file ->
-            BoundedOutputStream(file, recordLimit).use { bounded ->
-                NbtIo.write(tag, bounded.dataOutput)
-            }
-        }
-        Files.size(target)
-    }
-
-    /**
-     * Packs staged files into [archive].
-     *
-     * The default bounds are the manual snapshot-test column limits. World snapshots pass
-     * their own, larger bounds because a WorldData archive legitimately contains far more
-     * members than one batch of columns.
-     */
-    fun pack(
-        staging: Path,
-        archive: Path,
-        includedRelativePaths: Set<String>? = null,
-        maxFiles: Int = MAX_ARCHIVE_FILES,
-        maxSourceBytes: Long = MAX_ARCHIVE_SOURCE_BYTES,
-    ): Result<Long> = runCatching {
-        require(maxFiles > 0) { "Snapshot archive file limit must be positive" }
-        require(maxSourceBytes > 0L) { "Snapshot archive byte limit must be positive" }
-        require(Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS)) { "Snapshot staging directory does not exist" }
-        val stagingRoot = staging.toAbsolutePath().normalize()
-        val archivePath = archive.toAbsolutePath().normalize()
-        require(!archivePath.startsWith(stagingRoot)) { "Snapshot archive must be outside staging" }
-        val allFiles = Files.walk(stagingRoot).use { paths ->
-            paths.filter { path ->
-                if (Files.isSymbolicLink(path)) {
-                    throw IOException("Snapshot staging contains a symbolic link: $path")
-                }
-                Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-            }.map { path ->
-                path to stagingRoot.relativize(path).toString().replace('\\', '/')
-            }.sorted { left, right -> left.second.compareTo(right.second) }.toList()
-        }
-        val files = if (includedRelativePaths == null) {
-            allFiles
-        } else {
-            val normalized = includedRelativePaths.map { relative ->
-                require(relative.isNotEmpty() && !Path.of(relative).isAbsolute) { "Snapshot archive path must be relative" }
-                val path = relative.replace('\\', '/')
-                require(path == relative && path != "." && !path.startsWith("../") && "/../" !in path) {
-                    "Snapshot archive path escapes staging"
-                }
-                path
-            }.toSet()
-            require(normalized.size == includedRelativePaths.size) { "Snapshot archive paths contain duplicates" }
-            allFiles.filter { (_, relative) -> relative in normalized }
-        }
-        require(files.size <= maxFiles) { "Snapshot staging contains too many files" }
-        var sourceBytes = 0L
-        for ((file, _) in files) {
-            sourceBytes = Math.addExact(sourceBytes, Files.size(file))
-            require(sourceBytes <= maxSourceBytes) { "Snapshot staging exceeds ${maxSourceBytes}字节" }
-        }
-        archivePath.parent?.let(Files::createDirectories)
-        Files.newOutputStream(archivePath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { output ->
-            ZipOutputStream(output).use { zip ->
-                for ((file, entryName) in files) {
-                    zip.putNextEntry(ZipEntry(entryName))
-                    Files.newInputStream(file).use { input -> input.copyTo(zip) }
-                    zip.closeEntry()
-                }
-            }
-        }
-        Files.size(archivePath)
-    }
 
     private fun readRecordInternal(directory: Path, x: Int, z: Int, onEmptyRegion: (() -> Unit)?): CompoundTag? {
         val regionX = Math.floorDiv(x, 32)
@@ -257,37 +131,5 @@ object DmSnapshotArchive {
         }
 
         override fun close() = delegate.close()
-    }
-
-    private class BoundedOutputStream(
-        output: OutputStream,
-        private val limit: Long,
-    ) : OutputStream() {
-        private val delegate = output
-        private var count = 0L
-        val dataOutput = java.io.DataOutputStream(this)
-
-        override fun write(value: Int) {
-            checkCapacity(1)
-            delegate.write(value)
-            count++
-        }
-
-        override fun write(buffer: ByteArray, offset: Int, length: Int) {
-            checkCapacity(length.toLong())
-            delegate.write(buffer, offset, length)
-            count += length
-        }
-
-        override fun flush() = delegate.flush()
-
-        override fun close() {
-            dataOutput.flush()
-            delegate.close()
-        }
-
-        private fun checkCapacity(incoming: Long) {
-            require(incoming <= limit - count) { "NBT record exceeds 64 MiB" }
-        }
     }
 }

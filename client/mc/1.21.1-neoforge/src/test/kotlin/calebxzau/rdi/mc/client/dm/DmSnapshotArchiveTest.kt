@@ -3,19 +3,16 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.NbtIo
-import net.minecraft.nbt.ListTag
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.zip.DeflaterOutputStream
-import java.util.zip.ZipInputStream
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DmSnapshotArchiveTest {
@@ -46,6 +43,34 @@ class DmSnapshotArchiveTest {
     }
 
     @Test
+    fun captureClearsOnlyUnretainedChunkSlotsFromTheManifest() {
+        val root = Files.createTempDirectory("dm-remote-slots-")
+        try {
+            val region = "region/r.0.0.mca"
+            val remote = mapOf(
+                region to setOf(0, 1, 1023),
+                "DIM-1/entities/r.-1.-2.mca" to setOf(434),
+                "dimensions/mod/base/poi/r.1.1.mca" to setOf(42),
+                "moddata/r.0.0.mca" to setOf(1),
+            )
+            val tag = CompoundTag().apply { putInt("xPos", 0); putInt("zPos", 0) }
+            writeAnvilRecord(root.resolve("region"), 0, 0, 2, compress(tag))
+            val collector = DmCapturedRegions()
+            collector.collect(root, setOf(SyncChunkKey("minecraft:overworld", 0, 0)), null, emptyMap(), remote,
+                System.nanoTime() + 5_000_000_000L) {}
+            assertEquals(
+                setOf(DmRegionChunkKey(region, 1), DmRegionChunkKey(region, 1023),
+                    DmRegionChunkKey("DIM-1/entities/r.-1.-2.mca", 434),
+                    DmRegionChunkKey("dimensions/mod/base/poi/r.1.1.mca", 42)),
+                collector.changes.filter { it.bytes == null }.map { it.key }.toSet(),
+            )
+            assertEquals(DmRegionChunkKey(region, 0), collector.changes.single { it.bytes != null }.key)
+        } finally {
+            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
+        }
+    }
+
+    @Test
     fun unusedVanillaRegionCannotClearOrReplaceKnownSlots() {
         val root = Files.createTempDirectory("dm-unused-region-")
         try {
@@ -55,8 +80,8 @@ class DmSnapshotArchiveTest {
             val file = root.resolve(region)
             Files.createDirectories(file.parent)
             Files.createFile(file)
-            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(0, if (it == key.index) 1 else 0) }))
-            fun capture(known: Map<DmRegionChunkKey, Long>, tables: Map<String, DmRegionTable>) = DmCapturedRegions().apply {
+            val remote = mapOf(region to setOf(key.index))
+            fun capture(known: Map<DmRegionChunkKey, Long>, tables: Map<String, Set<Int>>) = DmCapturedRegions().apply {
                 collect(root, keep, null, known, tables, System.nanoTime() + 5_000_000_000L) {}
             }
 
@@ -107,7 +132,7 @@ class DmSnapshotArchiveTest {
             val keep = setOf(SyncChunkKey("minecraft:overworld", 0, 0))
             val region = "entities/r.0.0.mca"
             val key = DmRegionChunkKey(region, 0)
-            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(1, if (it == 0) 1 else 0) }))
+            val remote = mapOf(region to setOf(0))
             Files.createDirectories(root.resolve("entities"))
             Files.createFile(root.resolve(region))
             val health = DmSaveHealthTracker()
@@ -130,7 +155,7 @@ class DmSnapshotArchiveTest {
         try {
             val keep = setOf(SyncChunkKey("minecraft:overworld", 0, 0))
             val region = "region/r.0.0.mca"
-            val remote = mapOf(region to DmRegionTable(List(1024) { DmRegionSlot(1, if (it == 0) 1 else 0) }))
+            val remote = mapOf(region to setOf(0))
             fun capture(confirmed: Map<DmRegionChunkKey, Long>) = DmCapturedRegions().apply {
                 collect(root, keep, null, confirmed, remote, System.nanoTime() + 1_000_000_000) {}
             }
@@ -176,26 +201,6 @@ class DmSnapshotArchiveTest {
             ),
             columns,
         )
-    }
-
-    @Test
-    fun dimensionPathsUseValidatedNamespaceAndPath(): Unit {
-        assertEquals("minecraft/overworld", DmSnapshotArchive.dimensionPath("minecraft:overworld"))
-        assertEquals("mod/worlds/moon", DmSnapshotArchive.dimensionPath("mod:worlds/moon"))
-        assertEquals("mod/worlds/moon.v2/a..b", DmSnapshotArchive.dimensionPath("mod:worlds/moon.v2/a..b"))
-    }
-
-    @Test
-    fun dimensionPathsRejectTraversalMalformedSeparatorsAndInvalidCharacters(): Unit {
-        val invalid = listOf(
-            ":overworld", "minecraft:", "minecraft:one:two", "minecraft", "minecraft/overworld",
-            "../overworld", "minecraft:../overworld", "minecraft:overworld/..", "minecraft:overworld/.",
-            "minecraft:overworld//moon", "minecraft:/overworld", "minecraft:overworld/", "minecraft:over\\world",
-            "Minecraft:overworld", "minecraft:世界", "minecraft:over%20world", ".:overworld", "..:overworld",
-        )
-        invalid.forEach { dimension ->
-            assertTrue(runCatching { DmSnapshotArchive.dimensionPath(dimension) }.isFailure, dimension)
-        }
     }
 
     @Test
@@ -309,155 +314,6 @@ class DmSnapshotArchiveTest {
             val missingSidecar = DmSnapshotArchive.readRecord(externalRoot, 2, 2)
             assertTrue(missingSidecar.isFailure)
             assertTrue(missingSidecar.exceptionOrNull()?.message?.contains("(2,2)") == true)
-        } finally {
-            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
-        }
-    }
-
-    @Test
-    fun prepareTerrainPreservesUnknownPayloadAndDoesNotMutateSource(): Unit {
-        val section = CompoundTag().apply {
-            putInt("Y", 0)
-            putByte("BlockLight", 3)
-            putByte("SkyLight", 4)
-            putString("mod:unknown", "preserve")
-        }
-        val sections = ListTag().apply { add(section) }
-        val source = CompoundTag().apply {
-            put("Heightmaps", CompoundTag().apply { putLong("WORLD_SURFACE", 1L) })
-            putByte("isLightOn", 1)
-            put("sections", sections)
-            put("attachments", CompoundTag().apply { putString("mod:data", "keep") })
-        }
-        val before = source.toString()
-
-        val prepared = DmSnapshotArchive.prepareTerrain(source)
-
-        assertEquals(before, source.toString())
-        assertFalse(prepared.contains("Heightmaps"))
-        assertFalse(prepared.contains("isLightOn"))
-        val preparedSection = prepared.getList("sections", 10).getCompound(0)
-        assertFalse(preparedSection.contains("BlockLight"))
-        assertFalse(preparedSection.contains("SkyLight"))
-        assertEquals("preserve", preparedSection.getString("mod:unknown"))
-        assertEquals("keep", prepared.getCompound("attachments").getString("mod:data"))
-    }
-
-    @Test
-    fun writeAndPackProduceReadableLocalArchiveWithoutOverwriting(): Unit {
-        val root = Files.createTempDirectory("dm-snapshot-pack-")
-        try {
-            val staging = root.resolve("staging")
-            val column = DmSnapshotArchive.Column("minecraft:overworld", -1, 2)
-            val tag = CompoundTag().apply { putString("payload", "local") }
-            val size = DmSnapshotArchive.writeRecord(staging, column, "terrain", tag).getOrThrow()
-            assertTrue(size > 0)
-            val target = staging.resolve("dimensions").resolve(DmSnapshotArchive.dimensionPath(column.dimensionId))
-                .resolve("terrain/-1.2.nbt")
-            val bytesBefore = Files.readAllBytes(target)
-            assertTrue(DmSnapshotArchive.writeRecord(staging, column, "terrain", tag).isFailure)
-            assertContentEquals(bytesBefore, Files.readAllBytes(target))
-            Files.writeString(staging.resolve("metadata.json"), "{}")
-
-            val existingArchive = root.resolve("existing.zip")
-            Files.writeString(existingArchive, "preserve")
-            val existingBytes = Files.readAllBytes(existingArchive)
-            assertTrue(DmSnapshotArchive.pack(staging, existingArchive).isFailure)
-            assertContentEquals(existingBytes, Files.readAllBytes(existingArchive))
-
-            val archive = root.resolve("snapshot.zip")
-            val archiveSize = DmSnapshotArchive.pack(staging, archive).getOrThrow()
-            assertEquals(Files.size(archive), archiveSize)
-            val names = mutableListOf<String>()
-            ZipInputStream(Files.newInputStream(archive)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    names += entry.name
-                    zip.readBytes()
-                    zip.closeEntry()
-                }
-            }
-            assertEquals(names.sorted(), names)
-            assertTrue(names.contains("metadata.json"))
-            assertTrue(names.any { it.endsWith("/terrain/-1.2.nbt") })
-        } finally {
-            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
-        }
-    }
-
-    @Test
-    fun writeRecordUsesLiteralNestedDimensionPathAndRejectsInvalidDimensionBeforeCreatingFiles(): Unit {
-        val root = Files.createTempDirectory("dm-snapshot-dimension-path-")
-        try {
-            val staging = root.resolve("staging")
-            val column = DmSnapshotArchive.Column("mod:worlds/moon", 1, 2)
-            val tag = CompoundTag().apply { putString("payload", "nested") }
-            DmSnapshotArchive.writeRecord(staging, column, "terrain", tag).getOrThrow()
-            val archive = root.resolve("nested.zip")
-            DmSnapshotArchive.pack(staging, archive).getOrThrow()
-            val entries = mutableListOf<String>()
-            ZipInputStream(Files.newInputStream(archive)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    entries += entry.name
-                    zip.readBytes()
-                    zip.closeEntry()
-                }
-            }
-            assertTrue(entries.contains("dimensions/mod/worlds/moon/terrain/1.2.nbt"))
-
-            val invalidStaging = root.resolve("invalid-staging")
-            val result = DmSnapshotArchive.writeRecord(
-                invalidStaging,
-                DmSnapshotArchive.Column("mod:worlds/../moon", 1, 2),
-                "terrain",
-                tag,
-            )
-            assertTrue(result.isFailure)
-            assertFalse(Files.exists(invalidStaging))
-        } finally {
-            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
-        }
-    }
-
-    @Test
-    fun writeRecordHonorsCallerAggregateLimit(): Unit {
-        val root = Files.createTempDirectory("dm-snapshot-bound-")
-        try {
-            val staging = root.resolve("staging")
-            val column = DmSnapshotArchive.Column("minecraft:overworld", 0, 0)
-            val tag = CompoundTag().apply { putString("payload", "larger-than-one-byte") }
-            val result = DmSnapshotArchive.writeRecord(staging, column, "terrain", tag, maxBytesRemaining = 1)
-            assertTrue(result.isFailure)
-        } finally {
-            calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
-        }
-    }
-
-    @Test
-    fun selectedPackingExcludesUnchangedColumnPayloads(): Unit {
-        val root = Files.createTempDirectory("dm-snapshot-selected-pack-")
-        try {
-            val staging = root.resolve("staging")
-            val first = DmSnapshotArchive.Column("minecraft:overworld", 1, 2)
-            val second = DmSnapshotArchive.Column("minecraft:overworld", 3, 4)
-            DmSnapshotArchive.writeRecord(staging, first, "terrain", CompoundTag().apply { putString("payload", "first") }).getOrThrow()
-            DmSnapshotArchive.writeRecord(staging, second, "terrain", CompoundTag().apply { putString("payload", "second") }).getOrThrow()
-            Files.writeString(staging.resolve("metadata.json"), "{}")
-            val firstPath = "dimensions/${DmSnapshotArchive.dimensionPath(first.dimensionId)}/terrain/1.2.nbt"
-            val archive = root.resolve("selected.zip")
-            DmSnapshotArchive.pack(staging, archive, setOf("metadata.json", firstPath)).getOrThrow()
-
-            val entries = mutableListOf<String>()
-            ZipInputStream(Files.newInputStream(archive)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    entries += entry.name
-                    zip.readBytes()
-                    zip.closeEntry()
-                }
-            }
-            assertEquals(listOf(firstPath, "metadata.json").sorted(), entries)
         } finally {
             calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
         }

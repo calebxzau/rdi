@@ -47,7 +47,7 @@ public abstract class mDmChunkMap {
         return true;
     }
 
-    @ModifyArg(method = "lambda$scheduleUnload$12", at = @At(value = "INVOKE",
+    @ModifyArg(method = "name=/^lambda[$]scheduleUnload[$][0-9]+$/", require = 1, allow = 1, at = @At(value = "INVOKE",
         target = "Lnet/minecraft/server/level/ChunkMap;save(Lnet/minecraft/world/level/chunk/ChunkAccess;)Z"), index = 0)
     private ChunkAccess rdi$unload(ChunkAccess chunk) {
         rdi$force(chunk, false);

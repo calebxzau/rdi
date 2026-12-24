@@ -9,47 +9,51 @@ import net.minecraft.network.chat.Component
 import java.util.UUID
 
 class DmHostCreationScreen : Screen(Component.literal("创建DM房间")) {
-    private var message = stateMessage
-    private var progress = stateProgress
-    private var canCancel = stateCanCancel
-    private var hostId = stateHostId
+    private lateinit var cancelButton: Button
+    private lateinit var returnButton: Button
+    private lateinit var copyButton: Button
 
     override fun isPauseScreen(): Boolean = statePauseWorld
 
     override fun shouldCloseOnEsc(): Boolean = false
 
     override fun onClose() {
-        DmHostCreationService.cancel()
+        if (stateCanCancel) DmHostCreationService.cancel()
     }
 
     override fun init() {
-        addRenderableWidget(Button.builder(Component.literal("取消")) { DmHostCreationService.cancel() }
-            .bounds(width / 2 - 105, height / 2 + 30, 100, 20).build().also { it.active = canCancel })
-        addRenderableWidget(Button.builder(Component.literal("返回原世界")) { DmHostCreationService.returnToWorld() }
-            .bounds(width / 2 + 5, height / 2 + 30, 100, 20).build().also { it.active = !canCancel })
-        if (hostId != null) {
-            addRenderableWidget(Button.builder(Component.literal("复制房间ID")) {
-                stateHostId?.let { id -> Minecraft.getInstance().keyboardHandler.clipboard = id.toString() }
-            }.bounds(width / 2 - 105, height / 2 + 55, 210, 20).build())
-        }
+        cancelButton = addRenderableWidget(Button.builder(Component.literal("取消")) { DmHostCreationService.cancel() }
+            .bounds(width / 2 - 105, height / 2 + 30, 100, 20).build())
+        returnButton = addRenderableWidget(Button.builder(Component.literal("返回原世界")) { DmHostCreationService.returnToWorld() }
+            .bounds(width / 2 + 5, height / 2 + 30, 100, 20).build())
+        copyButton = addRenderableWidget(Button.builder(Component.literal("复制房间ID")) {
+            stateHostId?.let { id -> Minecraft.getInstance().keyboardHandler.clipboard = id.toString() }
+        }.bounds(width / 2 - 105, height / 2 + 55, 210, 20).build())
+        refreshButtons()
+    }
+
+    private fun refreshButtons() {
+        cancelButton.active = stateCanCancel
+        returnButton.active = !statePauseWorld
+        copyButton.visible = stateHostId != null
+        copyButton.active = copyButton.visible
     }
 
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
-        message = stateMessage
-        progress = stateProgress
-        canCancel = stateCanCancel
-        hostId = stateHostId
+        refreshButtons()
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
         // Wrapped for narrow windows; a message of more than two lines grows upwards, away from the progress bar.
-        val label = MultiLineLabel.create(font, message, width - 40)
+        val label = MultiLineLabel.create(font, stateMessage, width - 40)
         val top = minOf(height / 2 - 30, height / 2 - 12 - label.lineCount * font.lineHeight)
         guiGraphics.drawCenteredString(font, title, width / 2, minOf(height / 2 - 55, top - 16), 0xFFFFFF)
         label.renderCentered(guiGraphics, width / 2, top, font.lineHeight, 0xFFFFFF)
         val barWidth = 220
         guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 + barWidth / 2, height / 2 + 3, 0xFF444444.toInt())
-        guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 - barWidth / 2 + (barWidth * progress.coerceIn(0f, 1f)).toInt(), height / 2 + 3, 0xFF55AA55.toInt())
-        hostId?.let { guiGraphics.drawCenteredString(font, it.toString(), width / 2, height / 2 + 10, 0xFFFFFF) }
+        guiGraphics.fill(width / 2 - barWidth / 2, height / 2 - 5, width / 2 - barWidth / 2 + (barWidth * stateProgress.coerceIn(0f, 1f)).toInt(), height / 2 + 3, 0xFF55AA55.toInt())
+        stateHostId?.let { guiGraphics.drawCenteredString(font, it.toString(), width / 2, height / 2 + 10, 0xFFFFFF) }
+        MultiLineLabel.create(font, Component.literal(DmSyncUi.keepNotice), width - 24)
+            .renderCentered(guiGraphics, width / 2, height / 2 + 86, font.lineHeight, 0xFFCC66)
     }
 
     companion object {

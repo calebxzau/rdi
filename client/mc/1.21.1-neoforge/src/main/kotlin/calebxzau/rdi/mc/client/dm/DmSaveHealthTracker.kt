@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -18,7 +19,16 @@ enum class FinalSaveResult {
 
 /** One instance per integrated server. Never reset generations on reconnect or confirmation. */
 class DmSaveHealthTracker {
-    data class WriteState(val generation: Long, val completed: Boolean, val succeeded: Boolean, val serialization: Boolean)
+    data class WriteState(
+        val generation: Long,
+        val completed: Boolean,
+        val succeeded: Boolean,
+        val serialization: Boolean,
+        val lastSuccessfulWrite: Long = 0,
+        val lastWriteFailure: Long = 0,
+    ) {
+        val serializationOnly get() = serialization && lastWriteFailure <= lastSuccessfulWrite
+    }
     private val latest = HashMap<SaveKey, WriteState>()
     private val pending = HashMap<Long, CompletableFuture<Unit>>()
     private var generation = 0L
@@ -35,14 +45,29 @@ class DmSaveHealthTracker {
     @Synchronized fun begin(key: SaveKey): Long {
         if (key is SaveKey.Chunk) emptyEntities.remove(key)
         val id = ++generation
-        latest[key] = WriteState(id, false, false, false)
+        val previous = latest[key]
+        latest[key] = WriteState(
+            id, false, false, false,
+            previous?.lastSuccessfulWrite ?: 0, previous?.lastWriteFailure ?: 0,
+        )
         pending[id] = CompletableFuture()
         return id
     }
 
     @Synchronized fun finish(key: SaveKey, id: Long, success: Boolean, serialization: Boolean = false) {
         val done = pending.remove(id) ?: return
-        if (latest[key]?.generation == id) latest[key] = WriteState(id, true, success && !serialization, serialization)
+        // A codec failure may not have submitted a write. Track successful and failed writes
+        // by generation even when an older callback arrives after a newer attempt.
+        val state = latest.getValue(key)
+        val succeeded = success && !serialization
+        val newest = id == state.generation
+        latest[key] = state.copy(
+            completed = newest || state.completed,
+            succeeded = if (newest) succeeded else state.succeeded,
+            serialization = if (newest) serialization else state.serialization,
+            lastSuccessfulWrite = if (succeeded) maxOf(state.lastSuccessfulWrite, id) else state.lastSuccessfulWrite,
+            lastWriteFailure = if (!success && !serialization) maxOf(state.lastWriteFailure, id) else state.lastWriteFailure,
+        )
         done.complete(Unit)
     }
 
@@ -57,18 +82,21 @@ class DmSaveHealthTracker {
         latest.keys.forEach { if (it is SaveKey.File && it.path !in frozen) checked(it, cutoff) }
     }
 
-    fun finalResult(tasks: CompletableFuture<Void>, deadline: Long): FinalSaveResult {
+    fun finalResult(tasks: CompletableFuture<Void>, deadline: Long, finalKeep: Set<SyncChunkKey>? = null): FinalSaveResult {
         if (!stopping) return FinalSaveResult.ServerLoopCrashed
         if (stopFailed || !stoppedCleanly) return FinalSaveResult.ServerStopFailed
-        return saveResult(tasks, deadline)
+        return awaitWrites(tasks, deadline, finalKeep)
     }
 
-    fun saveResult(tasks: CompletableFuture<Void>, deadline: Long): FinalSaveResult {
+    fun saveResult(tasks: CompletableFuture<Void>, deadline: Long): FinalSaveResult =
+        awaitWrites(tasks, deadline, null)
+
+    private fun awaitWrites(tasks: CompletableFuture<Void>, deadline: Long, finalKeep: Set<SyncChunkKey>?): FinalSaveResult {
         try {
             tasks.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
             while (true) {
                 val writes = synchronized(this) {
-                    if (pending.isEmpty()) return failure()
+                    if (pending.isEmpty()) return failure(finalKeep)
                     CompletableFuture.allOf(*pending.values.toTypedArray())
                 }
                 writes.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
@@ -85,10 +113,13 @@ class DmSaveHealthTracker {
         }
     }
 
-    private fun failure(): FinalSaveResult {
-        val key = latest.entries.firstOrNull { !it.value.succeeded }?.key ?: return FinalSaveResult.Success
+    private fun failure(finalKeep: Set<SyncChunkKey>?): FinalSaveResult {
+        val key = latest.entries.firstOrNull { (key, state) ->
+            !state.succeeded && !(finalKeep != null && state.completed && state.serializationOnly &&
+                key is SaveKey.Chunk && DmCheckpointKeepSet.outsideFinalKeep(finalKeep, key))
+        }?.key ?: return FinalSaveResult.Success
         return when {
-            latest.getValue(key).serialization -> FinalSaveResult.SerializationError
+            latest.getValue(key).serializationOnly -> FinalSaveResult.SerializationError
             key is SaveKey.Chunk -> FinalSaveResult.ChunkSaveFailed
             key is SaveKey.File && key.path.substringBefore('/') in setOf("playerdata", "stats", "advancements") ->
                 FinalSaveResult.PlayerSaveFailed

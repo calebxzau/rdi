@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.syncchunk
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 
 import calebxzau.rdi.mc.client.dm.DmConfig
+import calebxzau.rdi.mc.client.dm.DmSyncUi
 import calebxzau.rdi.mc.client.dm.DmHttpClient
 import calebxzau.rdi.mc.syncchunk.SyncChunkList
 import calebxzau.rdi.mc.syncchunk.network.RSyncChunksPayload
@@ -36,6 +37,7 @@ object SyncChunkService {
         val sessionId: UUID,
         val owner: IntegratedServer,
         val controller: DmSyncChunkSessionController,
+        val suggestions: DmBuildSuggestions,
     )
 
     fun begin(hostId: UUID, sessionId: UUID, integratedServer: IntegratedServer) {
@@ -71,7 +73,9 @@ object SyncChunkService {
                 listener = listenerFor(integratedServer, epoch),
                 initialSnapshot = retained,
             )
-            binding = Binding(epoch, epoch, hostId, sessionId, integratedServer, controller)
+            val suggestions = previous?.takeIf { it.owner === integratedServer && it.hostId == hostId }?.suggestions
+                ?: DmBuildSuggestions()
+            binding = Binding(epoch, epoch, hostId, sessionId, integratedServer, controller, suggestions)
             controller.begin(hostId, sessionId)
         }
     }
@@ -105,6 +109,23 @@ object SyncChunkService {
     } == true
 
     fun hasSnapshot(owner: IntegratedServer): Boolean = binding?.takeIf { it.owner === owner }?.controller?.currentSnapshot() != null
+
+    internal fun suggestions(player: ServerPlayer): List<DmBuildSuggestions.Suggestion>? {
+        if (!isReady(player)) return null
+        val current = binding ?: return null
+        val snapshot = current.controller.currentSnapshot() ?: return null
+        return current.suggestions.unmarked(snapshot.chunks.mapTo(HashSet()) { it.key })
+    }
+
+    internal fun recordPlacement(player: ServerPlayer, pos: BlockPos, signal: DmBuildSuggestions.Signal?) {
+        val current = binding?.takeIf { it.owner === player.server } ?: return
+        val key = target(player.serverLevel(), pos)
+        if (!current.suggestions.placed(key, pos.asLong(), signal)) return
+        if (!isReady(player) || current.controller.currentSnapshot()?.chunks?.any { it.key == key } != false) return
+        if (current.suggestions.hintShown) return
+        current.suggestions.hintShown = true
+        notifyAll(current.owner, "发现尚未标记的施工区块。输入/rdi host chunk suggest查看本次托管的建议，建议不会自动保存区块。")
+    }
 
     fun add(player: ServerPlayer): Boolean = request(player, DmSyncChunkOperationKind.Add, target(player.serverLevel(), player.blockPosition()))
     fun remove(player: ServerPlayer): Boolean = request(player, DmSyncChunkOperationKind.Remove, target(player.serverLevel(), player.blockPosition()))
@@ -146,11 +167,16 @@ object SyncChunkService {
     }
 
     private fun listenerFor(server: IntegratedServer, scopeId: Long) = object : DmSyncChunkSessionController.Listener {
+        private var emptyNotified = false
         private fun active() = lifecycle.get() == binding?.epoch && binding?.owner === server && scopeId == binding?.scopeId
 
         override fun onSnapshot(snapshot: DmSyncChunkSnapshot, loading: Boolean) {
             if (!active()) return
-            if (!loading) calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            if (!loading) {
+                if (snapshot.chunks.isEmpty() && !emptyNotified) notifyAll(server, DmSyncUi.emptyNotice)
+                emptyNotified = snapshot.chunks.isEmpty()
+            }
             sendPayload(server, snapshot.chunks)
         }
 
@@ -174,7 +200,11 @@ object SyncChunkService {
             if (active()) server.playerList.getPlayer(operation.playerId)?.sendSystemMessage(Component.literal(if (achieved) "同步区块操作已在DM服务器生效" else "同步区块操作未生效"))
         }
 
-        override fun onUnavailable(message: String) { if (active()) notifyAll(server, message) }
+        override fun onUnavailable(message: String) {
+            if (!active()) return
+            calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            notifyAll(server, message)
+        }
     }
 
     private fun target(level: ServerLevel, pos: BlockPos): SyncChunkKey {

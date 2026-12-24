@@ -171,19 +171,28 @@ internal class DmTickCapture private constructor(
             capture.files.putNbt(relative, capture.nbt.freeze(copied))
         }
 
-        fun temporaryItems(player: ServerPlayer): Boolean {
+        fun temporarySlotReason(player: ServerPlayer): String? {
             val menu = player.containerMenu
-            if (!menu.carried.isEmpty || !player.inventoryMenu.craftSlots.isEmpty) return true
-            val inputs = when (menu) {
-                is ItemCombinerMenu -> menu.resultSlot
-                is EnchantmentMenu, is GrindstoneMenu, is CartographyTableMenu, is MerchantMenu -> 2
-                is LoomMenu -> 3
-                is StonecutterMenu, is BeaconMenu -> 1
-                else -> 0
+            if (!menu.carried.isEmpty) return "光标携带物品"
+            if (!player.inventoryMenu.craftSlots.isEmpty) return "背包合成栏有物品"
+            val (inputs, name) = when (menu) {
+                is AnvilMenu -> menu.resultSlot to "铁砧"
+                is SmithingMenu -> menu.resultSlot to "锻造台"
+                is ItemCombinerMenu -> menu.resultSlot to "合成界面"
+                is EnchantmentMenu -> 2 to "附魔台"
+                is GrindstoneMenu -> 2 to "砂轮"
+                is CartographyTableMenu -> 2 to "制图台"
+                is MerchantMenu -> 2 to "交易界面"
+                is LoomMenu -> 3 to "织布机"
+                is StonecutterMenu -> 1 to "切石机"
+                is BeaconMenu -> 1 to "信标"
+                else -> 0 to "合成界面"
             }
-            return menu.slots.withIndex().any { (index, slot) ->
-                slot !is SlotItemHandler && (index < inputs || slot.container is TransientCraftingContainer) && slot.hasItem()
+            for ((index, slot) in menu.slots.withIndex()) {
+                if (slot is SlotItemHandler || (index >= inputs && slot.container !is TransientCraftingContainer)) continue
+                if (slot.hasItem()) return "${name}输入栏有物品"
             }
+            return null
         }
 
         fun capture(

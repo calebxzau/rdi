@@ -88,7 +88,11 @@ object DmSnapshotMemoryCapture {
         override fun toString(): String = "$coordinate: $reason"
     }
 
-    class Deferred(val blockers: List<ReadinessBlocker>, message: String) : IllegalStateException(message) {
+    class Deferred(
+        val blockers: List<ReadinessBlocker>,
+        message: String,
+        val players: List<DmTemporarySlotBlocker> = emptyList(),
+    ) : IllegalStateException(message) {
         val coordinates: List<String> = blockers.map { it.coordinate }
     }
 
@@ -124,13 +128,22 @@ object DmSnapshotMemoryCapture {
         return levels
     }
 
+    internal fun temporarySlotBlockers(owner: IntegratedServer): List<DmTemporarySlotBlocker> =
+        owner.playerList.players.mapNotNull { player ->
+            DmTickCapture.temporarySlotReason(player)?.let { DmTemporarySlotBlocker(player.uuid, player.gameProfile.name, it) }
+        }
+
+    internal fun slotMessage(players: List<DmTemporarySlotBlocker>): String =
+        "等待玩家清空临时槽位：${players.joinToString { it.description }}"
+
     /** Performs the complete no-load readiness pass before any payload is serialized. */
     fun preflight(
         owner: IntegratedServer,
         columns: List<DmSnapshotArchive.Column>,
     ) {
-        if (owner.playerList.players.any(DmTickCapture::temporaryItems)) {
-            throw Deferred(emptyList(), "等待玩家关闭临时槽位以完成存档同步")
+        val players = temporarySlotBlockers(owner)
+        if (players.isNotEmpty()) {
+            throw Deferred(emptyList(), slotMessage(players), players)
         }
         val wait = ArrayList<ReadinessBlocker>()
         val levels = resolveLevels(owner, columns)

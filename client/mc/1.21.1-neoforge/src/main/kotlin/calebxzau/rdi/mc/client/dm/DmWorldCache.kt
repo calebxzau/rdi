@@ -26,7 +26,12 @@ internal class DmWorldCache(
     data class Sample(val poll: Int, val speed: Long?)
 
     fun <T> access(replace: Boolean = false, cancelled: () -> Boolean = { false }, block: (WorldPool) -> T): T =
-        HostCacheCoordinator.write(root, replace, cancelled) { active -> block(WorldPool(root, hostId, active)) }
+        HostCacheCoordinator.write(root, replace, cancelled) { active ->
+            DmDiskCleanup.withHost(this) {
+                active()
+                block(WorldPool(root, hostId, active))
+            }
+        }
 
     fun completed(): Version? = access { it.current()?.version() }
     fun cancel() = HostCacheCoordinator.cancel(root)
@@ -53,7 +58,7 @@ internal class DmWorldCache(
         }
         for (dir in others) {
             if (enough()) break
-            if (Files.exists(dm.resolve("hosting").resolve(dir.fileName))) continue
+            if (!Files.notExists(dm.resolve("hosting").resolve(dir.fileName), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
             try {
                 HostCacheCoordinator.write(dir) { active ->
                     val bytes = size(dir)

@@ -113,7 +113,7 @@ object DmHostCreationService {
     }
 
     private fun run(current: Job) {
-        var tempDirectory: Path? = null
+        var staging: DmDiskCleanup.Workspace? = null
         current.worker = Thread.currentThread()
         try {
             val pauseDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
@@ -126,6 +126,8 @@ object DmHostCreationService {
             checkCurrentWorld(current)
             val dm = current.minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm")
             Files.createDirectories(dm)
+            val account = current.minecraft.user.profileId
+            DmDiskCleanup.sweep(dm, current.config, account)
             val bytes = Files.walk(current.root).use { paths ->
                 paths.filter { Files.isRegularFile(it) }.mapToLong { Files.size(it) }.sum()
             }
@@ -148,13 +150,13 @@ object DmHostCreationService {
             check(!current.cancelled.get()) { "已取消DM房间创建" }
             checkCurrentWorld(current)
 
-            val workspace = Files.createTempDirectory(dm, "create-")
-            tempDirectory = workspace
+            val lease = DmDiskCleanup.create(dm)
+            staging = lease
+            val workspace = lease.path
             val archive = workspace.resolve("initial.dmin")
             val player = requireNotNull(current.minecraft.player)
             val pos = player.chunkPosition()
             val center = SyncChunkKey(player.level().dimension().location().toString(), pos.x, pos.z)
-            val account = current.minecraft.user.profileId
             fun active() { if (current.cancelled.get()) throw CancellationException() }
             showProgress("正在准备房间存档", 0f, true)
             val builder = DmWorldBuilder(workspace, null, ::active)
@@ -175,6 +177,7 @@ object DmHostCreationService {
             DmWorldCache.removeLevelPlayer(copy).getOrThrow()
             checkCurrentWorld(current)
             active()
+            lease.beforeUpload()
             current.uploadStarted = true
             val (id, version) = DmHttpClient(current.config).createWorld(archive, current.cancelled::get) { sent, total ->
                 active()
@@ -195,6 +198,8 @@ object DmHostCreationService {
                 Files.createDirectories(cache.directory)
                 moveAtomic(copy, cache.world)
                 cache.session.open(version)
+                syncDirectory(cache.directory.parent)
+                lease.installed()
             }
             finishCreated(current, cache)
         } catch (error: CancellationException) {
@@ -215,7 +220,7 @@ object DmHostCreationService {
             else showFailure(current, message, current.createdHost, error)
         } finally {
             DmStrictCaptureGuard.end(current.server)
-            tempDirectory?.let { calebxzau.rdi.mc.client.dm.v3.removeTree(it) }
+            runCatching { staging?.close() }.onFailure { logger.warn("DM creation workspace cleanup deferred", it) }
             current.worker = null
             current.processing = false
         }

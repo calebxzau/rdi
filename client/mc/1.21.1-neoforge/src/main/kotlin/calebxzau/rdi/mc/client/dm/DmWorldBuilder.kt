@@ -42,10 +42,8 @@ internal class DmWorldBuilder(private val dir: Path, private val base: Manifest?
 
     fun capture(root: Path, keep: Set<SyncChunkKey>, tick: DmTickCapture?, confirmed: Map<DmRegionChunkKey, Long>, finalHealth: DmSaveHealthTracker? = null) {
         val old = base?.records ?: Records()
-        val tables = old.groups.map { (g, slots) ->
-            g.region() to DmRegionTable(List(1024) { i -> DmRegionSlot(0, if (i in slots) 1 else 0) })
-        }.toMap()
-        chunks.collect(root, keep, tick, confirmed, tables, System.nanoTime() + DmWorldSyncTiming.CHUNK_STAGE_NANOS, finalHealth, active)
+        val occupiedSlots = old.groups.mapKeys { (group, _) -> group.region() }.mapValues { (_, slots) -> slots.keys }
+        chunks.collect(root, keep, tick, confirmed, occupiedSlots, System.nanoTime() + DmWorldSyncTiming.CHUNK_STAGE_NANOS, finalHealth, active)
         tick?.checkFiles()
         val world = dir.resolve("world")
         val capture = DmWorldDataCapture.capture(root, world, DmWorldSyncPolicy.EMPTY,

@@ -6,17 +6,6 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 
-/** The two intentionally local benchmark implementations. */
-enum class DmSnapshotMode(val wireName: String, val displayName: String) {
-    Disk("disk", "disk"),
-    Memory("memory", "memory"),
-    ;
-
-    companion object {
-        fun parse(value: String): DmSnapshotMode? = entries.firstOrNull { it.wireName == value }
-    }
-}
-
 data class DmSnapshotPoiOverlay(
     val sectionY: Int,
     val value: CompoundTag?,
@@ -57,22 +46,6 @@ internal class DmPoiSections<T : Any>(
             return DmPoiSections(min, sections, needsDisk, if (needsDisk) known else present)
         }
     }
-}
-
-class DmSnapshotReadiness {
-    @Volatile
-    var blockers: List<String> = emptyList()
-        private set
-
-    fun update(values: List<String>) {
-        blockers = values.distinct().toList()
-    }
-
-    fun clear() {
-        blockers = emptyList()
-    }
-
-    fun describe(): String = blockers.takeIf { it.isNotEmpty() }?.joinToString() ?: "未观察到就绪检查结果"
 }
 
 enum class DmSnapshotTerrainSource {

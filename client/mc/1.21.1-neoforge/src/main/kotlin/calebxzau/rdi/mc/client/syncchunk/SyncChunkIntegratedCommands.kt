@@ -28,7 +28,10 @@ object SyncChunkIntegratedCommands {
                 Commands.literal("chunk")
                     .then(Commands.literal("add").executes { context -> mutate(context.source.playerOrException, add = true) })
                     .then(Commands.literal("del").executes { context -> mutate(context.source.playerOrException, add = false) })
-                        .then(Commands.literal("list").executes { context -> list(context.source.playerOrException, 1) }
+                    .then(Commands.literal("suggest").executes { context -> suggest(context.source.playerOrException, 1) }
+                        .then(Commands.argument("page", IntegerArgumentType.integer(1))
+                            .executes { context -> suggest(context.source.playerOrException, IntegerArgumentType.getInteger(context, "page")) }))
+                    .then(Commands.literal("list").executes { context -> list(context.source.playerOrException, 1) }
                         .then(Commands.argument("page", IntegerArgumentType.integer(1))
                             .executes { context -> list(context.source.playerOrException, IntegerArgumentType.getInteger(context, "page")) }))
             ))
@@ -40,6 +43,19 @@ object SyncChunkIntegratedCommands {
         if (accepted) player.sendSystemMessage(Component.literal("正在${if (add) "加入" else "取消"}同步区块，请稍候"))
         else player.sendSystemMessage(Component.literal("同步区块资料仍在加载中或暂时不可用"))
         return if (accepted) 1 else 0
+    }
+
+    private fun suggest(player: ServerPlayer, page: Int): Int {
+        fun message(text: String) = player.sendSystemMessage(Component.literal(text))
+        val entries = SyncChunkService.suggestions(player)
+            ?: return 0.also { message("同步区块资料仍在加载中或暂时不可用") }
+        val pages = maxOf(1, (entries.size + PAGE_SIZE - 1) / PAGE_SIZE)
+        if (page > pages) return 0.also { message("页码超出范围，有效页码1至$pages") }
+        message("本次托管发现${entries.size}个未标记的施工区块（第${page}/${pages}页）。请到对应区块用/rdi host chunk add手动标记。")
+        entries.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE).forEach { (key, reasons) ->
+            message("${key.dimensionId} 区块${key.chunkX},${key.chunkZ}（${reasons.joinToString("、") { it.label }}）")
+        }
+        return 1
     }
 
     private fun list(player: ServerPlayer, page: Int): Int {
