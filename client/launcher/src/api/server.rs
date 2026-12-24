@@ -11,6 +11,7 @@ pub struct ServerApi {
     primary: String,
     base: Base,
     jwt: Option<String>,
+    dm_list_enabled: bool,
 }
 
 /// The server address, shared by every clone of one `ServerApi`, so a node entry that moves the
@@ -137,6 +138,7 @@ impl ServerApi {
             primary: base.trim_end_matches('/').to_owned(),
             base: base.into(),
             jwt: None,
+            dm_list_enabled: true,
         })
     }
     /// A token-holding API for tests against a local server.
@@ -147,6 +149,7 @@ impl ServerApi {
             primary: base.trim_end_matches('/').to_owned(),
             base: base.to_owned().into(),
             jwt: Some(jwt.into()),
+            dm_list_enabled: true,
         }
     }
     /// The current server address, such as `https://rdi.calebxzhou.cn:65331`.
@@ -158,6 +161,10 @@ impl ServerApi {
         let url = reqwest::Url::parse(&self.primary)?;
         let host = url.host_str().context("RDI服务器地址缺少主机名")?;
         Ok(format!("{}://{host}:15566", url.scheme()))
+    }
+    /// The primary server sets this flag at login for the current session.
+    pub fn dm_list_enabled(&self) -> bool {
+        self.dm_list_enabled
     }
     /// Moves every clone of this API to another address; requests already sent keep theirs.
     pub fn switch_base(&self, base: &str) {
@@ -247,6 +254,9 @@ impl ServerApi {
             .and_then(|h| h.to_str().ok())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
+        // Older servers omit the header. Only an explicit false pauses automatic listing.
+        let dm_list_enabled = response.headers().get("X-RDI-DM-List-Enabled")
+            .is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"false"));
         let envelope = decode(response).await?;
         let account = envelope
             .get("data")
@@ -262,6 +272,7 @@ impl ServerApi {
             "服务器数据格式不兼容"
         );
         self.jwt = Some(jwt.context("登录凭据缺失")?);
+        self.dm_list_enabled = dm_list_enabled;
         Ok(Session { account })
     }
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -429,10 +440,20 @@ pub(crate) mod tests {
         body: &str,
         jwt: Option<&str>,
     ) -> (ServerApi, tokio::task::JoinHandle<String>) {
+        mock_with_headers(status, content_type, body, jwt, "").await
+    }
+
+    async fn mock_with_headers(
+        status: &str,
+        content_type: Option<&str>,
+        body: &str,
+        jwt: Option<&str>,
+        extra_headers: &str,
+    ) -> (ServerApi, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let response = format!(
-            "HTTP/1.1 {status}\r\n{}{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\n{}{}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             content_type
                 .map(|v| format!("Content-Type: {v}\r\n"))
                 .unwrap_or_default(),
@@ -451,6 +472,7 @@ pub(crate) mod tests {
                 primary: base.trim_end_matches('/').to_owned(),
                 base: base.into(),
                 jwt: Some("fake-token".into()),
+                dm_list_enabled: true,
             },
             task,
         )
@@ -628,12 +650,33 @@ pub(crate) mod tests {
             primary: format!("http://{addr}"),
             base: format!("http://{addr}").into(),
             jwt: Some("fake".into()),
+            dm_list_enabled: true,
         };
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),
             "无法连接服务器 请检查网络连接"
         );
     }
+    #[tokio::test]
+    async fn dm_list_switch_is_read_at_login_and_defaults_to_enabled() {
+        let body = r#"{"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家","pwd":"fake-server"}}"#;
+        for (header, enabled) in [
+            ("", true),
+            ("X-RDI-DM-List-Enabled: true\r\n", true),
+            ("X-RDI-DM-List-Enabled: false\r\n", false),
+            ("X-RDI-DM-List-Enabled: unknown\r\n", true),
+        ] {
+            let (mut api, task) = mock_with_headers("200 OK", Some("application/json"), body, Some("fake-jwt"), header).await;
+            let dm_base = api.dm_base().unwrap();
+            api.login("typed", "fake-typed", None).await.unwrap();
+            task.await.unwrap();
+            assert_eq!(api.dm_list_enabled(), enabled);
+            api.switch_base("https://backup.example:443");
+            assert_eq!(api.clone().dm_list_enabled(), enabled);
+            assert_eq!(api.dm_base().unwrap(), dm_base);
+        }
+    }
+
     #[tokio::test]
     async fn login_contract() {
         for (body, jwt, expected) in [
@@ -729,6 +772,7 @@ pub(crate) mod tests {
             primary: base.trim_end_matches('/').to_owned(),
             base: base.into(),
             jwt: Some("fake".into()),
+            dm_list_enabled: true,
         };
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),

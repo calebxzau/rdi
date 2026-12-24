@@ -48,6 +48,8 @@ data class JwtConfig(
 data class DmTicketConfig(
     val keyId: String = "1",
     val privateKey: String = "",
+    /** Read at login. Controls only the launcher's automatic DM host list refresh. */
+    val listEnabled: Boolean = true,
 )
 
 @Serializable

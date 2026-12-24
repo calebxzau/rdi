@@ -105,6 +105,7 @@ fun Route.playerRoutes() {
                 call.clientIp
             )
             call.response.header("jwt", JwtService.generateToken(result._id))
+            call.response.header("X-RDI-DM-List-Enabled", CONF.dmTicket.listEnabled.toString())
             response(data = result)
         }
         post("/crash-report") {

@@ -30,6 +30,9 @@ const GAME_TIMES_REFRESH: Duration = Duration::from_secs(30);
 type DmHosts = Vec<(crate::api::dm::Host, Option<crate::play::room::Brief>)>;
 
 async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
+    if !api.server().dm_list_enabled() {
+        return Ok(Vec::new());
+    }
     let hosts = api.dm_hosts().await?;
     if hosts.is_empty() {
         return Ok(Vec::new());
@@ -334,6 +337,7 @@ pub struct App {
     config: Config,
     hosts: Hosts,
     dm_hosts: DmHosts,
+    dm_list_failed: bool,
     packs: Vec<crate::packs::InstalledPack>,
     api: Option<Client>,
     /// The signed-in session, also while the menu is still loading and `api` is empty.
@@ -442,6 +446,7 @@ impl App {
             config,
             hosts: Hosts::default(),
             dm_hosts: Vec::new(),
+            dm_list_failed: false,
             packs: vec![],
             api: None,
             session: None,
@@ -774,6 +779,7 @@ impl App {
         self.api = None;
         self.hosts = Hosts::default();
         self.dm_hosts.clear();
+        self.dm_list_failed = false;
         self.host_list_rows.clear();
         ui.set_page_error("".into());
         ui.set_loading_more(false);
@@ -852,6 +858,7 @@ impl App {
         };
         self.hosts = Hosts::default();
         self.dm_hosts.clear();
+        self.dm_list_failed = false;
         self.packs.clear();
         self.pack_ui.borrow_mut().connect(None);
         self.api = None;
@@ -1628,8 +1635,13 @@ impl App {
                     }
                 }
                 Event::DmHosts(epoch, seq, result) if epoch == self.epoch && seq == self.mine_seq => {
+                    let changed_availability = self.dm_list_failed != result.is_err();
+                    self.dm_list_failed = result.is_err();
                     match result {
                         Ok(hosts) => {
+                            if changed_availability {
+                                tracing::info!("DM房间列表已恢复");
+                            }
                             let changed = self.dm_hosts.iter().map(|(host, pack)| (host, pack.as_ref().map(|pack| (&pack.name, &pack.icon))))
                                 .ne(hosts.iter().map(|(host, pack)| (host, pack.as_ref().map(|pack| (&pack.name, &pack.icon)))));
                             if changed {
@@ -1637,7 +1649,8 @@ impl App {
                                 dirty = true;
                             }
                         }
-                        Err(error) => tracing::warn!(%error, "DM房间列表加载失败"),
+                        Err(error) if changed_availability => tracing::warn!(%error, "DM房间列表加载失败"),
+                        Err(error) => tracing::debug!(%error, "DM房间列表仍不可用"),
                     }
                 }
                 Event::Mine { epoch, seq, reset, result } if epoch == self.epoch && seq == self.mine_seq => {
