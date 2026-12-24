@@ -295,7 +295,6 @@ fn env(version: &str) -> Env {
             "downloadUrl":"https://127.0.0.1:1/gamma.jar","dependencies":[]}]}),
         )),
         HttpTransport::new(http.clone(), false),
-        data.join("missing.db"),
     );
     let mut server_api = ServerApi::with_token(url, "jwt");
     server_api.http = http.clone();

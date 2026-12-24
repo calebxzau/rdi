@@ -47,6 +47,16 @@ pub struct MrProject {
 }
 
 impl MrProject {
+    /// Only complete declarations can supply the side of another platform's file.
+    pub fn declared_side(&self) -> Option<Side> {
+        match (self.client_side.as_deref(), self.server_side.as_deref()) {
+            (Some("unsupported"), Some("required" | "optional")) => Some(Side::Server),
+            (Some("required" | "optional"), Some("unsupported")) => Some(Side::Client),
+            (Some("required" | "optional"), Some("required" | "optional")) => Some(Side::Both),
+            _ => None,
+        }
+    }
+
     /// `ModrinthProject.toModSide`.
     pub fn side(&self) -> Side {
         if self.server_side.as_deref() == Some("unsupported") {

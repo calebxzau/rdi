@@ -423,8 +423,8 @@ async fn incompatible_file_requires_matching_declared_owner() {
 }
 
 #[tokio::test]
-async fn similar_cross_platform_names_warn_until_a_verified_mapping_is_known() {
-    let cf = release(Platform::CurseForge, "shared", "cf", vec![]);
+async fn reciprocal_project_mapping_unifies_auto_selection_but_preserves_distinct_pins() {
+    let mut cf = release(Platform::CurseForge, "shared", "cf", vec![]);
     let mut mr = mr("shared", "mr", vec![]);
     let mut mock = Mock::default();
     mock.add(cf.clone());
@@ -437,6 +437,13 @@ async fn similar_cross_platform_names_warn_until_a_verified_mapping_is_known() {
     mock.projects.insert(mr.file.project.clone(), mr.clone());
     mock.files.insert(mr.file.reference.clone(), mr.clone());
     let report = run(&mock, vec![auto(&cf), auto(&mr)]).await;
+    assert_eq!(ids(&report.resolved_inputs), ["cf", "mr"]);
+    assert_eq!(report.warnings[0].code, "possible_duplicate");
+
+    cf.counterpart_slug = Some(mr.slug.clone());
+    mock.projects.insert(cf.file.project.clone(), cf.clone());
+    mock.files.insert(cf.file.reference.clone(), cf.clone());
+    let report = run(&mock, vec![auto(&cf), auto(&mr)]).await;
     assert_eq!(ids(&report.resolved_inputs), ["cf"]);
     assert_eq!(report.warnings[0].code, "cross_platform_merged");
     assert_eq!(
@@ -445,10 +452,11 @@ async fn similar_cross_platform_names_warn_until_a_verified_mapping_is_known() {
     );
     let report = run(&mock, vec![pin(&cf), pin(&mr)]).await;
     assert_eq!(ids(&report.resolved_inputs), ["cf", "mr"]);
-    assert!(matches!(
-        report.conflicts.as_slice(),
-        [Conflict::FileRequirements { .. }]
-    ));
+    let [Conflict::FileRequirements { requirements, .. }] = report.conflicts.as_slice() else {
+        panic!("different pinned files require a conflict, got {:?}", report.conflicts);
+    };
+    assert_eq!(requirements[0].file, cf.file.reference);
+    assert_eq!(requirements[1].file, mr.file.reference);
 }
 
 #[tokio::test]

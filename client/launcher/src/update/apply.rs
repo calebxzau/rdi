@@ -5,7 +5,7 @@
 //!    game keeps its open jars;
 //! 2. `game-runtime/manifest.json` by an atomic rename (saving the previous copy for rollback),
 //!    so a launch sees old or new jars, never a mix;
-//! 3. `mod_catalog.db`: read once at startup; on Windows a live update leaves it for next start;
+//! 3. `mod_catalog.db` in historical releases: a locked copy waits for the next Windows start;
 //! 4. Windows `LICENSE-LLVM.txt` / `dxcompiler.dll`, then the platform launcher (`start.exe` or
 //!    `start`) last;
 //! 5. `installed.json`, as things are.
@@ -34,9 +34,9 @@ pub const PREV_RUNTIME_MANIFEST: &str = "runtime/game-runtime/manifest.json.prev
 pub struct Applied {
     /// Every file is in place and `installed.json` says so.
     pub complete: bool,
-    /// Files left for the next start, such as the catalog held open on Windows.
+    /// Files left for the next start, such as a historical catalog held open on Windows.
     pub waiting: Vec<String>,
-    /// The launcher, DXC or the catalog changed; they are read once at start.
+    /// A startup file changed, such as the launcher or DXC.
     pub restart_needed: bool,
 }
 
@@ -166,7 +166,7 @@ pub fn apply(install: &Install, manifest: &Manifest) -> Result<Applied> {
     Ok(Applied { complete: waiting.is_empty(), waiting, restart_needed })
 }
 
-/// Before the UI: finishes a release whose files waited, such as the catalog on Windows.
+/// Before the UI: finishes a release whose files waited, including historical catalogs.
 pub fn finish_at_start(install: &Install) -> Result<Option<Applied>> {
     let Some(manifest) = read_ready(install) else { return Ok(None) };
     if pending::is_skipped(install, &manifest.version) {

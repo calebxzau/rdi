@@ -2,6 +2,7 @@
 //! `ModrinthProjectInfoService`). The requests go through the catalog transport, so they race
 //! the mirror like every other catalog call; Compose asks v3 for the project, v2 answers the
 //! same fields these pages show.
+use super::{Kind, valid_project_slug};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ pub struct Card {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchPage {
     pub cards: Vec<Card>,
-    pub has_more: bool,
+    pub next_offset: Option<usize>,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -50,9 +51,10 @@ pub fn parse_search(v: &Value, project_type: &str) -> Result<SearchPage> {
         .iter()
         .filter(|h| h["project_type"].as_str() == Some(project_type))
         .filter_map(|h| {
+            let id = text(h, "project_id")?;
             Some(Card {
-                id: text(h, "project_id")?,
-                title: text(h, "title").unwrap_or_default(),
+                title: text(h, "title").or_else(|| text(h, "slug")).unwrap_or_else(|| id.clone()),
+                id,
                 follows: h["follows"].as_u64().unwrap_or(0),
                 icon: text(h, "icon_url"),
                 banner: text(h, "featured_gallery").or_else(|| h["gallery"].as_array().and_then(|g| g.first()).and_then(|u| u.as_str()).map(str::to_owned)),
@@ -60,7 +62,10 @@ pub fn parse_search(v: &Value, project_type: &str) -> Result<SearchPage> {
         })
         .collect();
     let (offset, limit, total) = (v["offset"].as_u64().unwrap_or(0), v["limit"].as_u64().unwrap_or(0), v["total_hits"].as_u64().unwrap_or(0));
-    Ok(SearchPage { cards, has_more: offset + limit < total })
+    let next_offset = offset.checked_add(limit)
+        .filter(|&next| offset < next && next < total)
+        .and_then(|next| usize::try_from(next).ok());
+    Ok(SearchPage { cards, next_offset })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,16 +94,15 @@ pub struct Version {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub id: String,
-    pub slug: String,
     pub title: String,
-    pub source_url: String,
+    pub source_url: Option<String>,
     pub gallery: Vec<Image>,
     pub versions: Vec<Version>,
 }
 
 /// `GET project/{id}`; the gallery featured first, then by `ordering`. The versions come from
 /// their own request.
-pub fn parse_project(v: &Value) -> Result<Project> {
+pub fn parse_project(v: &Value, kind: Kind) -> Result<Project> {
     let id = text(v, "id").context("Modrinth项目信息无效")?;
     let slug = text(v, "slug").unwrap_or_else(|| id.clone());
     let title = text(v, "title").unwrap_or_else(|| slug.clone());
@@ -113,10 +117,12 @@ pub fn parse_project(v: &Value) -> Result<Project> {
         })
         .unwrap_or_default();
     gallery.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let source_url = [slug.as_str(), id.as_str()].into_iter()
+        .find(|value| valid_project_slug(value))
+        .map(|value| format!("https://modrinth.com/{}/{value}", kind.project_type()));
     Ok(Project {
-        source_url: format!("https://modrinth.com/mod/{slug}"),
+        source_url,
         id,
-        slug,
         title,
         gallery: gallery.into_iter().map(|(_, _, i)| i).collect(),
         versions: vec![],

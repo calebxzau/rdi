@@ -6,7 +6,6 @@ use super::reader_tests::{jar, sha1, with_ctx, zip_bytes};
 use crate::pack_install::mods::{Mod, Side};
 use crate::test_dir::TestDir;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 fn m(platform: &str, slug: &str, hash: &str, side: Side) -> Mod {
@@ -158,7 +157,7 @@ fn client_pack_is_prepared_with_default_sides_and_the_mod_rules() {
     assert_eq!(progress.first(), Some(&Progress::Phase("正在检查本地Mod".into())));
 }
 
-/// Live: a real client pack and its server pack, through the launcher's catalog.
+/// Live: a real client pack and its server pack using platform requests and the embedded slug map.
 #[test]
 #[ignore = "reads real packs named by RDI_UPLOAD_SAMPLE and RDI_UPLOAD_SERVER_SAMPLE and asks Modrinth and CurseForge"]
 fn real_server_pack() {
@@ -166,21 +165,19 @@ fn real_server_pack() {
     let server = PathBuf::from(std::env::var("RDI_UPLOAD_SERVER_SAMPLE").expect("RDI_UPLOAD_SERVER_SAMPLE"));
     let dir = TestDir::new("rdi-upload-live");
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap();
-    let catalog = crate::catalog::Catalog::new(http, &dir.join("data"));
+    let transport = crate::catalog::transport::HttpTransport::new(http, true);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let progress = |p: Progress| {
         if let Progress::Phase(text) | Progress::Warn(text) = p {
             println!("[进度] {text}");
         }
     };
-    let slugs = |asked: &BTreeSet<String>| super::manifest::catalog_mr_slugs(&catalog, asked);
     let ctx = Context {
         runtime: runtime.handle().clone(),
-        platforms: super::platform::Platforms::new(catalog.transport()),
+        platforms: super::platform::Platforms::new(std::sync::Arc::new(transport)),
         work_dir: dir.join("work"),
         cancel: Default::default(),
         progress: &progress,
-        mr_slugs: &slugs,
     };
     let cache = dir.join("cache");
     let count = |mods: &[Mod], side: Side| mods.iter().filter(|m| m.side == side).count();

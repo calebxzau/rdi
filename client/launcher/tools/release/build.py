@@ -30,7 +30,6 @@ def windows(out):
         "--dxcompiler", win(APP / "third_party/dxc/x64/dxcompiler.dll"),
         "--dxc-license", win(APP / "third_party/dxc/LICENSE-LLVM.txt"),
         "--license", win(REPO / "LICENSE"), "--game-runtime", win(APP.parent / "game-runtime/build/game-runtime"),
-        "--mod-catalog", win(APP.parent / "mod-catalog/src/main/resources/mod_catalog.db"),
         "--out", win(out / PACKAGE))
     powershell(APP.parent / "installer", f"$env:RDI_INSTALLER_PACKAGE={literal(out / PACKAGE)}; "
                f"cargo build --release --locked --target-dir {literal(SHIP / 'installer')}")

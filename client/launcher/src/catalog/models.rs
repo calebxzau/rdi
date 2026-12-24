@@ -138,27 +138,11 @@ impl Target {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IdentityProject {
-    pub platform: Platform,
-    pub slug: String,
-    pub name_cn: Option<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Metadata {
-    pub mcmod_id: i64,
-    pub name: String,
-    pub name_cn: Option<String>,
-    pub intro: Option<String>,
-    pub icon: Option<String>,
-    pub projects: Vec<IdentityProject>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mod {
     pub identity: String,
     pub primary: ProjectRef,
     pub sources: Vec<Project>,
     pub name: String,
-    pub name_cn: Option<String>,
     pub summary: String,
     pub icons: Vec<String>,
     pub downloads: u64,
@@ -168,7 +152,6 @@ pub struct Mod {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Issue {
     SourceFailed(Platform, String),
-    IdentityIndexUnavailable(String),
     MissingProjects(Vec<ProjectRef>),
     MissingFiles(Vec<FileRef>),
 }
@@ -194,18 +177,16 @@ pub struct SearchRequest {
 #[derive(Clone, Debug, Default)]
 pub struct SearchCursor {
     pub request_key: String,
-    pub local_offset: usize,
-    pub local_exhausted: bool,
     pub offsets: std::collections::BTreeMap<Platform, usize>,
     pub exhausted: std::collections::BTreeSet<Platform>,
-    pub buffer: Vec<Mod>,
     pub platform_buffers: std::collections::BTreeMap<Platform, Vec<Project>>,
-    pub fallback_query: Option<String>,
-    pub seen: std::collections::BTreeSet<String>,
+    pub seen: std::collections::BTreeMap<String, Vec<ProjectRef>>,
 }
 #[derive(Clone, Debug)]
 pub struct SearchPage {
     pub items: Vec<Mod>,
+    /// A later platform page may contribute a second source for an already visible item.
+    pub additional_sources: Vec<Mod>,
     pub cursor: Option<SearchCursor>,
     pub estimated_total: Option<u64>,
 }

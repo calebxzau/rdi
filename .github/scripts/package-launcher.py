@@ -59,8 +59,6 @@ def package(platform: str) -> None:
             "../../LICENSE",
             "--game-runtime",
             "../game-runtime/build/game-runtime",
-            "--mod-catalog",
-            "../mod-catalog/src/main/resources/mod_catalog.db",
             "--out",
             str(standard),
         ],

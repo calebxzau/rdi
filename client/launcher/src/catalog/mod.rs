@@ -1,14 +1,14 @@
-//! Complete ModCatalog surface. Operations not yet reached from Slint stay available for later screens.
+//! Platform projects, files, downloads and search for the launcher.
 #![allow(dead_code)]
 mod adapter;
 mod cache;
 pub(crate) mod dependency;
 pub(crate) mod description;
 pub mod disk;
-mod identity;
 pub(crate) mod lookup;
 pub mod models;
 pub mod search;
+pub(crate) mod slug_map;
 pub mod transport;
 use crate::{
     digests::{Algorithm, hash},
@@ -18,7 +18,6 @@ use adapter::Adapter;
 pub(crate) use adapter::url_batches;
 use anyhow::{Context, Result, ensure};
 use cache::MemoryCache;
-use identity::IdentityIndex;
 pub use models::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -28,11 +27,9 @@ use std::{
 };
 pub struct Catalog {
     adapters: BTreeMap<Platform, Adapter>,
-    index: IdentityIndex,
     projects: MemoryCache<ProjectRef, Project>,
     files: MemoryCache<FileRef, File>,
     file_lists: MemoryCache<String, (Vec<File>, Option<usize>)>,
-    slugs: MemoryCache<String, Project>,
     details: MemoryCache<ProjectRef, serde_json::Value>,
     changelogs: MemoryCache<FileRef, String>,
     file_loads: BTreeMap<Platform, tokio::sync::Mutex<()>>,
@@ -40,11 +37,6 @@ pub struct Catalog {
     /// Found projects for 15 days across launcher starts; `None` in tests and when it cannot open.
     disk: Option<disk::ProjectDiskCache>,
     http: transport::HttpTransport,
-}
-fn catalog_path() -> PathBuf {
-    crate::paths::choose(None, crate::paths::runtime_dir().map(|dir| dir.join("mod_catalog.db")), || {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../mod-catalog/src/main/resources/mod_catalog.db")
-    })
 }
 impl Catalog {
     pub fn new(http: reqwest::Client, data: &Path) -> Self {
@@ -56,11 +48,7 @@ impl Catalog {
         let mut network = transport::HttpTransport::new(http.http.clone(), http.prefer_mirror);
         network.preference_file = http.preference_file.clone();
         let tr: Arc<dyn transport::Transport> = Arc::new(network);
-        let mut catalog = Self::with_transport(
-            tr,
-            http,
-            catalog_path(),
-        );
+        let mut catalog = Self::with_transport(tr, http);
         catalog.disk = match disk::ProjectDiskCache::open(&disk::path(data)) {
             Ok(cache) => Some(cache),
             Err(error) => {
@@ -79,7 +67,6 @@ impl Catalog {
     pub fn with_transport(
         tr: Arc<dyn transport::Transport>,
         http: transport::HttpTransport,
-        path: PathBuf,
     ) -> Self {
         Self {
             adapters: [Platform::Modrinth, Platform::CurseForge]
@@ -94,7 +81,6 @@ impl Catalog {
                     )
                 })
                 .collect(),
-            index: IdentityIndex::open(&path),
             file_loads: [Platform::CurseForge, Platform::Modrinth]
                 .into_iter()
                 .map(|p| (p, tokio::sync::Mutex::new(())))
@@ -114,11 +100,6 @@ impl Catalog {
                 usize::MAX,
             ),
             file_lists: MemoryCache::new(Duration::from_secs(600), Duration::from_secs(30), 64),
-            slugs: MemoryCache::new(
-                Duration::from_secs(600),
-                Duration::from_secs(30),
-                usize::MAX,
-            ),
             changelogs: MemoryCache::new(
                 Duration::from_secs(600),
                 Duration::from_secs(30),
@@ -133,64 +114,50 @@ impl Catalog {
             http,
         }
     }
-    fn issues(&self) -> Vec<Issue> {
-        self.index
-            .unavailable
-            .as_ref()
-            .map(|s| vec![Issue::IdentityIndexUnavailable(s.clone())])
-            .unwrap_or_default()
+    /// Only a paired Mod has a shared display key. Project IDs stay attached to their own files.
+    fn group(projects: Vec<Project>) -> Vec<Mod> {
+        Self::group_page(projects, &BTreeMap::new())
     }
-    pub fn get_metadata(
-        &self,
-        refs: &[(Platform, String)],
-    ) -> Result<BTreeMap<(Platform, String), Metadata>> {
-        let mut result = BTreeMap::new();
-        for (p, slug) in refs {
-            if let Some(mut m) = self.index.find(*p, slug)? {
-                if let Some(name) = m
-                    .projects
-                    .iter()
-                    .find(|r| r.platform == *p)
-                    .and_then(|r| r.name_cn.clone())
-                {
-                    m.name_cn = Some(name);
-                }
-                result.insert((*p, slug.clone()), m);
+
+    fn group_page(projects: Vec<Project>, seen: &BTreeMap<String, Vec<ProjectRef>>) -> Vec<Mod> {
+        let mut groups = BTreeMap::<String, Vec<Project>>::new();
+        let mut unique = BTreeSet::new();
+        for project in projects {
+            if !unique.insert(project.reference.clone()) {
+                continue;
             }
-        }
-        Ok(result)
-    }
-    pub fn search_metadata(&self, query: &str, limit: usize) -> Result<Vec<Metadata>> {
-        ensure!(limit > 0, "Metadata search limit must be positive");
-        self.index.search(query, 0, limit)
-    }
-    fn group(&self, projects: Vec<Project>) -> Result<Vec<Mod>> {
-        let mut groups: BTreeMap<String, (Option<Metadata>, Vec<Project>)> = BTreeMap::new();
-        for p in projects {
-            let record = if p.kind == ContentType::Mod {
-                self.index.find(p.reference.platform, &p.slug)?
+            let platform = project.reference.platform;
+            let pair = if project.kind == ContentType::Mod {
+                slug_map::counterpart(platform, &project.slug)
             } else {
                 None
             };
-            let key = record
-                .as_ref()
-                .map(|m| format!("mcmod:{}", m.mcmod_id))
-                .unwrap_or_else(|| {
-                    format!(
-                        "{}:{}",
-                        p.reference.platform.db().to_lowercase(),
-                        p.reference.id
-                    )
-                });
-            groups
-                .entry(key)
-                .or_insert_with(|| (record, vec![]))
-                .1
-                .push(p);
+            let own_key = || format!("{}:{}", platform.db().to_ascii_lowercase(), project.reference.id);
+            let mut key = match (platform, pair) {
+                (Platform::CurseForge, Some(mr)) => format!("pair:{mr}"),
+                (Platform::Modrinth, Some(_)) => format!("pair:{}", project.slug.trim().to_ascii_lowercase()),
+                _ => own_key(),
+            };
+            // A stale slug can be reused by a different project on the same platform.
+            // A display pair may contain at most one project per platform, across pages too.
+            if let Some(previous) = seen.get(&key) {
+                if previous.contains(&project.reference) {
+                    continue;
+                }
+                if previous.iter().any(|r| r.platform == platform) {
+                    key = own_key();
+                }
+            }
+            if groups.get(&key).is_some_and(|group| group.iter().any(|p| p.reference.platform == platform)) {
+                key = own_key();
+            }
+            if !seen.get(&key).is_some_and(|refs| refs.contains(&project.reference)) {
+                groups.entry(key).or_default().push(project);
+            }
         }
-        Ok(groups
+        groups
             .into_iter()
-            .map(|(identity, (metadata, mut sources))| {
+            .map(|(identity, mut sources)| {
                 sources.sort_by_key(|s| {
                     if s.reference.platform == Platform::Modrinth {
                         0
@@ -198,35 +165,16 @@ impl Catalog {
                         1
                     }
                 });
-                sources.dedup_by(|a, b| a.reference == b.reference);
                 let primary = &sources[0];
-                let name_cn = metadata.as_ref().and_then(|m| {
-                    m.projects
-                        .iter()
-                        .find(|p| p.platform == primary.reference.platform)
-                        .and_then(|p| p.name_cn.clone())
-                        .or_else(|| m.name_cn.clone())
-                });
                 let mut icons: Vec<_> = sources.iter().filter_map(|p| p.icon.clone()).collect();
-                if let Some(icon) = metadata.as_ref().and_then(|m| m.icon.clone()) {
-                    icons.push(icon);
-                }
                 icons.retain(|s| !s.trim().is_empty());
                 let mut seen = BTreeSet::new();
                 icons.retain(|s| seen.insert(s.clone()));
                 Mod {
                     identity,
                     primary: primary.reference.clone(),
-                    name: metadata
-                        .as_ref()
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| primary.name.clone()),
-                    name_cn,
-                    summary: metadata
-                        .as_ref()
-                        .and_then(|m| m.intro.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| primary.summary.clone()),
+                    name: primary.name.clone(),
+                    summary: primary.summary.clone(),
                     icons,
                     downloads: sources.iter().map(|p| p.downloads).sum(),
                     updated: sources
@@ -238,14 +186,14 @@ impl Catalog {
                     sources,
                 }
             })
-            .collect())
+            .collect()
     }
     pub async fn get_mods(
         &self,
         refs: &[ProjectRef],
     ) -> Result<Outcome<BTreeMap<ProjectRef, Mod>>> {
         let mut sources = vec![];
-        let mut issues = self.issues();
+        let mut issues = Vec::new();
         let mut successes = 0;
         for platform in [Platform::Modrinth, Platform::CurseForge] {
             let _guard = self.project_loads[&platform].lock().await;
@@ -309,7 +257,7 @@ impl Catalog {
             CatalogError::AllSourcesFailed
         );
         let mut result = BTreeMap::new();
-        for item in self.group(sources)? {
+        for item in Self::group(sources) {
             for source in &item.sources {
                 if refs.contains(&source.reference) {
                     result.insert(source.reference.clone(), item.clone());
@@ -323,7 +271,7 @@ impl Catalog {
     }
     pub async fn get_files(&self, refs: &[FileRef]) -> Result<Outcome<BTreeMap<FileRef, File>>> {
         let mut result = BTreeMap::new();
-        let mut issues = self.issues();
+        let mut issues = Vec::new();
         let mut successes = 0;
         for platform in [Platform::Modrinth, Platform::CurseForge] {
             let _guard = self.file_loads[&platform].lock().await;
@@ -438,7 +386,7 @@ impl Catalog {
         }
         Ok(Outcome {
             value: report,
-            issues: self.issues(),
+            issues: Vec::new(),
         })
     }
     /// `CurseForgeService.downloadHeadersFor`: the API key for HTTPS forgecdn and mirror hosts.
@@ -646,11 +594,7 @@ impl Catalog {
                     if cf { "wikiUrl" } else { "wiki_url" },
                 ),
             },
-            issues: {
-                let mut issues = self.issues();
-                issues.extend(failures);
-                issues
-            },
+            issues: failures,
         })
     }
     pub async fn get_changelog(&self, file: &FileRef) -> Result<String> {
@@ -683,153 +627,49 @@ impl Catalog {
             "Search cursor belongs to a different request"
         );
         cursor.request_key = key;
-        if !has_query {
-            cursor.local_exhausted = true;
-        }
-        let mut issues = self.issues();
-        if has_query && cursor.buffer.len() < r.page_size && !cursor.local_exhausted {
-            let limit = (r.page_size * 2).clamp(20, 50);
-            let records = self.index.search(&r.query, cursor.local_offset, limit)?;
-            cursor.local_offset += records.len();
-            cursor.local_exhausted = records.len() < limit;
-            if cursor.fallback_query.is_none() {
-                cursor.fallback_query = Some(
-                    if r.query
-                        .chars()
-                        .any(|c| matches!(c as u32,0x3400..=0x9fff|0x20000..=0x2ffff))
-                    {
-                        records
-                            .first()
-                            .map(|m| m.name.clone())
-                            .unwrap_or_else(|| r.query.clone())
-                    } else {
-                        r.query.clone()
-                    },
-                );
-            }
-            let mut by_identity: BTreeMap<i64, Vec<Project>> = BTreeMap::new();
-            for p in [Platform::Modrinth, Platform::CurseForge] {
-                let mut budget = if p == Platform::CurseForge {
-                    3
-                } else {
-                    usize::MAX
-                };
-                for record in &records {
-                    for alias in record.projects.iter().filter(|a| a.platform == p) {
-                        let key = format!(
-                            "{:?}|{}|{}|{}",
-                            p,
-                            alias.slug.trim().to_lowercase(),
-                            r.target.minecraft,
-                            r.target.loader
-                        );
-                        let cached = self.slugs.get(&key);
-                        let project = if let Some(value) = cached {
-                            value
-                        } else {
-                            if budget == 0 {
-                                break;
-                            }
-                            budget -= 1;
-                            match self.adapters[&p]
-                                .resolve_slugs(std::slice::from_ref(&alias.slug), &r.target)
-                                .await
-                            {
-                                Ok(found) => {
-                                    let value =
-                                        found.get(&alias.slug.trim().to_lowercase()).cloned();
-                                    self.slugs.put(key, value.clone());
-                                    value
-                                }
-                                Err(error) => {
-                                    issues.push(Issue::SourceFailed(p, error.to_string()));
-                                    cursor.exhausted.insert(p);
-                                    break;
-                                }
-                            }
-                        };
-                        if let Some(project) = project {
-                            self.projects
-                                .put(project.reference.clone(), Some(project.clone()));
-                            by_identity
-                                .entry(record.mcmod_id)
-                                .or_default()
-                                .push(project);
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut buffered: BTreeSet<_> =
-                cursor.buffer.iter().map(|m| m.identity.clone()).collect();
-            for record in records {
-                if let Some(projects) = by_identity.remove(&record.mcmod_id) {
-                    for item in self.group(projects)? {
-                        if !cursor.seen.contains(&item.identity)
-                            && buffered.insert(item.identity.clone())
-                        {
-                            cursor.buffer.push(item);
-                        }
-                    }
-                }
-            }
-        }
+        let mut issues = Vec::new();
         let mut items = Vec::new();
-        let mut retained = Vec::new();
-        for item in std::mem::take(&mut cursor.buffer) {
-            if cursor.seen.contains(&item.identity) {
-                continue;
-            }
-            if items.len() < r.page_size {
-                cursor.seen.insert(item.identity.clone());
-                items.push(item);
-            } else {
-                retained.push(item);
-            }
-        }
-        cursor.buffer = retained;
+        let mut additional_sources = Vec::new();
         let mut estimated = 0;
         let mut successful = false;
-        if items.len() < r.page_size {
-            for p in [Platform::Modrinth, Platform::CurseForge] {
-                if cursor.exhausted.contains(&p)
-                    || cursor
+        for p in [Platform::Modrinth, Platform::CurseForge] {
+            if cursor.exhausted.contains(&p)
+                || cursor
+                    .platform_buffers
+                    .get(&p)
+                    .is_some_and(|v| !v.is_empty())
+            {
+                continue;
+            }
+            let offset = *cursor.offsets.get(&p).unwrap_or(&0);
+            match self.adapters[&p]
+                .search(
+                    &r.query,
+                    &r.target,
+                    r.sort,
+                    offset,
+                    r.page_size,
+                )
+                .await
+            {
+                Ok((sources, next, total)) => {
+                    successful = true;
+                    estimated += total.unwrap_or(0);
+                    cursor
                         .platform_buffers
-                        .get(&p)
-                        .is_some_and(|v| !v.is_empty())
-                {
-                    continue;
-                }
-                let offset = *cursor.offsets.get(&p).unwrap_or(&0);
-                match self.adapters[&p]
-                    .search(
-                        cursor.fallback_query.as_deref().unwrap_or(&r.query),
-                        &r.target,
-                        r.sort,
-                        offset,
-                        r.page_size,
-                    )
-                    .await
-                {
-                    Ok((sources, next, total)) => {
-                        successful = true;
-                        estimated += total.unwrap_or(0);
-                        cursor
-                            .platform_buffers
-                            .entry(p)
-                            .or_default()
-                            .extend(sources);
-                        if let Some(next) = next {
-                            ensure!(next > offset, "Search offset did not advance");
-                            cursor.offsets.insert(p, next);
-                        } else {
-                            cursor.exhausted.insert(p);
-                        }
-                    }
-                    Err(error) => {
-                        issues.push(Issue::SourceFailed(p, error.to_string()));
+                        .entry(p)
+                        .or_default()
+                        .extend(sources);
+                    if let Some(next) = next {
+                        ensure!(next > offset, "Search offset did not advance");
+                        cursor.offsets.insert(p, next);
+                    } else {
                         cursor.exhausted.insert(p);
                     }
+                }
+                Err(error) => {
+                    issues.push(Issue::SourceFailed(p, error.to_string()));
+                    cursor.exhausted.insert(p);
                 }
             }
         }
@@ -841,7 +681,7 @@ impl Catalog {
                 sources.push(source.clone());
             }
         }
-        let mut remote = self.group(sources)?;
+        let mut remote = Self::group_page(sources, &cursor.seen);
         remote.sort_by(|a, b| match r.sort {
             Sort::Relevance => {
                 let rank = |m: &Mod| {
@@ -863,14 +703,16 @@ impl Catalog {
                 .then(a.identity.cmp(&b.identity)),
             Sort::Updated => b.updated.cmp(&a.updated).then(a.identity.cmp(&b.identity)),
         });
-        let local_keys: BTreeSet<_> = cursor.buffer.iter().map(|m| m.identity.clone()).collect();
         let mut retained_refs = BTreeSet::new();
         for item in remote {
-            if cursor.seen.contains(&item.identity) || local_keys.contains(&item.identity) {
+            let references = item.sources.iter().map(|p| p.reference.clone());
+            if let Some(seen) = cursor.seen.get_mut(&item.identity) {
+                seen.extend(references);
+                additional_sources.push(item);
                 continue;
             }
             if items.len() < r.page_size {
-                cursor.seen.insert(item.identity.clone());
+                cursor.seen.insert(item.identity.clone(), references.collect());
                 items.push(item);
             } else {
                 retained_refs.extend(item.sources.into_iter().map(|s| s.reference));
@@ -880,21 +722,20 @@ impl Catalog {
             buffer.retain(|s| retained_refs.contains(&s.reference));
         }
         ensure!(
-            r.cursor.is_some()
-                || !items.is_empty()
+            !items.is_empty()
+                || !additional_sources.is_empty()
                 || successful
                 || !issues
                     .iter()
                     .any(|i| matches!(i, Issue::SourceFailed(_, _))),
             CatalogError::AllSourcesFailed
         );
-        let more = !cursor.buffer.is_empty()
-            || !cursor.local_exhausted
-            || cursor.platform_buffers.values().any(|b| !b.is_empty())
+        let more = cursor.platform_buffers.values().any(|b| !b.is_empty())
             || cursor.exhausted.len() < 2;
         Ok(Outcome {
             value: SearchPage {
                 items,
+                additional_sources,
                 cursor: more.then_some(cursor),
                 estimated_total: (!has_query && estimated > 0).then_some(estimated),
             },
@@ -927,7 +768,7 @@ impl Catalog {
         installed: &[(File, Target)],
     ) -> Result<Outcome<UpdateReport>> {
         let mut report = UpdateReport::default();
-        let mut issues = self.issues();
+        let mut issues = Vec::new();
         let mut successful = 0;
         for (file, target) in installed {
             let channels = if file.channel == Channel::Alpha {
@@ -1038,7 +879,7 @@ impl Catalog {
         }
         Ok(Outcome {
             value: graph,
-            issues: self.issues(),
+            issues: Vec::new(),
         })
     }
 }
@@ -1063,7 +904,7 @@ mod domain_tests {
                 self.calls.lock().unwrap().push(format!("{p:?}:{path}"));
                 let version = |id: &str, channel: &str, date: &str, deps: Value| json!({"id":id,"project_id":"project","name":id,"version_number":id,"version_type":channel,"date_published":date,"game_versions":["1.21.1"],"loaders":["neoforge"],"files":[{"filename":format!("{id}.jar"),"size":3,"url":"https://cdn.modrinth.com/a.jar","hashes":{"sha1":"a9993e364706816aba3e25717850c26c9cd0d89d"}}],"dependencies":deps});
                 Ok(match path {
-                    "project/project/version" => json!([
+                    "project/other/version" | "project/project/version" => json!([
                         version("release", "release", "2026-02-01T00:00:00Z", json!([])),
                         version("beta", "beta", "2026-03-01T00:00:00Z", json!([])),
                         version("alpha", "alpha", "2026-04-01T00:00:00Z", json!([]))
@@ -1108,7 +949,6 @@ mod domain_tests {
             Catalog::with_transport(
                 tr.clone(),
                 transport::HttpTransport::new(http, false),
-                std::env::temp_dir().join(format!("missing-{}", uuid::Uuid::now_v7())),
             ),
             tr,
         )
@@ -1136,9 +976,17 @@ mod domain_tests {
         }
     }
     #[tokio::test]
+    async fn files_from_a_different_project_are_rejected_before_caching() {
+        let (c, _) = setup();
+        let other = ProjectRef { platform: Platform::Modrinth, id: "other".into() };
+        let error = c.file_list(&other, &target(), 0, 10).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::InvalidResponse(Platform::Modrinth))));
+    }
+
+    #[tokio::test]
     async fn complete_file_list_is_cached_across_pages_and_channels() {
         let (c, tr) = setup();
-        let item = c.group(vec![project()]).unwrap().remove(0);
+        let item = Catalog::group(vec![project()]).remove(0);
         let mut r = FileRequest {
             item,
             target: target(),
@@ -1202,6 +1050,131 @@ mod domain_tests {
         assert_eq!(empty.nodes.len(), 1);
         assert!(empty.edges.is_empty());
     }
+    #[test]
+    fn only_a_confirmed_pair_of_mods_shares_one_display_card() {
+        use Platform::{CurseForge as Cf, Modrinth as Mr};
+        let source = |platform, id: &str, slug: &str| Project {
+            reference: ProjectRef { platform, id: id.into() },
+            slug: slug.into(),
+            name: format!("Platform {id}"),
+            summary: format!("Summary {id}"),
+            ..project()
+        };
+        let cf = source(Cf, "42", "applied-energistics-2");
+        let mr = source(Mr, "AE", "AE2");
+        let grouped = Catalog::group(vec![cf.clone(), mr.clone(), cf.clone()]);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].name, mr.name);
+        assert_eq!(grouped[0].summary, mr.summary);
+        assert_eq!(grouped[0].primary, mr.reference);
+        assert_eq!(grouped[0].sources.len(), 2);
+        assert_eq!(grouped[0].sources[1].reference, cf.reference);
+        for (left, right) in [
+            ("chalk", "chalk"),
+            ("create", "create-fabric"),
+            ("advanced-machines", "advanced-machines-uuum"),
+            ("rdi-unmapped-test", "rdi-unmapped-test"),
+        ] {
+            let cards = Catalog::group(vec![source(Cf, "42", left), source(Mr, "AE", right)]);
+            assert_eq!(cards.len(), 2, "{left} / {right}");
+        }
+        let reused = source(Cf, "43", &cf.slug);
+        assert_eq!(Catalog::group(vec![cf.clone(), reused]).len(), 2);
+        for kind in [ContentType::ResourcePack, ContentType::ShaderPack] {
+            let other = Project { kind, ..mr.clone() };
+            assert_eq!(Catalog::group(vec![cf.clone(), other]).len(), 2);
+        }
+    }
+
+    struct SearchResults {
+        expected: &'static str,
+        fail: Vec<Platform>,
+    }
+
+    impl transport::Transport for SearchResults {
+        fn request<'a>(
+            &'a self,
+            p: Platform,
+            _: reqwest::Method,
+            path: &'a str,
+            query: Vec<(String, String)>,
+            _: Option<Value>,
+        ) -> transport::TransportFuture<'a> {
+            Box::pin(async move {
+                let param = |name| query.iter().find(|(k, _)| k == name).unwrap().1.as_str();
+                let cf = p == Platform::CurseForge;
+                assert_eq!(param(if cf { "searchFilter" } else { "query" }), self.expected);
+                if self.fail.contains(&p) {
+                    return Err(CatalogError::Timeout.into());
+                }
+                Ok(match path {
+                    "search" => json!({"hits":[{"project_id":"Create","slug":"create","title":"Create","project_type":"mod","downloads":20}],"total_hits":1}),
+                    "mods/search" => {
+                        let (id, slug) = match param("index") {
+                            "0" => (41, "create-fabric"),
+                            "1" => (42, "create"),
+                            "2" => (42, "create"),
+                            "3" => (43, "create"),
+                            _ => panic!("unexpected offset"),
+                        };
+                        json!({"data":[{"id":id,"slug":slug,"name":slug,"classId":6}],"pagination":{"totalCount":4}})
+                    }
+                    _ => panic!("unexpected request: {path}"),
+                })
+            })
+        }
+    }
+
+    fn search_fixture(expected: &'static str, fail: Vec<Platform>) -> (Catalog, SearchRequest) {
+        let tr = Arc::new(SearchResults { expected, fail });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = Catalog::with_transport(tr, transport::HttpTransport::new(http, false));
+        let request = SearchRequest {
+            query: expected.into(),
+            target: target(),
+            sort: Sort::Relevance,
+            page_size: 1,
+            cursor: None,
+        };
+        (catalog, request)
+    }
+
+    #[tokio::test]
+    async fn search_preserves_late_sources_without_repeating_cards_or_losing_next_pages() {
+        let (c, mut request) = search_fixture("机械动力", vec![]);
+        let mut ids = Vec::new();
+        let mut extra = Vec::new();
+        loop {
+            let page = c.search(&request).await.unwrap().value;
+            assert!(page.estimated_total.is_none());
+            ids.extend(page.items.into_iter().map(|m| m.primary.id));
+            extra.extend(page.additional_sources);
+            request.cursor = page.cursor;
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids, ["Create", "41", "43"]);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].identity, "pair:create");
+        assert_eq!(extra[0].primary.id, "42");
+    }
+
+    #[tokio::test]
+    async fn empty_search_survives_one_platform_failure_and_reports_total_failure() {
+        use Platform::{CurseForge as Cf, Modrinth as Mr};
+        for failed in [Cf, Mr] {
+            let (c, request) = search_fixture("", vec![failed]);
+            let result = c.search(&request).await.unwrap();
+            assert!(matches!(&result.issues[..], [Issue::SourceFailed(p, _)] if *p == failed));
+            assert_ne!(result.value.items[0].primary.platform, failed);
+            assert!(result.value.estimated_total.is_some());
+        }
+        let (c, request) = search_fixture("中文", vec![Cf, Mr]);
+        let error = c.search(&request).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::AllSourcesFailed)));
+    }
+
     #[tokio::test]
     async fn search_cursor_has_no_duplicates_and_rejects_changed_query() {
         let (c, _) = setup();
@@ -1225,7 +1198,7 @@ mod domain_tests {
     #[tokio::test]
     async fn details_changelog_and_release_to_beta() {
         let (c, tr) = setup();
-        let item = c.group(vec![project()]).unwrap().remove(0);
+        let item = Catalog::group(vec![project()]).remove(0);
         assert_eq!(
             c.get_details(&item).await.unwrap().value.description,
             "details"
@@ -1300,7 +1273,7 @@ mod disk_tests {
     }
     fn catalog(tr: Arc<Projects>, db: &Path) -> Catalog {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        Catalog::with_transport(tr, transport::HttpTransport::new(http, false), std::env::temp_dir().join(format!("missing-{}", uuid::Uuid::now_v7())))
+        Catalog::with_transport(tr, transport::HttpTransport::new(http, false))
             .with_disk_cache(db)
     }
     fn refs() -> Vec<ProjectRef> {

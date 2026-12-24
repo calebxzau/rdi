@@ -14,7 +14,7 @@ use rdi_update_format::Platform;
 use std::path::PathBuf;
 
 const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-arm64>] --cargo-toml <launcher Cargo.toml> --launcher <bin> \
-[--dxcompiler <dll> --dxc-license <txt>] --license <txt> --game-runtime <dir> --mod-catalog <db> \
+[--dxcompiler <dll> --dxc-license <txt>] --license <txt> --game-runtime <dir> \
 --out <client.tar.zst>
        rdi-release prepare --package <client.tar.zst> [--installer <exe>] --platform <id> --version <version> --mirror <dir> --out <dir>
        rdi-release publish --prepared <dir> --platform <id> --version <version> --mirror <dir> [--updater <dir>]
@@ -95,7 +95,6 @@ fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
         dxc_license: options.take_optional("--dxc-license"),
         license: options.take("--license")?,
         game_runtime: options.take("--game-runtime")?,
-        mod_catalog: options.take("--mod-catalog")?,
     };
     let out = options.take("--out")?;
     options.finish()?;

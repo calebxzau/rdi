@@ -30,6 +30,10 @@ import time
 from pathlib import Path
 
 
+LEGACY_CATALOG = "runtime/mod_catalog.db"
+RUNTIME_LICENSE = "runtime/LICENSE.txt"
+
+
 def sha1_file(path: Path) -> str:
     h = hashlib.sha1()
     with path.open("rb") as f:
@@ -259,6 +263,35 @@ def verify_all_files(install: Path, manifest: dict) -> None:
             raise RuntimeError(f"Hash mismatch for {entry['path']}: got {actual}, want {entry['sha1']}")
 
 
+def self_check(install: Path, entry: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(install / entry), "--self-check", "--require-runtime"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+
+
+def stop_relaunched_windows_launcher(launcher: Path) -> None:
+    if os.name != "nt":
+        return
+    # The rollback parent has exited. Match the absolute path of this isolated copy.
+    subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='start.exe'\" | "
+            "Where-Object { $_.ExecutablePath -eq $env:RDI_UPDATE_E2E_ROLLBACK_ENTRY } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId }",
+        ],
+        env={**os.environ, "RDI_UPDATE_E2E_ROLLBACK_ENTRY": str(launcher)},
+        check=True,
+        timeout=30,
+    )
+
+
 def write_player_sentinels(install: Path) -> tuple[bytes, bytes]:
     cfg = b"# player config sentinel\n"
     db = b"sqlite-player-sentinel-bytes"
@@ -331,16 +364,31 @@ def main() -> int:
         manifest_a = json.loads((mirror / platform / f"{ver_a}.json").read_text(encoding="utf-8"))
         manifest_b = json.loads((mirror / platform / f"{ver_b}.json").read_text(encoding="utf-8"))
         sha_a = next(f["sha1"] for f in manifest_a["files"] if f["path"] == entry)
-        sha_b = next(f["sha1"] for f in manifest_b["files"] if f["path"] == entry)
+        launcher_b = next(f for f in manifest_b["files"] if f["path"] == entry)
+        sha_b = launcher_b["sha1"]
+        launcher_patch = next((patch for patch in launcher_b["patches"] if patch["from"] == sha_a), None)
+        catalog_a = next((f for f in manifest_a["files"] if f["path"] == LEGACY_CATALOG), None)
+        catalog_b = next((f for f in manifest_b["files"] if f["path"] == LEGACY_CATALOG), None)
+        retiring_catalog = catalog_a is not None and catalog_b is None
         report["versionA"] = ver_a
         report["versionB"] = ver_b
         report["launcherSha1A"] = sha_a
         report["launcherSha1B"] = sha_b
+        report["retiresCatalog"] = retiring_catalog
 
         server = MirrorServer(mirror)
         install_unicode = work / "RDI 测试安装 空格" / "rdi"
         unrelated_cwd = work / "unrelated-cwd"
         unrelated_cwd.mkdir(parents=True, exist_ok=True)
+
+        def upgrade_applied(install: Path) -> bool:
+            installed = install / "runtime/installed.json"
+            return (
+                installed.is_file()
+                and json.loads(installed.read_text(encoding="utf-8")).get("version") == ver_b
+                and (install / "runtime/update-pending.json").is_file()
+            )
+
         try:
             # 1. Self-check from unrelated CWD + A -> B delta upgrade + first-frame confirmation.
             def scenario_a_to_b():
@@ -348,13 +396,7 @@ def main() -> int:
                 cfg, db = write_player_sentinels(install_unicode)
 
                 # Verify CWD-independent --self-check --require-runtime before any network call.
-                sc = subprocess.run(
-                    [str(install_unicode / entry), "--self-check", "--require-runtime"],
-                    cwd=str(unrelated_cwd),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
+                sc = self_check(install_unicode, entry, unrelated_cwd)
                 if sc.returncode != 0:
                     raise RuntimeError(f"self-check failed ({sc.returncode}): {sc.stderr}")
                 assert_player_sentinels(install_unicode, cfg, db)
@@ -363,18 +405,7 @@ def main() -> int:
                 server.take_requests()
                 proc_a = spawn_launcher(install_unicode, platform, server.base_url, unrelated_cwd)
                 try:
-                    def upgraded():
-                        inst = install_unicode / "runtime/installed.json"
-                        if not inst.is_file():
-                            return False
-                        data = json.loads(inst.read_text(encoding="utf-8"))
-                        return (
-                            data.get("version") == ver_b
-                            and (install_unicode / "runtime/update-pending.json").is_file()
-                            and (install_unicode / f"{entry}.old").is_file()
-                        )
-
-                    wait_for(upgraded, timeout=180, label="A -> B update applied")
+                    wait_for(lambda: upgrade_applied(install_unicode), timeout=180, label="A -> B update applied")
                 finally:
                     stop_proc(proc_a)
                     shutil.copy2(install_unicode / "logs/launcher.log", args.out / "01-a-to-b.log")
@@ -383,10 +414,16 @@ def main() -> int:
                 patch_reqs = [r for r in reqs if r["path"].startswith("/update2/patch/")]
                 blob_reqs = [r for r in reqs if r["path"].startswith("/update2/blob/")]
                 downloaded_bytes = sum(r["bytes"] for r in patch_reqs + blob_reqs)
-                whole_launcher_bytes = next(f["zstSize"] for f in manifest_b["files"] if f["path"] == entry)
-                if not patch_reqs:
-                    raise RuntimeError(f"Expected patch download, got requests: {reqs}")
+                whole_launcher_bytes = launcher_b["zstSize"]
+                if launcher_patch is not None:
+                    patch_path = f"/update2/patch/{sha_a}-{sha_b}"
+                    if not any(r["path"] == patch_path and r["status"] == 200 for r in patch_reqs):
+                        raise RuntimeError(f"Expected launcher patch download, got requests: {reqs}")
+                elif not retiring_catalog or not any(r["path"] == f"/update2/blob/{sha_b}" for r in blob_reqs):
+                    raise RuntimeError(f"Expected launcher patch or catalog retirement blob, got requests: {reqs}")
                 verify_all_files(install_unicode, manifest_b)
+                if retiring_catalog and sha1_file(install_unicode / LEGACY_CATALOG) != catalog_a["sha1"]:
+                    raise RuntimeError("Legacy catalog changed before the new launcher was confirmed")
                 if sha1_file(install_unicode / f"{entry}.old") != sha_a:
                     raise RuntimeError("Backup .old hash does not match version A")
                 if platform != "windows-x64":
@@ -417,7 +454,7 @@ def main() -> int:
                     "wholeLauncherZstBytes": whole_launcher_bytes,
                 }
 
-            run_check("A -> B delta upgrade, CWD independence, spaces/Chinese path and first-frame confirm", scenario_a_to_b)
+            run_check("A -> B upgrade, CWD independence, spaces/Chinese path and first-frame confirm", scenario_a_to_b)
 
             # 2. Repeat check on B (zero downloads) + damaged file repair on B.
             def scenario_repeat_and_repair():
@@ -437,16 +474,21 @@ def main() -> int:
                 dl = [r for r in reqs if r["path"].startswith(("/update2/blob/", "/update2/patch/"))]
                 if dl:
                     raise RuntimeError(f"Repeat check on B downloaded unexpectedly: {dl}")
+                if retiring_catalog and (install_unicode / LEGACY_CATALOG).exists():
+                    raise RuntimeError("Obsolete catalog still present after confirmation and another start")
 
-                # Corrupt mod_catalog.db and confirm B repairs it automatically.
-                catalog = install_unicode / "runtime/mod_catalog.db"
-                expected_sha = next(f["sha1"] for f in manifest_b["files"] if f["path"] == "runtime/mod_catalog.db")
-                catalog.write_bytes(b"corrupted-catalog")
+                # Corrupt a managed runtime license and verify the updater restores its published hash.
+                license_file = install_unicode / RUNTIME_LICENSE
+                expected_sha = next(f["sha1"] for f in manifest_b["files"] if f["path"] == RUNTIME_LICENSE)
+                license_file.write_bytes(b"corrupted license")
+                (install_unicode / "logs/launcher.log").unlink(missing_ok=True)
                 proc2 = spawn_launcher(install_unicode, platform, server.base_url, unrelated_cwd)
                 try:
-                    wait_for(lambda: sha1_file(catalog) == expected_sha, timeout=120, label="damaged mod_catalog.db repaired")
+                    wait_for(lambda: "启动器更新检查结束" in read_log(install_unicode), timeout=120, label="license repair settled")
                 finally:
                     stop_proc(proc2)
+                if sha1_file(license_file) != expected_sha:
+                    raise RuntimeError("runtime/LICENSE.txt was not restored to its published hash")
                 return {"repeatRequests": [r["path"] for r in reqs], "repaired": True}
 
             run_check("Repeat check on B downloads nothing and damaged file is repaired", scenario_repeat_and_repair)
@@ -458,25 +500,33 @@ def main() -> int:
                 cfg, db = write_player_sentinels(inst)
                 server.clear_overrides()
                 server.take_requests()
-                b_entry = next(f for f in manifest_b["files"] if f["path"] == entry)
-                if not b_entry["patches"]:
-                    raise RuntimeError("No patch in manifest B to corrupt")
-                pair = f"{b_entry['patches'][0]['from']}-{b_entry['sha1']}"
+                if launcher_patch is None:
+                    raise RuntimeError("No launcher patch from A to B to corrupt")
+                pair = f"{sha_a}-{sha_b}"
                 # Same length as advertised patch so download finishes and zstd decode fails.
-                server.override_patch[pair] = b"X" * int(b_entry["patches"][0]["size"])
+                server.override_patch[pair] = b"X" * int(launcher_patch["size"])
                 proc = spawn_launcher(inst, platform, server.base_url, unrelated_cwd)
                 try:
-                    wait_for(lambda: sha1_file(inst / entry) == sha_b, timeout=180, label="fallback blob applied")
+                    wait_for(lambda: upgrade_applied(inst), timeout=180, label="fallback blob applied")
                 finally:
                     stop_proc(proc)
                 reqs = server.take_requests()
                 paths = [r["path"] for r in reqs]
                 if f"/update2/patch/{pair}" not in paths or f"/update2/blob/{sha_b}" not in paths:
                     raise RuntimeError(f"Expected patch then blob fallback, got {paths}")
+                verify_all_files(inst, manifest_b)
                 assert_player_sentinels(inst, cfg, db)
                 return {"requests": paths}
 
-            run_check("Corrupt patch falls back to full blob", scenario_corrupt_patch_fallback)
+            if retiring_catalog and launcher_patch is None:
+                print("SKIP  Corrupt patch fallback: no launcher patch for this legacy catalog transition")
+                report["checks"].append({
+                    "check": "Corrupt patch falls back to full blob",
+                    "result": "skip",
+                    "detail": "No launcher patch published for this legacy catalog transition",
+                })
+            else:
+                run_check("Corrupt patch falls back to full blob", scenario_corrupt_patch_fallback)
 
             # 4. Corrupt full blob & wrong-platform manifest keep original binary & player data intact.
             def scenario_corrupt_blob_and_wrong_platform():
@@ -519,53 +569,88 @@ def main() -> int:
 
             run_check("Corrupt full blob and wrong-platform manifest do not touch install", scenario_corrupt_blob_and_wrong_platform)
 
-            # 5. Three failed starts trigger rollback, restore runtime manifest, reconcile installed.json and skip B.
+            def scenario_staged_self_check_failure():
+                inst = work / "case-self-check-failure"
+                extract_pkg(args.rdi_release, platform, args.pkg_a, inst)
+                cfg, db = write_player_sentinels(inst)
+                server.clear_overrides()
+                missing_license = {**manifest_b, "files": [f for f in manifest_b["files"] if f["path"] != RUNTIME_LICENSE]}
+                server.override_latest[platform] = json.dumps({"code": 0, "msg": "", "data": missing_license}).encode()
+                proc = spawn_launcher(inst, platform, server.base_url, unrelated_cwd)
+                try:
+                    wait_for(lambda: "启动器更新检查结束" in read_log(inst), timeout=180, label="staged self-check rejected")
+                finally:
+                    stop_proc(proc)
+                log = read_log(inst)
+                if "新版启动器自检没有通过" not in log or RUNTIME_LICENSE not in log:
+                    raise RuntimeError(f"Expected missing-license self-check failure, got:\n{log[-1500:]}")
+                if (inst / "runtime/update-pending.json").exists():
+                    raise RuntimeError("Staged self-check failure left a pending install")
+                verify_all_files(inst, manifest_a)
+                assert_player_sentinels(inst, cfg, db)
+                return "A remains intact after staged B rejected a missing license"
+
+            run_check("Staged self-check protects A when B lacks a required file", scenario_staged_self_check_failure)
+
+            def scenario_fresh_b_self_check():
+                inst = work / "case-fresh-b"
+                extract_pkg(args.rdi_release, platform, args.pkg_b, inst)
+                verify_all_files(inst, manifest_b)
+                if catalog_b is None and (inst / LEGACY_CATALOG).exists():
+                    raise RuntimeError("Fresh B unexpectedly contains the legacy catalog")
+                sc = self_check(inst, entry, unrelated_cwd)
+                if sc.returncode != 0:
+                    raise RuntimeError(f"Fresh B self-check failed ({sc.returncode}): {sc.stderr}")
+                runtime = inst / "runtime/game-runtime"
+                runtime_manifest = json.loads((runtime / "manifest.json").read_text(encoding="utf-8"))
+                (runtime / runtime_manifest["mediaNative"]).unlink()
+                sc = self_check(inst, entry, unrelated_cwd)
+                if sc.returncode == 0:
+                    raise RuntimeError("B self-check accepted a missing required runtime JAR")
+                return {"hasLegacyCatalog": catalog_b is not None, "missingJarRejected": True}
+
+            run_check("Fresh B passes self-check and rejects a missing runtime JAR", scenario_fresh_b_self_check)
+
+            # Start B with two previous failed starts recorded in the pending update from A.
             def scenario_rollback():
                 inst = work / "case-rollback"
-                extract_pkg(args.rdi_release, platform, args.pkg_b, inst)
+                extract_pkg(args.rdi_release, platform, args.pkg_a, inst)
                 cfg, db = write_player_sentinels(inst)
-                # Put A binary as backup and A's installed.json/runtime manifest as rollback state, starts=2.
-                tmp_a = work / "tmp-a-for-rollback"
-                installed_a = extract_pkg(args.rdi_release, platform, args.pkg_a, tmp_a)
-                shutil.copy2(tmp_a / entry, inst / f"{entry}.old")
-                shutil.copy2(
-                    tmp_a / "runtime/game-runtime/manifest.json",
-                    inst / "runtime/game-runtime/manifest.json.prev",
-                )
-                # Ensure all A jars exist alongside B jars so restored A can run cleanly.
-                for jar in (tmp_a / "runtime/game-runtime").rglob("*.jar"):
-                    rel = jar.relative_to(tmp_a)
-                    dst = inst / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    if not dst.exists():
-                        shutil.copy2(jar, dst)
-                # Also plant a stale ready.json for B to prove rollback clears it and does not loop!
-                (inst / "runtime/.staging").mkdir(parents=True, exist_ok=True)
-                (inst / "runtime/.staging/ready.json").write_text(json.dumps(manifest_b), encoding="utf-8")
-                pending = {
-                    "version": ver_b,
-                    "starts": 2,
-                    "swaps": [{"target": entry, "backup": f"{entry}.old", "oldSha1": sha_a, "newSha1": sha_b}],
-                    "rolledBack": False,
-                    "previousInstalled": installed_a,
-                }
-                (inst / "runtime/update-pending.json").write_text(json.dumps(pending), encoding="utf-8")
-
                 server.clear_overrides()
+                proc_a = spawn_launcher(inst, platform, server.base_url, unrelated_cwd)
+                try:
+                    wait_for(lambda: upgrade_applied(inst), timeout=180, label="A -> B applied before rollback")
+                finally:
+                    stop_proc(proc_a)
+                if retiring_catalog and sha1_file(inst / LEGACY_CATALOG) != catalog_a["sha1"]:
+                    raise RuntimeError("A's legacy catalog did not survive the upgrade")
+
+                pending_path = inst / "runtime/update-pending.json"
+                pending = json.loads(pending_path.read_text(encoding="utf-8"))
+                pending["starts"] = 2
+                pending_path.write_text(json.dumps(pending), encoding="utf-8")
+                # Also plant a stale ready.json for B to prove rollback clears it and does not loop!
+                ready = inst / "runtime/.staging/ready.json"
+                ready.parent.mkdir(parents=True, exist_ok=True)
+                ready.write_text(json.dumps(manifest_b), encoding="utf-8")
+
+                (inst / "logs/launcher.log").unlink(missing_ok=True)
                 proc = spawn_launcher(inst, platform, server.base_url, unrelated_cwd)
                 try:
                     def rolled_back():
-                        if sha1_file(inst / entry) != sha_a:
+                        try:
+                            if sha1_file(inst / entry) != sha_a:
+                                return False
+                        except FileNotFoundError:
                             return False
-                        p = json.loads((inst / "runtime/update-pending.json").read_text(encoding="utf-8"))
-                        return p.get("rolledBack") is True and not (inst / "runtime/.staging/ready.json").exists()
+                        p = json.loads(pending_path.read_text(encoding="utf-8"))
+                        return p.get("rolledBack") is True and not ready.exists()
 
                     wait_for(rolled_back, timeout=90, label="3rd start rollback completed")
-                    # Wait briefly so relaunched A does not re-apply skipped B.
-                    time.sleep(3)
+                    wait_for(lambda: "上次没能打开或没通过自检，不再安装" in read_log(inst), timeout=90, label="restored A skipped B")
                 finally:
                     stop_proc(proc)
-                    # Also stop any relaunched child holding the lock in inst.
+                    stop_relaunched_windows_launcher(inst / entry)
                     if (inst / "logs/launcher.log").is_file():
                         shutil.copy2(inst / "logs/launcher.log", args.out / "03-rollback.log")
 
@@ -574,6 +659,18 @@ def main() -> int:
                     raise RuntimeError(f"Expected reconciled installed.json version {ver_a}, got {installed_after['version']}")
                 if sha1_file(inst / entry) != sha_a:
                     raise RuntimeError("Rolled back binary did not stay on version A")
+                manifest_path = "runtime/game-runtime/manifest.json"
+                runtime_sha_a = next(f["sha1"] for f in manifest_a["files"] if f["path"] == manifest_path)
+                if sha1_file(inst / manifest_path) != runtime_sha_a:
+                    raise RuntimeError("Previous game runtime manifest was not restored")
+                if retiring_catalog:
+                    if sha1_file(inst / LEGACY_CATALOG) != catalog_a["sha1"]:
+                        raise RuntimeError("Rollback changed the previous catalog")
+                    if catalog_a["sha1"] != next(f["sha1"] for f in installed_after["files"] if f["path"] == LEGACY_CATALOG):
+                        raise RuntimeError("Rollback did not reconcile the catalog in installed.json")
+                    sc = self_check(inst, entry, unrelated_cwd)
+                    if sc.returncode != 0:
+                        raise RuntimeError(f"Restored A self-check failed ({sc.returncode}): {sc.stderr}")
                 assert_player_sentinels(inst, cfg, db)
                 return f"rolled back to {ver_a}, skipped {ver_b}, ready.json cleared"
 
@@ -617,7 +714,7 @@ def main() -> int:
         json.dumps(report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    failed = [c for c in report["checks"] if c["result"] != "pass"]
+    failed = [c for c in report["checks"] if c["result"] == "fail"]
     return 1 if failed else 0
 
 

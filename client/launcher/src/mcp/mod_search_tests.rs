@@ -100,7 +100,6 @@ fn deps(dir: &TestDir, runtime: &tokio::runtime::Runtime) -> Deps {
         catalog: Arc::new(Catalog::with_transport(
             Arc::new(Fixture),
             HttpTransport::new(http, false),
-            dir.join("absent.db"),
         )),
         runtime: runtime.handle().clone(),
     }
@@ -917,7 +916,6 @@ fn upgrade_requires_the_platform_digest() {
     deps.catalog = Arc::new(Catalog::with_transport(
         Arc::new(transport),
         HttpTransport::new(deps.server.http.clone(), false),
-        dir.join("absent.db"),
     ));
     let e = draft_mods::apply(
         &ctx.drafts,

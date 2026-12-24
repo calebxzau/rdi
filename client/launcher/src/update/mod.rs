@@ -63,7 +63,7 @@ pub enum State {
     Checking,
     Downloading { version: String, done: u64, total: u64 },
     UpToDate,
-    /// Installed. `restart`: some files (the launcher, DXC, the catalog) take effect from the next start.
+    /// Installed. `restart`: a startup file changed, such as the launcher or DXC.
     Updated { version: String, restart: bool },
     Failed(String),
 }
@@ -92,7 +92,10 @@ pub fn at_start(install: &Install) -> Option<PathBuf> {
     match pending::on_start(install) {
         Ok(pending::OnStart::Continue) => {}
         Ok(pending::OnStart::RolledBack { launcher }) => return Some(launcher),
-        Err(error) => tracing::error!(error = %format!("{error:#}"), "检查上次更新失败"),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "检查上次更新失败");
+            return None;
+        }
     }
     match apply::finish_at_start(install) {
         Ok(Some(applied)) => tracing::info!(complete = applied.complete, waiting = ?applied.waiting, "上次的更新已继续安装"),
@@ -118,7 +121,7 @@ pub fn relaunch(launcher: &Path) {
 }
 
 /// Runs inside `--self-check`: proves the binary starts on this architecture, passes GPU setup on
-/// Windows (unless `--software`), and validates the game runtime manifest and jars from either
+/// Windows (unless `--software`), validates the embedded slug map, and checks runtime files from
 /// `--check-plan <json>` (combined staged+installed view) or `<exe_dir>/runtime`.
 /// Touches no player data and makes no network requests.
 pub fn run_self_check(args: &[String]) -> Result<()> {
@@ -142,6 +145,7 @@ pub fn run_self_check(args: &[String]) -> Result<()> {
 
     crate::gpu_setup::self_check(software)?;
     let platform = Platform::current().context("当前运行平台不受启动器更新支持")?;
+    crate::catalog::slug_map::validate_embedded().context("内嵌Mod slug对照表无效")?;
 
     if let Some(plan_path) = plan_path {
         let bytes = std::fs::read(&plan_path)
@@ -165,7 +169,7 @@ pub fn run_self_check(args: &[String]) -> Result<()> {
 /// Validates the combined staged+installed file view without touching player data or network.
 pub fn verify_self_check_plan(platform: Platform, plan: &SelfCheckPlan) -> Result<()> {
     ensure!(plan.platform == platform.id(), "自检平台不匹配: {} != {}", plan.platform, platform.id());
-    for required in ["runtime/LICENSE.txt", "runtime/mod_catalog.db", apply::GAME_RUNTIME_MANIFEST] {
+    for required in ["runtime/LICENSE.txt", apply::GAME_RUNTIME_MANIFEST] {
         let path = plan.files.get(required).with_context(|| format!("更新计划缺少{required}"))?;
         let meta = std::fs::metadata(path).with_context(|| format!("自检缺少文件{required}: {}", path.display()))?;
         ensure!(meta.is_file() && meta.len() > 0, "自检文件缺失或为空: {required}");
@@ -181,7 +185,7 @@ pub fn verify_self_check_plan(platform: Platform, plan: &SelfCheckPlan) -> Resul
 }
 
 fn verify_installed_runtime(platform: Platform, runtime_dir: &Path) -> Result<()> {
-    for required in ["LICENSE.txt", "mod_catalog.db", "game-runtime/manifest.json"] {
+    for required in ["LICENSE.txt", "game-runtime/manifest.json"] {
         let path = runtime_dir.join(required);
         let meta = std::fs::metadata(&path).with_context(|| format!("缺少运行库文件: {}", path.display()))?;
         ensure!(meta.is_file() && meta.len() > 0, "运行库文件缺失或为空: {required}");

@@ -114,6 +114,11 @@ class ReleaseTest(unittest.TestCase):
             icon = Path(repo) / "client/launcher/assets/icon.ico"
             icon.parent.mkdir(parents=True)
             icon.write_bytes(b"dirty")
+            slug_map = icon.with_name("mod_slug_map.tsv.zst")
+            slug_map.write_bytes(b"dirty")
+            database = Path(repo) / "client/mod-catalog/src/main/resources/mod_catalog.db"
+            database.parent.mkdir(parents=True)
+            database.write_bytes(b"retired input")
             script = Path(repo) / "client/launcher/nix/rdi.sh"
             script.parent.mkdir(parents=True)
             script.write_bytes(b"dirty")
@@ -121,6 +126,8 @@ class ReleaseTest(unittest.TestCase):
                                              "--untracked-files=all", "--", *config.INPUTS], text=True)
             self.assertIn("icon.ico", dirty)
             self.assertIn("nix/rdi.sh", dirty)
+            self.assertIn(slug_map.name, dirty)
+            self.assertNotIn(database.name, dirty)
             with patch.object(config, "git", side_effect=[IDENTITY.sha, dirty]), self.assertRaises(ValueError):
                 self.cli("prepare windows-x64")
             self.tool.assert_not_called()
@@ -203,6 +210,10 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'", commands[2])
         self.assertIn("RDI_INSTALLER_PACKAGE", commands[3])
         self.assertIn(str(self.base / PACKAGE), commands[3])
+        pack = next(args.args for args in call.call_args_list if args.args[1] == "pack")
+        self.assertIn("--game-runtime", pack)
+        self.assertIn("--license", pack)
+        self.assertNotIn("--mod-catalog", pack)
 
     def test_partial_failures_and_recovery(self):
         self.ci.return_value.download.side_effect = OSError("CI failure")

@@ -4,7 +4,7 @@
 //! - Windows x64: `start.exe`, `dxcompiler.dll`, `LICENSE-LLVM.txt` in the install folder;
 //! - Linux x64 / macOS ARM64: `start` in the install folder;
 //! - All platforms: game runtime jars (in `<sha1前10位>/<jar>` folders), rewritten
-//!   `game-runtime/manifest.json`, `mod_catalog.db`, project `LICENSE.txt`, and `installed.json`
+//!   `game-runtime/manifest.json`, project `LICENSE.txt`, and `installed.json`
 //!   under `runtime/`.
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::{
@@ -22,7 +22,6 @@ use std::time::UNIX_EPOCH;
 const GAME_RUNTIME_DIR: &str = "runtime/game-runtime";
 const GAME_RUNTIME_MANIFEST_PATH: &str = "runtime/game-runtime/manifest.json";
 const LICENSE_PATH: &str = "runtime/LICENSE.txt";
-const MOD_CATALOG_PATH: &str = "runtime/mod_catalog.db";
 
 pub struct Inputs {
     pub platform: Platform,
@@ -32,7 +31,6 @@ pub struct Inputs {
     pub dxc_license: Option<PathBuf>,
     pub license: PathBuf,
     pub game_runtime: PathBuf,
-    pub mod_catalog: PathBuf,
 }
 
 /// One file of the package.
@@ -83,7 +81,6 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
     let mut items = vec![
         item(platform.launcher_entry(), LAUNCHER_SLOT, &inputs.launcher),
         item(LICENSE_PATH, "license", &inputs.license),
-        item(MOD_CATALOG_PATH, "mod-catalog", &inputs.mod_catalog),
     ];
     if platform.is_windows() {
         let dxcompiler = inputs.dxcompiler.as_deref().context("Windows安装包缺少--dxcompiler")?;
@@ -476,8 +473,8 @@ pub fn verify(path: &Path) -> Result<Installed> {
     verify_inner(path, false)
 }
 
-/// Full release package verification: everything in [`verify`], plus launcher binary architecture
-/// check and presence of `runtime/LICENSE.txt`, `runtime/mod_catalog.db` and `game-runtime/manifest.json`.
+/// Full release package verification also checks launcher architecture and required runtime files.
+/// Historical packages may include a Mod catalog, which is verified like any other installed file.
 pub fn verify_complete(path: &Path) -> Result<Installed> {
     verify_inner(path, true)
 }
@@ -523,7 +520,6 @@ fn verify_inner(path: &Path, complete: bool) -> Result<Installed> {
     }
     if complete {
         ensure!(read.entries.contains_key(LICENSE_PATH), "安装包缺少{LICENSE_PATH}");
-        ensure!(read.entries.contains_key(MOD_CATALOG_PATH), "安装包缺少{MOD_CATALOG_PATH}");
         if platform.is_windows() {
             ensure!(read.entries.contains_key("dxcompiler.dll"), "Windows安装包缺少dxcompiler.dll");
             ensure!(read.entries.contains_key("LICENSE-LLVM.txt"), "Windows安装包缺少LICENSE-LLVM.txt");
@@ -614,6 +610,8 @@ pub fn launcher_version(cargo_toml: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    const LEGACY_MOD_CATALOG_PATH: &str = "runtime/mod_catalog.db";
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -690,7 +688,6 @@ mod tests {
             dxc_license: platform.is_windows().then(|| write("LICENSE-LLVM.txt", b"llvm")),
             license: write("LICENSE", b"gpl"),
             game_runtime: dir.join("game-runtime"),
-            mod_catalog: write("mod_catalog.db", b"db"),
         }
     }
 
@@ -713,7 +710,7 @@ mod tests {
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("stale")));
-        assert_eq!(items.len(), 6 + 3);
+        assert_eq!(items.len(), 5 + 3);
         let slot = |path: &str| items.iter().find(|i| i.path.ends_with(path)).unwrap().slot.as_str();
         assert_eq!(slot("start.exe"), "launcher");
         assert_eq!(slot("/rdi-media-windows-x64.jar"), "rdi-media");
@@ -832,6 +829,8 @@ mod tests {
             assert_eq!(launcher.size, expected_bin.len() as u64);
             assert_eq!(launcher.slot, LAUNCHER_SLOT);
             let (_, entries) = read_package(&out).unwrap();
+            assert!(!entries.contains_key(LEGACY_MOD_CATALOG_PATH));
+            assert!(read.files.iter().all(|file| file.path != LEGACY_MOD_CATALOG_PATH));
             assert_eq!(entries[entry_name].mode, 0o755);
             for (path, info) in &entries {
                 if path != entry_name {
@@ -850,6 +849,53 @@ mod tests {
             assert!(extracted_dir.join(entry_name).is_file());
             assert!(extracted_dir.join(INSTALLED_PATH).is_file());
             assert!(extracted_dir.join(GAME_RUNTIME_MANIFEST_PATH).is_file());
+        }
+    }
+
+    #[test]
+    fn legacy_catalog_is_preserved_in_old_packages_and_omitted_from_new_manifests() {
+        use crate::publish::{KEEP_VERSIONS, publish_package};
+
+        let dir = TempDir::new("legacy-catalog");
+        let inputs = fixture(&dir.0);
+        let items = plan(&inputs).unwrap();
+        let mut legacy_items = items.clone();
+        let catalog = b"historical catalog";
+        legacy_items.push(Item {
+            path: LEGACY_MOD_CATALOG_PATH.into(),
+            slot: "mod-catalog".into(),
+            source: Source::Bytes(catalog.to_vec()),
+        });
+        let old = dir.0.join("old/client.tar.zst");
+        let installed = write_package(&legacy_items, inputs.platform, &inputs.version, &old).unwrap();
+        assert_eq!(verify_complete(&old).unwrap(), installed);
+
+        let extracted = dir.0.join("extracted");
+        assert_eq!(extract(&old, &extracted).unwrap(), installed);
+        assert_eq!(std::fs::read(extracted.join(LEGACY_MOD_CATALOG_PATH)).unwrap(), catalog);
+        let new = dir.0.join("new/client.tar.zst");
+        write_package(&items, inputs.platform, "6.8.6", &new).unwrap();
+
+        let mirror = dir.0.join("mirror");
+        let old_report = publish_package(&old, &installed, &mirror, KEEP_VERSIONS).unwrap();
+        let new_installed = verify_complete(&new).unwrap();
+        let new_report = publish_package(&new, &new_installed, &mirror, KEEP_VERSIONS).unwrap();
+        assert!(old_report.manifest.files.iter().any(|file| file.path == LEGACY_MOD_CATALOG_PATH));
+        assert!(new_report.manifest.files.iter().all(|file| file.path != LEGACY_MOD_CATALOG_PATH));
+    }
+
+    #[test]
+    fn complete_verification_still_requires_license_and_runtime() {
+        let dir = TempDir::new("required-files");
+        let inputs = fixture(&dir.0);
+        let items = plan(&inputs).unwrap();
+        let forgeguard = items.iter().find(|item| item.slot == "forgeguard").unwrap();
+        for missing in [LICENSE_PATH, GAME_RUNTIME_MANIFEST_PATH, &forgeguard.path] {
+            let incomplete: Vec<_> = items.iter().filter(|item| item.path != missing).cloned().collect();
+            let out = dir.0.join("client.tar.zst");
+            write_package(&incomplete, inputs.platform, &inputs.version, &out).unwrap();
+            let error = verify_complete(&out).unwrap_err();
+            assert!(format!("{error:#}").contains(missing), "{error:#}");
         }
     }
 

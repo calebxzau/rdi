@@ -92,11 +92,12 @@ impl ModCards {
             match result {
                 Ok(outcome) => {
                     for m in &missing {
-                        if let Some(found) = reference(m).and_then(|r| outcome.value.get(&r)) {
-                            let name = found.name_cn.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| found.name.clone());
+                        if let Some(project) = reference(m).and_then(|r| {
+                            outcome.value.get(&r)?.sources.iter().find(|p| p.reference == r)
+                        }) {
                             cards.insert(
                                 mods::key(m),
-                                Card { name: name.trim().to_owned(), intro: found.summary.clone(), icon: found.icons.first().cloned() },
+                                Card { name: project.name.trim().to_owned(), intro: project.summary.clone(), icon: project.icon.clone() },
                             );
                         }
                     }

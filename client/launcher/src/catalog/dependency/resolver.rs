@@ -100,10 +100,10 @@ impl Aliases {
             let mut candidates = projects.iter();
             if let (Some(other), None) = (candidates.next(), candidates.next()) {
                 let known = &releases[other];
-                if known
+                if !known
                     .counterpart_slug
                     .as_ref()
-                    .is_some_and(|slug| !slug.eq_ignore_ascii_case(&release.slug))
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(&release.slug))
                 {
                     continue;
                 }
@@ -364,6 +364,8 @@ async fn walk(
             if let Lookup::Project(project) = &key
                 && cache.get(&key).is_ok()
             {
+                // One automatic selection per confirmed project. Exact file requests use
+                // the separate fixed requirements, checked by file ID or digest.
                 auto.entry(aliases.group(project).clone()).or_insert(key);
             }
         }

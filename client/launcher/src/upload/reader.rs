@@ -13,7 +13,7 @@ use crate::pack_install::extras::{self, Content};
 use crate::pack_install::mods::{Mod, Side};
 use crate::tasks::Cancellation;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// `LoadProgress`.
@@ -31,8 +31,6 @@ pub struct Context<'a> {
     pub work_dir: PathBuf,
     pub cancel: Cancellation,
     pub progress: &'a (dyn Fn(Progress) + Sync),
-    /// CurseForge slugs to Modrinth slugs, `manifest::catalog_mr_slugs` in the launcher.
-    pub mr_slugs: &'a (dyn Fn(&BTreeSet<String>) -> BTreeMap<String, String> + Send + Sync),
 }
 
 impl Context<'_> {
@@ -819,7 +817,7 @@ fn load_from(ctx: &Context, summary: Summary, root: &Path) -> Result<Loaded> {
     let (mut mods, declared) = match (&index, &cf_manifest) {
         (Some(index), _) => {
             ctx.phase("解析Modrinth整合包索引");
-            let loaded = ctx.runtime.block_on(manifest::modrinth(&ctx.platforms, &index.files, fabric, ctx.mr_slugs))?;
+            let loaded = ctx.runtime.block_on(manifest::modrinth(&ctx.platforms, &index.files, fabric))?;
             let entries: Vec<IndexEntry> = index.files.iter().map(|f| IndexEntry { path: f.path.clone(), sha1: f.hashes.sha1.clone(), downloads: f.downloads.clone() }).collect();
             let marked = rules::mark_raw_replacements(loaded.mods, &entries, &raw_replacements);
             (rules::distinct(marked.into_iter().chain(embedded_mods).collect()), loaded.extras)

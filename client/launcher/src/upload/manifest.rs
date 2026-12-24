@@ -3,6 +3,7 @@
 //! `CurseForgeService.mapManifestEntriesToMods` / `mapManifestEntriesToContents` with
 //! `resolveManifestEntriesToContents`. The requests are in `platform`; the rules here are pure.
 use super::platform::{CfFile, CfMod, MrProject, MrVersion, Platforms};
+use crate::catalog::{Platform, slug_map};
 use crate::pack_install::extras::{self, Content, Kind};
 use crate::pack_install::mods::{Mod, Side};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -177,6 +178,15 @@ fn client_unsupported(file: &IndexFile) -> bool {
     file.env.as_ref().is_some_and(|e| e.client == EnvSide::Unsupported)
 }
 
+fn declared_cf_side(entry: &IndexFile, file: &CfFile, fabric: bool) -> Option<Side> {
+    let manifest = if fabric {
+        fabric_side(entry.env.as_ref())
+    } else {
+        None
+    };
+    manifest.or_else(|| file.side())
+}
+
 /// What the platforms said about a Modrinth index.
 #[derive(Default)]
 pub struct Lookups {
@@ -186,8 +196,7 @@ pub struct Lookups {
     pub projects: BTreeMap<String, MrProject>,
     /// By index into the files: the CurseForge file and project of an entry Modrinth does not know.
     pub fallback: BTreeMap<usize, (CfFile, CfMod)>,
-    pub cf_to_mr_slug: BTreeMap<String, String>,
-    /// By lower case slug.
+    /// Optional side declarations for the requested Modrinth counterpart slugs.
     pub mr_by_slug: BTreeMap<String, MrProject>,
 }
 
@@ -269,14 +278,17 @@ pub fn resolve(files: &[IndexFile], lookups: &Lookups, fabric: bool) -> Result<R
         ensure!(kind != Kind::Mod || project.class_id == Some(CfMod::CLASS_MOD), unresolved(&entry.path));
         ensure!(!project.slug.trim().is_empty(), unresolved(&entry.path));
         let slug = &project.slug;
-        let by_slug = |s: &str| lookups.mr_by_slug.get(&s.trim().to_lowercase()).map(MrProject::side);
-        let side = file
-            .side()
-            .or_else(|| lookups.cf_to_mr_slug.get(slug).and_then(|s| by_slug(s)))
-            .or_else(|| by_slug(slug))
-            .unwrap_or(Side::Unknown);
         if kind == Kind::Mod {
-            let side = if fabric { fabric_side(entry.env.as_ref()).unwrap_or(side) } else { side };
+            let side = declared_cf_side(entry, file, fabric)
+                .or_else(|| {
+                    let counterpart = slug_map::counterpart(Platform::CurseForge, slug)?;
+                    lookups
+                        .mr_by_slug
+                        .get(counterpart)
+                        .filter(|p| p.slug.eq_ignore_ascii_case(counterpart))
+                        .and_then(MrProject::declared_side)
+                })
+                .unwrap_or(Side::Unknown);
             mods.push(Mod {
                 platform: "cf".into(),
                 project_id: project.id.to_string(),
@@ -309,23 +321,17 @@ pub fn resolve(files: &[IndexFile], lookups: &Lookups, fabric: bool) -> Result<R
 }
 
 /// `loadParsedModpack` after the manifest checks: asks the platforms, then `resolve`.
-/// `mr_slugs` maps CurseForge slugs to Modrinth slugs (the launcher's mod catalog).
-pub async fn modrinth(
-    platforms: &Platforms,
-    files: &[IndexFile],
-    fabric: bool,
-    mr_slugs: &(dyn Fn(&BTreeSet<String>) -> BTreeMap<String, String> + Send + Sync),
-) -> Result<Resolution> {
-    let mut supported: Vec<usize> = Vec::new();
+pub async fn modrinth(platforms: &Platforms, files: &[IndexFile], fabric: bool) -> Result<Resolution> {
+    let mut supported = Vec::new();
     for (index, entry) in files.iter().enumerate() {
         let path = normalize_path(&entry.path)?;
         let Some(kind) = content_kind(&path) else { continue };
         if kind == Kind::Mod || !client_unsupported(entry) {
-            supported.push(index);
+            supported.push((index, kind));
         }
     }
     let mut hashes: Vec<String> = Vec::new();
-    for &index in &supported {
+    for &(index, _) in &supported {
         let sha1 = trimmed_sha1(&files[index]);
         if !hashes.contains(&sha1) {
             hashes.push(sha1);
@@ -338,7 +344,7 @@ pub async fn modrinth(
     let first_cf_id = |entry: &IndexFile| entry.downloads.iter().find_map(|u| cf_file_id(u));
     // Kotlin compares the untrimmed SHA-1 here, and the trimmed one below.
     let mut cf_ids: Vec<i64> = Vec::new();
-    for &index in &supported {
+    for &(index, _) in &supported {
         let entry = &files[index];
         let known = versions.get(&trimmed_sha1(entry)).is_some_and(|v| v.has_sha1(&entry.hashes.sha1));
         if !known && let Some(id) = first_cf_id(entry) && !cf_ids.contains(&id) {
@@ -355,7 +361,8 @@ pub async fn modrinth(
     let cf_projects: BTreeMap<i64, CfMod> = platforms.cf_mods(&cf_project_ids, false).await?.into_iter().map(|m| (m.id, m)).collect();
 
     let mut lookups = Lookups { versions, projects, ..Default::default() };
-    for &index in &supported {
+    let mut candidates = BTreeSet::new();
+    for (index, kind) in supported {
         let entry = &files[index];
         let sha1 = trimmed_sha1(entry);
         if lookups.versions.get(&sha1).is_some_and(|v| v.has_sha1(&sha1)) {
@@ -365,19 +372,30 @@ pub async fn modrinth(
         let file = cf_files.get(&id).ok_or_else(|| unresolved(&entry.path))?;
         ensure!(file.sha1() == sha1, "客户端文件SHA-1不匹配: {} (file {})", entry.path, file.id);
         let project = cf_projects.get(&file.mod_id).ok_or_else(|| unresolved(&entry.path))?;
+        if kind == Kind::Mod
+            && project.class_id == Some(CfMod::CLASS_MOD)
+            && declared_cf_side(entry, file, fabric).is_none()
+            && let Some(counterpart) = slug_map::counterpart(Platform::CurseForge, &project.slug)
+        {
+            candidates.insert(counterpart);
+        }
         lookups.fallback.insert(index, (file.clone(), project.clone()));
     }
-    let cf_slugs: BTreeSet<String> = lookups.fallback.values().map(|(_, p)| p.slug.clone()).collect();
-    lookups.cf_to_mr_slug = mr_slugs(&cf_slugs);
-    let mut candidates: Vec<String> = Vec::new();
-    for (_, project) in lookups.fallback.values() {
-        for slug in [lookups.cf_to_mr_slug.get(&project.slug), Some(&project.slug)].into_iter().flatten() {
-            if !slug.trim().is_empty() && !candidates.contains(slug) {
-                candidates.push(slug.clone());
-            }
+    let requested: Vec<String> = candidates.iter().map(|slug| (*slug).to_owned()).collect();
+    match platforms.mr_projects(&requested).await {
+        Ok(projects) => {
+            lookups.mr_by_slug = projects
+                .into_iter()
+                .filter_map(|project| {
+                    let slug = project.slug.to_ascii_lowercase();
+                    candidates.contains(slug.as_str()).then_some((slug, project))
+                })
+                .collect();
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "查询Modrinth对应项目的端声明失败");
         }
     }
-    lookups.mr_by_slug = platforms.mr_projects(&candidates).await?.into_iter().map(|p| (p.slug.trim().to_lowercase(), p)).collect();
     resolve(files, &lookups, fabric)
 }
 
@@ -483,28 +501,6 @@ pub async fn curse_forge_extras(platforms: &Platforms, files: &[CfManifestFile])
     let projects: BTreeMap<i64, CfMod> = platforms.cf_mods(&project_ids, false).await?.into_iter().map(|m| (m.id, m)).collect();
     let infos: BTreeMap<i64, CfFile> = platforms.cf_files(&file_ids).await?.into_iter().map(|f| (f.id, f)).collect();
     resolve_cf_extras(files, &projects, &infos)
-}
-
-/// The slug map `modrinth` needs, from the launcher's mod catalog: Kotlin
-/// `modCatalog.getMetadataOrEmpty`, so a catalog failure is an empty map.
-pub fn catalog_mr_slugs(catalog: &crate::catalog::Catalog, cf_slugs: &BTreeSet<String>) -> BTreeMap<String, String> {
-    use crate::catalog::models::Platform;
-    let refs: Vec<(Platform, String)> = cf_slugs.iter().map(|s| (Platform::CurseForge, s.clone())).collect();
-    let metadata = match catalog.get_metadata(&refs) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "读取Mod对照表失败，按没有对照处理");
-            return BTreeMap::new();
-        }
-    };
-    cf_slugs
-        .iter()
-        .filter_map(|slug| {
-            let found = metadata.get(&(Platform::CurseForge, slug.clone()))?;
-            let mr = found.projects.iter().find(|p| p.platform == Platform::Modrinth)?;
-            Some((slug.clone(), mr.slug.clone()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

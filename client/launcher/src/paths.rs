@@ -33,7 +33,7 @@ pub fn data_dir() -> PathBuf {
     )
 }
 
-/// `<install>/runtime` in the release layout: game runtime jars, `mod_catalog.db`, update state.
+/// `<install>/runtime` in the release layout: game runtime jars and update state.
 pub fn runtime_dir() -> Option<PathBuf> {
     install_dir().map(|dir| dir.join(RUNTIME_DIR))
 }

@@ -3,7 +3,7 @@
 //! replies of a page that was left, and a channel drained on the UI thread. The rules are in
 //! `content/`; downloads run as tasks in the shared task panel.
 use crate::{
-    AppWindow, Content, ContentCard, ContentFile, GalleryItem, ResourceCard,
+    AppWindow, Content, ContentCard, ContentFile, ContentSource, GalleryItem, ResourceCard,
     api::{Client, server::ServerApi},
     catalog::{
         Catalog,
@@ -66,6 +66,12 @@ struct ModDetail {
     latest_loading: bool,
     resolving: bool,
     dialog: Option<Dialog>,
+}
+
+#[derive(Clone)]
+struct ModSelection {
+    selected: ProjectRef,
+    sources: Vec<ProjectRef>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,6 +187,12 @@ fn platform_code(p: Platform) -> &'static str {
         Platform::Modrinth => "mr",
     }
 }
+fn platform_label(p: Platform) -> &'static str {
+    match p {
+        Platform::CurseForge => "CurseForge",
+        Platform::Modrinth => "Modrinth",
+    }
+}
 fn mod_key(r: &ProjectRef) -> String {
     format!("{}|{}", platform_code(r.platform), r.id)
 }
@@ -219,6 +231,8 @@ pub struct ContentUi {
     mods: Vec<Mod>,
     cursor: Option<SearchCursor>,
     resources: Vec<modrinth::Card>,
+    resource_offset: usize,
+    list_pages: i32,
     has_more: bool,
     searching: bool,
     more_loading: bool,
@@ -226,7 +240,7 @@ pub struct ContentUi {
     list_blocked: bool,
     /// The details' request number.
     dseq: u64,
-    history: Vec<ProjectRef>,
+    history: Vec<ModSelection>,
     detail: Option<ModDetail>,
     detail_error: String,
     notice: String,
@@ -278,6 +292,8 @@ impl ContentUi {
             mods: vec![],
             cursor: None,
             resources: vec![],
+            resource_offset: 0,
+            list_pages: 0,
             has_more: false,
             searching: false,
             more_loading: false,
@@ -367,7 +383,7 @@ impl ContentUi {
             "back-nav" => self.pending_nav.push("back"),
             "detail-back" => self.detail_back(&ui),
             "search" => {
-                self.query = global(&ui).get_query().trim().to_owned();
+                self.query = global(&ui).get_query().to_string();
                 self.search(&ui, true);
             }
             "more" => self.search(&ui, false),
@@ -386,10 +402,6 @@ impl ContentUi {
             }
             "dep" => {
                 if let Some(r) = parse_key(value) {
-                    if let Some(d) = &mut self.detail {
-                        d.dialog = None;
-                    }
-                    global(&ui).set_install_open(false);
                     self.open_mod(&ui, r);
                 }
             }
@@ -405,9 +417,14 @@ impl ContentUi {
                 self.include_alpha = !self.include_alpha;
                 self.render_resource(&ui);
             }
-            "mcmod" => {
-                if let Some(id) = self.detail.as_ref().and_then(|d| content::mcmod_id(&d.item)) {
-                    self.open_url(&format!("https://www.mcmod.cn/class/{id}.html"));
+            "mod-select-source" if screen == 2 => {
+                if let Some(project) = parse_key(value) {
+                    self.select_mod_source(&ui, project);
+                }
+            }
+            "mod-link" if screen == 2 => {
+                if let Some(url) = self.detail.as_ref().and_then(|d| Self::mod_link(&d.item)) {
+                    self.open_url(&url);
                 }
             }
             "show-other" => {
@@ -420,9 +437,9 @@ impl ContentUi {
             "install" => self.request_install(&ui, value),
             "install-cancel" => self.close_dialog(&ui),
             "install-submit" => self.submit(&ui),
-            "source" => {
-                if let Some(url) = self.project.as_ref().map(|p| p.source_url.clone()) {
-                    self.open_url(&url);
+            "source" if screen == 4 => {
+                if let Some(url) = self.project.as_ref().and_then(|p| p.source_url.as_deref()) {
+                    self.open_url(url);
                 }
             }
             "version" => self.install_version(&ui, value),
@@ -533,6 +550,8 @@ impl ContentUi {
             self.seq += 1;
             self.mods.clear();
             self.resources.clear();
+            self.resource_offset = 0;
+            self.list_pages = 0;
             self.cursor = None;
             self.has_more = false;
             self.searching = true;
@@ -559,7 +578,7 @@ impl ContentUi {
                 });
             }
             kind => {
-                let offset = if reset { 0 } else { self.resources.len() };
+                let offset = self.resource_offset;
                 let minecraft = target.minecraft().to_owned();
                 self.runtime.spawn(async move {
                     let result = async {
@@ -580,6 +599,7 @@ impl ContentUi {
         g.set_loading(self.searching);
         g.set_loading_more(self.more_loading);
         g.set_has_more(self.has_more && !self.list_blocked);
+        g.set_list_pages(self.list_pages);
         g.set_error(self.list_error.as_str().into());
         g.set_empty(if self.list_blocked { "".into() } else { format!("没有找到符合条件的{}", self.kind.label()).into() });
         if self.kind == Kind::Mods {
@@ -683,8 +703,37 @@ impl ContentUi {
     // ---- mod details ----
 
     fn open_mod(&mut self, ui: &AppWindow, r: ProjectRef) {
-        self.history.push(r);
+        let latest = self.detail.as_ref().and_then(|d| d.latest.as_ref()).map(|(_, details)| &details.deps);
+        let dialog = self.detail.as_ref().and_then(|d| d.dialog.as_ref()?.details.as_ref()).map(|details| &details.deps);
+        let sources = self.mods.iter()
+            .chain(latest.into_iter().flatten())
+            .chain(dialog.into_iter().flatten())
+            .find(|m| m.primary == r)
+            .map(|m| m.sources.iter().map(|p| p.reference.clone()).collect())
+            .unwrap_or_else(|| vec![r.clone()]);
+        self.history.push(ModSelection { selected: r, sources });
         self.load_mod(ui);
+    }
+
+    fn select_mod_source(&mut self, ui: &AppWindow, project: ProjectRef) {
+        let (Some(d), Some(selection)) = (&self.detail, self.history.last_mut()) else { return };
+        if d.dialog.is_some() || d.item.primary == project {
+            return;
+        }
+        let mut item = d.item.clone();
+        let include_alpha = d.include_alpha;
+        if !content::select_project(&mut item, &project) {
+            return;
+        }
+        selection.selected = project;
+        self.dseq += 1;
+        self.notice.clear();
+        self.observed.clear();
+        self.show_mod(ui, item, include_alpha);
+    }
+
+    fn mod_link(item: &Mod) -> Option<String> {
+        item.sources.iter().find(|p| p.reference == item.primary).and_then(content::mod_project_url)
     }
 
     fn detail_back(&mut self, ui: &AppWindow) {
@@ -697,7 +746,7 @@ impl ContentUi {
     }
 
     fn load_mod(&mut self, ui: &AppWindow) {
-        let (Some(r), Some(api)) = (self.history.last().cloned(), self.api.clone()) else { return };
+        let (Some(selection), Some(api)) = (self.history.last().cloned(), self.api.clone()) else { return };
         self.dseq += 1;
         self.detail = None;
         self.detail_error.clear();
@@ -711,13 +760,33 @@ impl ContentUi {
         let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
         self.runtime.spawn(async move {
             let result = async {
-                let found = catalog(cell, http).await?.get_mods(std::slice::from_ref(&r)).await?;
-                found.value.get(&r).cloned().ok_or_else(|| anyhow!("模组不存在"))
+                let found = catalog(cell, http).await?.get_mods(&selection.sources).await?;
+                let mut item = found.value.get(&selection.selected).cloned().ok_or_else(|| anyhow!("模组不存在"))?;
+                anyhow::ensure!(content::select_project(&mut item, &selection.selected), "模组来源信息缺失");
+                Ok(item)
             }
             .await;
             let _ = tx.send(Reply::Mod(seq, result));
         });
         self.render_detail(ui);
+    }
+
+    fn show_mod(&mut self, ui: &AppWindow, item: Mod, include_alpha: bool) {
+        self.detail = Some(ModDetail {
+            item,
+            files: vec![],
+            cursor: None,
+            include_alpha,
+            show_other: false,
+            files_loading: false,
+            more_loading: false,
+            latest: None,
+            latest_loading: false,
+            resolving: false,
+            dialog: None,
+        });
+        self.load_files(ui, true);
+        self.load_records();
     }
 
     fn load_files(&mut self, ui: &AppWindow, reset: bool) {
@@ -743,8 +812,10 @@ impl ContentUi {
             d.more_loading = true;
             d.cursor
         };
+        let mut item = d.item.clone();
+        item.sources.retain(|p| p.reference == item.primary);
         let request = FileRequest {
-            item: d.item.clone(),
+            item,
             target: ct,
             channels: if d.include_alpha { vec![Channel::Release, Channel::Beta, Channel::Alpha] } else { vec![Channel::Release, Channel::Beta] },
             page_size: 30,
@@ -795,7 +866,7 @@ impl ContentUi {
     fn file_status(&self, file: &File) -> &'static str {
         match &self.target {
             Some(Target::Local { version_id, .. }) => {
-                let task = self.tasks.latest_status(&status::mod_task_key(version_id, &file.project.id));
+                let task = self.tasks.latest_status(&status::mod_task_key(version_id, platform_code(file.project.platform), &file.project.id));
                 status::file_status(file, task, &self.records, &self.health, self.sessions.alive_count(version_id) > 0)
             }
             _ => "",
@@ -821,13 +892,22 @@ impl ContentUi {
             g.set_detail_loading(self.detail_error.is_empty());
             g.set_has_latest(false);
             g.set_files(Rc::new(VecModel::from(Vec::<ContentFile>::new())).into());
-            g.set_has_mcmod(false);
+            g.set_mod_link_label("".into());
+            g.set_mod_summary("".into());
+            g.set_mod_sources(Rc::new(VecModel::from(Vec::<ContentSource>::new())).into());
             g.set_busy(false);
             return;
         };
         g.set_detail_loading(false);
         g.set_title(content::display_name(&d.item).into());
-        g.set_has_mcmod(content::mcmod_id(&d.item).is_some());
+        g.set_mod_link_label(Self::mod_link(&d.item).map(|_| format!("打开{}", platform_label(d.item.primary.platform))).unwrap_or_default().into());
+        g.set_mod_summary(content::readable(&d.item.summary).into());
+        let sources: Vec<ContentSource> = d.item.sources.iter().map(|p| ContentSource {
+            key: mod_key(&p.reference).into(),
+            label: platform_label(p.reference.platform).into(),
+            selected: p.reference == d.item.primary,
+        }).collect();
+        g.set_mod_sources(Rc::new(VecModel::from(sources)).into());
         g.set_include_alpha(d.include_alpha);
         g.set_busy(d.files_loading || d.resolving);
         let latest = content::latest(&d.files).cloned();
@@ -970,7 +1050,7 @@ impl ContentUi {
         let api = self.api.clone()?;
         let (server, http) = (api.server().clone(), api.http.clone());
         let (cell, runtime, sessions) = (self.catalog.clone(), self.runtime.clone(), self.sessions.clone());
-        let key = status::mod_task_key(&version_id, &m.project_id);
+        let key = status::mod_task_key(&version_id, &m.platform, &m.project_id);
         Some(self.tasks.submit(&self.runtime, format!("安装1个Mod到{name}"), key, move |ctx| {
             let catalog = runtime.block_on(catalog(cell, http.clone()))?;
             let data = crate::paths::data_dir();
@@ -1020,19 +1100,14 @@ impl ContentUi {
         self.preview = None;
         self.records.clear();
         let id = self.project_id.clone();
+        let kind = self.kind;
         let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
         self.runtime.spawn(async move {
             let result = async {
                 let catalog = catalog(cell, http).await?;
                 let path = format!("project/{}", crate::pack_install::encode_segment(&id));
-                let mut project = modrinth::parse_project(&catalog.modrinth_get(&path, vec![]).await?)?;
+                let mut project = modrinth::parse_project(&catalog.modrinth_get(&path, vec![]).await?, kind)?;
                 project.versions = modrinth::parse_versions(&catalog.modrinth_get(&format!("{path}/version"), vec![]).await?)?;
-                // `ModCatalogLocalization.title`: the Chinese name when the index knows the slug.
-                if let Ok(found) = catalog.get_metadata(&[(Platform::Modrinth, project.slug.clone())])
-                    && let Some(name) = found.values().next().and_then(|m| m.name_cn.clone()).filter(|n| !n.trim().is_empty())
-                {
-                    project.title = name.trim().to_owned();
-                }
                 Ok(project)
             }
             .await;
@@ -1061,7 +1136,7 @@ impl ContentUi {
             return;
         };
         g.set_title(project.title.as_str().into());
-        g.set_has_source(true);
+        g.set_has_source(project.source_url.is_some());
         let record = records::find(&self.records, self.kind.record_type(), "modrinth", &project.id).cloned();
         let downloading = status::task_status(self.resource_task()) == Some(status::DOWNLOADING);
         let downloading_version = self
@@ -1190,8 +1265,18 @@ impl ContentUi {
                         }
                         let mut seen: HashSet<String> = self.mods.iter().map(|m| m.identity.clone()).collect();
                         self.mods.extend(outcome.value.items.into_iter().filter(|m| seen.insert(m.identity.clone())));
+                        for item in outcome.value.additional_sources {
+                            if let Some(shown) = self.mods.iter_mut().find(|m| m.identity == item.identity) {
+                                for source in item.sources {
+                                    if !shown.sources.iter().any(|p| p.reference == source.reference) {
+                                        shown.sources.push(source);
+                                    }
+                                }
+                            }
+                        }
                         self.cursor = outcome.value.cursor;
                         self.has_more = self.cursor.is_some();
+                        self.list_pages = self.list_pages.saturating_add(1);
                         if !outcome.issues.is_empty() {
                             self.list_error = "部分目录信息暂时不可用，已显示可用结果".into();
                         }
@@ -1216,8 +1301,11 @@ impl ContentUi {
                         if reset {
                             self.resources.clear();
                         }
-                        self.resources.extend(page.cards);
-                        self.has_more = page.has_more;
+                        let mut seen: HashSet<_> = self.resources.iter().map(|c| c.id.clone()).collect();
+                        self.resources.extend(page.cards.into_iter().filter(|c| seen.insert(c.id.clone())));
+                        self.has_more = page.next_offset.is_some();
+                        self.resource_offset = page.next_offset.unwrap_or_default();
+                        self.list_pages = self.list_pages.saturating_add(1);
                     }
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "加载资源包或光影包失败");
@@ -1232,23 +1320,7 @@ impl ContentUi {
             }
             Reply::Mod(seq, result) if seq == self.dseq => {
                 match result {
-                    Ok(item) => {
-                        self.detail = Some(ModDetail {
-                            item,
-                            files: vec![],
-                            cursor: None,
-                            include_alpha: false,
-                            show_other: false,
-                            files_loading: false,
-                            more_loading: false,
-                            latest: None,
-                            latest_loading: false,
-                            resolving: false,
-                            dialog: None,
-                        });
-                        self.load_files(ui, true);
-                        self.load_records();
-                    }
+                    Ok(item) => self.show_mod(ui, item, false),
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "加载模组详情失败");
                         self.detail_error = shown(&error);
@@ -1270,7 +1342,7 @@ impl ContentUi {
                         content::sort_files(&mut d.files);
                         d.cursor = outcome.value.cursor;
                         if !outcome.issues.is_empty() {
-                            self.notice = "部分目录信息暂时不可用，已自动选择可用结果".into();
+                            self.notice = "部分版本信息暂时不可用".into();
                         }
                         let after = content::latest(&d.files).map(|f| f.reference.clone());
                         if reset || after != before {
@@ -1399,7 +1471,9 @@ impl ContentUi {
         let Some((version_id, _, _)) = self.target.as_ref().and_then(Target::local) else { return };
         let version_id = version_id.to_owned();
         let keys: Vec<String> = match screen {
-            2 => self.detail.as_ref().map(|d| d.files.iter().map(|f| status::mod_task_key(&version_id, &f.project.id)).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default(),
+            2 => self.detail.as_ref().map(|d| &d.item.primary)
+                .map(|r| vec![status::mod_task_key(&version_id, platform_code(r.platform), &r.id)])
+                .unwrap_or_default(),
             4 => vec![status::resource_task_key(self.kind.dir(), &version_id, &self.project_id)],
             _ => return,
         };

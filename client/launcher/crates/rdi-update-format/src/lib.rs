@@ -109,6 +109,7 @@ impl Platform {
     }
 
     /// Files read once at startup whose changes take effect from the next start.
+    /// Keep the catalog path for historical releases that still deliver it.
     pub const fn loaded_at_start_files(self) -> &'static [&'static str] {
         match self {
             Self::WindowsX64 => &["start.exe", "dxcompiler.dll", "runtime/mod_catalog.db"],
@@ -619,6 +620,17 @@ mod tests {
         assert!(installed_linux.validate_for(Platform::LinuxX64).is_ok());
         assert!(installed_linux.validate_for(Platform::MacosArm64).is_err());
         assert!(installed_linux.validate_for(Platform::WindowsX64).is_err());
+    }
+
+    #[test]
+    fn catalog_is_optional_in_each_platform_manifest() {
+        let sha = "a".repeat(40);
+        for platform in Platform::ALL {
+            let mut release = manifest_for(platform, vec![file(platform.launcher_entry(), "launcher", &sha)]);
+            release.validate(platform.id()).unwrap();
+            release.files.push(file("runtime/mod_catalog.db", "mod-catalog", &sha));
+            release.validate(platform.id()).unwrap();
+        }
     }
 
     #[test]

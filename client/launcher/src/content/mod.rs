@@ -7,7 +7,7 @@ pub mod records;
 pub mod status;
 
 use crate::{
-    catalog::models::{self as catalog, Channel, DependencyGraph, DependencyRequirement, DependencyTarget, Environment, File, FileRef, Mod, Platform, Requirement},
+    catalog::models::{self as catalog, Channel, DependencyGraph, DependencyRequirement, DependencyTarget, Environment, File, FileRef, Mod, Platform, Project, ProjectRef, Requirement},
     digests::Algorithm,
     pack_install::mods::{self as legacy, Side},
 };
@@ -111,7 +111,7 @@ impl Target {
 /// `String.toReadableDescription`: no tags or iframes, one line, at most 350 characters.
 pub fn readable(text: &str) -> String {
     let mut out = String::new();
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     let mut i = 0;
     while i < text.len() {
         let rest = &lower[i..];
@@ -173,14 +173,42 @@ pub fn display_date(published: &str) -> String {
         .unwrap_or_else(|_| published.get(..10).unwrap_or(published).to_owned())
 }
 
-/// The catalog name a card shows: the Chinese name, else the name.
+/// The platform name, with the primary project's slug or ID as a fallback.
 pub fn display_name(m: &Mod) -> String {
-    m.name_cn.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(m.name.trim()).to_owned()
+    if !m.name.trim().is_empty() {
+        return m.name.trim().to_owned();
+    }
+    m.sources.iter().find(|p| p.reference == m.primary)
+        .map(|p| p.slug.trim())
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or(&m.primary.id)
+        .to_owned()
 }
 
-/// The MC百科 class id of a mod grouped by the identity index (`identity` is `mcmod:<id>`).
-pub fn mcmod_id(m: &Mod) -> Option<&str> {
-    m.identity.strip_prefix("mcmod:").filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+pub fn select_project(m: &mut Mod, reference: &ProjectRef) -> bool {
+    let Some(project) = m.sources.iter().find(|p| &p.reference == reference) else {
+        return false;
+    };
+    m.primary = project.reference.clone();
+    m.name = project.name.clone();
+    m.summary = project.summary.clone();
+    m.icons = project.icon.iter().cloned().collect();
+    m.environment = project.environment;
+    true
+}
+
+fn valid_project_slug(slug: &str) -> bool {
+    !slug.is_empty() && !matches!(slug, "." | "..")
+        && slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b','))
+}
+
+pub fn mod_project_url(project: &Project) -> Option<String> {
+    let base = match project.reference.platform {
+        Platform::CurseForge => "https://www.curseforge.com/minecraft/mc-mods",
+        Platform::Modrinth => "https://modrinth.com/mod",
+    };
+    let slug = project.slug.trim();
+    valid_project_slug(slug).then(|| format!("{base}/{slug}"))
 }
 
 /// A file's version line (`versionNumber ?: displayName`).
@@ -245,7 +273,8 @@ pub fn legacy_side(env: Environment) -> Side {
 
 /// `CatalogMod.toLegacyMod`: the mod as rooms and the install records know it.
 pub fn to_legacy(m: &Mod, file: &File, url: &str) -> Result<legacy::Mod> {
-    let source = m.sources.iter().find(|s| s.reference == file.project).or_else(|| m.sources.first()).ok_or_else(|| anyhow!("模组来源信息缺失"))?;
+    let source = m.sources.iter().find(|s| s.reference == file.project).ok_or_else(|| anyhow!("模组来源信息缺失"))?;
+    ensure!(file.reference.platform == file.project.platform, "模组文件与项目的平台不一致");
     let (platform, algorithm) = match file.reference.platform {
         Platform::CurseForge => ("cf", Algorithm::Murmur2),
         Platform::Modrinth => ("mr", Algorithm::Sha1),

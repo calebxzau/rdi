@@ -20,10 +20,6 @@ use std::{
 fn temp() -> crate::test_dir::TestDir {
     crate::test_dir::TestDir::new("j4b")
 }
-/// A path that is never created: the catalog only opens its identity index read-only.
-fn missing(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("j4b-missing-{}", uuid::Uuid::now_v7())).join(name)
-}
 fn fixture() -> Value {
     serde_json::from_str(include_str!("../protocol/fixtures/j4b.json")).unwrap()
 }
@@ -66,7 +62,6 @@ fn catalog() -> catalog::Catalog {
             calls: Default::default(),
         }),
         catalog::transport::HttpTransport::new(client(), false),
-        missing("missing.db"),
     )
 }
 #[test]
@@ -122,7 +117,6 @@ async fn shared_catalog_adapters_exact_hash_and_cache() {
     let c = catalog::Catalog::with_transport(
         tr.clone(),
         catalog::transport::HttpTransport::new(client(), false),
-        missing("missing"),
     );
     let r = catalog::FileRef {
         platform: Platform::CurseForge,
@@ -151,7 +145,7 @@ async fn shared_catalog_adapters_exact_hash_and_cache() {
         .await
         .unwrap();
     assert_eq!(files["a"].reference.id, "v1");
-    assert!(c.search_metadata("中文", 10).unwrap().is_empty());
+    assert!(first.issues.is_empty());
 }
 #[tokio::test]
 async fn kotlin_zip_corpus_and_chinese_names() {
@@ -502,38 +496,13 @@ fn real_catalog_smoke() {
 }
 
 #[test]
-fn bundled_identity_database_queries_are_read_only() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../mod-catalog/src/main/resources/mod_catalog.db");
-    let before = std::fs::metadata(&root).unwrap();
-    let c = catalog::Catalog::with_transport(
-        Arc::new(Fake {
-            calls: Default::default(),
-        }),
-        catalog::transport::HttpTransport::new(client(), false),
-        root.clone(),
-    );
-    let m = c
-        .get_metadata(&[
-            (Platform::Modrinth, "jei".into()),
-            (Platform::CurseForge, "jei".into()),
-        ])
-        .unwrap();
-    assert_eq!(m.len(), 2);
-    assert!(m.values().all(|m| m.mcmod_id == 459));
-    for (query, id) in [
-        ("机械动力", 2021),
-        ("gongyeshidai2", 2),
-        ("gysd2", 2),
-        ("Just Enough Items", 459),
-        ("jei", 459),
-    ] {
-        assert_eq!(c.search_metadata(query, 10).unwrap()[0].mcmod_id, id);
-    }
-    assert_eq!(
-        std::fs::metadata(root).unwrap().modified().unwrap(),
-        before.modified().unwrap()
-    );
+fn bundled_project_pairs_do_not_require_a_catalog_database() {
+    use catalog::slug_map::counterpart;
+    assert_eq!(counterpart(Platform::CurseForge, "jei"), Some("jei"));
+    assert_eq!(counterpart(Platform::Modrinth, "jei"), Some("jei"));
+    assert_eq!(counterpart(Platform::CurseForge, "applied-energistics-2"), Some("ae2"));
+    assert_eq!(counterpart(Platform::Modrinth, "ae2"), Some("applied-energistics-2"));
+    assert_eq!(counterpart(Platform::Modrinth, "机械动力"), None);
 }
 
 #[tokio::test]
@@ -780,7 +749,6 @@ async fn catalog_overlapping_files_are_single_flight() {
     let c = catalog::Catalog::with_transport(
         tr.clone(),
         catalog::transport::HttpTransport::new(client(), false),
-        missing("missing"),
     );
     let refs = [catalog::FileRef {
         platform: Platform::CurseForge,

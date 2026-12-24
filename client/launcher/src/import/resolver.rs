@@ -123,12 +123,14 @@ pub async fn resolve(
     let mut result = BTreeMap::new();
     for (key, file) in files {
         if let Some(project) = projects.get(&file.project)
-            && project
-                .sources
-                .iter()
-                .any(|p| p.reference == file.project && p.kind == ContentType::Mod)
+            .and_then(|m| m.sources.iter().find(|p| p.reference == file.project && p.kind == ContentType::Mod))
         {
-            result.insert(key,json!({"name":project.name_cn.as_ref().unwrap_or(&project.name),"detail":project.summary,"icon":project.icons.first().cloned().unwrap_or_default()}));
+            let name = project.name.trim();
+            result.insert(key, json!({
+                "name": if name.is_empty() { &file.filename } else { name },
+                "detail": project.summary,
+                "icon": project.icon.as_deref().unwrap_or_default(),
+            }));
         }
     }
     Ok(result)

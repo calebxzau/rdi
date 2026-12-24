@@ -6,7 +6,7 @@
 //!
 //! `runtime/update-skip.json`: a release whose new launcher failed its self-check. It is skipped
 //! the same way, so it is not downloaded and checked again at every start.
-use super::apply::{PREV_RUNTIME_MANIFEST, READY};
+use super::apply::{PREV_RUNTIME_MANIFEST, READY, read_ready};
 use super::local::{Install, remove_own, sha1_file, sync_dir, write_atomic};
 use anyhow::{Context, Result};
 use rdi_update_format::{INSTALLED_SCHEMA, Installed, InstalledFile, is_sha1};
@@ -104,10 +104,67 @@ pub enum OnStart {
     RolledBack { launcher: PathBuf },
 }
 
+/// Older Windows updaters can finish replacing the files before recording their backups.
+/// Recover this window only when the ready release and previous installed hashes identify both sides.
+fn recover_unrecorded_windows_swap(install: &Install) -> Result<Option<Pending>> {
+    if !install.platform.is_windows() || install.root.join(PENDING).exists() {
+        return Ok(None);
+    }
+    let Some(next) = read_ready(install) else { return Ok(None) };
+    let Some(previous) = install.read_installed() else { return Ok(None) };
+    if previous.version == next.version || is_skipped(install, &next.version) {
+        return Ok(None);
+    }
+
+    let mut swaps = Vec::new();
+    for &target in install.platform.swapped_files().iter().rev() {
+        let Some(old) = previous.files.iter().find(|f| f.path == target) else { continue };
+        let Some(new) = next.files.iter().find(|f| f.path == target) else { continue };
+        if old.sha1 == new.sha1 {
+            continue;
+        }
+        if sha1_file(&install.root.join(target))?.as_deref() != Some(new.sha1.as_str()) {
+            return Ok(None);
+        }
+        let Some(backup) = find_matching_backup(install, target, &old.sha1)? else { return Ok(None) };
+        swaps.push(Swap {
+            target: target.to_owned(),
+            backup,
+            old_sha1: old.sha1.clone(),
+            new_sha1: new.sha1.clone(),
+        });
+    }
+    if !swaps.iter().any(|swap| swap.target == install.platform.launcher_entry()) {
+        return Ok(None);
+    }
+    tracing::info!(version = %next.version, "已根据校验和恢复上次更新的回滚记录");
+    Ok(Some(Pending { version: next.version, swaps, previous_installed: Some(previous), ..Pending::default() }))
+}
+
+fn find_matching_backup(install: &Install, target: &str, old_sha1: &str) -> Result<Option<String>> {
+    for entry in std::fs::read_dir(&install.root)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if install.platform.is_allowed_backup_path(target, &name)
+            && entry.file_type()?.is_file()
+            && sha1_file(&entry.path())?.as_deref() == Some(old_sha1)
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Very early in startup: recognizes actual on-disk swap state by hash, counts starts of a new
 /// launcher, and rolls back on the third failed start. Idempotent across crashes.
 pub fn on_start(install: &Install) -> Result<OnStart> {
-    let Some(mut pending) = read(install) else { return Ok(OnStart::Continue) };
+    let mut pending = match read(install) {
+        Some(pending) => pending,
+        None => match recover_unrecorded_windows_swap(install)? {
+            Some(pending) => pending,
+            None => return Ok(OnStart::Continue),
+        },
+    };
     if pending.rolled_back {
         // Ensure a leftover ready.json can never re-apply a rolled-back release.
         remove_own(&install.root.join(READY));

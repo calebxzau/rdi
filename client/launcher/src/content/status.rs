@@ -20,9 +20,9 @@ pub const MISSING: &str = "文件缺失";
 pub const MODIFIED: &str = "文件已被修改";
 pub const RUNNING: &str = "运行中不可更新";
 
-/// `catalog-mod-local:<versionId>:<projectId>`.
-pub fn mod_task_key(version_id: &str, project_id: &str) -> String {
-    format!("catalog-mod-local:{version_id}:{project_id}")
+/// `catalog-mod-local:<versionId>:<platform>:<projectId>`.
+pub fn mod_task_key(version_id: &str, platform: &str, project_id: &str) -> String {
+    format!("catalog-mod-local:{version_id}:{platform}:{project_id}")
 }
 /// `modrinth-project-file:<dir>:<versionId>:<projectId>`.
 pub fn resource_task_key(dir: &str, version_id: &str, project_id: &str) -> String {

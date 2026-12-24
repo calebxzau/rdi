@@ -6,7 +6,7 @@ use super::server_pack::LoadedServer;
 use super::source::Summary;
 use super::tester::{self, Tests};
 use super::testrun::Target;
-use super::{FormChange, FormState, TargetChange, api, draft, jar_meta, manifest, platform, prepare, sides};
+use super::{FormChange, FormState, TargetChange, api, draft, jar_meta, platform, prepare, sides};
 use crate::pack_install::Deps;
 use crate::pack_install::mods::{Mod, Side};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -1000,7 +1000,7 @@ impl Drafts {
     }
 }
 
-/// Runs a pack reader with the launcher's catalog; returns the reader's warnings too.
+/// Runs a pack reader with the launcher's platform transport and returns its warnings.
 pub(super) fn read<T>(deps: &Deps, ctx: &crate::tasks::Context, work_dir: &Path, run: impl FnOnce(&reader::Context) -> Result<T>) -> (Result<T>, Vec<String>) {
     let warnings = Mutex::new(Vec::new());
     let progress = |p: reader::Progress| match p {
@@ -1011,15 +1011,12 @@ pub(super) fn read<T>(deps: &Deps, ctx: &crate::tasks::Context, work_dir: &Path,
             warnings.lock().unwrap_or_else(PoisonError::into_inner).push(text);
         }
     };
-    let catalog = deps.catalog.clone();
-    let slugs = move |asked: &BTreeSet<String>| manifest::catalog_mr_slugs(&catalog, asked);
     let rctx = reader::Context {
         runtime: deps.runtime.clone(),
         platforms: platform::Platforms::new(deps.catalog.transport()),
         work_dir: work_dir.to_path_buf(),
         cancel: ctx.cancel.clone(),
         progress: &progress,
-        mr_slugs: &slugs,
     };
     let result = run(&rctx);
     (result, warnings.into_inner().unwrap_or_else(PoisonError::into_inner))

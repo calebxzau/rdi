@@ -7,7 +7,7 @@ use crate::pack_install::mods::Side;
 use crate::test_dir::TestDir;
 use serde_json::{Value, json};
 use sha1::Digest as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -74,8 +74,7 @@ pub(super) fn with_ctx<T>(work: &Path, answer: impl Fn(&str, bool, &Value) -> Va
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let seen = Mutex::new(Vec::new());
     let progress = |p: Progress| seen.lock().unwrap().push(p);
-    let slugs = |_: &BTreeSet<String>| BTreeMap::new();
-    let ctx = Context { runtime: runtime.handle().clone(), platforms, work_dir: work.to_path_buf(), cancel: Default::default(), progress: &progress, mr_slugs: &slugs };
+    let ctx = Context { runtime: runtime.handle().clone(), platforms, work_dir: work.to_path_buf(), cancel: Default::default(), progress: &progress };
     let result = run(&ctx);
     let paths = fake.paths().into_iter().map(|(p, _)| p).collect();
     (result, seen.into_inner().unwrap(), paths)
@@ -295,7 +294,7 @@ fn curse_forge_folder_is_read_and_a_failed_read_leaves_nothing() {
     assert!(loaded.unwrap_err().to_string().starts_with("找不到整合包文件"));
 }
 
-/// Live: the whole read of a real pack through the launcher's catalog (transport and slug map).
+/// Live: the whole read of a real pack using platform requests and the embedded slug map.
 /// `RDI_UPLOAD_DUMP` names a JSON file for the mod and extra lists, to compare with Kotlin.
 #[test]
 #[ignore = "reads a real modpack named by RDI_UPLOAD_SAMPLE and asks Modrinth and CurseForge"]
@@ -303,21 +302,19 @@ fn real_pack_read() {
     let sample = PathBuf::from(std::env::var("RDI_UPLOAD_SAMPLE").expect("RDI_UPLOAD_SAMPLE"));
     let dir = TestDir::new("rdi-upload-live");
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap();
-    let catalog = crate::catalog::Catalog::new(http, &dir.join("data"));
+    let transport = crate::catalog::transport::HttpTransport::new(http, true);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let progress = |p: Progress| {
         if let Progress::Phase(text) | Progress::Warn(text) = p {
             println!("[进度] {text}");
         }
     };
-    let slugs = |asked: &BTreeSet<String>| super::manifest::catalog_mr_slugs(&catalog, asked);
     let ctx = Context {
         runtime: runtime.handle().clone(),
-        platforms: super::platform::Platforms::new(catalog.transport()),
+        platforms: super::platform::Platforms::new(std::sync::Arc::new(transport)),
         work_dir: dir.join("work"),
         cancel: Default::default(),
         progress: &progress,
-        mr_slugs: &slugs,
     };
     let started = std::time::Instant::now();
     let loaded = reader::load(&ctx, &sample).unwrap();

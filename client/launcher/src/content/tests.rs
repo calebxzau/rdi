@@ -54,7 +54,6 @@ fn catalog_mod(identity: &str, project: &str) -> Mod {
         primary: source.reference.clone(),
         sources: vec![source],
         name: "Just Enough Items".into(),
-        name_cn: Some(" 物品管理器 ".into()),
         summary: String::new(),
         icons: vec![],
         downloads: 1,
@@ -67,6 +66,7 @@ fn catalog_mod(identity: &str, project: &str) -> Mod {
 fn readable_text_drops_tags_and_shortens() {
     assert_eq!(readable("<p>Fix&amp;add</p><br/>more<IFRAME src=x>video</iframe>  end"), "Fix&add more end");
     assert_eq!(readable("a<br>b"), "a b");
+    assert_eq!(readable("İ字<br>End"), "İ字 End");
     assert_eq!(readable(&"字".repeat(400)).chars().count(), 350);
     assert_eq!(readable("   "), "");
 }
@@ -80,10 +80,31 @@ fn counts_dates_and_names() {
     assert_eq!(compact_cn(345_000_000), "3.45亿");
     assert_eq!(display_date("not a date"), "not a date");
     assert_eq!(display_date("2025-03-01T12:00:00Z"), "2025年3月1日");
-    let m = catalog_mod("mcmod:2489", "AANobbMI");
-    assert_eq!(display_name(&m), "物品管理器");
-    assert_eq!(mcmod_id(&m), Some("2489"));
-    assert_eq!(mcmod_id(&catalog_mod("modrinth:AANobbMI", "AANobbMI")), None);
+    let mut m = catalog_mod("modrinth:AANobbMI", "AANobbMI");
+    assert_eq!(display_name(&m), "Just Enough Items");
+    m.name = " ".into();
+    assert_eq!(display_name(&m), "jei");
+    m.sources[0].slug.clear();
+    assert_eq!(display_name(&m), "AANobbMI");
+}
+
+#[test]
+fn selected_project_owns_the_display_and_link() {
+    let mut m = catalog_mod("jei", "AANobbMI");
+    let mut cf = m.sources[0].clone();
+    cf.reference = ProjectRef { platform: Platform::CurseForge, id: "238222".into() };
+    cf.name = "Just Enough Items (JEI)".into();
+    cf.summary = "CurseForge description".into();
+    cf.icon = Some("https://example.com/cf-icon.png".into());
+    m.sources.push(cf.clone());
+    assert!(select_project(&mut m, &cf.reference));
+    assert_eq!(m.name, cf.name);
+    assert_eq!(m.summary, cf.summary);
+    assert_eq!(m.icons.first(), cf.icon.as_ref());
+    assert_eq!(m.sources.len(), 2);
+    assert_eq!(mod_project_url(&cf).as_deref(), Some("https://www.curseforge.com/minecraft/mc-mods/jei"));
+    cf.slug = "../invalid#link".into();
+    assert_eq!(mod_project_url(&cf), None);
 }
 
 #[test]
@@ -122,7 +143,7 @@ fn required_refs_follow_required_edges_only() {
 
 #[test]
 fn legacy_mod_uses_the_platform_hash_and_side() {
-    let m = catalog_mod("mcmod:1", "AANobbMI");
+    let mut m = catalog_mod("jei", "AANobbMI");
     let mut f = file(Platform::Modrinth, "AANobbMI", "abc", "", Channel::Release);
     let legacy = to_legacy(&m, &f, "https://cdn.modrinth.com/a.jar").unwrap();
     assert_eq!((legacy.platform.as_str(), legacy.slug.as_str(), legacy.file_id.as_str()), ("mr", "jei", "abc"));
@@ -130,7 +151,16 @@ fn legacy_mod_uses_the_platform_hash_and_side() {
     assert_eq!(legacy.side, Side::Client, "file Unknown falls back to the source environment");
     assert_eq!(legacy.download_urls, ["https://cdn.modrinth.com/a.jar"]);
     f.reference.platform = Platform::CurseForge;
-    assert_eq!(to_legacy(&m, &f, "u").unwrap().hash, "12345");
+    assert!(to_legacy(&m, &f, "u").is_err());
+    f.project = ProjectRef { platform: Platform::CurseForge, id: "238222".into() };
+    assert!(to_legacy(&m, &f, "u").is_err());
+    let mut curseforge = m.sources[0].clone();
+    curseforge.reference = f.project.clone();
+    curseforge.environment = Environment { client: Requirement::Unsupported, server: Requirement::Required };
+    curseforge.slug = "jei-cf".into();
+    m.sources.push(curseforge);
+    let legacy = to_legacy(&m, &f, "u").unwrap();
+    assert_eq!((legacy.hash.as_str(), legacy.slug.as_str(), legacy.side), ("12345", "jei-cf", Side::Server));
     f.digests.clear();
     assert!(to_legacy(&m, &f, "u").is_err());
     assert_eq!(legacy_side(Environment { client: Requirement::Unsupported, server: Requirement::Required }), Side::Server);
@@ -206,7 +236,7 @@ fn status_follows_task_then_records_then_running() {
     assert_eq!(status::file_status(&f, None, &[rec("v2")], &health, false), status::MISSING);
     assert!(status::installable(status::UPDATABLE) && status::installable(status::MISSING));
     assert!(!status::installable(status::INSTALLED) && !status::installable(status::DOWNLOADING) && !status::installable(status::RUNNING));
-    assert_eq!(status::mod_task_key("local_a", "p"), "catalog-mod-local:local_a:p");
+    assert_eq!(status::mod_task_key("local_a", "mr", "p"), "catalog-mod-local:local_a:mr:p");
     assert_eq!(status::resource_task_key("shaderpacks", "local_a", "p"), "modrinth-project-file:shaderpacks:local_a:p");
 }
 
@@ -329,21 +359,25 @@ fn modrinth_search_and_project_parsing() {
         &json!({"hits":[
             {"project_id":"a","project_type":"shader","title":"BSL","follows":1200,"icon_url":"i","gallery":["g1"]},
             {"project_id":"b","project_type":"mod","title":"x"},
-            {"project_id":"c","project_type":"shader","title":"C","featured_gallery":"f","gallery":["g"]}
+            {"project_id":"c","project_type":"shader","slug":"complementary","featured_gallery":"f","gallery":["g"]}
         ],"offset":0,"limit":20,"total_hits":21}),
         "shader",
     )
     .unwrap();
-    assert!(page.has_more);
+    assert_eq!(page.next_offset, Some(20));
     assert_eq!(page.cards.len(), 2);
     assert_eq!((page.cards[0].banner.as_deref(), page.cards[1].banner.as_deref()), (Some("g1"), Some("f")));
     assert_eq!(page.cards[0].follows, 1200);
+    assert_eq!(page.cards[1].title, "complementary");
     let project = modrinth::parse_project(&json!({"id":"P","slug":"bsl","title":"BSL","gallery":[
         {"url":"u2","featured":false,"ordering":1},{"url":"u3","featured":false,"ordering":0,"title":"t"},{"url":"u1","raw_url":"r1","featured":true,"ordering":5}
-    ]}))
+    ]}), Kind::Shaders)
     .unwrap();
     assert_eq!(project.gallery.iter().map(|g| g.url.as_str()).collect::<Vec<_>>(), ["u1", "u3", "u2"]);
-    assert_eq!(project.source_url, "https://modrinth.com/mod/bsl");
+    assert_eq!(project.source_url.as_deref(), Some("https://modrinth.com/shader/bsl"));
+    let resource = modrinth::parse_project(&json!({"id":"R","slug":"pack"}), Kind::ResourcePacks).unwrap();
+    assert_eq!(resource.title, "pack");
+    assert_eq!(resource.source_url.as_deref(), Some("https://modrinth.com/resourcepack/pack"));
     let versions = modrinth::parse_versions(&json!([
         {"id":"1","version_number":"1.0","version_type":"release","game_versions":["1.20.1"],"date_published":"2024-01-01T00:00:00Z",
          "files":[{"url":"u","filename":"a.zip","primary":false,"size":3,"hashes":{"sha1":"ABC"}},{"url":"p","filename":"p.zip","primary":true,"hashes":{}}]},

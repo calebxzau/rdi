@@ -394,14 +394,12 @@ pub fn match_jars(
         crate::upload::reader::Progress::Percent(..) => {}
         crate::upload::reader::Progress::Warn(text) => tracing::warn!(warning = %text, "匹配Mod警告"),
     };
-    let slugs = |asked: &std::collections::BTreeSet<String>| -> std::collections::BTreeMap<String, String> { crate::upload::manifest::catalog_mr_slugs(catalog, asked) };
     let ctx = crate::upload::reader::Context {
         runtime: runtime.clone(),
         platforms: crate::upload::platform::Platforms::new(catalog.transport()),
         work_dir: std::env::temp_dir(),
         cancel: Default::default(),
         progress: &progress,
-        mr_slugs: &slugs,
     };
     let (found, unmatched) = crate::upload::reader::match_jars(&ctx, &compatible)?;
     for path in unmatched {

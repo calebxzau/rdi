@@ -22,9 +22,7 @@ fn fixture() -> (TestDir, Install) {
             }],
         })
         .unwrap();
-    for file in ["mod_catalog.db", "LICENSE.txt"] {
-        fs::write(install.runtime().join(file), b"ok").unwrap();
-    }
+    fs::write(install.runtime().join("LICENSE.txt"), b"ok").unwrap();
     let media = format!("rdi-media-{}.jar", platform.media_platform());
     let zstd = format!("zstd-{}.jar", platform.zstd_classifier());
     let manifest = serde_json::json!({
@@ -105,7 +103,7 @@ fn incomplete_migration_update_or_runtime_preserves_lib() -> Result<()> {
         run(&install, never)?;
         fs::remove_file(path)?;
     }
-    fs::remove_file(install.runtime().join("mod_catalog.db"))?;
+    fs::remove_file(install.runtime().join("LICENSE.txt"))?;
     assert!(run(&install, never).is_err());
     fs::remove_file(install.runtime().join("installed.json"))?;
     run(&install, never)?;

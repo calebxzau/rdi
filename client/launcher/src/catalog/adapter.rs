@@ -520,6 +520,10 @@ impl Adapter {
             .iter()
             .map(|v| self.file(v, None))
             .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            files.iter().all(|file| file.project == *project),
+            CatalogError::InvalidResponse(self.platform)
+        );
         files.sort_by(|a, b| b.published.cmp(&a.published));
         let next = if cf {
             let p = &response["pagination"];
@@ -622,58 +626,6 @@ impl Adapter {
             ]
         };
         self.get(if cf { "mods/search" } else { "search" }, parameters).await
-    }
-    pub async fn resolve_slugs(
-        &self,
-        slugs: &[String],
-        target: &Target,
-    ) -> Result<BTreeMap<String, Project>> {
-        let mut result = BTreeMap::new();
-        if self.platform == Platform::Modrinth {
-            for chunk in slugs.chunks(50) {
-                let response = self
-                    .get("projects", vec![("ids".into(), json!(chunk).to_string())])
-                    .await?;
-                for v in array(&response) {
-                    if strings(&v["game_versions"]).contains(&target.minecraft)
-                        && strings(&v["loaders"]).contains(&target.loader.to_lowercase())
-                    {
-                        let p = self.project(v)?;
-                        if p.kind == ContentType::Mod {
-                            result.insert(p.slug.trim().to_lowercase(), p);
-                        }
-                    }
-                }
-            }
-        } else {
-            for slug in slugs {
-                let response = self
-                    .get(
-                        "mods/search",
-                        vec![
-                            ("gameId".into(), "432".into()),
-                            ("classId".into(), "6".into()),
-                            ("slug".into(), slug.clone()),
-                            ("gameVersion".into(), target.minecraft.clone()),
-                            (
-                                "modLoaderType".into(),
-                                cf_loader(&target.loader).to_string(),
-                            ),
-                            ("pageSize".into(), "1".into()),
-                        ],
-                    )
-                    .await?;
-                for v in array(&response["data"]) {
-                    let p = self.project(v)?;
-                    if p.kind == ContentType::Mod && p.slug.trim().eq_ignore_ascii_case(slug.trim())
-                    {
-                        result.insert(slug.trim().to_lowercase(), p);
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(result)
     }
     pub async fn details(&self, r: &ProjectRef) -> Result<Value> {
         let cf = self.platform == Platform::CurseForge;

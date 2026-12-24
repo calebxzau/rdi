@@ -2,12 +2,10 @@
 mod models;
 mod provider;
 mod resolver;
-mod slugs;
 
 pub(crate) use models::*;
 pub(crate) use provider::PlatformProvider;
 pub(crate) use resolver::resolve;
-use slugs::counterpart_slug;
 
 #[cfg(test)]
 mod live_tests;

@@ -183,6 +183,55 @@ async fn pages_curseforge_to_find_newest_beta_after_seen_alpha() {
 }
 
 #[tokio::test]
+async fn releases_only_expose_confirmed_counterparts_without_changing_file_identity() {
+    let cf = Platform::CurseForge;
+    let mr = Platform::Modrinth;
+    for (platform, slug, expected) in [
+        (cf, "CREATE", Some("create")),
+        (mr, "create", Some("create")),
+        (cf, "create-fabric", Some("create-fabric")),
+        (mr, "create-fabric", Some("create-fabric")),
+        (cf, "applied-energistics-2", Some("ae2")),
+        (mr, "ae2", Some("applied-energistics-2")),
+        (cf, "chalk", Some("chalk-mod")),
+        (mr, "chalk", Some("chalk-fabric")),
+        (cf, "advanced-machines", None),
+        (mr, "advanced-machines-uuum", None),
+        (mr, "no-offline-dependency-mapping-test", None),
+    ] {
+        let lookup = lookup(move |source, _, path, _, _| {
+            assert_eq!(source, platform);
+            match path {
+                "mods/42" => {
+                    let mut raw = cf_project();
+                    raw["data"]["slug"] = json!(slug);
+                    Ok(raw)
+                }
+                "mods/42/files" => Ok(json!({
+                    "data": [cf_file(101, 1, "2026-04-04T00:00:00Z")],
+                    "pagination": {"index": 0, "totalCount": 1}
+                })),
+                "project/project" => {
+                    let mut raw = mr_project("mod");
+                    raw["slug"] = json!(slug);
+                    Ok(raw)
+                }
+                "project/project/version" => Ok(json!([
+                    mr_file("native", "1", "release", "2026-04-04T00:00:00Z"),
+                ])),
+                _ => panic!("unexpected request {path}"),
+            }
+        });
+        let project = project(platform, if platform == cf { "42" } else { "project" });
+        let release = provider(&lookup).select_file(&project, &target()).await.unwrap();
+        assert_eq!(release.file.project, project);
+        assert_eq!(release.file.reference, file(platform, if platform == cf { "101" } else { "native" }));
+        assert_eq!(release.slug, slug);
+        assert_eq!(release.counterpart_slug.as_deref(), expected, "{platform:?} {slug}");
+    }
+}
+
+#[tokio::test]
 async fn alpha_only_returns_two_newest_candidates_without_selecting() {
     let lookup = lookup(|_, _, path, _, _| match path {
         "project/project" => Ok(mr_project("mod")),

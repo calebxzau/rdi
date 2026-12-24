@@ -2,16 +2,16 @@
 //! transport.
 use super::manifest::{self, CfManifestFile, IndexFile, Lookups};
 use super::platform::{CfFile, CfMod, MrProject, MrVersion, Platforms};
-use crate::catalog::models::Platform;
+use crate::catalog::{CatalogError, Platform};
 use crate::catalog::transport::{Transport, TransportFuture};
 use crate::pack_install::extras::Kind;
 use crate::pack_install::mods::Side;
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-type Answer = Box<dyn Fn(&str, bool, &Value) -> Value + Send + Sync>;
+type Answer = Box<dyn Fn(&str, bool, &Value) -> anyhow::Result<Value> + Send + Sync>;
 
 /// Answers by path; records `(path, official, body or query)`.
 pub(super) struct Fake {
@@ -21,10 +21,14 @@ pub(super) struct Fake {
 
 impl Fake {
     pub(super) fn platforms(answer: impl Fn(&str, bool, &Value) -> Value + Send + Sync + 'static) -> (Platforms, Arc<Fake>) {
+        Self::fallible_platforms(move |path, official, sent| Ok(answer(path, official, sent)))
+    }
+
+    fn fallible_platforms(answer: impl Fn(&str, bool, &Value) -> anyhow::Result<Value> + Send + Sync + 'static) -> (Platforms, Arc<Fake>) {
         let fake = Arc::new(Fake { calls: Mutex::new(vec![]), answer: Box::new(answer) });
         (Platforms::new(fake.clone()), fake)
     }
-    fn reply(&self, path: &str, official: bool, query: Vec<(String, String)>, body: Option<Value>) -> Value {
+    fn reply(&self, path: &str, official: bool, query: Vec<(String, String)>, body: Option<Value>) -> anyhow::Result<Value> {
         let sent = body.unwrap_or_else(|| json!(query.into_iter().collect::<BTreeMap<_, _>>()));
         self.calls.lock().unwrap().push((path.to_owned(), official, sent.clone()));
         (self.answer)(path, official, &sent)
@@ -37,11 +41,11 @@ impl Fake {
 impl Transport for Fake {
     fn request<'a>(&'a self, _: Platform, _: Method, path: &'a str, query: Vec<(String, String)>, body: Option<Value>) -> TransportFuture<'a> {
         let value = self.reply(path, false, query, body);
-        Box::pin(async move { Ok(value) })
+        Box::pin(async move { value })
     }
     fn request_official<'a>(&'a self, _: Platform, _: Method, path: &'a str, query: Vec<(String, String)>, body: Option<Value>) -> TransportFuture<'a> {
         let value = self.reply(path, true, query, body);
-        Box::pin(async move { Ok(value) })
+        Box::pin(async move { value })
     }
 }
 
@@ -139,10 +143,10 @@ fn modrinth_entries_become_mods_and_extras() {
     lookups.projects.insert("pb".into(), project("pb", "beta", "required", "unsupported"));
     lookups.projects.insert("pc".into(), project("pc", "pack", "required", "unsupported"));
     lookups.fallback.insert(5, (cf_file(1000001, 7, &sha('f'), &["Server"]), cf_mod(7, "seven", 6)));
-    lookups.fallback.insert(6, (cf_file(1000002, 8, &sha('1'), &[]), cf_mod(8, "eight", 6)));
-    lookups.fallback.insert(7, (cf_file(1000003, 9, &sha('2'), &[]), cf_mod(9, "nine", 6)));
-    lookups.cf_to_mr_slug.insert("eight".into(), "Eight-MR".into());
-    lookups.mr_by_slug.insert("eight-mr".into(), project("p8", "eight-mr", "unsupported", "required"));
+    lookups.fallback.insert(6, (cf_file(1000002, 8, &sha('1'), &[]), cf_mod(8, "Applied-Energistics-2", 6)));
+    lookups.fallback.insert(7, (cf_file(1000003, 9, &sha('2'), &[]), cf_mod(9, "advanced-machines", 6)));
+    lookups.mr_by_slug.insert("ae2".into(), project("p8", "AE2", "unsupported", "required"));
+    lookups.mr_by_slug.insert("advanced-machines-uuum".into(), project("p9", "advanced-machines-uuum", "required", "unsupported"));
 
     let resolved = manifest::resolve(&files, &lookups, false).unwrap();
     let mods: Vec<(&str, &str, &str, &str, Side)> = resolved.mods.iter().map(|m| (m.platform.as_str(), m.slug.as_str(), m.file_id.as_str(), m.hash.as_str(), m.side)).collect();
@@ -152,8 +156,8 @@ fn modrinth_entries_become_mods_and_extras() {
             ("mr", "alpha", "va", sha('a').as_str(), Side::Both),
             ("mr", "beta", "vb", sha('b').as_str(), Side::Client),
             ("cf", "seven", "1000001", "10000010", Side::Server),
-            ("cf", "eight", "1000002", "10000020", Side::Server),
-            ("cf", "nine", "1000003", "10000030", Side::Unknown),
+            ("cf", "Applied-Energistics-2", "1000002", "10000020", Side::Server),
+            ("cf", "advanced-machines", "1000003", "10000030", Side::Unknown),
         ]
     );
     assert_eq!(resolved.mods[0].download_urls, ["https://cdn.modrinth.com/a%20b.jar"]);
@@ -200,7 +204,7 @@ fn modrinth_entries_that_cannot_be_resolved_fail() {
 }
 
 #[test]
-fn modrinth_index_asks_the_platforms_in_kotlin_order() {
+fn modrinth_index_asks_for_only_the_verified_counterpart_after_exact_file_lookups() {
     let files = vec![
         entry("mods/a.jar", &sha('a'), None, &[]),
         entry("mods/cf.jar", &sha('f'), None, &["https://edge.forgecdn.net/files/1000/1/cf.jar"]),
@@ -209,16 +213,12 @@ fn modrinth_index_asks_the_platforms_in_kotlin_order() {
     let (platforms, fake) = Fake::platforms(|path, _, sent| match path {
         "version_files" => json!({sha('a'): {"id": "va", "project_id": "pa", "files": [{"url": "https://cdn.modrinth.com/a.jar", "hashes": {"sha1": sha('a')}}]}}),
         "projects" if sent["ids"] == json!("[\"pa\"]") => json!([{"id": "pa", "slug": "alpha", "client_side": "required", "server_side": "required"}]),
-        "projects" => json!([{"id": "p7", "slug": "seven-mr", "client_side": "required", "server_side": "unsupported"}]),
+        "projects" => json!([{"id": "p7", "slug": "ae2", "client_side": "required", "server_side": "unsupported"}]),
         "mods/files" => json!({"data": [{"id": 1000001, "modId": 7, "fileName": "cf.jar", "hashes": [{"value": sha('f'), "algo": 1}], "gameVersions": [], "fileFingerprint": 55}]}),
-        "mods" => json!({"data": [{"id": 7, "name": "Seven", "slug": "seven", "classId": 6}]}),
+        "mods" => json!({"data": [{"id": 7, "name": "Applied Energistics 2", "slug": "applied-energistics-2", "classId": 6}]}),
         other => panic!("unexpected {other}"),
     });
-    let slugs = |asked: &BTreeSet<String>| {
-        assert_eq!(asked.iter().collect::<Vec<_>>(), ["seven"]);
-        BTreeMap::from([("seven".to_owned(), "seven-mr".to_owned())])
-    };
-    let resolved = run(manifest::modrinth(&platforms, &files, false, &slugs)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &files, false)).unwrap();
     assert_eq!(resolved.mods.len(), 2);
     assert_eq!((resolved.mods[1].platform.as_str(), resolved.mods[1].hash.as_str(), resolved.mods[1].side), ("cf", "55", Side::Client));
     let calls = fake.calls.lock().unwrap();
@@ -227,7 +227,7 @@ fn modrinth_index_asks_the_platforms_in_kotlin_order() {
     assert_eq!(calls[0].2, json!({"hashes": [sha('a'), sha('f')], "algorithm": "sha1"}));
     assert_eq!(calls[2].2, json!({"fileIds": [1000001]}));
     assert_eq!(calls[3].2, json!({"modIds": [7], "filterPcOnly": false}));
-    assert_eq!(calls[4].2["ids"], json!("[\"seven-mr\",\"seven\"]"));
+    assert_eq!(calls[4].2["ids"], json!("[\"ae2\"]"));
     drop(calls);
 
     // An entry neither platform knows stops the read.
@@ -236,8 +236,95 @@ fn modrinth_index_asks_the_platforms_in_kotlin_order() {
         "version_files" => json!({}),
         _ => json!([]),
     });
-    let none = |_: &BTreeSet<String>| BTreeMap::new();
-    assert_eq!(run(manifest::modrinth(&platforms, &files, false, &none)).unwrap_err().to_string(), "无法解析整合包文件: mods/x.jar");
+    assert_eq!(run(manifest::modrinth(&platforms, &files, false)).unwrap_err().to_string(), "无法解析整合包文件: mods/x.jar");
+}
+
+#[test]
+fn modrinth_index_does_not_borrow_side_declarations_from_other_ports() {
+    let rows = [
+        ("create", 'a', None),
+        ("create-fabric", 'b', None),
+        ("advanced-machines", 'c', None),
+        ("chalk", 'd', None),
+        ("applied-energistics-2", 'e', Some(("required", "unsupported"))),
+        ("jei", 'f', None),
+        ("jade", '1', None),
+    ];
+    let files: Vec<_> = rows.iter().enumerate().map(|(index, (slug, hash, env))| {
+        let url = format!("https://edge.forgecdn.net/files/1000/{}/{slug}.jar", index + 1);
+        entry(&format!("mods/{slug}.jar"), &sha(*hash), *env, &[&url])
+    }).collect();
+    let (platforms, fake) = Fake::platforms(move |path, _, sent| match path {
+        "version_files" => json!({}),
+        "mods/files" => json!({"data": rows.iter().enumerate().map(|(index, (slug, hash, _))| {
+            let id = index + 1;
+            let versions = if matches!(*slug, "jei" | "applied-energistics-2") { &["Server"][..] } else { &[] };
+            json!({"id": 1000000 + id, "modId": id, "hashes": [{"value": sha(*hash), "algo": 1}],
+                "gameVersions": versions, "fileFingerprint": id * 10})
+        }).collect::<Vec<_>>()}),
+        "mods" => json!({"data": rows.iter().enumerate().map(|(index, (slug, _, _))|
+            json!({"id": index + 1, "slug": slug, "classId": 6})
+        ).collect::<Vec<_>>()}),
+        "projects" => {
+            assert_eq!(sent["ids"], json!("[\"chalk-mod\",\"create\",\"create-fabric\",\"jade\"]"));
+            json!([
+                {"id": "forge", "slug": "create", "client_side": "unsupported", "server_side": "required"},
+                {"id": "fabric", "slug": "create-fabric", "client_side": "required", "server_side": "unsupported"},
+                {"id": "other-author", "slug": "advanced-machines-uuum", "client_side": "required", "server_side": "unsupported"},
+                {"id": "other-chalk", "slug": "chalk", "client_side": "required", "server_side": "unsupported"},
+                {"id": "jade", "slug": "jade"}
+            ])
+        }
+        other => panic!("unexpected {other}"),
+    });
+
+    let resolved = run(manifest::modrinth(&platforms, &files, true)).unwrap();
+    assert_eq!(
+        resolved.mods.iter().map(|m| (m.slug.as_str(), m.side)).collect::<Vec<_>>(),
+        [
+            ("create", Side::Server),
+            ("create-fabric", Side::Client),
+            ("advanced-machines", Side::Unknown),
+            ("chalk", Side::Unknown),
+            ("applied-energistics-2", Side::Client),
+            ("jei", Side::Server),
+            ("jade", Side::Unknown),
+        ]
+    );
+    assert_eq!(fake.paths().iter().filter(|(path, _)| path == "projects").count(), 1);
+    for (index, m) in resolved.mods.iter().enumerate() {
+        assert_eq!(m.platform, "cf");
+        assert_eq!(m.project_id, (index + 1).to_string());
+        assert_eq!(m.file_id, (1000001 + index).to_string());
+        assert_eq!(m.hash, ((index + 1) * 10).to_string());
+        assert_eq!(m.download_urls, files[index].downloads);
+    }
+}
+
+#[test]
+fn counterpart_project_timeout_leaves_the_verified_curseforge_file_side_unknown() {
+    let files = [entry("mods/ae2.jar", &sha('a'), None, &["https://edge.forgecdn.net/files/1000/1/ae2.jar"])];
+    let (platforms, fake) = Fake::fallible_platforms(|path, _, sent| Ok(match path {
+        "version_files" => json!({}),
+        "mods/files" => json!({"data": [{"id": 1000001, "modId": 7, "hashes": [{"value": sha('a'), "algo": 1}], "fileFingerprint": 55}]}),
+        "mods" => json!({"data": [{"id": 7, "slug": "applied-energistics-2", "classId": 6}]}),
+        "projects" => {
+            assert_eq!(sent["ids"], json!("[\"ae2\"]"));
+            return Err(CatalogError::Timeout.into());
+        }
+        other => panic!("unexpected {other}"),
+    }));
+    let resolved = run(manifest::modrinth(&platforms, &files, false)).unwrap();
+    let [m] = resolved.mods.as_slice() else { panic!("expected the verified CurseForge file") };
+    assert_eq!((m.platform.as_str(), m.file_id.as_str(), m.hash.as_str(), m.side), ("cf", "1000001", "55", Side::Unknown));
+    assert_eq!(fake.paths().last().unwrap().0.as_str(), "projects");
+
+    let (platforms, _) = Fake::fallible_platforms(|path, _, _| {
+        assert_eq!(path, "version_files");
+        Err(CatalogError::Timeout.into())
+    });
+    let error = run(manifest::modrinth(&platforms, &files, false)).unwrap_err();
+    assert!(matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::Timeout)));
 }
 
 #[test]
@@ -329,9 +416,8 @@ fn real_pack_mods() {
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().unwrap();
     let transport = crate::catalog::transport::HttpTransport::new(http, true);
     let platforms = Platforms::new(Arc::new(transport));
-    let none = |_: &BTreeSet<String>| BTreeMap::new();
     let started = std::time::Instant::now();
-    let resolved = run(manifest::modrinth(&platforms, &index.files, false, &none)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &index.files, false)).unwrap();
     let count = |side: Side| resolved.mods.iter().filter(|m| m.side == side).count();
     println!(
         "{} {}: {} entries -> {} mods (mr {}, cf {}; both {}, client {}, server {}, unknown {}), {} extras, {:?}",

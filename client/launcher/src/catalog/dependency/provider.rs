@@ -5,6 +5,7 @@ use crate::catalog::{
     adapter::{file_channel, file_relation, text},
     lookup::{Details, Filters, Lookup, valid_minecraft},
     search::valid_id,
+    slug_map,
 };
 use crate::digests::{Algorithm, Digest};
 use chrono::{DateTime, FixedOffset};
@@ -43,7 +44,7 @@ impl<'a> PlatformProvider<'a> {
             .map_err(|error| source_failure(&error, "project_not_found"))
     }
 
-    async fn release(
+    fn release(
         &self,
         mut ranked: RankedFile,
         raw: &Value,
@@ -55,12 +56,9 @@ impl<'a> PlatformProvider<'a> {
         let file_dependency_owners =
             read_dependencies(&mut ranked.file, raw, &mut ranked.incomplete);
         self.check_deadline()?;
-        let counterpart_slug = tokio::time::timeout_at(
-            self.end,
-            super::counterpart_slug(project.reference.platform, &project.slug),
-        )
-        .await
-        .map_err(|_| Failure::new("timeout"))?;
+        let counterpart_slug =
+            slug_map::counterpart(project.reference.platform, &project.slug).map(str::to_owned);
+        self.check_deadline()?;
         Ok(Release {
             file: ranked.file,
             name: project.name.clone(),
@@ -91,7 +89,7 @@ impl Provider for PlatformProvider<'_> {
         }
         let ranked = read_file(actual, project, &raw, target)?;
         let details = self.project(&ranked.file.project).await?;
-        self.release(ranked, &raw, &details, false).await
+        self.release(ranked, &raw, &details, false)
     }
 
     async fn select_file(&self, project: &ProjectRef, target: &Target) -> Result<Release, Failure> {
@@ -154,7 +152,7 @@ impl Provider for PlatformProvider<'_> {
         }
         self.check_deadline()?;
         if let Some((ranked, raw)) = best {
-            return self.release(ranked, &raw, &details, incomplete).await;
+            return self.release(ranked, &raw, &details, incomplete);
         }
         let code = if incomplete {
             "incomplete_metadata"

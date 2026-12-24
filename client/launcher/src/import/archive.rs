@@ -400,11 +400,14 @@ pub async fn inspect(
                 file.project.id == pid,
                 "CurseForge项目与文件不匹配：{pid}/{fid}"
             );
-            let project = projects.get(&file.project);
+            let project = projects
+                .get(&file.project)
+                .and_then(|m| m.sources.iter().find(|p| p.reference == file.project));
             let name = project
-                .and_then(|m| m.name_cn.clone())
-                .or_else(|| project.map(|m| m.name.clone()))
-                .unwrap_or_else(|| file.name.clone());
+                .map(|p| p.name.trim())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&file.filename)
+                .to_owned();
             let source = match catalog.resolve_download(file) {
                 Ok(source) => source,
                 Err(error) => {
@@ -417,10 +420,7 @@ pub async fn inspect(
                     continue;
                 }
             };
-            let ty = project
-                .and_then(|m| m.sources.iter().find(|s| s.reference == file.project))
-                .map(|s| s.kind)
-                .unwrap_or(ContentType::Other);
+            let ty = project.map(|p| p.kind).unwrap_or(ContentType::Other);
             let dir = match ty {
                 ContentType::Mod => "mods",
                 ContentType::ResourcePack => "resourcepacks",
@@ -450,9 +450,9 @@ pub async fn inspect(
                 key,
                 target,
                 name,
-                summary: project.map(|m| m.summary.clone()).unwrap_or_default(),
+                summary: project.map(|p| p.summary.clone()).unwrap_or_default(),
                 icon: project
-                    .and_then(|m| m.icons.first().cloned())
+                    .and_then(|p| p.icon.clone())
                     .unwrap_or_default(),
                 size: file.size,
                 sha1,
@@ -530,13 +530,13 @@ pub async fn inspect(
                 catalog_target(file, &kind, &version, &loader, &target)?;
                 let project = projects
                     .get(&file.project)
+                    .and_then(|m| m.sources.iter().find(|p| p.reference == file.project))
                     .context("找不到Modrinth项目资料")?;
-                name = project
-                    .name_cn
-                    .clone()
-                    .unwrap_or_else(|| project.name.clone());
+                if !project.name.trim().is_empty() {
+                    name = project.name.trim().to_owned();
+                }
                 summary = project.summary.clone();
-                icon = project.icons.first().cloned().unwrap_or_default();
+                icon = project.icon.clone().unwrap_or_default();
                 let source = catalog.resolve_download(file)?;
                 valid_url(&source.url)?;
                 sources = vec![source];

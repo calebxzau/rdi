@@ -13,6 +13,7 @@ import { Theme } from "theme.slint";
 export struct ContentCard { key: string, name: string, downloads: string, summary: string, icon: image, has-icon: bool, initial: string }
 // One file or version: its name, the size/date/state line, and whether a click installs it.
 export struct ContentFile { key: string, name: string, detail: string, enabled: bool }
+export struct ContentSource { key: string, label: string, selected: bool }
 // One Modrinth search result (`ModrinthProjectCard`).
 export struct ResourceCard { key: string, title: string, follows: string, icon: image, has-icon: bool, banner: image, has-banner: bool, initial: string }
 export struct GalleryItem { key: string, image: image, loaded: bool }
@@ -27,6 +28,7 @@ export global Content {
     in-out property <bool> loading;
     in-out property <bool> loading-more;
     in-out property <bool> has-more;
+    in-out property <int> list-pages;
     // A list error line; the cards that did load stay.
     in-out property <string> error;
     in-out property <string> empty;
@@ -42,7 +44,9 @@ export global Content {
     // Files loading or a download being resolved.
     in-out property <bool> busy;
     in-out property <bool> include-alpha;
-    in-out property <bool> has-mcmod;
+    in-out property <[ContentSource]> mod-sources;
+    in-out property <string> mod-summary;
+    in-out property <string> mod-link-label;
     in-out property <bool> has-latest;
     in-out property <ContentFile> latest;
     in-out property <bool> latest-loading;
@@ -212,7 +216,7 @@ export component ContentModsPage inherits PageCard {
             mods-auto := AutoLoad {
                 near-end: -list.content-y + list.height >= list.rows * list.pitch - 160px;
                 can-load: Content.has-more && !Content.loading && !Content.loading-more;
-                count: Content.mods.length; reset: Content.loading;
+                count: Content.list-pages; reset: Content.loading;
                 load => { Content.action("more", ""); }
             }
             if Content.loading-more: LoadingState { x: 0px; y: list.rows * list.pitch + 6px; width: list.width; height: 40px; label: "正在加载更多…"; }
@@ -254,7 +258,7 @@ export component ContentResourcesPage inherits PageCard {
             resources-auto := AutoLoad {
                 near-end: -grid.content-y + grid.height >= grid.rows * grid.pitch - 160px;
                 can-load: Content.has-more && !Content.loading && !Content.loading-more;
-                count: Content.resources.length; reset: Content.loading;
+                count: Content.list-pages; reset: Content.loading;
                 load => { Content.action("more", ""); }
             }
             if Content.loading-more: LoadingState { x: 0px; y: grid.rows * grid.pitch + 6px; width: grid.width; height: 40px; label: "正在加载更多…"; }
@@ -277,8 +281,8 @@ export component ContentModDetailPage inherits PageCard {
                 GlassButton { label: "显示内测版"; glyph: Content.include-alpha ? "\u{f00c}" : ""; checked: Content.include-alpha;
                     enabled: !Content.detail-loading && Content.detail-error == ""; clicked => { Content.action("alpha", ""); } }
             }
-            if Content.has-mcmod: VerticalLayout { alignment: center;
-                CircleIconButton { glyph: "\u{f02d}"; accessible-label: "打开百科"; clicked => { Content.action("mcmod", ""); } hint: "打开百科"; }
+            if Content.mod-link-label != "": VerticalLayout { alignment: center;
+                CircleIconButton { glyph: "\u{f08e}"; accessible-label: Content.mod-link-label; clicked => { Content.action("mod-link", ""); } hint: Content.mod-link-label; }
             }
         }
         if Content.detail-loading: LoadingState { x: 20px; y: 70px; width: parent.width - 40px; height: parent.height - 86px; }
@@ -296,6 +300,14 @@ export component ContentModDetailPage inherits PageCard {
             content-height: max(self.height, self.grid-y + self.rows * self.pitch + 56px);
             head := VerticalLayout { x: 0px; y: 0px; width: body.width; height: self.preferred-height; spacing: 10px; padding-bottom: 10px;
                 if Content.notice != "": Text { text: Content.notice; color: #ba3434; wrap: word-wrap; }
+                if Content.mod-sources.length > 1: HorizontalLayout { spacing: 8px;
+                    for source in Content.mod-sources: GlassButton {
+                        label: source.label; checked: source.selected; enabled: !Content.install-open;
+                        clicked => { Content.action("mod-select-source", source.key); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if Content.mod-summary != "": Text { text: Content.mod-summary; color: Theme.ink; font-size: 14px; wrap: word-wrap; }
                 if Content.has-latest: Rectangle { background: #ffffffb0; border-radius: 12px; height: latest.preferred-height;
                     latest := VerticalLayout { padding: 14px; spacing: 8px;
                         HorizontalLayout { spacing: 8px; height: 40px;
