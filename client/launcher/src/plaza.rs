@@ -10,7 +10,6 @@ use crate::{
     rooms::mods,
 };
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
@@ -33,9 +32,8 @@ pub(crate) mod edit;
 pub(crate) mod model;
 mod upload_guide;
 
-use model::{BaseWorld, Detail, Version, can_manage, visible};
+use model::{BaseWorld, Detail, PAGE_SIZE, Page, Version, can_manage, next_offset, pack_id, visible, visible_versions};
 
-const PAGE_SIZE: usize = 60;
 const SORTS: [(&str, &str); 3] = [
     ("最近更新", "UPDATED"),
     ("最多游玩", "POPULAR"),
@@ -81,34 +79,6 @@ fn query(keyword: &str, filters: &PlazaFilters, offset: usize) -> Vec<(&'static 
     }
     query
 }
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Page {
-    items: Vec<Card>,
-    has_more: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Card {
-    id: String,
-    #[serde(default = "unknown_pack_name")]
-    name: String,
-    icon: Option<String>,
-    info: Option<String>,
-    #[serde(default)]
-    play_count: u64,
-    #[serde(default)]
-    last_updated_time: u64,
-    #[serde(default)]
-    categories: Vec<String>,
-}
-
-fn unknown_pack_name() -> String {
-    "未知整合包".into()
-}
-
 
 /// The version page's base world line: the manager row of `ModpackVersionInfoScreen`, or what a
 /// player sees.
@@ -160,12 +130,6 @@ fn status_text(status: &str) -> &str {
         "WAIT" => "等待构建",
         _ => "未知状态",
     }
-}
-
-fn visible_versions<'a>(detail: &'a Detail, uid: &str, is_author: bool) -> Vec<&'a Version> {
-    let mut versions: Vec<_> = detail.versions.iter().filter(|v| visible(v, uid, is_author)).collect();
-    versions.sort_by_key(|v| std::cmp::Reverse(v.time));
-    versions
 }
 
 impl Version {
@@ -228,18 +192,9 @@ fn short_code(minecraft: &str, loader: &str) -> String {
     format!("mc{minor}{loader}")
 }
 
-fn pack_id(id: &str) -> bool {
-    id.len() == 24 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn source_url(source: Option<&str>) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(source?.trim()).ok()?;
     (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
-}
-
-/// The offset is based on raw server rows, including IDs that were already displayed.
-fn next_offset(offset: usize, page: &Page) -> Option<usize> {
-    (page.has_more && !page.items.is_empty()).then(|| offset + page.items.len())
 }
 
 enum Reply {
@@ -570,15 +525,11 @@ impl Plaza {
             }
             // U4c1: the pack card on a room's details page.
             "pack" if pack_id(value) => self.show_detail(&ui, value.to_owned()),
-            // U4c1 D1(b): 创建房间 on a built version opens the room form.
+            // Pass the selected release to the AI assistant unchanged.
             "create-room" if ui.get_pack_screen() == 5 => {
-                let Some(((name, true), detail)) = self.shown_version.clone().zip(self.detail.as_ref())
-                else {
-                    return;
-                };
-                let value = serde_json::json!({"modpackId":self.detail_id,"version":name,
-                    "name":detail.name,"mcVer":detail.mc_ver});
-                ui.global::<crate::Rooms>().invoke_action("create".into(), value.to_string().into());
+                if let Some((name, true)) = self.shown_version.as_ref() {
+                    crate::mcp_ui::request_host(&ui, &self.detail_id, name);
+                }
             }
             "retry-detail" if ui.get_pack_screen() == 4 => self.request_detail(&ui),
             // The author's tools on the pack page (`ModpackInfoScreen`).

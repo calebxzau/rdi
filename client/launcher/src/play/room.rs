@@ -29,10 +29,10 @@ pub struct Brief {
 fn default_name() -> String {
     "未知整合包".into()
 }
-fn default_mc_ver() -> String {
+pub(crate) fn default_mc_ver() -> String {
     "V211".into()
 }
-fn default_loader() -> String {
+pub(crate) fn default_loader() -> String {
     "neoforge".into()
 }
 

@@ -1728,9 +1728,10 @@ impl App {
         }
     }
     /// Answers a launcher MCP tool's request for UI-thread state.
-    fn answer_mcp(&self, ui: &AppWindow, request: crate::mcp::bridge::Request) {
+    fn answer_mcp(&mut self, ui: &AppWindow, request: crate::mcp::bridge::Request) {
         use crate::mcp::bridge::{Account, InstallKit, Request, RoomKit};
         match request {
+            Request::HostsChanged => self.fetch_mine(true),
             Request::Account(reply) => {
                 let account = self.api.clone().map(|api| Account { api, name: ui.get_player_name().to_string() });
                 let _ = reply.send(account);

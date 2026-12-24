@@ -55,6 +55,9 @@ pub struct Host {
     pub role: Role,
     pub modpack_id: Uuid,
     pub pack_ver: String,
+    /// Only the list endpoint includes the membership count.
+    #[serde(default)]
+    pub member_count: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -90,6 +93,8 @@ impl Client {
 
     async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
         let base = self.server().dm_base()?;
+        #[cfg(test)]
+        let base = self.test_dm_base.as_deref().unwrap_or(&base);
         let request = self.http.request(method, format!("{base}{path}")).timeout(Duration::from_secs(10));
         let request = if let Some(body) = body { request.json(&body) } else { request };
         let ticket = self.dm_ticket(None).await?;

@@ -68,7 +68,6 @@ enum Reply {
     PackIcon(u64, image::RgbaImage),
     Op(u64, Op, Result<()>),
     FormHost(u64, Result<HostDetail>),
-    Binding(u64, Result<Option<BaseWorldBinding>>),
     Worlds(u64, u64, Result<Vec<BaseWorld>>),
     Friend(u64, u64, Result<Friend>),
     Submitted(u64, Result<()>),
@@ -306,7 +305,6 @@ impl RoomsUi {
         self.rule_rows.clear();
         if let Some(ui) = self.ui.upgrade() {
             let g = rooms(&ui);
-            g.set_guide(false);
             g.set_menu_open(false);
             g.set_confirm_title("".into());
             g.set_alert_title("".into());
@@ -354,11 +352,6 @@ impl RoomsUi {
         let Some(ui) = self.ui.upgrade() else { return };
         let g = rooms(&ui);
         match action {
-            "guide" => g.set_guide(true),
-            "guide-go" => {
-                g.set_guide(false);
-                self.navigate("plaza");
-            }
             "play" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() && !g.get_entering() => self.play = Some(value.into()),
             "open" if (hex_id(value) || uuid::Uuid::parse_str(value).is_ok()) && self.api.is_some() => {
                 self.host = value.into();
@@ -499,7 +492,6 @@ impl RoomsUi {
             }
             "dismiss" => self.dismiss(&ui),
             "back-nav" => self.navigate("back"),
-            "create" => self.open_create(&ui, value),
             // U4e3: 创建地图模板 shows the same terrain cards.
             "icons" => self.ensure_icons(&ui),
             _ => self.form_action(&ui, action, value),
@@ -531,8 +523,6 @@ impl RoomsUi {
             g.set_rename_open(false);
         } else if g.get_delete_open() {
             g.set_delete_open(false);
-        } else if g.get_guide() {
-            g.set_guide(false);
         }
     }
 
@@ -948,21 +938,6 @@ impl RoomsUi {
             })
             .collect();
         rooms(ui).set_icons(VecModel::from_slice(&icons));
-    }
-
-    fn open_create(&mut self, ui: &AppWindow, value: &str) {
-        let Some(api) = self.api.clone() else { return };
-        let Ok(me) = api.uid() else { return };
-        let Ok(args) = serde_json::from_str::<serde_json::Value>(value) else { return };
-        let text = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
-        let form = FormState::create(&me, &api.account_name, &text("modpackId"), &text("name"), &text("version"), &text("mcVer"));
-        self.start_form(ui, form);
-        let (epoch, tx) = (self.form_epoch, self.tx.clone());
-        let (pack, version) = (text("modpackId"), text("version"));
-        self.runtime.spawn(async move {
-            let result = requests::version_binding(api.server(), &pack, &version).await;
-            let _ = tx.send(Reply::Binding(epoch, result));
-        });
     }
 
     fn open_edit(&mut self, ui: &AppWindow) {
@@ -1407,15 +1382,6 @@ impl RoomsUi {
                     if let Some(form) = &mut self.form {
                         form.host_loaded(result.map_err(|e| message(&e)));
                         rooms(&ui).set_form_name(form.host_name.as_str().into());
-                    }
-                    self.render_form(&ui);
-                }
-                Reply::Binding(epoch, result) if epoch == self.form_epoch => {
-                    if let Some(form) = &mut self.form
-                        && form.binding_loaded(result.map_err(|e| message(&e)))
-                        && let Some(generation) = form.load_worlds()
-                    {
-                        self.load_worlds(generation);
                     }
                     self.render_form(&ui);
                 }

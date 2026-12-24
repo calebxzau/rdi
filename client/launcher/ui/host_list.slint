@@ -30,6 +30,7 @@ export component HostList inherits Rectangle {
 
     FocusScope {
         width: root.width; height: root.height; enabled: root.enabled;
+        // The AI assistant guides creation. Keep the host list free of setup instructions.
         list := Flickable {
             x: 10px; y: 16px; width: parent.width - 32px; height: parent.height - self.y - 16px;
             property <length> gap: 6px;

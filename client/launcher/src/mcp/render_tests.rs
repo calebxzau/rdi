@@ -28,10 +28,10 @@ fn hosts_and_modpacks_are_rows_under_a_header() {
     let hosts = json!({"hosts": [
         {"host_id": "66a1b2c3d4e5f6a7b8c9d0e1", "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0", "status": "playable", "can_play": true, "online_players": 2},
         {"host_id": "66a1b2c3d4e5f6a7b8c9d0e2", "name": "生存服", "modpack": "乙包", "modpack_version": "2.3", "status": "stopped", "can_play": false, "online_players": 0}]});
-    assert_eq!(
-        text("host_list", hosts),
-        "2 hosts:\n  Host 66a1b2c3d4e5f6a7b8c9d0e1 is 周末房间 running 甲包 1.0. It is playable with 2 online.\n  Host 66a1b2c3d4e5f6a7b8c9d0e2 is 生存服 running 乙包 2.3. It is stopped, cannot be played with 0 online."
-    );
+    let table = text("host_list", hosts);
+    assert!(table.contains("host_id | name | status | can_play | modpack | modpack_version | online_players"), "{table}");
+    assert!(table.contains("66a1b2c3d4e5f6a7b8c9d0e1 | 周末房间 | playable | true | 甲包 | 1.0 | 2"));
+    assert!(table.contains("66a1b2c3d4e5f6a7b8c9d0e2 | 生存服 | stopped | false | 乙包 | 2.3 | 0"));
     assert_eq!(text("host_list", json!({"hosts": []})), "No hosts.");
     let packs = json!({"modpacks": [{"id": "p1", "name": "甲包", "version": "1.0", "kind": "rdi"}], "error": "网络错误"});
     assert_eq!(
@@ -41,14 +41,12 @@ fn hosts_and_modpacks_are_rows_under_a_header() {
 }
 
 #[test]
-fn host_details_leave_out_what_is_empty() {
+fn host_details_round_trip_as_yaml() {
     let host = json!({"host_id": "h1", "name": "周末房间", "modpack": {"id": "p1", "name": "甲包", "version": "1.0"},
         "modpack_on_this_computer": {"state": "installing", "task_id": "t7"}, "extra_mods": 0, "disabled_mods": 0, "supported": true});
-    assert_eq!(text("host_get", host), "Host \"周末房间\" host_id=h1\nModpack: 甲包 1.0 (modpack_id=p1), installing on this computer, task_id=t7");
-    let unsupported = json!({"host_id": "h1", "name": "老房间", "modpack": {"id": "p1", "name": "甲包", "version": "1.0"},
-        "modpack_on_this_computer": {"state": "missing"}, "extra_mods": 3, "disabled_mods": 1, "supported": false});
-    let unsupported = text("host_get", unsupported);
-    assert!(unsupported.contains("not on this computer\nExtra mods: 3, disabled mods: 1\nThe launcher does not support"), "{unsupported}");
+    let yaml = text("host_get", host.clone());
+    assert_eq!(serde_norway::from_str::<Value>(&yaml).unwrap(), host);
+    assert!(yaml.contains("task_id: t7"));
 }
 
 #[test]
@@ -257,7 +255,12 @@ fn registered_tools_have_non_json_responses() {
     for tool in super::tools::list()["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         if name == "game_tool_call" { continue; }
-        let response = super::tools::response(name, &json!({}), &json!({}));
+        // An empty mapping serializes to "{}" in both YAML and JSON.
+        let sample = match name {
+            "host_creation_options_get" | "host_get" => json!({"type":"dm"}),
+            _ => json!({}),
+        };
+        let response = super::tools::response(name, &json!({}), &sample);
         assert!(response.get("structuredContent").is_none());
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("No result description") && !text.starts_with(['[', '{']), "{name}: {text}");

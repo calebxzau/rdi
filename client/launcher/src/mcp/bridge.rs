@@ -30,6 +30,7 @@ pub struct InstallKit {
 }
 
 pub enum Request {
+    HostsChanged,
     Account(oneshot::Sender<Option<Account>>),
     Room(oneshot::Sender<Option<RoomKit>>),
     Install(oneshot::Sender<Option<InstallKit>>),
@@ -57,11 +58,16 @@ impl Bridge {
         self.ask(Request::Account).await
     }
 
-        pub async fn room(&self) -> Result<Option<RoomKit>> {
+    /// Reuse the launcher's refresh path even when another app has focus.
+    pub fn hosts_changed(&self) {
+        let _ = self.0.send(Request::HostsChanged);
+    }
+
+    pub async fn room(&self) -> Result<Option<RoomKit>> {
         self.ask(Request::Room).await
     }
 
-        pub async fn install(&self) -> Result<Option<InstallKit>> {
+    pub async fn install(&self) -> Result<Option<InstallKit>> {
         self.ask(Request::Install).await
     }
 }

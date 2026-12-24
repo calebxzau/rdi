@@ -1,0 +1,250 @@
+use super::tools::{Context, HostId, parse_host_id, signed_in, string_arg};
+use crate::{
+    api::{Client, dm},
+    play::room::uuid_of,
+    rooms::{
+        model::{Friend, HostDetail, Member, Role},
+        permissions::{self, Me, Pane},
+        requests,
+    },
+};
+use anyhow::{Context as _, Result, bail, ensure};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub(super) fn schema(name: &str) -> Value {
+    let host = json!({"type": "string", "description": "Host ID from host_list."});
+    let qq = json!({"type": "string", "pattern": "^[0-9]{1,20}$", "description": "The player's QQ number."});
+    let properties = match name {
+        "player_get" => json!({"qq": qq}),
+        "host_member_list" => json!({"host_id": host}),
+        "host_member_add" => json!({"host_id": host, "qq": qq}),
+        "host_member_remove" => json!({
+            "host_id": host,
+            "player_id": {"type": "string", "description": "Player ID from host_member_list or player_get."}
+        }),
+        "host_rename" => json!({"host_id": host, "name": {"type": "string", "minLength": 1}}),
+        _ => unreachable!("unknown host member tool"),
+    };
+    let required: Vec<_> = properties.as_object().unwrap().keys().collect();
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+}
+
+fn qq(arguments: &Value) -> Result<&str> {
+    let qq = string_arg(arguments, "qq")?;
+    ensure!(qq.len() <= 20 && qq.bytes().all(|b| b.is_ascii_digit()), "Expected a QQ number of up to 20 digits.");
+    Ok(qq)
+}
+
+fn player(friend: Friend) -> Result<Value> {
+    Ok(json!({"name": friend.name, "player_id": friend.id, "dm_player_id": uuid_of(&friend.id)?}))
+}
+
+pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Value> {
+    let fields = &schema(name)["properties"];
+    for field in arguments.as_object().context("Expected an object.")?.keys() {
+        ensure!(fields.get(field).is_some(), "Unknown argument {field}.");
+    }
+    let api = signed_in(context).await?.api;
+    if name == "player_get" {
+        return player(requests::friend_by_qq(api.server(), qq(arguments)?).await?);
+    }
+    let host = parse_host_id(arguments)?;
+    let host_id = string_arg(arguments, "host_id")?;
+    let result = match name {
+        "host_member_list" => {
+            let members = match host {
+                HostId::Traditional(id) => traditional_members(&api, id).await?,
+                HostId::Dm(id) => api.dm_members(id).await?.into_iter().map(dm_member).collect(),
+            };
+            return Ok(json!({"host_id": host_id, "members": members}));
+        }
+        "host_member_add" => {
+            let qq = qq(arguments)?;
+            match host {
+                HostId::Traditional(id) => {
+                    require_manager(&api, id).await?;
+                    requests::invite(api.server(), id, qq).await?;
+                }
+                HostId::Dm(id) => {
+                    require_owner(&api, id).await?;
+                    api.dm_invite(id, qq).await?;
+                }
+            }
+            Ok(json!({"host_id": host_id, "qq": qq}))
+        }
+        "host_member_remove" => {
+            let player_id = string_arg(arguments, "player_id")?;
+            remove(&api, host, player_id).await?;
+            Ok(json!({"host_id": host_id, "player_id": player_id}))
+        }
+        "host_rename" => {
+            let name = string_arg(arguments, "name")?;
+            ensure!(!name.chars().any(char::is_control), "Host names cannot contain control characters.");
+            match host {
+                HostId::Traditional(id) => {
+                    require_manager(&api, id).await?;
+                    // Master applies only the supplied OptionsDto fields, including during play.
+                    api.server().put::<()>(&format!("/host/{id}/options"), Some(&json!({"name": name}))).await?;
+                }
+                HostId::Dm(id) => {
+                    require_owner(&api, id).await?;
+                    api.dm_rename(id, name).await?;
+                }
+            }
+            Ok(json!({"host_id": host_id, "name": name}))
+        }
+        _ => bail!("Unknown host member tool."),
+    };
+    context.bridge.hosts_changed();
+    result
+}
+
+async fn require_manager(api: &Client, id: &str) -> Result<HostDetail> {
+    let host = requests::detail(api.server(), id).await?;
+    let me = Me { id: &api.uid()?, is_dav: api.is_dav };
+    ensure!(permissions::can_manage(&host, me), "Only the host owner or an admin can do this.");
+    Ok(host)
+}
+
+async fn require_owner(api: &Client, id: Uuid) -> Result<dm::Host> {
+    let host = api.dm_host(id).await?;
+    ensure!(host.role == dm::Role::Owner, "Only the DM host owner can do this.");
+    Ok(host)
+}
+
+async fn traditional_members(api: &Client, id: &str) -> Result<Vec<Value>> {
+    let members = permissions::sorted(requests::members(api.server(), id).await?);
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = members.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join("\n");
+    let profiles: Vec<Friend> = api.get_query("/player/infos", &[("ids", ids)]).await?;
+    Ok(members.into_iter().map(|member| {
+        // A missing account is represented by a placeholder profile with a different ID.
+        let name = profiles.iter().find(|p| p.id == member.id).map(|p| &p.name);
+        json!({"player_id": member.id, "name": name, "role": member.role.wire()})
+    }).collect())
+}
+
+fn dm_member(member: dm::Member) -> Value {
+    let role = match member.role {
+        dm::Role::Owner => "OWNER",
+        dm::Role::Member => "MEMBER",
+    };
+    json!({"player_id": member.id, "name": member.name, "role": role})
+}
+
+fn dm_player_id(id: &str) -> Result<Uuid> {
+    if id.len() == 24 {
+        return Ok(Uuid::parse_str(&uuid_of(id)?)?);
+    }
+    Uuid::parse_str(id).context("Expected a DM player UUID or a player ObjectId.")
+}
+
+async fn remove(api: &Client, host: HostId<'_>, player_id: &str) -> Result<()> {
+    let uid = api.uid()?;
+    match host {
+        HostId::Traditional(id) => {
+            let target = player_id.to_ascii_lowercase();
+            ensure!(target.len() == 24 && target.bytes().all(|b| b.is_ascii_hexdigit()), "Expected a player ObjectId.");
+            let host = require_manager(api, id).await?;
+            let members = requests::members(api.server(), id).await?;
+            check_kick(&host, &members, Me { id: &uid, is_dav: api.is_dav }, &target)?;
+            requests::kick(api.server(), id, &target).await
+        }
+        HostId::Dm(id) => {
+            let target = dm_player_id(player_id)?;
+            // DM's DELETE route also lets a member leave by supplying their own UUID.
+            ensure!(target != dm_player_id(&uid)?, "You cannot remove yourself.");
+            let host = require_owner(api, id).await?;
+            ensure!(target != host.creator_id, "You cannot remove the host owner.");
+            let members = api.dm_members(id).await?;
+            ensure!(members.iter().any(|m| m.id == target && m.role == dm::Role::Member), "Player is not a removable member.");
+            api.dm_remove_member(id, target).await
+        }
+    }
+}
+
+fn check_kick(host: &HostDetail, members: &[Member], me: Me<'_>, target: &str) -> Result<()> {
+    ensure!(!target.eq_ignore_ascii_case(me.id), "You cannot remove yourself.");
+    ensure!(target != host.owner_id, "You cannot remove the host owner.");
+    let member = members.iter().find(|m| m.id == target).context("Player is not a host member.")?;
+    ensure!(Pane::new(host, members, me).can_kick(member), "You lack permission to remove this member.");
+    // Master requires the actual owner role to remove another admin.
+    if member.role == Role::Admin {
+        ensure!(members.iter().any(|m| m.id == me.id && m.role == Role::Owner), "Only the host owner can remove an admin.");
+    }
+    ensure!(members.len() > 2, "Traditional hosts must retain at least two members.");
+    Ok(())
+}
+
+pub(super) fn render(name: &str, value: &Value) -> String {
+    let host = value["host_id"].as_str().unwrap_or_default();
+    let player = value["player_id"].as_str().unwrap_or_default();
+    match name {
+        "player_get" => format!("{} | player_id {player} | dm_player_id {}", value["name"], value["dm_player_id"].as_str().unwrap_or_default()),
+        "host_member_list" => {
+            let count = value["members"].as_array().map_or(0, Vec::len);
+            let mut out = format!("Host {host} | {count} members");
+            super::render::table(&mut out, &value["members"], &["player_id", "name", "role"]);
+            out
+        }
+        "host_member_add" => format!("Added QQ {} to host {host}.", value["qq"].as_str().unwrap_or_default()),
+        "host_member_remove" => format!("Removed player {player} from host {host}."),
+        "host_rename" => format!("Renamed host {host} to {}.", value["name"]),
+        _ => unreachable!("unknown host member tool"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "66a000000000000000000002";
+    const UUID: &str = "66a00000-0000-0000-0000-000200000000";
+
+    #[test]
+    fn lookup_and_dm_member_table_ids_work_for_removal() {
+        let profile = player(Friend { id: ID.into(), name: "Player".into() }).unwrap();
+        assert_eq!(profile["player_id"], ID);
+        assert_eq!(profile["dm_player_id"], UUID);
+        let id = dm_player_id(ID).unwrap();
+        assert_eq!(id, dm_player_id(UUID).unwrap());
+        let member = dm_member(dm::Member {
+            id, name: "Player".into(), role: dm::Role::Member, skin: "private".into(), is_slim: false,
+        });
+        let table = render("host_member_list", &json!({"host_id": UUID, "members": [member]}));
+        assert!(table.contains("player_id | name | role"));
+        assert!(table.contains(&format!("{UUID} | Player | MEMBER")));
+        assert!(!table.contains("private"));
+        assert!(dm_player_id("../member").is_err());
+    }
+
+    #[test]
+    fn qq_is_a_digit_string_and_preserves_leading_zeroes() {
+        assert_eq!(qq(&json!({"qq": "012345"})).unwrap(), "012345");
+        assert!(qq(&json!({"qq": 12345})).is_err());
+        assert!(qq(&json!({"qq": "123/45"})).is_err());
+        assert_eq!(schema("host_member_add")["properties"]["qq"]["type"], "string");
+    }
+
+    #[test]
+    fn kick_requires_permission_and_cannot_remove_the_actor_or_owner() {
+        let host: HostDetail = serde_json::from_value(json!({
+            "_id": ID, "name": "Host", "ownerId": "owner", "packVer": "1", "version": 2,
+            "difficulty": 2, "gameMode": 0, "levelType": "normal",
+            "members": [
+                {"id": "owner", "role": "OWNER"}, {"id": "admin", "role": "ADMIN"},
+                {"id": "member", "role": "MEMBER"}
+            ]
+        })).unwrap();
+        let check = |actor, target| check_kick(&host, &host.members, Me { id: actor, is_dav: false }, target);
+        assert!(check("owner", "admin").is_ok());
+        assert!(check("admin", "member").is_ok());
+        assert!(check("admin", "admin").is_err());
+        assert!(check("admin", "owner").is_err());
+        assert!(check("member", "admin").is_err());
+        assert!(check("owner", "absent").is_err());
+    }
+}

@@ -332,6 +332,7 @@ impl FormState {
         }
         self.world_source = WorldSource::Template;
         self.selected_world = Some(id.into());
+        self.binding_error = None;
         self.world_dialog = false;
         self.world_overridden = self.binding.is_some();
         self.worlds_error = None;

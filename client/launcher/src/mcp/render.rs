@@ -58,8 +58,11 @@ impl ModFilter {
 pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
     let text = match tool {
         "launcher_status_get" => status(value),
-        "host_list" => hosts(value),
-        "host_get" => host(value),
+        "modpack_search" | "modpack_version_list" => super::modpack_query::render(tool, value),
+        "modpack_install" | "modpack_play" => super::modpack_play::render(tool, value),
+        "host_creation_options_get" | "host_create" => super::host_creation::render(tool, value),
+        "player_get" | "host_member_list" | "host_member_add" | "host_member_remove" | "host_rename" => super::host_members::render(tool, value),
+        "host_list" | "host_get" => super::hosts::render(tool, value),
         "host_play" => entered(value),
         "host_modpack_install" => install(value),
         "modpack_installed_list" => modpacks(value),
@@ -221,41 +224,6 @@ fn status(v: &Value) -> String {
     if !tasks.is_empty() {
         out.push_str("\nActive tasks:");
         tasks.iter().for_each(|t| { let _ = write!(out, "\n  {}", task_line(t)); });
-    }
-    out
-}
-
-fn hosts(v: &Value) -> String {
-    let hosts = list(&v["hosts"]);
-    if hosts.is_empty() {
-        return "No hosts.".into();
-    }
-    let mut out = format!("{}:", plural(hosts.len(), "host", "hosts"));
-    for h in hosts {
-        let state = if h["can_play"] == true { s(&h["status"]).to_owned() } else { format!("{}, cannot be played", s(&h["status"])) };
-        let _ = write!(out, "\n  Host {} is {} running {} {}. It is {} with {} online.", s(&h["host_id"]), s(&h["name"]), s(&h["modpack"]), s(&h["modpack_version"]), state, h["online_players"]);
-    }
-    out
-}
-
-fn host(v: &Value) -> String {
-    let pack = &v["modpack"];
-    let here = &v["modpack_on_this_computer"];
-    let local = match s(&here["state"]) {
-        "installed" => "installed on this computer".to_owned(),
-        "installing" => format!("installing on this computer, task_id={}", s(&here["task_id"])),
-        _ => "not on this computer".to_owned(),
-    };
-    let mut out = format!(
-        "Host \"{}\" host_id={}\nModpack: {} {} (modpack_id={}), {local}",
-        s(&v["name"]), s(&v["host_id"]), s(&pack["name"]), s(&pack["version"]), s(&pack["id"])
-    );
-    let (extra, disabled) = (v["extra_mods"].as_u64().unwrap_or(0), v["disabled_mods"].as_u64().unwrap_or(0));
-    if extra > 0 || disabled > 0 {
-        let _ = write!(out, "\nExtra mods: {extra}, disabled mods: {disabled}");
-    }
-    if v["supported"] == false {
-        out.push_str("\nThe launcher does not support this modpack's game version, so the host cannot be played.");
     }
     out
 }

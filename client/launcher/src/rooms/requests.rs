@@ -3,7 +3,6 @@
 use super::model::*;
 use crate::api::server::ServerApi;
 use anyhow::Result;
-use serde_json::Value;
 
 /// Ids go into paths; reject anything that could change the path.
 pub(crate) fn segment(value: &str) -> Result<&str> {
@@ -56,20 +55,6 @@ pub async fn quit(api: &ServerApi, host: &str) -> Result<()> {
 pub async fn friend_by_qq(api: &ServerApi, qq: &str) -> Result<Friend> {
     api.get(&format!("/player/by-qq/{}", encode(qq))).await
 }
-/// The chosen version's template binding from `GET /modpack/{id}/detail`.
-pub async fn version_binding(api: &ServerApi, pack: &str, version: &str) -> Result<Option<BaseWorldBinding>> {
-    let detail: Value = api.get(&format!("/modpack/{}/detail", segment(pack)?)).await?;
-    let versions = detail["versions"].as_array().cloned().unwrap_or_default();
-    let Some(entry) = versions.into_iter().find(|v| v["name"].as_str() == Some(version)) else {
-        return Ok(None);
-    };
-    match entry.get("baseWorld").filter(|v| !v.is_null()) {
-        Some(binding) => Ok(Some(
-            serde_json::from_value(binding.clone()).map_err(|_| anyhow::anyhow!("服务器数据格式不兼容"))?,
-        )),
-        None => Ok(None),
-    }
-}
 /// Ready map templates (`BaseWorldApi.listReady`).
 pub async fn ready_base_worlds(api: &ServerApi) -> Result<Vec<BaseWorld>> {
     api.get_query("/baseworld", &[("myOnly", "false".into())]).await
@@ -88,6 +73,7 @@ fn encode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
     use super::*;
     use crate::api::server::tests::read_request;
     use tokio::io::AsyncWriteExt;
@@ -163,14 +149,6 @@ mod tests {
         let (api, task) = serve(r#"{"code":0,"data":{"id":"66a000000000000000000002","name":"好友","cloth":{}}}"#).await;
         assert_eq!(friend_by_qq(&api, "12 3").await.unwrap().name, "好友");
         assert!(task.await.unwrap().starts_with("GET /player/by-qq/12%203 "));
-
-        let (api, task) = serve(r#"{"code":0,"data":{"versions":[{"name":"1.0"},{"name":"2.0","baseWorld":{"id":"0193d3a4-1111-7000-8000-000000000001","required":true}}]}}"#).await;
-        let binding = version_binding(&api, "66a000000000000000000003", "2.0").await.unwrap().unwrap();
-        assert!(binding.required);
-        task.await.unwrap();
-        let (api, task) = serve(r#"{"code":0,"data":{"versions":[{"name":"1.0"}]}}"#).await;
-        assert!(version_binding(&api, "66a000000000000000000003", "1.0").await.unwrap().is_none());
-        task.await.unwrap();
 
         let (api, task) = serve(r#"{"code":0,"data":[]}"#).await;
         assert!(ready_base_worlds(&api).await.unwrap().is_empty());

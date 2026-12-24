@@ -26,6 +26,7 @@ pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
     std::thread::spawn(move || {
         for request in requests {
             match request {
+                bridge::Request::HostsChanged => {}
                 bridge::Request::Account(reply) => {
                     let value = account.lock().unwrap().clone().map(|(api, name)| bridge::Account { api, name });
                     let _ = reply.send(value);
@@ -678,7 +679,9 @@ impl FakeServer {
     pub(crate) fn client(&self) -> crate::api::Client {
         let mut server = crate::api::server::ServerApi::with_token(&self.url, "jwt");
         server.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        crate::api::Client::for_test(server, "66a000000000000000000001", "acc")
+        let mut client = crate::api::Client::for_test(server, "66a000000000000000000001", "acc");
+        client.test_dm_base = Some(self.url.clone());
+        client
     }
 }
 
@@ -695,7 +698,9 @@ fn host_routes() -> Vec<(String, Value)> {
         (
             format!("/host/{HOST}/detail"),
             json!({"_id": HOST, "name": "周末房间", "modpack": {"id": PACK, "name": "甲包", "mcVer": "V211", "modloader": "neoforge"},
-                "packVer": "1.0", "port": 20001, "extraMods": [], "disabledMods": []}),
+                "packVer": "1.0", "port": 20001, "extraMods": [], "disabledMods": [],
+                "version": 2, "difficulty": 3, "gameMode": 0, "levelType": "minecraft:normal",
+                "ownerId": "66a000000000000000000001"}),
         ),
         (format!("/modpack/{PACK}/version/1.0"), json!({"name": "1.0", "totalSize": 1048576})),
     ]
@@ -743,13 +748,16 @@ fn hosts_and_host_detail_follow_the_server() {
     signed_in(&ui, &server);
     let (error, hosts) = call(&context, &runtime, "host_list", json!({}));
     assert!(!error, "{hosts}");
-    assert_eq!(hosts["hosts"][0], json!({"host_id": HOST, "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0",
+    assert_eq!(hosts["status"], "partial", "DM is unavailable on this test server");
+    assert_eq!(hosts["hosts"][0], json!({"type": "traditional", "role": null, "host_id": HOST, "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0",
         "status": "playable", "can_play": true, "online_players": 2}));
 
     let (_, host) = call(&context, &runtime, "host_get", json!({"host_id": HOST}));
     assert_eq!(host["modpack"], json!({"id": PACK, "name": "甲包", "version": "1.0"}));
     assert_eq!(host["modpack_on_this_computer"]["state"], "missing");
     assert_eq!(host["supported"], true);
+    assert_eq!(host["settings"]["difficulty"], "hard");
+    assert_eq!(host["settings"]["game_mode"], "survival");
     std::fs::create_dir_all(context.versions.join(format!("{PACK}_1.0")).join("mods")).unwrap();
     let (_, host) = call(&context, &runtime, "host_get", json!({"host_id": HOST}));
     assert_eq!(host["modpack_on_this_computer"]["state"], "installed");
@@ -1076,4 +1084,67 @@ fn the_assistant_starts_by_itself_until_the_player_turns_it_off() {
     let settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(settings, json!({"port": started.port, "enabled": true}));
     upgraded.stop();
+}
+
+#[test]
+fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
+    use crate::play::room::uuid_of;
+    let owner = uuid_of("66a000000000000000000001").unwrap();
+    let friend = uuid_of("66a000000000000000000002").unwrap();
+    let host = "0193d3a4-1111-7000-8000-000000000001";
+    let other = "0193d3a4-1111-7000-8000-000000000002";
+    let dm = json!({"id":host, "name":"玩家世界", "state":"Offline", "creatorId":owner,
+        "role":"OWNER", "modpackId":uuid_of(PACK).unwrap(), "packVer":"1.0", "memberCount":2});
+    let mut member_host = dm.clone();
+    member_host["id"] = json!(other);
+    member_host["role"] = json!("MEMBER");
+    member_host["creatorId"] = json!(friend);
+    let mut routes = host_routes();
+    routes.extend([
+        (format!("/modpack/{PACK}/detail"), json!({"name":"甲包", "mcVer":"V211", "modloader":"neoforge",
+            "authorId":"66a000000000000000000001", "versions":[{"name":"1.0", "status":"OK", "time":5}]})),
+        ("/player/dm-ticket".into(), json!("local-test")),
+        ("/hosts".into(), json!([member_host])),
+        (format!("/hosts/{host}"), dm),
+        (format!("/hosts/{other}"), member_host),
+        (format!("/hosts/{host}/members"), json!([
+            {"id":owner, "name":"玩家甲", "role":"OWNER", "skin":"", "isSlim":false},
+            {"id":friend, "name":"好友乙", "role":"MEMBER", "skin":"", "isSlim":false}])),
+        (format!("/hosts/{host}/members/{friend}"), Value::Null),
+        ("/modpack/infos".into(), json!([{"id":PACK, "name":"甲包"}])),
+    ]);
+    let server = FakeServer::new(routes);
+    let (context, ui) = context_with_ui();
+    signed_in(&ui, &server);
+    let live = Live::with_context(context);
+    let selection = json!({"modpack_id":PACK, "version":"1.0"});
+    let options = live.wire("host_creation_options_get", selection.clone(), false);
+    let yaml: Value = serde_norway::from_str(&options).unwrap();
+    assert_eq!(yaml["type"], "dm");
+    assert_eq!(yaml["command"], "/rdi host create");
+    assert!(yaml["existing_host"].is_null());
+    let refused = live.wire("host_create", selection, true);
+    assert!(refused.contains("/rdi host create") && refused.contains("not created"));
+    let list = live.wire("host_list", json!({}), false);
+    assert!(list.contains(other) && list.contains(HOST) && list.contains(PACK), "{list}");
+    let info = live.wire("host_get", json!({"host_id":host}), false);
+    let detail: Value = serde_norway::from_str(&info).unwrap();
+    assert_eq!(detail["permissions"]["can_manage"], true);
+    assert_eq!(detail["modpack"]["id"], PACK);
+    live.wire("host_rename", json!({"host_id":other,"name":"无权限"}), true);
+    live.wire("host_member_add", json!({"host_id":other,"qq":"10001"}), true);
+    live.wire("host_member_remove", json!({"host_id":host,"player_id":owner}), true);
+    live.wire("host_rename", json!({"host_id":host,"name":"新名字"}), false);
+    live.wire("host_member_add", json!({"host_id":host,"qq":"10001"}), false);
+    let members = live.wire("host_member_list", json!({"host_id":host}), false);
+    assert!(members.contains(&friend) && members.contains("好友乙"));
+    live.wire("host_member_remove", json!({"host_id":host,"player_id":friend}), false);
+    let requests = server.requests.lock().unwrap();
+    let writes: Vec<_> = requests.iter().filter(|r| !r.starts_with("GET ") &&
+        !r.starts_with("POST /player/dm-ticket ") && !r.starts_with("POST /modpack/infos ")).cloned().collect();
+    assert_eq!(writes, [
+        format!(r#"PATCH /hosts/{host} {{"name":"新名字"}}"#),
+        format!(r#"POST /hosts/{host}/members {{"qq":"10001"}}"#),
+        format!("DELETE /hosts/{host}/members/{friend}"),
+    ]);
 }

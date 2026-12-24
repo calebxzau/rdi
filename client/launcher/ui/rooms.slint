@@ -39,7 +39,6 @@ export struct RoomWorld { id: string, name: string, owner-name: string, owner-he
 export global Rooms {
     // 0 none, 1 details, 2 form; set by the shell from navigation.
     in-out property <int> screen;
-    in-out property <bool> guide;
     in-out property <bool> loading;
     in-out property <string> error;
     in-out property <RoomInfo> info;
@@ -103,7 +102,7 @@ export global Rooms {
     // A dialog that a confirmation or alert can stack on.
     out property <bool> under: self.delete-open || self.rename-open || self.invite-open || self.friend-open || self.custom-open || self.rules-open || self.world-open;
     // Every dialog except the member menu, which does not dim the window (a Compose dropdown).
-    out property <bool> dialog: self.guide || self.confirm-title != "" || self.alert-title != "" || self.under;
+    out property <bool> dialog: self.confirm-title != "" || self.alert-title != "" || self.under;
     out property <bool> modal: self.dialog || self.menu-open;
     callback action(string, string);
     // An integer rule field changed; returns the text the field shows (the default after clearing it).
@@ -484,20 +483,6 @@ component RuleRow inherits Rectangle {
 
 // Every room dialog; placed above the window's modal backdrop.
 export component RoomDialogs inherits Rectangle {
-    if Rooms.guide: Rectangle { x: 0px; y: 0px; width: root.width; height: root.height;
-        TouchArea { clicked => { Rooms.guide = false; } }
-        DialogCard { width: min(420px, root.width - 48px); height: guide-body.preferred-height; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            guide-body := VerticalLayout { padding: 24px; spacing: 12px;
-                DialogTitle { text: "创建多人房间"; }
-                Text { text: "1.前往整合广场"; color: Theme.ink; }
-                Text { text: "2.选择喜欢玩的包"; color: Theme.ink; }
-                Text { text: "3.在最新版本上点创建房间"; color: Theme.ink; }
-                HorizontalLayout { alignment: end; padding-top: 4px;
-                    GlassButton { label: "立刻前往"; filled: true; clicked => { Rooms.action("guide-go", ""); } }
-                }
-            }
-        }
-    }
     if Rooms.rules-open: rules := DialogCard {
         width: root.width * 0.9; height: min(560px, root.height - 48px); x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         HorizontalLayout { x: 16px; y: 12px; width: parent.width - 32px; height: 44px; spacing: 8px;

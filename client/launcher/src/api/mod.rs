@@ -14,6 +14,8 @@ pub struct Client {
     pub http: reqwest::Client,
     uid: String,
     dm_tickets: std::sync::Arc<dm::Tickets>,
+    #[cfg(test)]
+    pub(crate) test_dm_base: Option<String>,
     pub is_dav: bool,
     server: ServerApi,
     /// J5a local play: the default offline name and whether a Microsoft profile is bound.
@@ -28,12 +30,12 @@ impl Client {
         let is_dav = session.account["name"].as_str() == Some("davickk");
         let account_name = session.account["name"].as_str().unwrap_or_default().to_owned();
         let msid = session.account["msid"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
-        Ok(Self { http: server.http.clone(), server, uid, dm_tickets: Default::default(), is_dav, account_name, has_msid: msid.is_some(), msid })
+        Ok(Self { #[cfg(test)] test_dm_base: None, http: server.http.clone(), server, uid, dm_tickets: Default::default(), is_dav, account_name, has_msid: msid.is_some(), msid })
     }
     /// A signed-in client for tests against a local server.
     #[cfg(test)]
     pub fn for_test(server: ServerApi, uid: &str, name: &str) -> Self {
-        Self { http: server.http.clone(), server, uid: uid.into(), dm_tickets: Default::default(), is_dav: false, account_name: name.into(), has_msid: false, msid: None }
+        Self { test_dm_base: None, http: server.http.clone(), server, uid: uid.into(), dm_tickets: Default::default(), is_dav: false, account_name: name.into(), has_msid: false, msid: None }
     }
     pub fn server(&self) -> &ServerApi {
         &self.server

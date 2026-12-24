@@ -1,5 +1,5 @@
 //! The launcher's MCP tools. Each tool builds a structured value (`run`), which `render` turns
-//! into short English text (2026-11-28, `MCP-RESPONSE-PLAN.md`); failures are tool results with
+//! into concise actions, compact tables or YAML (launcher AGENTS.md). Failures are tool results with
 //! `isError` and an English explanation. No tool returns the login token, the
 //! MCP token, passwords or Microsoft tokens, and there is no generic HTTP or file tool.
 use super::bridge::Bridge;
@@ -240,13 +240,48 @@ const TOOLS: &[Tool] = &[
         schema: no_arguments,
     },
     Tool {
+        name: "host_creation_options_get",
+        description: "Check an exact RDI release before creating a host. Returns type, constraints, existing host, DM steps or traditional settings and templates. Use rule_query to find game rules by name or ID.",
+        schema: || super::host_creation::schema("host_creation_options_get"),
+    },
+    Tool {
+        name: "host_create",
+        description: "Submit a traditional 1.20.1 host after checking host_creation_options_get and confirming settings and initial friends with the player. DM hosts require /rdi host create in single-player.",
+        schema: || super::host_creation::schema("host_create"),
+    },
+    Tool {
+        name: "player_get",
+        description: "Resolve a friend's QQ number to their player name and IDs before inviting them.",
+        schema: || super::host_members::schema("player_get"),
+    },
+    Tool {
+        name: "host_member_list",
+        description: "List members of a traditional or DM host, including their player IDs and roles.",
+        schema: || super::host_members::schema("host_member_list"),
+    },
+    Tool {
+        name: "host_member_add",
+        description: "Invite a friend by QQ to a traditional or DM host, with the player's authorization.",
+        schema: || super::host_members::schema("host_member_add"),
+    },
+    Tool {
+        name: "host_member_remove",
+        description: "Remove the specified member after confirming the player and host. Use player_id from host_member_list. Cannot remove yourself or the owner.",
+        schema: || super::host_members::schema("host_member_remove"),
+    },
+    Tool {
+        name: "host_rename",
+        description: "Rename a traditional or DM host, leaving other settings unchanged.",
+        schema: || super::host_members::schema("host_rename"),
+    },
+    Tool {
         name: "host_list",
-        description: "The player's hosts (房间): the ones they own or joined, with modpack (整合包) name and version and whether the host can be played.",
+        description: "List owned and joined traditional and DM hosts (房间). Partial results include warnings if a service is unavailable.",
         schema: no_arguments,
     },
     Tool {
         name: "host_get",
-        description: "Details of one host (房间): its modpack (整合包) and version and whether that modpack is installed, being installed or missing on this computer.",
+        description: "Get a traditional or DM host, permissions and local modpack installation status. Use the exact host_id from host_list.",
         schema: host_id_schema,
     },
     Tool {
@@ -298,6 +333,26 @@ const TOOLS: &[Tool] = &[
         name: "game_tool_call",
         description: "Run one in-game tool from game_tool_list in a running game (游戏) and return text or images.",
         schema: game_call_schema,
+    },
+    Tool {
+        name: "modpack_search",
+        description: "Search the RDI plaza for modpacks (整合包), optionally by keyword, Minecraft version and loader. Continue with the returned offset even if a filtered page is empty.",
+        schema: || super::modpack_query::schema("modpack_search"),
+    },
+    Tool {
+        name: "modpack_version_list",
+        description: "List visible versions of an RDI modpack, newest first, with status, size and local installation. Use an exact OK version for installation and host creation.",
+        schema: || super::modpack_query::schema("modpack_version_list"),
+    },
+    Tool {
+        name: "modpack_install",
+        description: "Install an exact published RDI modpack version, preserving old versions and saves. Ask before a large download. Follow its task_id with task_get.",
+        schema: || super::modpack_play::schema("modpack_install"),
+    },
+    Tool {
+        name: "modpack_play",
+        description: "Start an installed RDI modpack in single-player. This only starts the game. For a DM host, guide the player through /rdi host create in their own world.",
+        schema: || super::modpack_play::schema("modpack_play"),
     },
     Tool {
         name: "modpack_installed_list",
@@ -500,7 +555,8 @@ pub(super) fn response(name: &str, arguments: &Value, value: &Value) -> Value {
         return protocol::png_result(&text, data);
     }
     let catalog = matches!(name, "mod_search" | "mod_get" | "mod_dependency_resolve" | "mod_file_inspect" | "bytecode_inspect");
-    protocol::text_result(text, catalog && value["status"] == "error")
+    let dm_command_required = name == "host_create" && value["status"] == "not_created";
+    protocol::text_result(text, dm_command_required || (catalog && value["status"] == "error"))
 }
 
 fn check_call(name: &str, arguments: &Value) -> Result<(), RpcError> {
@@ -524,10 +580,11 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     tracing::info!(tool = name, "AI助手调用工具");
     Ok(match name {
         "launcher_status_get" => get_status(context).await,
-        "host_list" => list_hosts(context).await,
-        "host_get" => get_host(context, arguments).await,
-        "host_play" => play_host(context, arguments).await,
-        "host_modpack_install" => install_host_modpack(context, arguments).await,
+        "modpack_search" | "modpack_version_list" => super::modpack_query::run(context, name, arguments).await,
+        "modpack_install" | "modpack_play" => super::modpack_play::run(context, name, arguments).await,
+        "host_creation_options_get" | "host_create" => super::host_creation::run(context, name, arguments).await,
+        "player_get" | "host_member_list" | "host_member_add" | "host_member_remove" | "host_rename" => super::host_members::run(context, name, arguments).await,
+        "host_list" | "host_get" | "host_play" | "host_modpack_install" => super::hosts::run(context, name, arguments).await,
         "modpack_installed_list" => list_modpacks(context).await,
         "task_list" => Ok(json!({"tasks": context.tasks.list().iter().map(task_summary).collect::<Vec<_>>()})),
         "task_get" => get_task(context, arguments).await,
@@ -583,7 +640,7 @@ pub(super) fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Op
     }
 }
 
-fn bool_arg(arguments: &Value, name: &str) -> Result<bool> {
+pub(super) fn bool_arg(arguments: &Value, name: &str) -> Result<bool> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -591,13 +648,19 @@ fn bool_arg(arguments: &Value, name: &str) -> Result<bool> {
     }
 }
 
-/// Host ids are ObjectIds; anything else never reaches a server path.
-fn host_id(arguments: &Value) -> Result<&str> {
+/// Existing traditional hosts keep their ObjectIds, even if their pack also supports DM.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum HostId<'a> {
+    Traditional(&'a str),
+    Dm(uuid::Uuid),
+}
+
+pub(super) fn parse_host_id(arguments: &Value) -> Result<HostId<'_>> {
     let id = string_arg(arguments, "host_id")?;
-    if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("房间编号无效：{id}");
+    if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(HostId::Traditional(id));
     }
-    Ok(id)
+    uuid::Uuid::try_parse(id).map(HostId::Dm).map_err(|_| anyhow::anyhow!("房间编号无效：{id}"))
 }
 
 /// A task snapshot reduced to what an agent needs.
@@ -686,51 +749,6 @@ async fn get_status(context: &Context) -> Result<Value> {
     }))
 }
 
-async fn list_hosts(context: &Context) -> Result<Value> {
-    let account = signed_in(context).await?;
-    let hosts: Vec<crate::api::model::HostBrief> = account.api.get("/host/my").await.context("读取我的房间失败")?;
-    let hosts: Vec<Value> = hosts
-        .into_iter()
-        .map(|h| {
-            json!({
-                "host_id": h.id,
-                "name": h.name,
-                "modpack": h.modpack_name,
-                "modpack_version": h.pack_ver,
-                "status": match h.status {
-                    crate::api::model::HostStatus::Playable => "playable",
-                    crate::api::model::HostStatus::Started => "started",
-                    crate::api::model::HostStatus::Stopped => "stopped",
-                    crate::api::model::HostStatus::Other => "unknown",
-                },
-                "can_play": h.playable,
-                "online_players": h.online_player_ids.len(),
-            })
-        })
-        .collect();
-    Ok(json!({"hosts": hosts}))
-}
-
-async fn get_host(context: &Context, arguments: &Value) -> Result<Value> {
-    let id = host_id(arguments)?;
-    let account = signed_in(context).await?;
-    let detail: crate::play::room::Detail = account.api.get(&format!("/host/{id}/detail")).await.context("获取房间信息失败")?;
-    let installed = match crate::pack_install::state_in(&context.tasks, &context.versions, &detail.modpack.id, &detail.pack_ver) {
-        crate::pack_install::State::Installed => json!({"state": "installed"}),
-        crate::pack_install::State::Installing(task) => json!({"state": "installing", "task_id": task}),
-        crate::pack_install::State::Missing => json!({"state": "missing"}),
-    };
-    Ok(json!({
-        "host_id": detail.id,
-        "name": detail.name,
-        "modpack": {"id": detail.modpack.id, "name": detail.modpack.name, "version": detail.pack_ver},
-        "modpack_on_this_computer": installed,
-        "extra_mods": detail.extra_mods.len(),
-        "disabled_mods": detail.disabled_mods.len(),
-        "supported": crate::play::room::supported(&detail.modpack).is_some(),
-    }))
-}
-
 /// The answer of `host_play` for each way entering can end.
 pub fn entered_result(entered: Entered) -> Value {
     match entered {
@@ -741,59 +759,6 @@ pub fn entered_result(entered: Entered) -> Value {
         Entered::Installing(task) => json!({"result": "installing", "task_id": task}),
         Entered::JavaMissing => json!({"result": "java_missing"}),
     }
-}
-
-async fn play_host(context: &Context, arguments: &Value) -> Result<Value> {
-    let id = host_id(arguments)?.to_owned();
-    let allow_duplicate = bool_arg(arguments, "allow_duplicate")?;
-    let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
-    let request = crate::play::room::RoomStart {
-        expected: None,
-        host_id: id,
-        window: kit.window,
-        allow_duplicate,
-    };
-    let entered = crate::play::room::enter(&kit.api, &kit.tasks, &context.versions, (context.java)(), kit.deps, request).await?;
-    Ok(entered_result(entered))
-}
-
-async fn install_host_modpack(context: &Context, arguments: &Value) -> Result<Value> {
-    let id = host_id(arguments)?.to_owned();
-    let update = crate::pack_install::Update {
-        from_version: arguments
-            .get("from_version")
-            .map(|_| string_arg(arguments, "from_version").map(str::to_owned))
-            .transpose()?,
-        migrate_user_data: bool_arg(arguments, "migrate_user_data")?,
-        copy_saves: bool_arg(arguments, "copy_saves")?,
-        remove_old_version: bool_arg(arguments, "remove_old_version")?,
-        repair: false,
-    };
-    update.check_release()?;
-    if update.remove_old_version && !update.migrate_user_data || update.copy_saves && !update.migrate_user_data {
-        bail!("请先选择保留个人数据");
-    }
-    if update.migrate_user_data && update.from_version.is_none() {
-        bail!("请选择旧版本");
-    }
-    let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
-    let deps = tokio::task::spawn_blocking(kit.deps).await.context("准备安装失败")?;
-    let check = crate::play::room::pack_check(&kit.api, &id, &deps.tasks, &deps.versions).await?;
-    let pack = match check {
-        crate::play::room::PackCheck::Installed => return Ok(json!({"result": "installed"})),
-        crate::play::room::PackCheck::Installing(_) => bail!("该版本正在安装，请稍后重试"),
-        crate::play::room::PackCheck::Missing(pack) => pack,
-    };
-    let request = crate::pack_install::InstallRequest {
-        update,
-        modpack_id: pack.modpack_id,
-        version: pack.version.clone(),
-        include_extras: bool_arg(arguments, "include_extras")?,
-    };
-    let task = tokio::task::spawn_blocking(move || crate::pack_install::start(&deps, request))
-        .await
-        .context("开始安装整合包失败")??;
-    Ok(json!({"result": "started", "task_id": task, "modpack": pack.name, "modpack_version": pack.version}))
 }
 
 async fn list_modpacks(context: &Context) -> Result<Value> {

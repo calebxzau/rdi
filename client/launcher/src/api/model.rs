@@ -22,6 +22,7 @@ pub struct HostBrief {
     pub icon_url: Option<String>,
     #[serde(default)]
     pub owner_id: Option<String>,
+    pub role: Option<crate::rooms::model::Role>,
     #[serde(default = "default_playable")]
     pub playable: bool,
     #[serde(default)]

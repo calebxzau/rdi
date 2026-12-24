@@ -21,6 +21,7 @@ import { TileData, Theme } from "theme.slint";
 import { TitleBar } from "title_bar.slint";
 import { AccountMenu } from "account_menu.slint";
 import { McpMenu } from "mcp_menu.slint";
+import { CopyLink } from "components/copy_link.slint";
 import { UploadGuideDialog } from "upload_guide.slint";
 import { GameMenu, GameRow } from "game_menu.slint";
 import { TileGrid } from "components/tile_grid.slint";
@@ -309,6 +310,28 @@ export component AppWindow inherits Window {
     callback mcp-start() -> bool;
     callback mcp-stop();
     callback mcp-copied();
+    function copy-to-ai(message: string) {
+        mcp-clip.text = message;
+        mcp-clip.select-all();
+        mcp-clip.copy();
+        mcp-clip.clear-selection();
+    }
+    function open-mcp-menu() {
+        if root.mcp-state == 1 {
+            root.mcp-menu = true;
+        } else if root.mcp-start() {
+            root.copy-to-ai(root.mcp-prompt);
+            root.mcp-menu = true;
+        }
+    }
+    public function request-host(request: string) {
+        if root.mcp-connected {
+            root.copy-to-ai(request);
+            root.mcp-copied();
+        } else {
+            root.open-mcp-menu();
+        }
+    }
     // 上传整合包 / 上传新版本 from the plaza (src/plaza/upload_guide.rs): connect the AI assistant,
     // then send it the request. allowed is false without a Microsoft account.
     in-out property <bool> upload-guide;
@@ -337,13 +360,14 @@ export component AppWindow inherits Window {
     out property <float> logical-height: self.height / 1px;
     property <length> room-grid-top: title-bar.height + 16px;
     property <length> room-grid-space: self.height - root.room-grid-top - 86px;
-    private property <length> parade-top: root.height - 56px;
+    private property <length> ai-link-center: min(root.height * 0.89, root.height - root.parade-height - 14px);
+    private property <length> shortcut-bottom: root.mcp-connected ? root.height - 56px : root.ai-link-center - 18px;
     // Read each frame by the parade renderer: the players show on the host tab and the login screen only.
     out property <bool> parade-visible: (home-page.visible && root.tab-position < 1) || root.login-visible;
     // Read each tick: the 多人房间 grid on screen, so src/app.rs asks /host/my again (src/hosts.rs MineRefresh).
     out property <bool> host-tab-shown: root.home-active && root.selected == 0 && !root.loading && root.error == "";
     private property <length> shortcut-size: 48px;
-    private property <length> menu-grid-bottom-limit: root.parade-top - root.shortcut-size - 12px;
+    private property <length> menu-grid-bottom-limit: root.shortcut-bottom - root.shortcut-size - 12px;
     private property <length> pack-grid-top: title-bar.height + 8px + root.shortcut-size;
     out property <length> pack-grid-height: root.height - root.pack-grid-top;
     out property <float> pack-grid-row-pitch: pack-grid.row-pitch / 1px;
@@ -398,9 +422,8 @@ export component AppWindow inherits Window {
         games => {root.game-menu = !root.game-menu;}
         mcp-agent: root.mcp-agent; mcp-agent-icon: root.mcp-agent-icon; mcp-agent-has-icon: root.mcp-agent-has-icon;
         mcp => {
-            if root.mcp-state == 1 { root.mcp-menu = !root.mcp-menu; }
-            // Turned on: the prompt is copied and the menu shows the guide to it.
-            else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-menu = true; }
+            if root.mcp-menu { root.mcp-menu = false; }
+            else { root.open-mcp-menu(); }
         }
     }
     // The prompt reaches the clipboard through this hidden input's copy(); Slint has no clipboard API.
@@ -483,7 +506,7 @@ export component AppWindow inherits Window {
         private property <length> step: root.shortcut-size + 16px;
         private property <length> host-bottom: host-grid.absolute-position.y + host-grid.height;
         x: (parent.width - self.width) / 2 - root.tab-position * parent.width;
-        y: (self.host-bottom + root.parade-top - self.height) / 2 - menu.absolute-position.y;
+        y: (self.host-bottom + root.shortcut-bottom - self.height) / 2 - menu.absolute-position.y;
         width: root.shortcut-size + 2 * self.step;
         height: root.shortcut-size;
 
@@ -515,11 +538,23 @@ export component AppWindow inherits Window {
             glyph: "\u{f067}";
             accessible-label: "创建房间";
             enabled: first-shortcut.enabled;
-            clicked => {Rooms.action("guide", ""); }
+            clicked => {root.request-host("请帮我创建一个多人房间。");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
             hint: "创建房间";
         }
+    }
+    if !root.mcp-connected && root.tab-position < 1: CopyLink {
+        x: (parent.width - self.width) / 2 - root.tab-position * parent.width;
+        y: root.ai-link-center - self.height / 2 - menu.absolute-position.y;
+        width: self.min-width; height: 24px;
+        opacity: 1 - root.tab-position;
+        label: "请连接AI软件以获得最佳体验";
+        show-icon: false;
+        font-size: 15px;
+        text-color: Theme.ink;
+        enabled: first-shortcut.enabled;
+        clicked => {root.open-mcp-menu();}
     }
     if menu.enabled && !root.account-menu && (root.selected == 0
         ? root.tab-position == 0 && host-grid.has-hovered-tile
@@ -787,18 +822,6 @@ export component AppWindow inherits Window {
         settings => {root.account-menu = false; root.navigate("settings");}
         logout => {root.account-menu = false; root.logout();}
     }
-    if root.mcp-menu: McpMenu {
-        x: 0px; y: 0px; width: parent.width; height: parent.height;
-        anchor-x: title-bar.mcp-x + 14px; anchor-y: 44px; status: root.mcp-status; running: root.mcp-state == 1;
-        connected: root.mcp-connected; hint: root.mcp-hint; brand-icons: root.mcp-brand-icons;
-        dismiss => {root.mcp-menu = false;}
-        copy-prompt => { root.mcp-menu = false; mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
-        // Off stays in the menu; on again copies the prompt, as the title bar button does.
-        toggle => {
-            if root.mcp-state == 1 { root.mcp-stop(); }
-            else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
-        }
-    }
     if root.game-menu: GameMenu {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
         anchor-x: title-bar.games-x + 14px; anchor-y: 44px; games: root.games; alive: root.games-alive;
@@ -942,6 +965,18 @@ export component AppWindow inherits Window {
     }
     if Content.screen != 0 && Content.snack != "" && !root.login-visible: ContentSnack {
         x: (parent.width - self.width) / 2; y: parent.height - 80px; width: min(560px, parent.width - 48px);
+    }
+    if root.mcp-menu: McpMenu {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        anchor-x: title-bar.mcp-x + 14px; anchor-y: 44px; status: root.mcp-status; running: root.mcp-state == 1;
+        connected: root.mcp-connected; hint: root.mcp-hint; brand-icons: root.mcp-brand-icons;
+        dismiss => {root.mcp-menu = false;}
+        copy-prompt => { root.mcp-menu = false; root.copy-to-ai(root.mcp-prompt); root.mcp-copied(); }
+        // Off stays in the menu; on again copies the prompt, as the title bar button does.
+        toggle => {
+            if root.mcp-state == 1 { root.mcp-stop(); }
+            else if root.mcp-start() { root.copy-to-ai(root.mcp-prompt); }
+        }
     }
     if root.toast-message != "": Toast { x: (parent.width - self.width) / 2; y: parent.height - 64px; width: min(560px, parent.width - 48px); message: root.toast-message; dismissed => {root.toast-message = "";} }
     proof := UiProof {

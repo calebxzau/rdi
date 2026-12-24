@@ -82,6 +82,7 @@ export component CardHint inherits Rectangle {
             label: root.tile.detail;
             version: root.modpack ? "" : root.tile.version;
         }
+        // Keep the hover hint about tile actions. The AI assistant explains DM creation.
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
