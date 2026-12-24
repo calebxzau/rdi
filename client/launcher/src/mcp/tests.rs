@@ -45,6 +45,7 @@ pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
         bridge,
         search: crate::catalog::search::Handle::new(|| anyhow::bail!("no test transport")),
         inspect: Default::default(),
+        pixel: Default::default(),
         launcher_version: "9.9.9".into(),
         // Never created here; a test that installs something points it at its own folder.
         versions: std::env::temp_dir().join(format!("rdi-mcp-missing-{}", uuid::Uuid::now_v7())).join("versions"),

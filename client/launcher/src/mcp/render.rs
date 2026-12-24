@@ -81,6 +81,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "mod_get" => mod_get(value),
         "mod_dependency_resolve" => mod_dependency(value),
         "mod_file_inspect" | "bytecode_inspect" => return super::inspect::render(value),
+        "pixel_project_manage" | "pixel_canvas_edit" | "pixel_image_inspect" => s(&value["text"]).to_owned(),
         "modpack_edit" => format!("updated modpack_id={}\n{}", s(&value["modpack_id"]), yaml(&value["updated"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),

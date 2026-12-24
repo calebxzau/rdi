@@ -15,6 +15,9 @@ mod mod_catalog;
 mod mod_dependency;
 mod mod_get;
 mod inspect;
+mod pixel;
+#[cfg(test)]
+mod pixel_tests;
 #[cfg(test)]
 mod inspect_tests;
 #[cfg(test)]

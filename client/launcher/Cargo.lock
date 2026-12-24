@@ -4604,6 +4604,7 @@ dependencies = [
  "rdi-anvilrw",
  "rdi-icon-font",
  "rdi-local-proxy",
+ "rdi-pixel-art",
  "rdi-renderer",
  "rdi-session-resume",
  "rdi-update-format",
@@ -4641,6 +4642,19 @@ version = "0.1.0"
 dependencies = [
  "rdi-session-resume",
  "tokio",
+]
+
+[[package]]
+name = "rdi-pixel-art"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "imagesize",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

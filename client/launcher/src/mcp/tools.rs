@@ -20,6 +20,7 @@ pub struct Context {
     pub bridge: Bridge,
     pub search: crate::catalog::search::Handle,
     pub inspect: std::sync::Arc<crate::mod_inspect::store::InspectStore>,
+    pub(crate) pixel: std::sync::Arc<super::pixel::Store>,
     pub launcher_version: String,
     /// Where installed packs live (`local_packs::versions_dir`).
     pub versions: std::path::PathBuf,
@@ -329,6 +330,21 @@ const TOOLS: &[Tool] = &[
         schema: super::inspect::bytecode_schema,
     },
     Tool {
+        name: "pixel_project_manage",
+        description: "Create, save, reopen, import, undo or export pixel art and resource packs. Standalone work is offline. Use action=help for syntax and the visual refinement workflow.",
+        schema: super::pixel::project_schema,
+    },
+    Tool {
+        name: "pixel_canvas_edit",
+        description: "Draw one atomic batch on canvas_id at revision. Choose layer and frame, edit pixels, layers, animation or GUI regions. Returns changed pixels, bounds and next revision.",
+        schema: super::pixel::edit_schema,
+    },
+    Tool {
+        name: "pixel_image_inspect",
+        description: "Inspect a canvas, project, library image or archive texture. Review clean visual previews after drafting and refining. Use grid and sample for exact positions, compare for changes and tile_3x3 for blocks.",
+        schema: super::pixel::inspect_schema,
+    },
+    Tool {
         name: "modpack_edit",
         description: "Update the published modpack's public information as its author. Only after explicit player approval. Omitted fields are preserved.",
         schema: || json!({"type":"object","properties":{"modpack_id":{"type":"string"},"name":{"type":"string"},"info":{"type":"string"},"icon_url":{"type":"string"},"source_url":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}}},"required":["modpack_id"],"additionalProperties":false}),
@@ -479,8 +495,12 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
 /// Keep the typed business result internal. Some MCP clients prefer structuredContent
 /// over text, bypassing continuation hints, safety notes and compact formatting.
 pub(super) fn response(name: &str, arguments: &Value, value: &Value) -> Value {
+    let text = super::render::render(name, arguments, value);
+    if name == "pixel_image_inspect" && let Some(data) = value["png"].as_str() {
+        return protocol::png_result(&text, data);
+    }
     let catalog = matches!(name, "mod_search" | "mod_get" | "mod_dependency_resolve" | "mod_file_inspect" | "bytecode_inspect");
-    protocol::text_result(super::render::render(name, arguments, value), catalog && value["status"] == "error")
+    protocol::text_result(text, catalog && value["status"] == "error")
 }
 
 fn check_call(name: &str, arguments: &Value) -> Result<(), RpcError> {
@@ -519,6 +539,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "mod_get" => Ok(super::mod_get::get(context, arguments).await),
         "mod_dependency_resolve" => Ok(super::mod_dependency::run(context, arguments).await),
         "mod_file_inspect" | "bytecode_inspect" => Ok(super::inspect::run(context, name, arguments).await),
+        "pixel_project_manage" | "pixel_canvas_edit" | "pixel_image_inspect" => super::pixel::run(context, name, arguments).await,
         "modpack_edit" => super::versions::edit_info(context, arguments).await,
         "modpack_uploadable_list" => list_my_modpacks(context).await,
         "modpack_upload_draft_create" => upload_modpack_check(context, arguments).await,
