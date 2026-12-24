@@ -30,6 +30,11 @@ MASTER_DIR="$ROOT/opt/rdi/master"
 STATE_DIR="$ROOT/var/lib/rdi-deploy"
 ARCHIVE_DIR="$STATE_DIR/archive"
 LOG_FILE="$STATE_DIR/deploy.log"
+DM_DIR="$ROOT/opt/rdi/dm"
+DM_NAMES=(dm-master dm-gateway start-dm-master.sh start-dm-gateway.sh)
+DM_PREVIOUS="$STATE_DIR/dm-previous"
+DM_PENDING="$STATE_DIR/dm-pending"
+DM_FIRST="$STATE_DIR/dm-first"
 
 COMMAND_TEXT=""
 TMP=""
@@ -56,6 +61,8 @@ usage() {
   server-mod <版本> <sha1>        从stdin读入房间服务端mod jar并发布
   dm-release <四个sha1>            发布已上传的DM文件
   dm-stage <文件名> <sha1>         从stdin接收DM发布文件
+  dm-status                       查看DM磁盘版本及备份
+  dm-rollback                     恢复上一组DM文件
   master-status | master-stage <sha256>
   master-release|master-rollback <目标sha256> <当前sha256>
   launcher-status | launcher-cleanup <--dry-run|--confirm>
@@ -235,27 +242,134 @@ cmd_dm_stage() {
     printf 'OK dm-stage %s %s\n' "$1" "$2"
 }
 
-cmd_dm_release() (
-    [ "$#" -eq 4 ] || usage
+dm_regular() {
+    [[ -f "$1" && ! -L "$1" ]]
+}
+
+# Compare only the allowlisted files. Never interpret filenames from a stored manifest.
+dm_verified() {
+    local dir=$1 name
+    [[ ! -L "$dir" ]] && dm_regular "$dir/sha1" || return 1
+    for name in "${DM_NAMES[@]}"; do
+        dm_regular "$dir/$name" && [[ -s "$dir/$name" ]] || return 1
+    done
+    (cd "$dir" && sha1sum -- "${DM_NAMES[@]}") | cmp -s - "$dir/sha1"
+}
+
+cmd_dm_status() {
+    [ "$#" -eq 0 ] || usage
     lock
-    local base="$ROOT/opt/rdi/dm"
-    cd "$base" || fail "发布目录不存在"
-    local work name
-    local names=(dm-master dm-gateway start-dm-master.sh start-dm-gateway.sh)
+    [[ ! -L "$DM_DIR" ]] || fail "DM目录不能是符号链接"
+    local name dir hash
+    for name in "${DM_NAMES[@]}"; do
+        if dm_regular "$DM_DIR/$name"; then
+            hash=$(sha1_of "$DM_DIR/$name")
+        elif [[ -e "$DM_DIR/$name" || -L "$DM_DIR/$name" ]]; then
+            hash=invalid
+        else
+            hash=missing
+        fi
+        printf 'disk %s %s\n' "$name" "$hash"
+    done
+    for dir in "$DM_PREVIOUS" "$DM_PENDING"; do
+        if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+            echo "${dir##*/} missing"
+        elif dm_verified "$dir"; then
+            echo "${dir##*/} verified"
+            cat "$dir/sha1"
+        else
+            echo "${dir##*/} invalid"
+        fi
+    done
+    if dm_regular "$DM_FIRST"; then
+        echo 'dm-first interrupted (retry the same release)'
+    fi
+    echo 'process unknown (check the service manager)'
+}
+
+cmd_dm_publish() (
+    local command=$1
+    shift
+    lock
+    [[ ! -L "$DM_DIR" ]] || fail "DM目录不能是符号链接"
+    cd "$DM_DIR" || fail "发布目录不存在"
+    local work backup source name count=0 recovery=0 first=0
     work=$(mktemp -d .dm-publish.XXXXXXXX)
-    trap 'rm -rf -- "$work"' EXIT
-    for name in "${names[@]}"; do
-        [[ "$1" =~ ^[0-9a-f]{40}$ ]] || fail "sha1格式不对"
-        [[ ! -d "$name" ]] || fail "目标是目录：$name"
-        install -m 755 "$STATE_DIR/dm-stage/$1/$name" "$work/$name"
-        [[ $(sha1_of "$work/$name") == "$1" ]] || fail "DM文件sha1不匹配"
-        shift
+    trap 'rm -rf -- "$work" "$backup"' EXIT
+    backup=$(mktemp -d "$STATE_DIR/.dm-backup.XXXXXXXX")
+    if [[ -e "$DM_FIRST" || -L "$DM_FIRST" ]]; then
+        dm_regular "$DM_FIRST" || fail "DM首发清单无效"
+        [[ "$command" = dm-release ]] || fail "首发中断，请重试原版本的dm-release"
+        first=1
+    fi
+    if [[ -e "$DM_PENDING" || -L "$DM_PENDING" ]]; then
+        [[ "$command" = dm-rollback ]] || fail "上次发布中断，请先执行dm-rollback"
+        recovery=1
+    fi
+    if [[ "$command" = dm-rollback ]]; then
+        source=$DM_PREVIOUS
+        if (( recovery )); then source=$DM_PENDING; fi
+        [[ -d "$source" ]] || fail "没有可回滚的DM版本"
+        dm_verified "$source" || fail "DM备份校验失败"
+    fi
+
+    for name in "${DM_NAMES[@]}"; do
+        if [[ "$command" = dm-release ]]; then
+            [[ "$1" =~ ^[0-9a-f]{40}$ ]] || fail "sha1格式不对"
+            source="$STATE_DIR/dm-stage/$1"
+        fi
+        dm_regular "$source/$name" && [[ -s "$source/$name" ]] || fail "DM文件缺失或无效：$name"
+        install -m 755 "$source/$name" "$work/$name"
+        if [[ "$command" = dm-release ]]; then
+            [[ $(sha1_of "$work/$name") == "$1" ]] || fail "DM文件sha1不匹配：$name"
+            shift
+        fi
+        if [[ -e "$name" || -L "$name" ]]; then
+            dm_regular "$name" || fail "DM目标不是普通文件：$name"
+            count=$((count + 1))
+        fi
     done
-    for name in "${names[@]}"; do
-        mv -Tf -- "$work/$name" "$name"
+    (cd "$work" && sha1sum -- "${DM_NAMES[@]}") > "$work/sha1"
+    if [[ "$command" = dm-rollback ]]; then
+        cmp -s "$source/sha1" "$work/sha1" || fail "DM备份校验失败"
+    elif (( first )); then
+        cmp -s "$DM_FIRST" "$work/sha1" || fail "请重试原版本的dm-release"
+    elif (( count == 0 )); then
+        cp -- "$work/sha1" "$backup/sha1"
+        mv -T -- "$backup/sha1" "$DM_FIRST"
+        first=1
+    elif (( count != ${#DM_NAMES[@]} )); then
+        fail "DM磁盘文件不完整"
+    fi
+
+    # Keep a verified copy outside the live directory before replacing the first file.
+    if (( !first && !recovery && count == ${#DM_NAMES[@]} )); then
+        sha1sum -- "${DM_NAMES[@]}" > "$backup/sha1"
+        if cmp -s "$work/sha1" "$backup/sha1"; then
+            echo "UNCHANGED $command /opt/rdi/dm"
+            exit 0
+        fi
+        cp -- "${DM_NAMES[@]}" "$backup/"
+        dm_verified "$backup" || fail "DM当前版本备份失败"
+        mv -T -- "$backup" "$DM_PENDING"
+    fi
+
+    for name in "${DM_NAMES[@]}"; do
+        mv -Tf -- "$work/$name" "$name" || fail "DM替换中断：$name，请检查dm-status"
     done
-    log "OK dm-release /opt/rdi/dm"
-    echo "OK dm-release /opt/rdi/dm"
+    sha1sum -- "${DM_NAMES[@]}" | cmp -s - "$work/sha1" || fail "DM发布后校验失败"
+    if (( first )); then
+        rm -- "$DM_FIRST"
+    elif (( recovery )); then
+        mv -T -- "$DM_PENDING" "$backup/restored"
+    elif [[ -d "$DM_PENDING" ]]; then
+        if [[ -d "$DM_PREVIOUS" ]]; then
+            mv -T -- "$DM_PREVIOUS" "$backup"
+        fi
+        mv -T -- "$DM_PENDING" "$DM_PREVIOUS"
+    fi
+    log "OK $COMMAND_TEXT /opt/rdi/dm"
+    echo "OK $command /opt/rdi/dm"
 )
 
 if [ -n "${SSH_ORIGINAL_COMMAND+set}" ]; then
@@ -280,7 +394,11 @@ case "${ARGS[0]:-}" in
         lock
         /usr/local/libexec/rdi-launcher-release "${ARGS[@]}" || fail "Launcher操作失败"
         log "OK $COMMAND_TEXT" ;;
-    dm-release) cmd_dm_release "${ARGS[@]:1}" ;;
+    dm-release) [ "${#ARGS[@]}" -eq 5 ] || usage
+        cmd_dm_publish "${ARGS[@]}" ;;
+    dm-rollback) [ "${#ARGS[@]}" -eq 1 ] || usage
+        cmd_dm_publish "${ARGS[@]}" ;;
+    dm-status) cmd_dm_status "${ARGS[@]:1}" ;;
     dm-stage) cmd_dm_stage "${ARGS[@]:1}" ;;
     core|server-mod) cmd_deploy "${ARGS[@]}" ;;
     list) cmd_list "${ARGS[@]:1}" ;;

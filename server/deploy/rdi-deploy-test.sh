@@ -112,6 +112,96 @@ PATH="$shim:$PATH" t "replace it with the copy fallback" 0 "^OK server-mod 1\.21
 check "copied jar kept intact" same "$d" "$(ls "$state/archive/server-mod/1.21.1-neoforge"/*-"$(sha "$d")".jar)"
 check "copy fallback leaves no temp file" [ -z "$(find "$state/archive/server-mod/1.21.1-neoforge" -name '.*' -type f)" ]
 
+dm="$root/opt/rdi/dm"
+dm_names=(dm-master dm-gateway start-dm-master.sh start-dm-gateway.sh)
+mkdir -p "$dm/data" "$dm/logs"
+printf 'private config' > "$dm/config.toml"
+printf 'world' > "$dm/data/save"
+printf 'log' > "$dm/logs/service.log"
+dm_stage() {
+    local version=$1 name digest
+    mkdir -p "$root/$version"
+    dm_hashes=()
+    for name in "${dm_names[@]}"; do
+        printf '%s %s\n' "$version" "$name" > "$root/$version/$name"
+        digest=$(sha "$root/$version/$name")
+        dm_hashes+=("$digest")
+        t "stage $version $name" 0 "^OK dm-stage $name $digest$" "$root/$version/$name" dm-stage "$name" "$digest"
+    done
+}
+dm_matches() {
+    local name
+    for name in "${dm_names[@]}"; do
+        same "$root/$1/$name" "$dm/$name" && [ -x "$dm/$name" ] || return 1
+    done
+}
+t "DM status before install" 0 "disk dm-master missing.*dm-previous missing.*process unknown" /dev/null dm-status
+t "DM status refuses a path" 2 "用法" /dev/null dm-status config.toml
+t "DM rollback refuses a path" 2 "用法" /dev/null dm-rollback ../config.toml
+t "DM stage refuses config" 1 "未知DM文件" "$a" dm-stage config.toml "$sa"
+t "DM stage refuses traversal" 1 "未知DM文件" "$a" dm-stage ../dm-master "$sa"
+t "DM stage refuses bad bytes" 1 "sha1不匹配" "$a" dm-stage dm-master "$sb"
+t "DM rollback before install" 1 "没有可回滚" /dev/null dm-rollback
+dm_stage v1
+first=("${dm_hashes[@]}")
+dm_stage v2
+second=("${dm_hashes[@]}")
+printf '#!/bin/sh\nif [ "$4" = dm-gateway ]; then exit 1; fi\nexec /bin/mv "$@"\n' > "$shim/mv"
+chmod +x "$shim/mv"
+t "DM release requires four hashes" 2 "用法" /dev/null dm-release "${first[@]:0:3}"
+PATH="$shim:$PATH" t "DM first install interrupted" 1 "替换中断" /dev/null dm-release "${first[@]}"
+t "DM status flags interrupted first install" 0 "disk dm-master ${first[0]}.*disk dm-gateway missing.*dm-first interrupted" /dev/null dm-status
+t "DM interrupted first install rejects a different release" 1 "重试原版本" /dev/null dm-release "${second[@]}"
+t "DM interrupted first install rejects rollback" 1 "重试原版本" /dev/null dm-rollback
+t "DM first install" 0 "^OK dm-release" /dev/null dm-release "${first[@]}"
+check "DM first install includes four executable files" dm_matches v1
+check "DM first install clears the retry marker" test ! -e "$state/dm-first"
+t "DM first install has no backup" 1 "没有可回滚" /dev/null dm-rollback
+bad_stage="$state/dm-stage/${second[3]}/start-dm-gateway.sh"
+printf 'corrupt' > "$bad_stage"
+t "DM release checks the last staged file" 1 "sha1不匹配" /dev/null dm-release "${second[@]}"
+check "bad DM stage leaves all files intact" dm_matches v1
+cp "$root/v2/start-dm-gateway.sh" "$bad_stage"
+t "DM release rejects a bad digest" 1 "sha1格式" /dev/null dm-release invalid "${second[@]:1}"
+t "DM second release" 0 "^OK dm-release" /dev/null dm-release "${second[@]}"
+check "DM second release installed all files" dm_matches v2
+t "DM status shows disk hashes, verified backup and unknown process" 0 \
+    "disk dm-master ${second[0]}.*disk dm-gateway ${second[1]}.*disk start-dm-master.sh ${second[2]}.*disk start-dm-gateway.sh ${second[3]}.*dm-previous verified.*${first[0]}.*process unknown" /dev/null dm-status
+t "DM same version preserves backup" 0 "^UNCHANGED dm-release" /dev/null dm-release "${second[@]}"
+printf 'corrupt' > "$state/dm-previous/start-dm-gateway.sh"
+t "DM status flags corrupt backup" 0 "dm-previous invalid" /dev/null dm-status
+t "DM rollback rejects corrupt backup" 1 "备份校验失败" /dev/null dm-rollback
+check "corrupt backup leaves DM files intact" dm_matches v2
+cp "$root/v1/start-dm-gateway.sh" "$state/dm-previous/start-dm-gateway.sh"
+cp "$state/dm-previous/sha1" "$root/manifest"
+printf 'invalid  ../../config.toml\n' >> "$state/dm-previous/sha1"
+t "DM rollback rejects an altered manifest" 1 "备份校验失败" /dev/null dm-rollback
+cp "$root/manifest" "$state/dm-previous/sha1"
+t "DM rollback" 0 "^OK dm-rollback" /dev/null dm-rollback
+check "DM rollback restores all files" dm_matches v1
+t "DM rollback again undoes it" 0 "^OK dm-rollback" /dev/null dm-rollback
+check "second DM rollback restores the second release" dm_matches v2
+
+PATH="$shim:$PATH" t "DM interrupted publish" 1 "替换中断" /dev/null dm-release "${first[@]}"
+t "DM status flags interrupted publish" 0 "dm-pending verified" /dev/null dm-status
+t "DM refuses to overwrite an interrupted backup" 1 "上次发布中断" /dev/null dm-release "${first[@]}"
+rm "$shim/mv"
+printf '#!/bin/sh\nif [ -d "%s/dm-pending" ]; then exit 1; fi\nexec /bin/rm "$@"\n' "$state" > "$shim/rm"
+chmod +x "$shim/rm"
+PATH="$shim:$PATH" t "DM rollback detaches pending backup before cleanup" 0 "^OK dm-rollback" /dev/null dm-rollback
+check "DM recovery restores a complete version" dm_matches v2
+t "DM recovery preserves earlier backup" 0 "dm-previous verified.*dm-pending missing" /dev/null dm-status
+mv "$dm/dm-master" "$root/live-master"
+ln -s config.toml "$dm/dm-master"
+t "DM status flags symlinks" 0 "disk dm-master invalid" /dev/null dm-status
+t "DM release rejects symlink targets" 1 "目标不是普通文件" /dev/null dm-release "${first[@]}"
+t "DM rollback rejects symlink targets" 1 "目标不是普通文件" /dev/null dm-rollback
+mv -Tf "$root/live-master" "$dm/dm-master"
+check "DM config untouched" same "$dm/config.toml" <(printf 'private config')
+check "DM world untouched" same "$dm/data/save" <(printf 'world')
+check "DM logs untouched" same "$dm/logs/service.log" <(printf 'log')
+check "DM temporary files removed" [ -z "$(find "$dm" "$state" -name '.dm-*')" ]
+
 check "log has the deploys" [ "$(grep -c $'\tOK ' "$state/deploy.log")" -ge 15 ]
 check "log has the refusals" grep -q $'\tFAIL \\[core 1.21.1-neoforge ZZZ\\]' "$state/deploy.log"
 check "no temp files left at the end" no_parts
