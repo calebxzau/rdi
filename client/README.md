@@ -8,11 +8,16 @@ Windows、Linux和macOS均使用[Slint启动器](launcher/README.md)。启动器
 
 ```powershell
 .\gradlew.bat :database:test --tests '*LauncherDataParityTest'
-.\gradlew.bat :mod-catalog:test
 .\gradlew.bat :mediaproc:test :mediaproc:nativePreloadTest
 ```
 
-`gradle/libs.versions.toml`供共享模块和MC客户端使用。媒体测试通过`:assets`读取`/assets/empty.ogg`。启动器从`launcher/assets/mcmeta/`嵌入Minecraft版本信息和资源索引。`:mod-catalog-tools:buildModCatalogDatabase`会联网并替换`mod-catalog/src/main/resources/mod_catalog.db`，只在更新Mod目录时执行。
+`gradle/libs.versions.toml`供共享模块和MC客户端使用。媒体测试通过`:assets`读取`/assets/empty.ogg`。启动器从`launcher/assets/mcmeta/`嵌入Minecraft版本信息和资源索引。
+
+## Mod搜索和平台对照
+
+启动器直接向CurseForge和Modrinth搜索，名称、简介、图标和文件来自各自平台。中文关键词会传给平台。玩家可让Agent通过`mod_catalog_query(action="search")`和`mod_catalog_query(action="get")`查询、翻译或解释Mod。仅明确配对的项目共享一张卡片，版本和文件始终绑定玩家选择的平台。
+
+启动器内嵌[压缩映射](launcher/assets/mod_slug_map.tsv.zst)。常规构建不需要原始下载件、百科数据库或转换工具。更新映射时，按[转换说明](launcher/tools/mod_slug_map.md)用本地PCL `WikiEntries.txt`生成并核对差异。历史安装中的旧库由更新器在新版确认启动后回收，不要手动删除。
 
 ## 旧安装数据兼容性
 
@@ -21,6 +26,8 @@ Windows、Linux和macOS均使用[Slint启动器](launcher/README.md)。启动器
 ## 恢复旧源码
 
 完整Compose桌面工程见Git提交`5293a2c3`，旧版`client/ui`和兼容测试见`7649d9f0`。`a10b26f7`保留了随后归档的6个Kotlin模块，分别为`pack-proc`、`modpack-test`、`player-info`、`local-mc-proxy`、`mc-install`和`mclaunch`。
+
+`109c30cf`保留了随后归档的`mod-catalog`和`mod-catalog-tools`，含旧库及配套Gradle设置。可从仓库根目录执行`git worktree add --detach ../rdi5-catalog 109c30cf`，在该副本的`client/`执行`.\gradlew.bat :mod-catalog:test`。原生成任务会联网并覆盖旧库，复核旧数据无需运行它。
 
 如需复现上传对照工具或J5启动样本，请在独立工作区运行。以下PowerShell命令从仓库根目录开始。
 
@@ -40,4 +47,4 @@ try {
 
 J5生成器会写入独立工作区的`launcher/protocol/fixtures/`。旧Kotlin生成的J5b、J5c启动命令仍使用旧媒体库和通用zstd包名，与现役样本有差异。生成器还会重建`j5b-thin/`中的JAR，写入时间变化会改变缓存文件名。请保留现役样本，用`mc_launch`的Rust测试验证启动命令。
 
-本机归档位于仓库根目录的`DEL/compose-retirement/`。根目录、`client-ui-7649d9f0/`和`2026-12-24-client-kotlin-a10b26f7/`各有独立的`sha256.txt`，在对应目录运行`sha256sum -c sha256.txt`可核对源码。开发数据保留在`launcher/run/`。
+本机归档位于仓库根目录的`DEL/compose-retirement/`。根目录、`client-ui-7649d9f0/`、`2026-12-24-client-kotlin-a10b26f7/`和`2026-12-24-mod-catalog-109c30cf/`各有独立的`sha256.txt`，在对应目录运行`sha256sum -c sha256.txt`可核对源码。开发数据保留在`launcher/run/`。

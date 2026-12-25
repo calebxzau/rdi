@@ -5,5 +5,5 @@ plugins {
 }
 
 tasks.check {
-    dependsOn(":database:test", ":mod-catalog:test")
+    dependsOn(":database:test")
 }

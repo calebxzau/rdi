@@ -12,8 +12,7 @@ repositories {
     mavenLocal()
 }
 
-// Ships only the sqlite-jdbc native library of the target platform, so rdi-database.jar and
-// rdi-mod-catalog.jar stay byte-identical across platforms.
+// Keep the target-specific sqlite-jdbc native library separate so rdi-database.jar is portable.
 val sqliteNatives by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false

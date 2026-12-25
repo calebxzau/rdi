@@ -17,8 +17,6 @@ include(
     ":database",
     ":sqlite-natives",
     ":mediaproc",
-    ":mod-catalog",
-    ":mod-catalog-tools",
 )
 
 for (name in listOf("misc", "model", "net", "archive", "anvilrw")) {
