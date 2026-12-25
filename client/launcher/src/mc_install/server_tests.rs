@@ -16,10 +16,6 @@ fn deps(root: &Path, os: &str) -> Deps {
     }
 }
 
-fn kotlin(relative: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(relative)).unwrap()
-}
-
 #[test]
 fn runtimes_follow_resolve_server_runtime() {
     let forge = ServerRuntime::resolve("1.20.1", "forge").unwrap();
@@ -34,12 +30,13 @@ fn runtimes_follow_resolve_server_runtime() {
     assert_eq!(ServerRuntime::resolve("1.21.1", "Fabric"), None);
     assert_eq!(ServerRuntime::resolve("1.7.10", "forge"), None);
 
-    let install = kotlin("client/mc-install/src/main/kotlin/calebxzau/rdi/mcinstall/McInstall.kt");
-    assert!(install.contains(&format!("FABRIC_INSTALLER_VERSION = \"{FABRIC_INSTALLER_VERSION}\"")));
-    assert!(install.contains(&format!("FABRIC_INSTALLER_SHA1 = \"{FABRIC_INSTALLER_SHA1}\"")));
-    assert!(install.contains("\"https://maven.fabricmc.net/net/fabricmc/fabric-installer/${FABRIC_INSTALLER_VERSION}/fabric-installer-${FABRIC_INSTALLER_VERSION}.jar\""));
-    assert_eq!(FABRIC_INSTALLER_URL.replace(FABRIC_INSTALLER_VERSION, "V"), "https://maven.fabricmc.net/net/fabricmc/fabric-installer/V/fabric-installer-V.jar");
-    let runtime = kotlin("common/model/src/main/kotlin/calebxzhou/rdi/common/model/ServerLoaderRuntime.kt");
+    // Snapshot of the Fabric installer in McInstall.kt at a10b26f7.
+    let installer: serde_json::Value = serde_json::from_str(include_str!("../../protocol/fixtures/fabric-installer.json")).unwrap();
+    assert_eq!(installer["version"], FABRIC_INSTALLER_VERSION);
+    assert_eq!(installer["sha1"], FABRIC_INSTALLER_SHA1);
+    assert_eq!(installer["url"], FABRIC_INSTALLER_URL);
+
+    let runtime = include_str!("../../../../common/model/src/main/kotlin/calebxzhou/rdi/common/model/ServerLoaderRuntime.kt");
     assert!(runtime.contains(&format!("FABRIC_SERVER_LAUNCHER_JAR = \"{FABRIC_SERVER_LAUNCHER_JAR}\"")));
     assert!(runtime.contains(&format!("FABRIC_SERVER_JAR = \"{FABRIC_SERVER_JAR}\"")));
 }

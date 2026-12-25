@@ -17,14 +17,8 @@ include(
     ":database",
     ":sqlite-natives",
     ":mediaproc",
-    ":pack-proc",
     ":mod-catalog",
     ":mod-catalog-tools",
-    ":mclaunch",
-    ":mc-install",
-    ":modpack-test",
-    ":player-info",
-    ":local-mc-proxy",
 )
 
 for (name in listOf("misc", "model", "net", "archive", "anvilrw")) {

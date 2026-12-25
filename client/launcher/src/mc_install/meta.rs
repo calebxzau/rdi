@@ -1,4 +1,4 @@
-//! Bundled Minecraft metadata (the `mcmeta` resources of `client/mclaunch`) and the loader
+//! Bundled Minecraft metadata (`assets/mcmeta`) and the loader
 //! versions of `McVersion` (`common/model/.../McVersion.kt`) that J5a supports.
 use crate::mc_launch::manifest::Manifest;
 use anyhow::{Context, Result, bail};
@@ -73,9 +73,9 @@ pub fn runtime(mc_version: &str, loader_name: &str) -> Result<Runtime> {
 
 fn vanilla_text(mc_version: &str) -> Result<&'static str> {
     Ok(match mc_version {
-        "1.20.1" => include_str!("../../../mclaunch/src/main/resources/mcmeta/1.20.1.json"),
-        "1.21.1" => include_str!("../../../mclaunch/src/main/resources/mcmeta/1.21.1.json"),
-        "1.7.10" => include_str!("../../../mclaunch/src/main/resources/mcmeta/1.7.10.json"),
+        "1.20.1" => include_str!("../../assets/mcmeta/1.20.1.json"),
+        "1.21.1" => include_str!("../../assets/mcmeta/1.21.1.json"),
+        "1.7.10" => include_str!("../../assets/mcmeta/1.7.10.json"),
         other => bail!("缺少Minecraft{other}版本信息"),
     })
 }
@@ -88,9 +88,9 @@ pub fn vanilla(mc_version: &str) -> Result<Manifest> {
 /// `mcmeta/assets-index/<id>.json`, as text so it is written out unchanged.
 pub fn asset_index(id: &str) -> Result<&'static str> {
     Ok(match id {
-        "5" => include_str!("../../../mclaunch/src/main/resources/mcmeta/assets-index/5.json"),
-        "17" => include_str!("../../../mclaunch/src/main/resources/mcmeta/assets-index/17.json"),
-        "1.7.10" => include_str!("../../../mclaunch/src/main/resources/mcmeta/assets-index/1.7.10.json"),
+        "5" => include_str!("../../assets/mcmeta/assets-index/5.json"),
+        "17" => include_str!("../../assets/mcmeta/assets-index/17.json"),
+        "1.7.10" => include_str!("../../assets/mcmeta/assets-index/1.7.10.json"),
         other => bail!("缺少资源索引{other}"),
     })
 }
