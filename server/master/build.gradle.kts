@@ -278,17 +278,7 @@ tasks.register<Test>("accountMirrorTest") {
     inputs.property("mirrorPort", providers.environmentVariable("RDI_MIRROR_TEST_PORT").orElse(""))
     useJUnitPlatform()
 }
-//
-// tasks.register<Test>("modpack2RepositoryIntegrationTest") {
-//    group = "verification"
-//    description = "Runs the PostgreSQL18 Modpack2 repository integration tests."
-//    dependsOn(tasks.named("testClasses"))
-//    testClassesDirs = sourceSets["test"].output.classesDirs
-//    classpath = sourceSets["test"].runtimeClasspath
-//    include("**/calebxzau/rdi/server/modpack2/Modpack2RepoIntegrationTest.class")
-//    useJUnitPlatform()
-//}
-//
+
 //tasks.register<Test>("friendSystemTest") {
 //    group = "verification"
 //    description = "Runs focused friend/mail persistence contract tests."
@@ -297,23 +287,6 @@ tasks.register<Test>("accountMirrorTest") {
 //    classpath = sourceSets["test"].runtimeClasspath
 //    include("**/calebxzau/rdi/server/friend/FriendPersistenceContractTest.class")
 //    include("**/calebxzau/rdi/server/friend/FriendMailRepositoryIntegrationTest.class")
-//    useJUnitPlatform()
-//}
-//
-//tasks.register<Test>("modpack2ApiTest") {
-//    group = "verification"
-//    description = "Runs focused Modpack2 archive, storage, upload, and host download tests."
-//    dependsOn(tasks.named("testClasses"))
-//    testClassesDirs = sourceSets["test"].output.classesDirs
-//    classpath = sourceSets["test"].runtimeClasspath
-//    include("**/calebxzau/rdi/server/modpack2/Modpack2ArchiveIOTest.class")
-//    include("**/calebxzau/rdi/server/modpack2/Modpack2ContentValidatorTest.class")
-//    include("**/calebxzau/rdi/server/modpack2/Modpack2ManifestValidatorTest.class")
-//    include("**/calebxzau/rdi/server/modpack2/Modpack2VersionStorageTest.class")
-//    include("**/calebxzau/rdi/server/modpack/Modpack2RouteTest.class")
-//    include("**/calebxzhou/rdi/master/service/ModpackParallelUploadServiceTest.class")
-//    include("**/calebxzhou/rdi/master/service/host2/Host2ModDownloadServiceTest.class")
-//    include("**/calebxzhou/rdi/master/service/host2/Host2ContentRulesTest.class")
 //    useJUnitPlatform()
 //}
 

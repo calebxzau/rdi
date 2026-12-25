@@ -4,7 +4,6 @@ import calebxzhou.rdi.common.CommonConfig
 import calebxzhou.rdi.common.DEBUG
 import calebxzhou.rdi.common.DL_MOD_DIR
 import calebxzhou.rdi.common.exception.RequestError
-// Host2 is archived; its client-pack error handler is intentionally disabled.
 import calebxzhou.rdi.common.model.Modpack
 import calebxzhou.rdi.common.service.ModService
 import calebxzhou.rdi.common.serdesJson
@@ -33,7 +32,6 @@ import calebxzhou.rdi.common.service.McServerPlayers
 import calebxzhou.rdi.common.service.McServerPlayerSample
 import calebxzhou.rdi.common.util.toUUID
 import calebxzau.rdi.master.service.GameStatusService
-// Archived Modpack2 and friend routes are intentionally disabled.
 import calebxzhou.rdi.master.ygg.YggdrasilService.yggdrasilRoutes
 import com.mongodb.client.model.IndexOptions
 import com.mongodb.client.model.Indexes
@@ -134,7 +132,6 @@ fun main(args: Array<String>): Unit = runBlocking {
     CRASH_REPORT_DIR.mkdirs()
     MODPACK_DATA_DIR.mkdirs()
     HOSTS_DIR.mkdirs()
-    // HOST2_DIR.mkdirs()
     if ((!GAME_LIBS_DIR.exists() && !GAME_LIBS_DIR.mkdirs()) || !GAME_LIBS_DIR.isDirectory) {
         throw IllegalStateException("Unable to prepare game libraries directory: ${GAME_LIBS_DIR.absolutePath}")
     }
@@ -334,7 +331,6 @@ private fun Application.configureServer() {
         exception<ParamError> { call, cause ->
             call.response<Unit>(false, cause.message ?: "参数错误", null)
         }
-        // Host2ClientPackUnavailable is archived with Host2.
         //逻辑错误
         quotaErrors()
         exception<RequestError> { call, cause ->
@@ -441,13 +437,11 @@ private fun Application.configureServer() {
             }*/
         hostPlayRoutes()
         authenticate("auth-jwt") {
-            //host2Routes()
             hostRoutes()
             worldRoutes()
             chatRoutes()
             downloadQuotaRoutes()
             modpackRoutes()
-            //modpack2Routes()
             // friendRoutes() is archived.
             modFileRoutes()
             gameLibSourceRoutes()

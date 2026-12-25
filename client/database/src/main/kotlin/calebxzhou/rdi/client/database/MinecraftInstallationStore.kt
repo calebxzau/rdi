@@ -68,16 +68,13 @@ class MinecraftInstallationDatabase private constructor(
             databaseFile.parent?.let(Files::createDirectories)
 
             // JdbcSqliteDriver uses one JDBC connection per worker thread for file-backed databases.
-            // Configure the SQLite pragma as a connection property so every connection enforces
-            // the normalized Modpack2 foreign keys, not only the connection that opens the file.
+            // Enable foreign keys for every connection, including those opened after migration.
             val driverProperties = Properties().apply {
                 setProperty("foreign_keys", "true")
             }
             val driver = JdbcSqliteDriver("jdbc:sqlite:${databaseFile.toUri()}", driverProperties)
             try {
-                // SQLite leaves foreign-key enforcement disabled by default.  The normalized
-                // Modpack2 tables rely on this connection-local setting for delete/remap
-                // cascades, so enable it before creating or migrating the schema.
+                // Enable foreign keys before creating or migrating the schema.
                 driver.execute(null, "PRAGMA foreign_keys = ON", 0)
                 val database = RClientDatabase(driver)
                 if (existed) {

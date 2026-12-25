@@ -14,14 +14,3 @@ data class Response<T>(
 ) {
     val ok = code == 0
 }
-
-/** Stable error identifiers used by Host2 routes. */
-object Host2ErrorCode {
-    const val REVISION_CONFLICT = "revision_conflict"
-    const val DUPLICATE = "duplicate"
-    const val NOT_FOUND = "not_found"
-    const val INVALID = "invalid"
-    const val FORBIDDEN = "forbidden"
-    const val STATE_INVALID = "state_invalid"
-    const val SOURCE_UNAVAILABLE = "source_unavailable"
-}
