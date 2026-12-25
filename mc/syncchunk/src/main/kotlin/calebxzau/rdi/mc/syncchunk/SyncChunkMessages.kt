@@ -8,10 +8,10 @@ object SyncChunkMessages {
     const val UNAVAILABLE = "同步区块功能当前不可用，请联系服务器管理员"
     const val PLAYER_ONLY = "此命令只能由玩家执行"
 
-    const val SHOW_OFF = "已隐藏已标记区域的绿框"
-    const val SHOW_UNSUPPORTED = "当前房间不支持查看已标记区域"
-    const val HERE_ON = "黄框内是你脚下的区域"
-    const val HERE_OFF = "已隐藏脚下区域的黄框"
+    const val SHOW_OFF = "已隐藏已标记区块的绿框"
+    const val SHOW_UNSUPPORTED = "当前房间不支持查看已标记区块"
+    const val HERE_ON = "黄框内是当前区块"
+    const val HERE_OFF = "已隐藏当前区块的黄框"
 
     fun label(key: SyncChunkKey): String = "${key.dimensionId},${key.chunkX},${key.chunkZ}"
 
@@ -49,5 +49,5 @@ object SyncChunkMessages {
     /** [count] is null while the room's list has not arrived yet. */
     fun showOn(count: Int?): String =
         if (count == null) "已开启绿框显示，正在等待标记列表"
-        else "绿框内是已标记区域，当前维度共${count}个"
+        else "绿框内是已标记区块，当前维度共${count}个"
 }

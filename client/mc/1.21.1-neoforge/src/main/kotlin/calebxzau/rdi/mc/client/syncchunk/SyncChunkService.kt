@@ -85,7 +85,7 @@ object SyncChunkService {
         }
     }
 
-    fun pause(owner: IntegratedServer, message: String = "区域标记暂时不可用") {
+    fun pause(owner: IntegratedServer, message: String = "区块标记暂时不可用") {
         val epoch = lifecycle.incrementAndGet()
         owner.execute {
             if (lifecycle.get() != epoch) return@execute
@@ -207,7 +207,7 @@ object SyncChunkService {
         }
 
         override fun onOperationReconciled(operation: DmSyncChunkOperation, achieved: Boolean) {
-            if (active()) server.playerList.getPlayer(operation.playerId)?.sendSystemMessage(Component.literal(if (achieved) "区域标记已更新" else "标记未生效，请重试"))
+            if (active()) server.playerList.getPlayer(operation.playerId)?.sendSystemMessage(Component.literal(if (achieved) "区块标记已更新" else "标记未生效，请重试"))
         }
 
         override fun onUnavailable(message: String) {

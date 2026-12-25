@@ -53,7 +53,7 @@ class DmSyncChunkSessionController(
         load(token)
     }
 
-    fun pause(message: String = "区域标记暂时不可用") {
+    fun pause(message: String = "区块标记暂时不可用") {
         token++
         cancelQueued(message)
         inFlight?.let { listener.onOperationFailed(it.operation, "操作结果未知：$message") }
@@ -144,7 +144,7 @@ class DmSyncChunkSessionController(
             if ((error as? SyncChunkRequestError)?.reason == "HostNotFound") {
                 loading = false
                 paused = true
-                notifyUnavailable("找不到房间，区域标记暂时不可用")
+                notifyUnavailable("找不到房间，区块标记暂时不可用")
                 return@onFailure
             }
             loading = true
@@ -223,7 +223,7 @@ class DmSyncChunkSessionController(
                     recovering = null
                     val message = when (error.reason) {
                         "OwnedByOther" -> "这里已由其他玩家标记，只有标记者能取消"
-                        "TotalLimitReached" -> "已达到房间的区域标记上限，请先取消不需要的标记"
+                        "TotalLimitReached" -> "已达到房间的区块标记上限，请先取消不需要的标记"
                         else -> "无法修改这里的标记，请换个位置重试"
                     }
                     listener.onOperationFailed(pending.operation, message)
@@ -236,7 +236,7 @@ class DmSyncChunkSessionController(
                     loading = false
                     paused = true
                     listener.onOperationFailed(pending.operation, "房间连接已失效，请重新加入后检查标记")
-                    notifyUnavailable("房间连接已失效，区域标记暂时不可用")
+                    notifyUnavailable("房间连接已失效，区块标记暂时不可用")
                 }
                 else -> beginRecovery(pending, "标记结果未知，正在重新确认")
             }

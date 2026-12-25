@@ -54,10 +54,10 @@ object SyncChunkIntegratedCommands {
         fun message(text: String) = player.sendSystemMessage(Component.literal(text))
         val entries = SyncChunkService.suggestions(player)
             ?: return 0.also { message("标记列表暂不可用，请稍后再试") }
-        if (entries.isEmpty()) return 1.also { message("暂时没有发现需要标记的建筑区域") }
+        if (entries.isEmpty()) return 1.also { message("暂时没有发现需要标记的区块") }
         val pages = maxOf(1, (entries.size + PAGE_SIZE - 1) / PAGE_SIZE)
         if (page > pages) return 0.also { message("页码超出范围，有效页码1至$pages") }
-        message("发现${entries.size}个可能需要保留的区域（第${page}/${pages}页）。请前往下列位置标记。")
+        message("发现${entries.size}个可能需要保留的区块（第${page}/${pages}页）。请前往下列位置标记。")
         entries.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE).forEach { (key, reasons) ->
             message("${location(key)}（${reasons.joinToString("、") { it.label }}）")
         }
@@ -75,7 +75,7 @@ object SyncChunkIntegratedCommands {
             return 0
         }
         val shown = entries.drop((page - 1) * PAGE_SIZE).take(PAGE_SIZE)
-        val header = "已标记区域：${entries.size}/${limits.maxTotal}，第${page}/${pages}页"
+        val header = "已标记区块：${entries.size}/${limits.maxTotal}，第${page}/${pages}页"
         val server = player.server
         val owners = shown.map { it.ownerId }.distinct()
         val local = owners.mapNotNull { id -> localName(server, id)?.let { id to it } }.toMap()

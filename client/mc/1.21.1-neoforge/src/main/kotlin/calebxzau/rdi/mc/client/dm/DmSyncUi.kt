@@ -31,8 +31,8 @@ object DmSyncUi {
                 .withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint)))
         }
 
-    private fun mark() = action("标记脚下区域", "/rdi host chunk add", ChatFormatting.GREEN, "标记你现在站的这块地（16×16格）")
-    private fun show() = action("查看已标记区域", "/syncchunk show", ChatFormatting.AQUA, "用绿框显示已标记区域，再点一次关闭")
+    private fun mark() = action("标记当前区块", "/rdi host chunk add", ChatFormatting.GREEN, "标记当前区块（16×16格）")
+    private fun show() = action("查看已标记区块", "/syncchunk show", ChatFormatting.AQUA, "用绿框显示已标记区块，再点一次关闭")
 
     fun welcome() = Component.empty()
         .append(Component.literal("记得标记你的建筑！$keepNotice").withStyle(ChatFormatting.YELLOW))
@@ -41,21 +41,21 @@ object DmSyncUi {
 
     fun help() = Component.empty()
         .append(Component.literal("怎样保留建筑？\n").withStyle(ChatFormatting.GOLD))
-        .append("换房主或重开房间时，除了已标记区域，只会保留每位玩家最后停留的区块和周围8个区块。\n")
+        .append("换房主或重开房间时，除了已标记区块，只会保留每位玩家最后停留的区块和周围8个区块。\n")
         .append("要让基地、农场和铁路在大家走远后也能保留，请站到要保留的地方，点击标记。\n")
-        .append("每次只标记脚下一个区块（16×16格）。大型建筑要分块标记。\n")
-        .append(action("显示脚下区域边界", "/syncchunk here", ChatFormatting.YELLOW, "用黄框显示脚下区域，再点一次关闭"))
+        .append("每次只标记当前区块（16×16格）。大型建筑要逐个区块标记。\n")
+        .append(action("显示当前区块边界", "/syncchunk here", ChatFormatting.YELLOW, "用黄框显示当前区块，再点一次关闭"))
         .append(" ").append(mark()).append(" ").append(show())
 
     fun constructionHint(underfoot: Boolean) = Component.empty()
-        .append(Component.literal(if (underfoot) "这里还没标记，换房主后建筑可能会消失。"
-            else "你放置方块的地方还没标记。请先走到那里，再标记脚下区域。").withStyle(ChatFormatting.YELLOW))
+        .append(Component.literal(if (underfoot) "当前区块还没标记，换房主后建筑可能会消失。"
+            else "你放置方块的区块还没标记。请先走到那里，再点击标记。").withStyle(ChatFormatting.YELLOW))
         .append(mark())
 
-    fun suggestionsPage(page: Int) = action("下一页", "/rdi host chunk suggest $page", ChatFormatting.AQUA, "查看更多未标记区域")
+    fun suggestionsPage(page: Int) = action("下一页", "/rdi host chunk suggest $page", ChatFormatting.AQUA, "查看更多未标记区块")
 
     fun confirmation(mutation: DmSyncChunkMutation, underfoot: Boolean): Component {
-        val area = if (underfoot) "脚下区域" else "刚才所在的区域"
+        val area = if (underfoot) "当前区块" else "刚才所在的区块"
         val text = when (mutation.outcome) {
             DmSyncChunkMutation.Outcome.Added -> "已标记${area}，换房主后也会保留。"
             DmSyncChunkMutation.Outcome.AlreadyPresent -> "${area}已经标记过了。"
@@ -63,17 +63,17 @@ object DmSyncUi {
             DmSyncChunkMutation.Outcome.AlreadyAbsent -> "${area}没有标记。"
         }
         val snapshot = mutation.snapshot
-        return Component.literal("${text}已标记${snapshot.chunks.size}/${snapshot.limits.maxTotal}个区域。")
+        return Component.literal("${text}已标记${snapshot.chunks.size}/${snapshot.limits.maxTotal}个区块。")
             .withStyle(ChatFormatting.GREEN)
     }
 
     internal fun chunkLabel(count: Int?, marked: Boolean?): String = when (count) {
         null -> "标记列表未加载"
-        0 -> "还没有标记区域，请记得标记重要建筑"
-        else -> "已标记${count}个区域 · " + when (marked) {
-            true -> "脚下区域已标记"
-            false -> "脚下区域未标记"
-            null -> "脚下区域状态未知"
+        0 -> "还没有标记区块，请记得标记重要建筑"
+        else -> "已标记${count}个区块 · " + when (marked) {
+            true -> "当前区块已标记"
+            false -> "当前区块未标记"
+            null -> "当前区块状态未知"
         }
     }
 
@@ -119,7 +119,7 @@ object DmSyncUi {
         val screen = minecraft.screen as? PauseScreen ?: return
         val button = screen.children().filterIsInstance<BuildReminder>().firstOrNull() ?: return
         button.visible = count > 0
-        button.message = Component.literal("${count}个建筑区域可能需要标记 · 查看详情").withStyle(ChatFormatting.YELLOW)
+        button.message = Component.literal("${count}个区块可能需要标记 · 查看详情").withStyle(ChatFormatting.YELLOW)
     }
 
     @JvmStatic

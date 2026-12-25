@@ -119,8 +119,8 @@ class DmJoinScreenTest {
     fun pauseMenuDistinguishesUnloadedEmptyAndConfirmedLists() {
         assertTrue(DmSyncUi.chunkLabel(null, null).contains("未加载"))
         assertTrue(DmSyncUi.chunkLabel(0, false).contains("还没有标记"))
-        assertTrue(DmSyncUi.chunkLabel(7, true).contains("脚下区域已标记"))
-        assertTrue(DmSyncUi.chunkLabel(7, false).contains("脚下区域未标记"))
+        assertTrue(DmSyncUi.chunkLabel(7, true).contains("当前区块已标记"))
+        assertTrue(DmSyncUi.chunkLabel(7, false).contains("当前区块未标记"))
         assertTrue(DmSyncUi.chunkLabel(7, null).contains("状态未知"))
         assertTrue(DmSyncUi.confirmationLabel(null).contains("尚未确认"))
         assertTrue(DmSyncUi.confirmationLabel(0).contains("0秒前"))
@@ -148,9 +148,11 @@ class DmJoinScreenTest {
         }
         val welcome = DmSyncUi.welcome()
         assertEquals(listOf("/rdi host chunk add", "/syncchunk show", "/rdi host chunk help"), actions(welcome))
+        assertTrue("[标记当前区块] [查看已标记区块]" in welcome.string)
         assertTrue(welcome.string.contains("可能会消失"))
         for (detail in listOf("单人", "同步区块", "3×3", "DM", "/rdi", "房间ID")) assertFalse(detail in welcome.string)
         val help = DmSyncUi.help()
+        assertTrue("[显示当前区块边界]" in help.string)
         assertTrue("周围8个" in help.string && "16×16" in help.string)
         assertEquals(listOf("/syncchunk here", "/rdi host chunk add", "/syncchunk show"), actions(help))
         assertTrue("先走到那里" in DmSyncUi.constructionHint(false).string)
@@ -163,7 +165,7 @@ class DmJoinScreenTest {
         val key = SyncChunkKey("minecraft:overworld", 1, -2)
         val snapshot = DmSyncChunkSnapshot(2, listOf(DmSyncChunkEntry(key, id)), DmSyncChunkLimits(19))
         val result = DmSyncChunkMutation(snapshot, DmSyncChunkMutation.Outcome.Added)
-        assertEquals("已标记脚下区域，换房主后也会保留。已标记1/19个区域。", DmSyncUi.confirmation(result, true).string)
-        assertFalse("脚下" in DmSyncUi.confirmation(result, false).string)
+        assertEquals("已标记当前区块，换房主后也会保留。已标记1/19个区块。", DmSyncUi.confirmation(result, true).string)
+        assertTrue("已标记刚才所在的区块" in DmSyncUi.confirmation(result, false).string)
     }
 }

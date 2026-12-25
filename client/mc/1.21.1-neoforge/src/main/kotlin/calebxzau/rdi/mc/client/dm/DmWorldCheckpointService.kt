@@ -161,7 +161,7 @@ object DmWorldCheckpointService {
         val pause = current.lastPauseMs?.let { "${it}毫秒" } ?: "未测量"
         val success = current.lastSuccess?.let { "，最近成功：$it" } ?: ""
         val error = current.lastError?.let { "，错误：$it" } ?: ""
-        return "世界同步：${snapshot.status}，已标记区域$count，最近确认：$age，间隔${snapshot.intervalSeconds}秒，暂停$pause${success}${error}"
+        return "世界同步：${snapshot.status}，已标记区块$count，最近确认：$age，间隔${snapshot.intervalSeconds}秒，暂停$pause${success}${error}"
     }
 
     fun onPlayerLoggedOut(player: ServerPlayer) {
@@ -326,7 +326,7 @@ object DmWorldCheckpointService {
                     }
                 } else readScope(current) ?: return
                 prep.start(now, due, scope)
-                if (now >= due) current.status = "正在准备已标记区域"
+                if (now >= due) current.status = "正在准备已标记区块"
             }
             if (!prep.ready(now, due) { prep.prepare(current.owner, it) }) return
             prep.finish()
