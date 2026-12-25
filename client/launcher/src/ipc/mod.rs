@@ -7,6 +7,6 @@ pub(crate) use server::IpcServer;
 pub(crate) use session::Session;
 
 #[cfg(test)]
-mod interop;
+pub(crate) mod interop;
 #[cfg(test)]
 mod tests;

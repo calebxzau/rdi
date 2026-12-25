@@ -15,6 +15,7 @@ public final class Interop implements IpcClient.Handler {
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final byte[] EMPTY = "{}".getBytes(StandardCharsets.UTF_8);
     private volatile CompletableFuture<Reply> waiting;
+    private final CompletableFuture<Void> shutdown = new CompletableFuture<>();
     private final CompletableFuture<Void> disconnected = new CompletableFuture<>();
 
     @Override
@@ -28,6 +29,11 @@ public final class Interop implements IpcClient.Handler {
     public CompletableFuture<Reply> onRequest(RpcReq request) {
         try {
             return switch (request.method()) {
+                case "lifecycle.shutdown" -> {
+                    if (!shutdown.complete(null)) throw new IllegalStateException("duplicate shutdown");
+                    yield CompletableFuture.completedFuture(new Reply.Success(
+                            Codec.JSON, "{\"accepted\":true}".getBytes(StandardCharsets.UTF_8)));
+                }
                 case "test.echo" -> CompletableFuture.completedFuture(
                         new Reply.Success(request.meta().codec(), request.body()));
                 case "test.wait" -> {
@@ -42,7 +48,7 @@ public final class Interop implements IpcClient.Handler {
                     byte[] image = new byte[bytes];
                     Arrays.fill(image, (byte) 0x9a);
                     yield CompletableFuture.completedFuture(new Reply.Success(Codec.JSON_BIN,
-                            IpcMeta.joinJsonBin("{\"mime\":\"image/png\"}", image)));
+                            IpcMeta.joinJsonBin("{\"mimeType\":\"image/png\"}", image)));
                 }
                 default -> CompletableFuture.completedFuture(new Reply.Error("METHOD_NOT_FOUND", "fixture"));
             };
@@ -51,8 +57,34 @@ public final class Interop implements IpcClient.Handler {
         }
     }
 
+    private void game(String outcome) throws Exception {
+        String hello = """
+                {"instanceId":"%s","pid":%d,"mcVersion":"1.21.1","loader":"neoforge",
+                 "coreVersion":"fixture","features":["lifecycle.v1","dm.v1"]}
+                """.formatted(System.getProperty("rdi.ipc.instance"), ProcessHandle.current().pid());
+        try (var client = IpcClient.connect(hello, json -> Set.of("lifecycle.v1", "dm.v1"), this)
+                .get(10, TimeUnit.SECONDS)) {
+            client.emit("lifecycle.ready", Codec.JSON, EMPTY);
+            client.emitAndFlush("lifecycle.state", Codec.JSON,
+                    "{\"state\":\"singleplayer\",\"hosting\":true}".getBytes(StandardCharsets.UTF_8)).get();
+            shutdown.get(15, TimeUnit.SECONDS);
+            for (String phase : new String[]{"saving_world", "final_sync", "finished"}) {
+                if (phase.equals("finished") && outcome.equals("lost")) break;
+                String event = """
+                        {"phase":"%s","remainingMs":20000,"sync":"%s"}
+                        """.formatted(phase, phase.equals("finished") ? outcome : "unknown");
+                client.emitAndFlush("lifecycle.shutdown_progress", Codec.JSON, event.getBytes(StandardCharsets.UTF_8)).get();
+                Thread.sleep(100);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var fixture = new Interop();
+        if (System.getProperty("rdi.ipc.instance") != null) {
+            fixture.game(args[0]);
+            return;
+        }
         var launcher = ProcessHandle.current().parent().orElseThrow();
         System.setProperty("rdi.ipc.port", args[0]);
         System.setProperty("rdi.ipc.launcherPid", Long.toString(launcher.pid()));

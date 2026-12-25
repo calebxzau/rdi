@@ -32,7 +32,7 @@ impl Drop for Fixture {
     }
 }
 
-fn jdk_command(name: &str) -> Command {
+pub(crate) fn jdk_command(name: &str) -> Command {
     let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     match std::env::var_os("RDI_IPC_JDK").or_else(|| std::env::var_os("JAVA_HOME")) {
         Some(home) => Command::new(PathBuf::from(home).join("bin").join(executable)),
@@ -40,10 +40,29 @@ fn jdk_command(name: &str) -> Command {
     }
 }
 
+pub(crate) fn compile_fixture(classes: &std::path::Path) -> Result<()> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sources = root.join("client/mc/common/src/ipc/java/calebxzau/rdi/mc/ipc");
+    let mut javac = jdk_command("javac");
+    javac
+        .args(["--release", "25", "-encoding", "UTF-8", "-d"])
+        .arg(classes);
+    javac.arg(root.join("common/ipc-vectors/interop/Interop.java"));
+    for source in std::fs::read_dir(sources)? {
+        let path = source?.path();
+        if path.extension().is_some_and(|ext| ext == "java") {
+            javac.arg(path);
+        }
+    }
+    ensure!(
+        javac.status().context("JDK 25 required")?.success(),
+        "javac failed"
+    );
+    Ok(())
+}
+
 impl Fixture {
     fn start(port: u16) -> Result<Self> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let sources = root.join("client/mc/common/src/ipc/java/calebxzau/rdi/mc/ipc");
         let classes = std::env::temp_dir().join(format!(
             "rdi-ipc-{}-{}",
             std::process::id(),
@@ -54,21 +73,7 @@ impl Fixture {
             classes,
             child: None,
         };
-        let mut javac = jdk_command("javac");
-        javac
-            .args(["--release", "25", "-encoding", "UTF-8", "-d"])
-            .arg(&fixture.classes);
-        javac.arg(root.join("common/ipc-vectors/interop/Interop.java"));
-        for source in std::fs::read_dir(sources)? {
-            let path = source?.path();
-            if path.extension().is_some_and(|ext| ext == "java") {
-                javac.arg(path);
-            }
-        }
-        ensure!(
-            javac.status().context("JDK 25 required")?.success(),
-            "javac failed"
-        );
+        compile_fixture(&fixture.classes)?;
         fixture.child = Some(
             jdk_command("java")
                 .arg("-cp")
@@ -173,7 +178,7 @@ async fn screenshot(session: &Session, size: usize) -> Result<()> {
     let (json, image) = split_json_bin(&body)?;
     ensure!(
         codec == Codec::JsonBin
-            && json == r#"{"mime":"image/png"}"#
+            && json == r#"{"mimeType":"image/png"}"#
             && image.len() == size
             && image.iter().all(|byte| *byte == 0x9a),
         "screenshot mismatch"
@@ -260,16 +265,26 @@ async fn java_rust_mixed_load() -> Result<()> {
     }
     stop.notify_one();
     let [rust, java] = sampler.await??;
+    let mut queued = session.take_queue_samples();
+    ensure!(queued.len() == latencies.len(), "missing queue samples");
+    queued.sort_unstable();
+    let queue_p99 = queued[(queued.len() * 99).div_ceil(100) - 1];
     latencies.sort_unstable();
     let p99 = latencies[(latencies.len() * 99).div_ceil(100) - 1];
     println!(
-        "{images} synthetic screenshots (2-4 MiB), {} control RPCs, elapsed {:?}, P99 {p99} us, max {} us, sampled RSS peaks Rust {:.1} MiB Java {:.1} MiB",
+        "{images} synthetic screenshots (2-4 MiB), {} control RPCs, elapsed {:?}, queue P99 {queue_p99} us, round-trip P99 {p99} us, max {} us, sampled RSS peaks Rust {:.1} MiB Java {:.1} MiB",
         latencies.len(),
         started.elapsed(),
         latencies.last().unwrap(),
         rust as f64 / MIB as f64,
         java as f64 / MIB as f64
     );
+    for size in [16, 32] {
+        tokio::try_join!(
+            echo(&session, vec![7; size * MIB]),
+            echo(&session, vec![8; 32 * MIB])
+        )?;
+    }
     session.close();
     fixture.finish().await
 }

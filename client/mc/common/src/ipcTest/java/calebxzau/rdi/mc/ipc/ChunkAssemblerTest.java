@@ -92,23 +92,23 @@ class ChunkAssemblerTest {
     }
 
     @Test
-    void maxSizeAndCopyBudget() throws IOException {
-        assembler.begin(1, null, RAW, full);
-        var more = new Chunk(1, true, full);
-        for (int i = 1; i < MAX_MESSAGE_FRAMES - 1; i++) {
-            assembler.append(more);
+    void twoMaximumMessagesAndSharedBudget() throws IOException {
+        for (int id : new int[]{1, 2}) {
+            assembler.begin(id, null, RAW, full);
+            var more = new Chunk(id, true, full);
+            for (int i = 1; i < MAX_MESSAGE_FRAMES - 1; i++) {
+                assembler.append(more);
+            }
+            assertThrows(IOException.class, () -> assembler.append(more));
         }
-        assertThrows(IOException.class, () -> assembler.append(more));
-        assembler.begin(2, null, RAW, full);
-        var last = new Chunk(1, false, full);
-        assertThrows(ChunkAssembler.Busy.class, () -> assembler.append(last));
-        assertFalse(assembler.contains(1));
-        assembler.discard(2);
-        assembler.begin(1, null, RAW, full);
-        for (int i = 1; i < MAX_MESSAGE_FRAMES - 1; i++) {
-            assembler.append(more);
+        assembler.begin(3, null, RAW, full);
+        assertNull(assembler.append(new Chunk(3, true, full)));
+        assertThrows(ChunkAssembler.Busy.class, () -> assembler.append(new Chunk(3, false, new byte[1])));
+        assertFalse(assembler.contains(3));
+        for (int id : new int[]{1, 2}) {
+            var last = new Chunk(id, false, full);
+            assertEquals(MAX_MESSAGE_BYTES, ((RpcResp) assembler.append(last).complete()).body().length);
+            assertFalse(assembler.contains(id));
         }
-        assertEquals(MAX_MESSAGE_BYTES, ((RpcResp) assembler.append(last).complete()).body().length);
-        assertFalse(assembler.contains(1));
     }
 }

@@ -81,9 +81,8 @@ final class ChunkAssembler {
         if (size > MAX_MESSAGE_BYTES || (chunk.more() && partial.parts.size() + 1 >= MAX_MESSAGE_FRAMES)) {
             throw new IOException("Oversized IPC message");
         }
-        // The fragment arrays remain live until the contiguous destination is filled.
-        int required = chunk.data().length + (chunk.more() ? 0 : size);
-        if (required > MAX_REASSEMBLY_BYTES - retained) {
+        // The sole reader may use one extra MAX_MESSAGE_BYTES buffer for the merge.
+        if (chunk.data().length > MAX_REASSEMBLY_BYTES - retained) {
             discard(id);
             throw new Busy();
         }

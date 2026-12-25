@@ -205,6 +205,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn take_queue_samples(&self) -> Vec<u128> {
+        std::mem::take(&mut self.0.state.lock().unwrap().outgoing.wait_micros)
+    }
+
     pub async fn call(&self, method: &str, codec: Codec, body: Vec<u8>, limit: Duration) -> Reply {
         ensure!(body.len() <= MAX_MESSAGE_BYTES, "IPC PAYLOAD_TOO_LARGE");
         validate_name(method)?;
@@ -443,7 +448,10 @@ impl Session {
     fn event(&self, codec: Codec, topic: &str, body: &[u8]) -> Result<()> {
         if !matches!(
             topic,
-            "lifecycle.ready" | "lifecycle.state" | "lifecycle.shutdown_progress" | "lifecycle.crash"
+            "lifecycle.ready"
+                | "lifecycle.state"
+                | "lifecycle.shutdown_progress"
+                | "lifecycle.crash"
         ) {
             return Ok(());
         }

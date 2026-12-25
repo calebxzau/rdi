@@ -503,10 +503,11 @@ public final class IpcClient implements AutoCloseable {
             result.cancel(true);
             return;
         }
-        result.whenCompleteAsync((reply, error) -> reply(req.reqId(), entry, reply, error), Thread::startVirtualThread);
+        result.whenCompleteAsync((reply, error) -> reply(req, entry, reply, error), Thread::startVirtualThread);
     }
 
-    private void reply(int id, Incoming entry, Reply reply, Throwable error) {
+    private void reply(RpcReq req, Incoming entry, Reply reply, Throwable error) {
+        int id = req.reqId();
         synchronized (this) {
             if (closed || incoming.get(id) != entry) {
                 return;
@@ -534,7 +535,7 @@ public final class IpcClient implements AutoCloseable {
                 return;
             }
             entry.result = null;
-            if (!offer(packet, null, true)) {
+            if (!offer(packet, null, critical(req.method()))) {
                 offerControl(new RpcErr(id, "BUSY", "IPC response queue full"));
             }
         }

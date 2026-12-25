@@ -59,6 +59,10 @@ pub(super) struct Outbox {
     bulk: VecDeque<Transfer>,
     retained: usize,
     high_burst: usize,
+    #[cfg(test)]
+    queued_at: HashMap<u32, Instant>,
+    #[cfg(test)]
+    pub(super) wait_micros: Vec<u128>,
 }
 
 impl Outbox {
@@ -75,33 +79,37 @@ impl Outbox {
         codec: Codec,
         body: Vec<u8>,
     ) -> Result<()> {
+        let shutdown =
+            method.as_deref() == Some("lifecycle.shutdown") && body.len() <= CHUNK_PAYLOAD_SIZE;
+        let limit = OUTBOUND_BYTES + if shutdown { CHUNK_PAYLOAD_SIZE } else { 0 };
         ensure!(
-            body.capacity() <= OUTBOUND_BYTES - self.retained,
+            body.capacity() <= limit.saturating_sub(self.retained),
             "IPC BUSY"
         );
         if body.len() <= CHUNK_PAYLOAD_SIZE {
+            ensure!(
+                shutdown || self.high.len() < CONTROL_LIMIT - RESERVED_CONTROL,
+                "IPC BUSY"
+            );
             let meta = Meta { codec, more: false };
             let packet = match method {
-                Some(method) => {
-                    if method != "lifecycle.shutdown" {
-                        ensure!(
-                            self.high.len() < CONTROL_LIMIT - RESERVED_CONTROL,
-                            "IPC BUSY"
-                        );
-                    }
-                    Packet::RpcReq {
-                        req_id: id,
-                        meta,
-                        method,
-                        body,
-                    }
-                }
+                Some(method) => Packet::RpcReq {
+                    req_id: id,
+                    meta,
+                    method,
+                    body,
+                },
                 None => Packet::RpcResp {
                     req_id: id,
                     meta,
                     body,
                 },
             };
+            #[cfg(test)]
+            if matches!(&packet, Packet::RpcReq { method, body, .. } if method == "test.echo" && body.len() == 2)
+            {
+                self.queued_at.insert(id, Instant::now());
+            }
             let capacity = body_capacity(&packet);
             self.control(packet)?;
             self.retained += capacity;
@@ -124,6 +132,12 @@ impl Outbox {
         if !self.high.is_empty() && (self.bulk.is_empty() || self.high_burst < HIGH_BURST) {
             self.high_burst = (self.high_burst + 1).min(HIGH_BURST);
             let packet = self.high.pop_front().unwrap();
+            #[cfg(test)]
+            if let Packet::RpcReq { req_id, .. } = &packet
+                && let Some(start) = self.queued_at.remove(req_id)
+            {
+                self.wait_micros.push(start.elapsed().as_micros());
+            }
             self.retained -= body_capacity(&packet);
             return Some(packet);
         }
@@ -174,7 +188,6 @@ struct Partial {
     codec: Codec,
     parts: Vec<Vec<u8>>,
     bytes: usize,
-    capacity: usize,
     deadline: Instant,
 }
 
@@ -187,7 +200,7 @@ pub(super) enum Progress {
 #[derive(Default)]
 pub(super) struct ChunkAssembler {
     active: HashMap<u32, Partial>,
-    capacity: usize,
+    retained: usize,
 }
 
 impl ChunkAssembler {
@@ -210,19 +223,17 @@ impl ChunkAssembler {
                 body,
             }));
         }
-        if self.active.len() == MAX_ASSEMBLIES
-            || body.capacity() > MAX_REASSEMBLY_BYTES - self.capacity
+        if self.active.len() == MAX_ASSEMBLIES || body.len() > MAX_REASSEMBLY_BYTES - self.retained
         {
             return Ok(Progress::Busy);
         }
-        self.capacity += body.capacity();
+        self.retained += body.len();
         self.active.insert(
             id,
             Partial {
                 method,
                 codec: meta.codec,
                 bytes: body.len(),
-                capacity: body.capacity(),
                 parts: vec![body],
                 deadline: Instant::now() + CHUNK_IDLE_TIMEOUT,
             },
@@ -237,24 +248,19 @@ impl ChunkAssembler {
                 && partial.parts.len() + 1 + usize::from(more) <= MAX_MESSAGE_FRAMES,
             "oversized IPC message"
         );
-        if data.capacity() > MAX_REASSEMBLY_BYTES - self.capacity {
+        if data.len() > MAX_REASSEMBLY_BYTES - self.retained {
             self.remove(id);
             return Ok(Progress::Busy);
         }
-        self.capacity += data.capacity();
-        partial.capacity += data.capacity();
+        self.retained += data.len();
         partial.bytes += data.len();
         partial.parts.push(data);
         partial.deadline = Instant::now() + CHUNK_IDLE_TIMEOUT;
         if more {
             return Ok(Progress::Waiting);
         }
-        // The source parts and the contiguous destination coexist during copying.
-        let available = MAX_REASSEMBLY_BYTES - self.capacity;
+        // The sole reader merges one message at a time, using at most 32 MiB extra.
         let partial = self.remove(id).unwrap();
-        if partial.bytes > available {
-            return Ok(Progress::Busy);
-        }
         let mut body = Vec::new();
         if body.try_reserve_exact(partial.bytes).is_err() {
             return Ok(Progress::Busy);
@@ -276,7 +282,7 @@ impl ChunkAssembler {
 
     fn remove(&mut self, id: u32) -> Option<Partial> {
         let partial = self.active.remove(&id)?;
-        self.capacity -= partial.capacity;
+        self.retained -= partial.bytes;
         Some(partial)
     }
 
@@ -321,6 +327,19 @@ mod tests {
                 .message(5, None, Codec::Raw, vec![0; CHUNK_PAYLOAD_SIZE + 1])
                 .is_err()
         );
+        queue
+            .message(
+                7,
+                Some("lifecycle.shutdown".into()),
+                Codec::Json,
+                b"{}".to_vec(),
+            )
+            .unwrap();
+        assert!(queue.message(9, None, Codec::Raw, vec![1]).is_err());
+        assert!(matches!(
+            queue.pop(),
+            Some(Packet::RpcReq { req_id: 7, .. })
+        ));
         assert!(queue.remove(1));
         assert!(matches!(
             queue.pop(),
@@ -394,12 +413,12 @@ mod tests {
         for id in chunks.expired(deadline) {
             chunks.discard(id);
         }
-        assert_eq!(chunks.capacity, 0);
+        assert_eq!(chunks.retained, 0);
         assert!(chunks.append(7, false, vec![1]).is_err());
     }
 
     #[test]
-    fn maximum_message_and_copy_budget() {
+    fn two_maximum_messages_and_shared_budget() {
         let mut chunks = ChunkAssembler::default();
         for id in [1, 3] {
             start(&mut chunks, id);
@@ -410,19 +429,25 @@ mod tests {
             }
         }
         assert!(chunks.append(1, true, vec![1; CHUNK_PAYLOAD_SIZE]).is_err());
+        assert!(matches!(start(&mut chunks, 5), Progress::Waiting));
         assert!(matches!(
-            chunks
-                .append(1, false, vec![1; CHUNK_PAYLOAD_SIZE])
-                .unwrap(),
+            chunks.append(5, true, vec![1; CHUNK_PAYLOAD_SIZE]).unwrap(),
+            Progress::Waiting
+        ));
+        assert!(matches!(
+            chunks.append(5, false, vec![1]).unwrap(),
             Progress::Busy
         ));
-        let Progress::Complete(message) = chunks
-            .append(3, false, vec![1; CHUNK_PAYLOAD_SIZE])
-            .unwrap()
-        else {
-            panic!("expected full 32 MiB message");
-        };
-        assert_eq!(message.body.len(), MAX_MESSAGE_BYTES);
-        assert_eq!(chunks.capacity, 0);
+        assert!(!chunks.contains(5));
+        for id in [1, 3] {
+            let Progress::Complete(message) = chunks
+                .append(id, false, vec![1; CHUNK_PAYLOAD_SIZE])
+                .unwrap()
+            else {
+                panic!("expected full 32 MiB message");
+            };
+            assert_eq!(message.body.len(), MAX_MESSAGE_BYTES);
+        }
+        assert_eq!(chunks.retained, 0);
     }
 }
