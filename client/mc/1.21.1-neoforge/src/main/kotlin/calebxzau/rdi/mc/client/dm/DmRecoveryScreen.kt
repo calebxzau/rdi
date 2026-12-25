@@ -11,10 +11,13 @@ import net.minecraft.network.chat.Component
 internal class DmRecoveryScreen(
     private val choice: Choice,
     private val decide: (Decision) -> Unit,
-) : Screen(Component.literal("发现上次未同步的存档")) {
+) : Screen(Component.literal(when (choice) {
+    Choice.CompleteUpload -> "本地存档尚未同步到云端"
+    Choice.DamagedWorld -> "上次游戏可能没有正常保存"
+})) {
     private val message = Component.literal(when (choice) {
-        Choice.CompleteUpload -> "上次退出时已完整保存，可以恢复并上传进度。"
-        Choice.DamagedWorld -> "上次保存可能不完整。抢救本机副本可能导致物品异常或部分回档。"
+        Choice.CompleteUpload -> "上次退出时，游戏进度已完整保存在本地。建议恢复本地存档并上传到云端。"
+        Choice.DamagedWorld -> "使用云端存档可以从上次成功同步的进度继续。\n恢复本地存档可能找回未同步的进度，也可能出现物品异常或部分回档。"
     })
     private var lines = MultiLineLabel.EMPTY
     private var top = 0
@@ -31,12 +34,12 @@ internal class DmRecoveryScreen(
         }
         when (choice) {
             Choice.CompleteUpload -> {
-                button("恢复并上传（推荐）", Decision.RestoreUpload)
-                button("使用房间存档", Decision.UseHost)
+                button("恢复本地存档并上传（推荐）", Decision.RestoreUpload)
+                button("使用云端存档", Decision.UseHost)
             }
             Choice.DamagedWorld -> {
-                button("使用房间存档（推荐）", Decision.UseHost)
-                button("尝试抢救本机副本", Decision.RescueLocal)
+                button("使用云端存档（推荐）", Decision.UseHost)
+                button("尝试恢复本地存档", Decision.RescueLocal)
             }
         }
         button("取消进入", Decision.Cancel)
@@ -50,7 +53,7 @@ internal class DmRecoveryScreen(
         super.render(guiGraphics, mouseX, mouseY, partialTick)
         guiGraphics.drawCenteredString(font, title, width / 2, top, 0xFFFFFF)
         lines.renderCentered(guiGraphics, width / 2, top + 20, font.lineHeight, 0xAAAAAA)
-        guiGraphics.drawCenteredString(font, "请在2分钟内选择，超时会保留存档并停止进入。", width / 2,
+        guiGraphics.drawCenteredString(font, "请在2分钟内选择。超时将取消进入，保留两份存档。", width / 2,
             top + lines.lineCount * font.lineHeight + 108, 0xAAAAAA)
     }
 }

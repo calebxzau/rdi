@@ -251,7 +251,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
                             installed = true
                             return
                         }
-                        if (verified.isFailure) notify("上次保存的上传包已损坏，已保留本机副本并改用房间存档")
+                        if (verified.isFailure) notify("上次待上传的存档未通过检查，已保留本地存档并改用云端存档。")
                     } finally {
                         if (installed || Files.notExists(previous)) deleteTree(scratch)
                     }
@@ -280,7 +280,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
                     }
                     pool.active()
                     DmDiskCleanup.rescue(cache, pool.active)
-                    notify("已保留上次未确认的本机副本，使用房间最新存档")
+                    notify("已保留上次的本地存档，本次使用云端存档。")
                 }
             }
         }
