@@ -129,8 +129,16 @@ strip = true
 panic = "abort"
 
 # 2026-12-08 (owner): as one unit, this crate took over 10 minutes on a single core. 16 units
-# build in parallel and thin LTO still optimizes across them. Dependencies keep 1 unit.
+# build in parallel and thin LTO still optimizes across them.
 [profile.release.package.rdi-launcher]
+codegen-units = 16
+
+[profile.release.package.bashkit]
+opt-level = 1
+codegen-units = 16
+
+[profile.release.package.naga]
+opt-level = 2
 codegen-units = 16
 
 # cargo preview-run / preview-ship (owner, 2026-11-27): release speed without the release build time.
@@ -150,3 +158,10 @@ incremental = true
 # Named, not `package."*"`: that also covers build scripts and proc macros and rebuilds every dependency.
 [profile.preview.package.rdi-launcher]
 codegen-units = 256
+
+# Preview inherits release but keeps its original optimization level for these crates.
+[profile.preview.package.bashkit]
+opt-level = 3
+
+[profile.preview.package.naga]
+opt-level = 3
