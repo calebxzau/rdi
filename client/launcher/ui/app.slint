@@ -326,22 +326,14 @@ export component AppWindow inherits Window {
             root.mcp-menu = true;
         }
     }
-    function create-host() {
+    public function request-host(request: string) {
         if root.mcp-state != 1 && !root.mcp-start(false) { return; }
         if root.mcp-configured {
-            root.copy-to-ai("连接rdi mcp开始创建房间流程");
+            root.copy-to-ai(request);
             root.host-guide = "已复制提示词。请将提示词粘贴到AI助手的对话框中并发送，开始创建房间。";
         } else {
-            root.host-guide = "请按右上角的指示配置AI助手。配置完成后，再点击“创建房间”。";
+            root.host-guide = "请按右上角的指示配置AI助手。配置完成后，请再次点击建房按钮。";
             root.mcp-menu = true;
-        }
-    }
-    public function request-host(request: string) {
-        if root.mcp-connected {
-            root.copy-to-ai(request);
-            root.mcp-copied();
-        } else {
-            root.open-mcp-menu();
         }
     }
     // 上传整合包 / 上传新版本 from the plaza (src/plaza/upload_guide.rs): connect the AI assistant,
@@ -550,7 +542,7 @@ export component AppWindow inherits Window {
             glyph: "\u{f067}";
             accessible-label: "创建房间";
             enabled: first-shortcut.enabled;
-            clicked => {root.create-host();}
+            clicked => {root.request-host("连接rdi mcp开始创建房间流程");}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
             hint: "创建房间";
