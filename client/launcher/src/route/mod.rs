@@ -1,12 +1,9 @@
-//! J5b: which node and which server address this player uses, ported from Kotlin
-//! `CarrierDetectBridge.refreshNodeSettings`, `RServer.routeState` and `resolveProxyRoute`.
-//! The node entry is refreshed at sign-in and before each room start; a failure is only logged
-//! and the last state is kept (B3: automatic routing only, no manual switch yet).
-//! No Slint types, so the planned launcher MCP can use it.
+//! Refresh the preferred game node at sign-in, before entering a host and on manual selection.
+//! Keep the current route if the primary server is unavailable.
 pub mod link;
 
 use crate::api::server::ServerApi;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::sync::Mutex;
 
@@ -156,13 +153,6 @@ impl Endpoint {
     }
 }
 
-/// Kotlin's `ipv4Regex`, leading zeros refused.
-fn valid_ipv4(text: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$").unwrap())
-        .is_match(text)
-}
-
 /// U4b2 设置: 临时备用节点 (`gameBackup`) or 临时主用节点 (`forceMain`). Unlike Compose, which
 /// only moves a running game, the choice is kept for later room starts until 自动节点.
 static MANUAL: std::sync::Mutex<(bool, bool)> = std::sync::Mutex::new((false, false));
@@ -170,28 +160,23 @@ pub fn set_manual(game_backup: bool, force_main: bool) {
     *MANUAL.lock().unwrap() = (game_backup, force_main);
 }
 
-/// `refreshNodeSettings`: the public IPv4, then `server-entry` on the primary address. Updates
-/// the route state and, outside test mode, routes text API requests through the address it names.
+/// Master uses the connection's source IP for routing. Always ask the primary
+/// because the backup API goes through FRP and can hide the player's address.
+async fn lookup_entry(server: &ServerApi, endpoint: &Endpoint, game_backup: bool, force_main: bool) -> Result<ServerEntry> {
+    let mut query = Vec::new();
+    if game_backup {
+        query.push(("gameBackup", "true".into()));
+    }
+    if force_main {
+        query.push(("forceMain", "true".into()));
+    }
+    server.at(&endpoint.primary).get_query("/server-entry", &query).await.context("获取游戏节点失败")
+}
+
 pub async fn refresh(server: &ServerApi, endpoint: &Endpoint) -> Result<ServerEntry> {
     tracing::info!("刷新节点入口");
-    let result = async {
-        let ip = server.http.get("http://ip.3322.net/").send().await.context("无法读取ip信息")?.text().await.context("无法读取ip信息")?;
-        let ip = ip.trim().to_owned();
-        ensure!(valid_ipv4(&ip), "无效IPv4: {ip}");
-        let lookup = server.at(&endpoint.primary);
-        let (game_backup, force_main) = *MANUAL.lock().unwrap();
-        let mut query = vec![("myIp", ip)];
-        if game_backup {
-            query.push(("gameBackup", "true".into()));
-        }
-        if force_main {
-            query.push(("forceMain", "true".into()));
-        }
-        let entry: ServerEntry = lookup.get_query("/server-entry", &query).await.context("获取游戏节点失败")?;
-        Ok(entry)
-    }
-    .await;
-    match result {
+    let (game_backup, force_main) = *MANUAL.lock().unwrap();
+    match lookup_entry(server, endpoint, game_backup, force_main).await {
         Ok(entry) => {
             let state = {
                 let mut state = shared().lock().unwrap();
@@ -252,10 +237,29 @@ mod tests {
         assert_eq!(official.proxy_nodes(&RouteState::default()), [DEFAULT_GAME_NODE_ADDR]);
     }
 
-    #[test]
-    fn ipv4_check_matches_the_kotlin_regex() {
-        assert!(valid_ipv4("1.2.3.4") && valid_ipv4("255.255.255.255"));
-        assert!(!valid_ipv4("256.1.1.1") && !valid_ipv4("1.2.3") && !valid_ipv4("a.b.c.d") && !valid_ipv4("1.2.3.4\n5") && !valid_ipv4("01.2.3.4"));
+    #[tokio::test]
+    async fn node_lookup_uses_primary_with_only_manual_overrides() -> Result<()> {
+        let body = r#"{"code":0,"data":{"nodeName":"普通","gameAddr":"primary.example:65233"}}"#;
+        for (backup, main, suffix) in [(false, false, ""), (true, false, "?gameBackup=true"), (false, true, "?forceMain=true")] {
+            let (api, request) = crate::api::server::tests::mock("200 OK", Some("application/json"), body, None).await;
+            let endpoint = Endpoint { primary: api.base(), debug: false };
+            api.switch_base("http://127.0.0.1:1");
+            let entry = lookup_entry(&api, &endpoint, backup, main).await?;
+            assert_eq!(entry.node_name, "普通");
+            assert!(request.await?.starts_with(&format!("GET /server-entry{suffix} HTTP/")));
+            assert_eq!(api.base(), "http://127.0.0.1:1");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_the_current_api_route() {
+        let (api, request) = crate::api::server::tests::mock("503 Unavailable", None, "", None).await;
+        let endpoint = Endpoint { primary: api.base(), debug: false };
+        api.switch_base("https://backup.example:443");
+        assert!(refresh(&api, &endpoint).await.is_err());
+        assert_eq!(api.base(), "https://backup.example:443");
+        assert!(request.await.unwrap().starts_with("GET /server-entry "));
     }
 
     #[test]

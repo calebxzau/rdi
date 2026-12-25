@@ -434,7 +434,7 @@ pub(crate) mod tests {
             }
         }
     }
-    async fn mock(
+    pub(crate) async fn mock(
         status: &str,
         content_type: Option<&str>,
         body: &str,
