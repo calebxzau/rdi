@@ -62,7 +62,7 @@ mod tests;
 
 use anyhow::Result;
 
-/// What `modpack_upload_draft_create` reports.
+/// What `modpack_upload_draft_manage action=create` reports.
 #[derive(Debug)]
 pub struct Check {
     pub summary: source::Summary,
@@ -225,7 +225,7 @@ pub async fn prepare_form(
 
     let updating = state.update.is_some() || matches!(&target, TargetChange::Update(_));
     anyhow::ensure!(!updating || !change.changes_new_metadata(),
-        "上传新版本时请通过modpack_edit修改整合包的name、categories、icon_url或info");
+        "上传新版本时请通过modpack_release_manage action=edit_info修改整合包的args.name、args.categories、args.icon_url或args.info");
     change.apply(&mut state.form, updating);
 
     let switching = !matches!(&target, TargetChange::Keep);

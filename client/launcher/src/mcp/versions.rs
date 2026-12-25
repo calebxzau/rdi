@@ -69,7 +69,7 @@ impl Target {
         ensure!(self.manager, "只有版本上传者、整合包作者和davickk可以修改整合包{}的版本{}", self.pack, self.version);
         let note = edit::lock_note(&self.status, false);
         ensure!(note.is_empty(), "{note}");
-        ensure!(self.status == "OK", "版本{}构建失败，请先重新构建（modpack_version_rebuild）", self.version);
+        ensure!(self.status == "OK", "版本{}构建失败，请先重新构建（modpack_release_manage action=rebuild）", self.version);
         Ok(())
     }
 

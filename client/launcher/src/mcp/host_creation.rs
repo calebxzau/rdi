@@ -47,7 +47,7 @@ pub(super) fn schema(name: &str) -> Value {
             "whitelist": {"type":"boolean"},
             "allow_cheats": {"type":"boolean"},
             "game_rules": {"type":"object", "additionalProperties":{"type":["boolean","integer"]},
-                "description":"Rule IDs and typed values from host_creation_options_get."},
+                "description":"Rule IDs and typed values from host_query action=creation_options."},
             "friend_qqs": {"type":"array", "minItems":1, "maxItems":MAX_MEMBERS-1, "uniqueItems":true,
                 "items":{"type":"string","pattern":"^[0-9]{1,20}$"},
                 "description":"Required for traditional hosts. Invite at least one other player."}
@@ -161,7 +161,7 @@ fn describe_dm(result: &mut Value, state: State, existing: Value, options: bool)
             State::Installing(_) => "Wait for installation to finish. ",
             State::Missing => "Install this version first. ",
         };
-        format!("{install}Launch this version with RDI in single-player, open a world with LAN disabled and run {COMMAND} in game.")
+        format!("{install}Ask before large downloads or duplicate launches. Launch this version with RDI in single-player, open a world with LAN disabled. Only the player may run {COMMAND} in game. Never run it for them or fall back to traditional creation. The host save and single-player save are separate. Unsynced chunks can be lost. Verify ownership with host_query action=list before reporting success.")
     };
     result["type"] = json!("dm");
     result["installed"] = json!(installed);
@@ -195,6 +195,7 @@ async fn owned_traditional_host(api: &Client, uid: &str, pack_id: &str) -> Resul
 }
 
 fn describe_options(result: &mut Value, form: &FormState, query: Option<&str>) -> Result<()> {
+    result["instructions"] = json!("Respect required templates. Verify each friend with player_get. Confirm name, settings, template and invites with the player before host_create. Verify readiness with host_query action=list.");
     result["defaults"] = json!({
         "name":form.host_name, "difficulty":DIFFICULTIES[form.difficulty as usize],
         "game_mode":MODES[form.game_mode as usize], "whitelist":form.whitelist,
@@ -280,7 +281,7 @@ fn apply_settings(form: &mut FormState, args: &Value) -> Result<()> {
         if form.required() {
             ensure!(form.selected_world.as_deref() == Some(id), "This version requires its bound template.");
         } else {
-            ensure!(form.commit_world(id), "Select a ready template from host_creation_options_get.");
+            ensure!(form.commit_world(id), "Select a ready template from host_query action=creation_options.");
         }
     } else if args.get("terrain").is_some() {
         ensure!(!form.required(), "This version requires its bound template.");
@@ -316,7 +317,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
         return super::render::yaml(value);
     }
     if value["status"] == "accepted" {
-        return format!("Host creation accepted for {}. Check host_list for readiness.", value["name"]);
+        return format!("Host creation accepted for {}. Check host_query action=list for readiness.", value["name"]);
     }
     let existing = &value["existing_host"];
     if !existing.is_null() {

@@ -29,7 +29,7 @@ pub(super) fn schema(name: &str) -> Value {
         "modpack_version_list" => json!({
             "type": "object", "additionalProperties": false, "required": ["modpack_id"],
             "properties": {"modpack_id": {"type": "string", "pattern": "^[0-9a-fA-F]{24}$",
-                "description": "The RDI modpack ID from modpack_search."}}
+                "description": "The RDI modpack ID from modpack_query action=search."}}
         }),
         _ => unreachable!("unknown modpack query"),
     }
@@ -58,7 +58,7 @@ impl Search {
             let version = mc_version_name(&mc.to_ascii_uppercase()).unwrap_or(mc);
             ensure!(
                 scanner::RUNTIMES.iter().any(|(v, _, _)| scanner::version_label(v) == version),
-                "mc_version must be 1.20.1 or 1.21.1."
+                "minecraft must be 1.20.1 or 1.21.1."
             );
             query.push(("mcVer", version.into()));
         }

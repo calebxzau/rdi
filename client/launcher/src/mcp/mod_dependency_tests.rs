@@ -81,18 +81,18 @@ fn mod_dependency_resolve_reads_both_platforms_without_account_or_draft() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "mod_dependency_resolve")
+        .find(|t| t["name"] == "mod_catalog_query")
         .unwrap();
-    assert_eq!(entry["inputSchema"]["required"], json!(["minecraft", "loader", "mods"]));
+    assert_eq!(entry["inputSchema"]["required"], json!(["action"]));
     assert_eq!(entry["inputSchema"]["properties"]["mods"]["maxItems"], 100);
     assert!(entry["inputSchema"]["properties"].get("draft_id").is_none());
     let init = live.rpc(json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{
-        "clientInfo":{"name":"test","version":"1"},"protocolVersion":"2025-03-26","capabilities":{}}}));
+        "clientInfo":{"name":"test","version":"1"},"protocolVersion":"2025-11-25","capabilities":{}}}));
     assert!(
         init["result"]["instructions"]
             .as_str()
             .unwrap()
-            .contains("mod_dependency_resolve")
+            .contains("mod_catalog_query")
     );
 
     let result = resolve(
@@ -302,14 +302,14 @@ fn http_discovery_to_dependency_pages_uses_only_visible_text() {
         })
     });
     let live = Live::with_context(ctx);
-    let search = live.wire("mod_search", json!({"platform":"mr","query":"Main"}), false);
+    let search = live.wire("mod_catalog_query", json!({"action":"search","platform":"mr","query":"Main"}), false);
     let project = search.lines().find(|line| line.starts_with("mr | ")).unwrap().split(" | ").nth(1).unwrap();
     assert_eq!(project, "Mr1", "{search}");
-    let get = live.wire("mod_get", json!({"platform":"mr","project_id":project,"view":"files"}), false);
+    let get = live.wire("mod_catalog_query", json!({"action":"get","platform":"mr","project_id":project,"view":"files"}), false);
     let file = get.lines().find(|line| line.contains("test.jar")).unwrap().split(" | ").next().unwrap();
     assert_eq!(file, "A101", "{get}");
-    let name = "mod_dependency_resolve";
-    let mut args = json!({"minecraft":"1.21.1","loader":"neoforge","limit":1,
+    let name = "mod_catalog_query";
+    let mut args = json!({"action":"resolve_dependencies","minecraft":"1.21.1","loader":"neoforge","limit":1,
         "mods":[{"platform":"mr","project_id":project,"file_id":file}]});
     let first = live.wire(name, args.clone(), false);
     assert!(first.contains("mr | Mr2 | A102") && !first.contains("mr | Mr1 | A101"), "{first}");

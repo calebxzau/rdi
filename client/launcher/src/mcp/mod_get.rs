@@ -13,7 +13,6 @@ const FILE_FIELDS: [&str; 6] = ["minecraft", "loader", "channel", "version", "li
 pub fn schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["platform"],
-        "oneOf":[{"required":["project_id"]},{"required":["slug"]}],
         "properties":{
             "platform":{"type":"string","enum":["mr","cf"]},
             "project_id":{"type":"string","pattern":"^[A-Za-z0-9]+$","maxLength":64},
@@ -26,11 +25,7 @@ pub fn schema() -> Value {
             "version":{"type":"string","minLength":1,"maxLength":256,"description":"Exact version, display name, file ID or filename."},
             "limit":{"type":"integer","minimum":1,"maximum":50,"default":10},
             "cursor":{"type":"string","minLength":1,"maxLength":1024,"description":"Use next_cursor with the same project and filters."}
-        },
-        "allOf":[
-            {"if":{"properties":{"view":{"const":"info"}}},"then":{"not":{"anyOf":FILE_FIELDS.map(|field|json!({"required":[field]}))}}},
-            {"if":{"required":["view"],"properties":{"view":{"const":"files"}}},"then":{"not":{"required":["description_offset"]}}}
-        ]
+        }
     })
 }
 
@@ -45,7 +40,7 @@ fn invalid(args: &Value, field: &str) -> Value {
         args,
         "invalid_arguments",
         field,
-        "Check the field against the mod_get input schema.",
+        "Check the field against the mod_catalog_query action=get input schema.",
     )
 }
 

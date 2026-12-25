@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Which mods `modpack_upload_draft_get` lists (`mods` argument); none by default.
+/// Which mods `modpack_upload_draft_query action=get` lists (`mods` argument); none by default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModFilter {
     All,
@@ -74,7 +74,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "game_restart" => restarted(value),
         "game_tool_list" => game_tools(value),
         "modpack_uploadable_list" => my_modpacks(value),
-        "modpack_upload_draft_analyze" => super::preflight::describe(value),
+        "draft_refresh" | "modpack_upload_draft_analyze" => super::preflight::describe(value),
         "modpack_upload_draft_list" => {
             let mut out = format!("Upload drafts: {}", list(&value["drafts"]).len());
             table(&mut out, &value["drafts"], &["draft_id", "name", "version", "status", "test", "published", "analysis"]);
@@ -97,20 +97,19 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
             out
         }
         "modpack_upload_draft_edit" => edited(value),
-        "modpack_upload_draft_mod_download" => downloads(value),
         "modpack_upload_draft_test" => test_started(value),
         "modpack_upload_draft_submit" => upload_started(value),
         "modpack_upload_draft_discard" => "discarded".into(),
         "modpack_version_mod_list" => version_mods(value),
         "modpack_version_mod_add" => format!(
-            "Adding the mods of {} to {}, task_id={}.\nNext: follow it with task_get; its done message names the added mods and the jars left out, with the reason. Then check the sides with modpack_version_mod_list.",
+            "Adding the mods of {} to {}, task_id={}.\nNext: follow it with task_get; its done message names the added mods and the jars left out, with the reason. Then check the sides with modpack_query action=version_mod_list.",
             plural(value["jars"].as_u64().unwrap_or(0) as usize, "jar", "jars"), version_label(value), s(&value["task_id"])
         ),
         "modpack_version_mod_edit" => format!("Changed {} of {}: {}.", plural(list(&value["changed"]).len(), "mod", "mods"), version_label(value), joined(&value["changed"], ", ")),
         "modpack_version_mod_delete" => format!("Deleted {} from {}: {}.", plural(list(&value["deleted"]).len(), "mod", "mods"), version_label(value), joined(&value["deleted"], ", ")),
         "modpack_version_delete" => format!("Deleted {}.", version_label(value)),
         "modpack_version_rebuild" => format!(
-            "Rebuilding {}; its mods cannot change until the build is done.\nNext: poll modpack_version_mod_list until the status is OK (FAIL means the build failed).",
+            "Rebuilding {}; its mods cannot change until the build is done.\nNext: poll modpack_query action=version_mod_list until the status is OK (FAIL means the build failed).",
             version_label(value)
         ),
         _ => format!("No result description is registered for {tool}."),
@@ -210,7 +209,7 @@ fn game_line(g: &Value) -> String {
 fn status(v: &Value) -> String {
     let mut out = match present(&v["player"]).filter(|_| v["signed_in"] == true) {
         Some(player) => format!("Signed in as {player}. Launcher {}.", s(&v["launcher_version"])),
-        None => format!("Not signed in. mod_search, mod_get and mod_dependency_resolve work without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
+        None => format!("Not signed in. mod_catalog_query action=search, mod_catalog_query action=get and mod_catalog_query action=resolve_dependencies work without a draft. Ask for sign-in only when required. Launcher {}.", s(&v["launcher_version"])),
     };
     let (games, tasks) = (list(&v["games"]), list(&v["active_tasks"]));
     if games.is_empty() && tasks.is_empty() {
@@ -393,7 +392,7 @@ fn version_mods(v: &Value) -> String {
         (false, _) => out.push_str("; the player can view it but not change it (only its uploader, the modpack's author and davickk can)."),
         (true, "OK") => out.push_str("; the player can change it."),
         (true, "WAIT" | "BUILDING") => out.push_str("; it is being built, so its mods cannot change until the status is OK."),
-        (true, _) => out.push_str("; its build failed, so rebuild it (modpack_version_rebuild) before changing its mods."),
+        (true, _) => out.push_str("; its build failed, so rebuild it (modpack_release_manage action=rebuild) before changing its mods."),
     }
     let c = &v["counts"];
     let _ = write!(out, "\nMods: both {}, client {}, server {}, unknown {}", c["both"], c["client"], c["server"], c["unknown"]);
@@ -422,8 +421,8 @@ fn capitalized(text: &str) -> String {
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-/// The upload flow, told once by `modpack_upload_draft_create`.
-const UPLOAD_FLOW: &str = "Steps: let the automatic downloads and preflight finish. Review modpack_upload_draft_analyze, including loading_configs candidates and related mods, before modpack_upload_draft_test. Use modpack_upload_draft_edit to change the target or form in this draft. Retest after content or side changes. Use modpack_upload_draft_submit once the player approves the target, version, form and mod sides.";
+/// The upload flow, told once on draft creation.
+const UPLOAD_FLOW: &str = "Steps: let the automatic downloads and preflight finish. Review modpack_upload_draft_query action=analyze, including loading_configs candidates and related mods, before modpack_upload_draft_manage action=test. Use modpack_upload_draft_manage action=edit to change the target or form in this draft. Retest after content or side changes. Use modpack_upload_draft_submit once the player approves the target, version, form and mod sides.";
 
 fn draft_state(v: &Value) -> String {
     let status = &v["status"];
@@ -573,12 +572,15 @@ fn upload_target(out: &mut String, v: &Value) {
     let target = &v["upload_as"];
     if target == "new_modpack" {
         out.push_str("\nUpload as: a new modpack");
+        if !list(&v["problems"]).is_empty() {
+            out.push_str("\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.");
+        }
     } else if let Some(target) = target.get("new_version_of") {
         let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={})", s(&target["name"]), s(&target["id"]));
     }
 }
 
-/// The draft without its mod rows: what `modpack_upload_draft_get` shows by default, polling included.
+/// The draft without its mod rows, as shown by default when polling.
 fn draft_summary(out: &mut String, v: &Value) {
     upload_target(out, v);
     catalog::fields(out, v, &["undo_available"]);
@@ -617,7 +619,7 @@ fn draft_summary(out: &mut String, v: &Value) {
     if scan.is_object() {
         let _ = write!(
             out,
-            "\nPreflight: {} jars, {} cached, {} high-risk findings, {} incomplete. See modpack_upload_draft_analyze.",
+            "\nPreflight: {} jars, {} cached, {} high-risk findings, {} incomplete. See modpack_upload_draft_query action=analyze.",
             scan["scanned"], scan["cached"], scan["high"], scan["partial"]
         );
         for risk in list(&v["risks"]) {
@@ -642,7 +644,7 @@ fn content_hint(out: &mut String, v: &Value) {
 }
 
 /// How the agent names a mod: its slug when no other mod has it, else the full id. Both work in
-/// `modpack_upload_draft_edit`.
+/// `modpack_upload_draft_manage action=edit`.
 fn mod_names(mods: &[&Value]) -> Vec<String> {
     let mut slugs: HashMap<String, usize> = HashMap::new();
     for m in mods {
@@ -745,7 +747,7 @@ fn checked(v: &Value) -> String {
     draft_summary(&mut out, v);
     let _ = write!(out, "\n{UPLOAD_FLOW}");
     if let Some(task) = present(&v["reading_task_id"]) {
-        let _ = write!(out, "\nNext: task_get id={task}, then modpack_upload_draft_get.");
+        let _ = write!(out, "\nNext: task_get id={task}, then modpack_upload_draft_query action=get.");
     }
     out
 }
@@ -767,7 +769,7 @@ fn edited(v: &Value) -> String {
         let _ = write!(out, "\nReading the server pack, task_id={task}; both tests start over once it is read.");
     }
     if v["mods_changed"] == true {
-        out.push_str("\nMod list changed. Previous passes no longer count. Refresh modpack_upload_draft_analyze and rerun the join test.");
+        out.push_str("\nMod list changed. Previous passes no longer count. Run modpack_upload_draft_manage action=refresh, review modpack_upload_draft_query action=analyze and rerun the join test.");
     } else if v["mods_changed"] == false {
         out.push_str("\nNo mod changes.");
     }
@@ -779,18 +781,10 @@ fn edited(v: &Value) -> String {
     out
 }
 
-fn downloads(v: &Value) -> String {
-    if v["result"] == "complete" {
-        return "complete".into();
-    }
-    let task = s(&v["task_id"]);
-    format!("started mods={} task_id={task}\nNext: task_get id={task}", v["mods"])
-}
-
 fn test_started(v: &Value) -> String {
     if v["result"] == "preflight" {
         return format!(
-            "result=preflight draft_id={} task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_analyze and repeat the test.",
+            "result=preflight draft_id={} task_id={}. Java has not started. Follow task_get, review modpack_upload_draft_query action=analyze and repeat the test.",
             s(&v["draft_id"]), s(&v["task_id"])
         );
     }
@@ -805,7 +799,7 @@ fn test_started(v: &Value) -> String {
     if v["target"] == "join" {
         out.push_str("\nKeep the game open.");
         if v["record_exceptions"] == true {
-            out.push_str(" JFR enabled. Check modpack_upload_test_diagnose target=client before editing.");
+            out.push_str(" JFR enabled. Check modpack_upload_draft_query action=diagnose target=client before editing.");
         }
     }
     let _ = write!(out, "\ntask_get id={task}");
@@ -814,7 +808,7 @@ fn test_started(v: &Value) -> String {
 
 fn upload_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
-    format!("{} task_id={task}\nNext: task_get id={task}. Verify publication and local installation separately.", s(&v["result"]))
+    format!("{} task_id={task}\nNext: task_get id={task}. Verify publication and local installation separately. Use modpack_query action=version_mod_list and action=installed_list.", s(&v["result"]))
 }
 
 #[path = "prose.rs"]

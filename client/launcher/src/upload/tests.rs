@@ -376,7 +376,7 @@ fn switch_to_update_checks_normalized_version_and_rejects_preflight_failure() {
     let error = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
         info: Some("修改现有简介".into()), ..Default::default()
     }, TargetChange::Keep)).unwrap_err();
-    assert!(error.to_string().contains("modpack_edit"));
+    assert!(error.to_string().contains("modpack_release_manage action=edit_info"));
     assert_eq!(server.hits.lock().unwrap().len(), 3);
 }
 

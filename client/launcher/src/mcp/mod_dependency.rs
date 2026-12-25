@@ -33,13 +33,8 @@ pub(super) fn schema() -> Value {
                     "platform":{"type":"string","enum":["cf","mr"]},
                     "project_id":id,
                     "file_id":{"type":"string","pattern":"^[A-Za-z0-9]+$","maxLength":64,
-                        "description":"Exact release file ID from mod_get. Omit to let the resolver select a file."}
-                },
-                "if":{"properties":{"platform":{"const":"cf"}}},
-                "then":{"properties":{
-                    "project_id":{"pattern":"^[1-9][0-9]*$","maxLength":20},
-                    "file_id":{"pattern":"^[1-9][0-9]*$","maxLength":20}
-                }}
+                        "description":"Exact release file ID from mod_catalog_query action=get. Omit to let the resolver select a file."}
+                }
             }}
         }
     })
@@ -137,7 +132,7 @@ pub(super) async fn run(context: &Context, args: &Value) -> Value {
                 None,
                 "invalid_arguments",
                 Some(&field),
-                "Check the mod_dependency_resolve input schema.",
+                "Check the mod_catalog_query action=resolve_dependencies input schema.",
             );
         }
     };

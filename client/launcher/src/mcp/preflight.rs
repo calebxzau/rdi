@@ -15,8 +15,7 @@ pub fn schema() -> Value {
         "severity":{"type":"string","enum":["high","warning","info"]},
         "offset":{"type":"integer","minimum":0},
         "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
-        "detail":{"type":"boolean","description":"Include class and protocol evidence for selected files."},
-        "refresh":{"type":"boolean","description":"Rebuild the report using cached file facts, downloading missing jars."}
+        "detail":{"type":"boolean","description":"Include class and protocol evidence for selected files."}
     },"required":["draft_id"],"additionalProperties":false})
 }
 fn page(a: &Value) -> Result<(usize, usize)> {
@@ -75,17 +74,24 @@ fn select(a: &Value, report: &Value) -> Result<Value> {
 }
 pub async fn analyze(context: &Context, a: &Value) -> Result<Value> {
     let id = string_arg(a, "draft_id")?;
-    if a["refresh"] != true
-        && let Some(v) = context.drafts.with(id, |d| {
-            d.analysis.as_ref().map(|r| select(a, r)).transpose()
-        })?
-    {
-        return Ok(v);
-    }
+    context.drafts.peek(id, |d| {
+        if let crate::upload::drafts::Phase::Reading { task, .. } = &d.phase {
+            return Ok(json!({"draft_id":id,"task_id":task}));
+        }
+        if let Some(report) = &d.analysis {
+            return select(a,report);
+        }
+        let next = super::dispatch::public_call(super::dispatch::InternalOp::DraftRefresh,json!({"draft_id":id}));
+        Ok(json!({"draft_id":id,"next_action":next}))
+    })
+}
+
+pub async fn refresh(context: &Context, a: &Value) -> Result<Value> {
+    let id = string_arg(a,"draft_id")?;
     let deps = super::tools::install_deps(context).await?;
     let task = context.drafts.start_analysis(deps, id)?;
     Ok(
-        json!({"draft_id":id,"task_id":task,"next":"Follow task_get, then call modpack_upload_draft_analyze without refresh."}),
+        json!({"draft_id":id,"task_id":task}),
     )
 }
 
@@ -149,6 +155,7 @@ mod tests {
         ]});
         let page = select(&json!({"view":"files","limit":1,"detail":true}), &report).unwrap();
         let text = describe(&page);
+        assert!(!text.contains(EMBEDDED_SIDE_HINT));
         assert!(text.contains("offset=1") && text.contains("channel11") && text.contains("pkg.Main"), "{text}");
         assert!(!text.contains("second"));
         let data = text.split_once("\nfiles:\n").unwrap().1;
@@ -163,15 +170,26 @@ mod tests {
         assert_eq!(v["issues"][0]["mod"], "b");
         let v = select(&json!({"view":"embedded","query":"test"}), &report).unwrap();
         assert_eq!(v["files"][0]["mod"], "abc");
+        assert!(describe(&v).contains(EMBEDDED_SIDE_HINT));
+        let detailed = select(&json!({"view":"files","detail":true}), &report).unwrap();
+        assert!(describe(&detailed).contains(EMBEDDED_SIDE_HINT));
         assert!(v["files"][0].get("facts").is_none());
         assert!(select(&json!({"limit":101}), &report).is_err());
     }
 }
 
+pub(super) const EMBEDDED_SIDE_HINT: &str = "If mod_sides cannot target an embedded JAR in mods/ or overrides/mods/, check logs and dependencies first. \
+Only for a confirmed client-only JAR, use modpack_upload_draft_exec with read_only=false to move it into client-overrides/mods/ in the same draft, keeping one copy. No separate server pack is needed. \
+The literal filename prefix 'C$$_' excludes a JAR from the host but local join tests also skip it on the client. Use the unprefixed filename in client-overrides/mods/. \
+Refresh preflight, rerun the join test and verify the mod loads on the client and is absent from the host.";
+
 pub fn describe(v: &Value) -> String {
     use std::fmt::Write as _;
+    if let Some(next) = v.get("next_action") {
+        return format!("No report. Refresh may download JARs. Confirm large downloads first.\nnext_action:\n{}",serde_norway::to_string(next).expect("JSON action"));
+    }
     if let Some(task) = v["task_id"].as_str() {
-        return format!("started draft_id={} task_id={task}\nNext: task_get id={task}, then query again without refresh.",
+        return format!("started draft_id={} task_id={task}\nNext: task_get id={task}, then modpack_upload_draft_query action=analyze.",
             v["draft_id"].as_str().unwrap_or_default());
     }
     let s = &v["summary"];
@@ -196,7 +214,10 @@ pub fn describe(v: &Value) -> String {
         if v["total"].as_u64().is_some_and(|total| total > next) {
             let _ = write!(out, "\nRepeat with offset={next}.");
         } else if key == "issues" && v["result"] == "review" && s["high"].as_u64().is_some_and(|n| n > next) {
-            out.push_str("\nMore findings: modpack_upload_draft_analyze severity=high.");
+            out.push_str("\nMore findings: modpack_upload_draft_query action=analyze severity=high.");
+        }
+        if key == "files" && rows.iter().any(|row| row["embedded"] == true) {
+            let _ = write!(out, "\n{EMBEDDED_SIDE_HINT}");
         }
         if key == "files" && rows.iter().all(|row| row.get("facts").is_none()) {
             super::render::table(&mut out, &v[key], &["mod", "side", "embedded", "bytes", "sha1", "ids"]);
@@ -211,6 +232,9 @@ pub fn describe(v: &Value) -> String {
             row[0],
             row[1].as_str().unwrap_or_default()
         );
+    }
+    if v["loading_configs"].as_array().is_some_and(|a| !a.is_empty()) {
+        out.push_str("\nReview loading_configs candidates and related mods. Only when they give a lead, use modpack_upload_draft_exec with read_only=true. Change only supported startup-video or loading-animation settings. Preserve gameplay settings, other visuals and JARs.");
     }
     for cfg in v["loading_configs"].as_array().into_iter().flatten() {
         let _ = write!(

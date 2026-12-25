@@ -19,6 +19,11 @@ pub(crate) struct FakeUi {
     pub install: Make<bridge::InstallKit>,
 }
 
+pub(crate) fn local_account(ui: &FakeUi) {
+    let server = crate::api::server::ServerApi::with_token("http://127.0.0.1:9", "jwt");
+    *ui.account.lock().unwrap() = Some((crate::api::Client::for_test(server, "66a000000000000000000001", "acc"), "Test".into()));
+}
+
 pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
     let (bridge, requests) = bridge::Bridge::new();
     let ui = FakeUi { account: Default::default(), room: Default::default(), install: Default::default() };
@@ -83,8 +88,8 @@ pub(crate) struct Checked {
 }
 
 pub(crate) async fn checked(context: &tools::Context, name: &str, args: Value) -> Checked {
-    let data = tools::run(context, name, &args).await.unwrap().unwrap();
-    let result = tools::response(name, &args, &data);
+    let data = tools::run_op(context, internal(name), &args).await.unwrap();
+    let result = tools::response(internal(name), &args, &data);
     assert!(result.get("structuredContent").is_none());
     let text = result["content"][0]["text"].as_str().unwrap().to_owned();
     assert!(!text.contains("No result description") && !text.is_empty(), "{name}: {text}");
@@ -126,7 +131,11 @@ impl Live {
     /// Sends a request with the right headers, except that `changes` replace or, when empty,
     /// remove them (`RequestBuilder::header` would add a second value instead).
     fn send(&self, body: Vec<u8>, changes: &[(&str, &str)]) -> (u16, String) {
-        let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        let mut headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("accept".to_owned(), "application/json, text/event-stream".to_owned()),
+            ("mcp-protocol-version".to_owned(), protocol::LEGACY.to_owned()),
+        ];
         for (name, value) in changes {
             headers.retain(|(n, _)| n != &name.to_ascii_lowercase());
             if !value.is_empty() {
@@ -171,8 +180,14 @@ impl Live {
 
     pub(super) fn rpc(&self, body: Value) -> Value {
         let (status, text) = self.send(serde_json::to_vec(&body).unwrap(), &[]);
-        assert_eq!(status, 200, "{text}");
-        serde_json::from_str(&text).unwrap()
+        let result: Value = serde_json::from_str(&text).unwrap();
+        let expected = match result["error"]["code"].as_i64() {
+            Some(protocol::METHOD_NOT_FOUND) => 404,
+            Some(_) => 400,
+            None => 200,
+        };
+        assert_eq!(status, expected, "{text}");
+        result
     }
 }
 
@@ -222,19 +237,16 @@ fn no_auth_required_but_origin_host_type_and_size_are_checked() {
 #[test]
 fn initialize_list_unknown_tool_and_notifications() {
     let live = Live::start();
-    let init = live.rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}));
+    let init = live.rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}));
     assert_eq!(init["id"], 1);
-    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
     assert_eq!(init["result"]["serverInfo"]["version"], "9.9.9");
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    let status_first = instructions.find("Call launcher_status_get first.").unwrap();
-    let upload_entry = instructions.find("For uploads, reuse a matching draft").unwrap();
-    assert!(status_first < upload_entry, "{instructions}");
-    assert!(instructions.contains("modpack_upload_draft_create with the supplied path, without repacking the export"));
-    let newest = live.rpc(json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2099-01-01"}}));
+    assert!(instructions.contains("Call launcher_status_get first.") && instructions.contains("active draft"));
+    let newest = live.rpc(json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2099-01-01","capabilities":{},"clientInfo":{"name":"future","version":"1"}}}));
     assert_eq!(newest["id"], "a");
-    assert_eq!(newest["result"]["protocolVersion"], protocol::PROTOCOL_VERSION);
+    assert_eq!(newest["result"]["protocolVersion"], protocol::LEGACY);
 
     let (status, body) = live.send(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(), &[]);
     assert_eq!((status, body.as_str()), (202, ""));
@@ -246,18 +258,16 @@ fn initialize_list_unknown_tool_and_notifications() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         let description = tool["description"].as_str().unwrap();
         assert!(!description.is_empty());
-        let name = tool["name"].as_str().unwrap();
-        let edits_draft = matches!(name, "modpack_upload_draft_create" | "modpack_upload_draft_exec" | "modpack_upload_draft_edit");
-        assert_eq!(description.contains("preserve the original export and shared cache"), edits_draft, "{name}");
-        assert_eq!(description.contains("Never rebuild the ZIP or recreate the draft to apply changes"), edits_draft, "{name}");
+        assert!(tool["annotations"].is_object());
     }
+    assert_eq!(names.len(), 31);
 
     let unknown = live.rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_host","arguments":{}}}));
     assert_eq!(unknown["error"]["code"], protocol::INVALID_PARAMS);
     let method = live.rpc(json!({"jsonrpc":"2.0","id":4,"method":"resources/list"}));
     assert_eq!(method["error"]["code"], protocol::METHOD_NOT_FOUND);
     let (status, text) = live.send(b"not json".to_vec(), &[]);
-    assert_eq!(status, 200);
+    assert_eq!(status, 400);
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["code"], protocol::PARSE_ERROR);
     let batch = live.rpc(json!([{"jsonrpc":"2.0","id":5,"method":"ping"}]));
     assert_eq!(batch["error"]["code"], protocol::INVALID_REQUEST);
@@ -265,48 +275,18 @@ fn initialize_list_unknown_tool_and_notifications() {
 
 #[test]
 fn upload_tool_descriptions_guide_evidence_based_testing() {
-    let list = tools::list();
-    let tools = list["tools"].as_array().unwrap();
-    let tool = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
-    let description = |name: &str| tool(name)["description"].as_str().unwrap();
-
-    let analyze = description("modpack_upload_draft_analyze");
-    assert!(analyze.contains("review loading_configs candidates and the related mods"), "{analyze}");
-    assert!(analyze.contains("Only when they give a lead, use modpack_upload_draft_exec with read_only=true"), "{analyze}");
-    assert!(analyze.contains("only supported startup-video or loading-animation settings"), "{analyze}");
-    assert!(analyze.contains("Preserve gameplay settings, other visuals and JARs"), "{analyze}");
-    assert!(!analyze.contains("Forge"), "{analyze}");
-
-    let test = description("modpack_upload_draft_test");
-    let sample = test.find("modpack_upload_test_diagnose with target=client and thread_dump=true").unwrap();
-    let cancel = test.find("task_cancel if active").unwrap();
-    let terminal = test.find("terminal task_get result").unwrap();
-    let record = test.find("Retry the unchanged join once with diagnostics=exceptions").unwrap();
-    let inspect = test.find("modpack_upload_test_diagnose with target=client before editing").unwrap();
-    assert!(sample < cancel && cancel < terminal && terminal < record && record < inspect, "{test}");
-    assert!(test.contains("client appears stalled after the server is ready and has yet to connect"), "{test}");
-    assert!(test.contains("background image alone does not implicate a menu mod"), "{test}");
-    assert!(test.contains("Wait while loading progresses."), "{test}");
-    assert!(test.contains("Resolve a blocking dialog or investigate a confirmed JVM blockage before retrying."), "{test}");
-    assert!(test.contains("two ineffective fixes for the same symptom"), "{test}");
-
-    let diagnose = tool("modpack_upload_test_diagnose");
-    assert!(diagnose["inputSchema"]["properties"].get("diagnostics").is_none());
-    assert_eq!(tool("modpack_upload_draft_test")["inputSchema"]["properties"]["diagnostics"]["enum"], json!(["exceptions"]));
-    let evidence = description("modpack_upload_test_diagnose");
-    assert!(evidence.contains("specific JAR, class or call path for bytecode_inspect or mod_file_inspect"), "{evidence}");
-
-    let edit = tool("modpack_upload_draft_edit");
-    let properties = &edit["inputSchema"]["properties"];
-    assert_eq!(properties["update_modpack_id"]["type"], "string");
-    assert_eq!(properties["confirmed_new"]["type"], "boolean");
-    let edit = edit["description"].as_str().unwrap();
-    assert!(edit.contains("Form and target edits preserve content test results"), "{edit}");
-
-    let submit = description("modpack_upload_draft_submit");
-    assert!(submit.contains("after the player approves the target, version, form and mod sides"), "{submit}");
-    assert!(submit.contains("only if no join test has started"), "{submit}");
-    assert!(submit.contains("Verify the plaza version with modpack_version_mod_list and local installation with modpack_installed_list"), "{submit}");
+    let help = |name, topic| {
+        let tool=dispatch::TOOLS.iter().find(|t| t.name==name).unwrap();
+        super::help::describe(tool,Some(topic)).unwrap()
+    };
+    let sides = help("modpack_upload_draft_manage","edit.mod_sides");
+    assert!(sides.contains("C$$_") && sides.contains("client-overrides/mods/") && sides.contains("read_only=false"));
+    let test = help("modpack_upload_draft_manage","test");
+    for hint in ["thread_dump=true","task_cancel","terminal","diagnostics=exceptions","two ineffective fixes"] {
+        assert!(test.contains(hint),"{test}");
+    }
+    let edit=help("modpack_upload_draft_manage","edit.form");
+    assert!(edit.contains("args.update_modpack_id") && edit.contains("args.confirmed_new"));
 }
 
 fn draft_edit_fixture(context: &mut tools::Context, dir: &crate::test_dir::TestDir) -> String {
@@ -492,7 +472,7 @@ fn port_is_saved_and_a_busy_port_is_replaced() {
     let saved: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(saved.port, started.port);
     assert!(!first.configured());
-    context.agent.initialize(&json!({"clientInfo":{"name":"test"}}));
+    context.agent.identify(&json!({"name":"test"}), None, protocol::Edition::Legacy);
     first.remember_connection().unwrap();
     assert!(first.configured());
     assert_eq!(first.prompt(), Some(prompt(started.port)));
@@ -520,10 +500,15 @@ fn port_is_saved_and_a_busy_port_is_replaced() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A tool's structured result (`tools::run`), or its error message; the text the agent reads
+// Unit fixtures address individual handlers. HTTP tests always use public names.
+fn internal(name: &str) -> dispatch::InternalOp {
+    dispatch::TOOLS.iter().flat_map(|t| t.actions).find(|(_,op)| op.key()==name).unwrap().1
+}
+
+/// A tool's structured result (`tools::run_op`), or its error message; the text the agent reads
 /// is checked in `render_tests`.
 pub(crate) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, Value) {
-    match runtime.block_on(tools::run(context, name, &arguments)).unwrap() {
+    match runtime.block_on(tools::run_op(context, internal(name), &arguments)) {
         Ok(value) => (false, value),
         Err(error) => (true, Value::String(format!("{error:#}"))),
     }
@@ -531,7 +516,8 @@ pub(crate) fn call(context: &tools::Context, runtime: &tokio::runtime::Runtime, 
 
 /// The text the agent reads, and whether it is an error.
 pub(crate) fn call_text(context: &tools::Context, runtime: &tokio::runtime::Runtime, name: &str, arguments: Value) -> (bool, String) {
-    let result = runtime.block_on(tools::call(context, name, &arguments)).unwrap();
+    let request = dispatch::public_call(internal(name), arguments);
+    let result = runtime.block_on(tools::call(context, request["tool"].as_str().unwrap(), &request["arguments"])).unwrap();
     (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_owned())
 }
 
@@ -1123,27 +1109,27 @@ fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
     signed_in(&ui, &server);
     let live = Live::with_context(context);
     let selection = json!({"modpack_id":PACK, "version":"1.0"});
-    let options = live.wire("host_creation_options_get", selection.clone(), false);
+    let options = live.wire("host_query", { let mut a=selection.clone(); a["action"]=json!("creation_options"); a }, false);
     let yaml: Value = serde_norway::from_str(&options).unwrap();
     assert_eq!(yaml["type"], "dm");
     assert_eq!(yaml["command"], "/rdi host create");
     assert!(yaml["existing_host"].is_null());
     let refused = live.wire("host_create", selection, true);
     assert!(refused.contains("/rdi host create") && refused.contains("not created"));
-    let list = live.wire("host_list", json!({}), false);
+    let list = live.wire("host_query", json!({"action":"list"}), false);
     assert!(list.contains(other) && list.contains(HOST) && list.contains(PACK), "{list}");
-    let info = live.wire("host_get", json!({"host_id":host}), false);
+    let info = live.wire("host_query", json!({"action":"get","host_id":host}), false);
     let detail: Value = serde_norway::from_str(&info).unwrap();
     assert_eq!(detail["permissions"]["can_manage"], true);
     assert_eq!(detail["modpack"]["id"], PACK);
-    live.wire("host_rename", json!({"host_id":other,"name":"无权限"}), true);
-    live.wire("host_member_add", json!({"host_id":other,"qq":"10001"}), true);
-    live.wire("host_member_remove", json!({"host_id":host,"player_id":owner}), true);
-    live.wire("host_rename", json!({"host_id":host,"name":"新名字"}), false);
-    live.wire("host_member_add", json!({"host_id":host,"qq":"10001"}), false);
-    let members = live.wire("host_member_list", json!({"host_id":host}), false);
+    live.wire("host_manage", json!({"action":"rename","host_id":other,"name":"无权限"}), true);
+    live.wire("host_manage", json!({"action":"member_add","host_id":other,"qq":"10001"}), true);
+    live.wire("host_manage", json!({"action":"member_remove","host_id":host,"player_id":owner}), true);
+    live.wire("host_manage", json!({"action":"rename","host_id":host,"name":"新名字"}), false);
+    live.wire("host_manage", json!({"action":"member_add","host_id":host,"qq":"10001"}), false);
+    let members = live.wire("host_query", json!({"action":"member_list","host_id":host}), false);
     assert!(members.contains(&friend) && members.contains("好友乙"));
-    live.wire("host_member_remove", json!({"host_id":host,"player_id":friend}), false);
+    live.wire("host_manage", json!({"action":"member_remove","host_id":host,"player_id":friend}), false);
     let requests = server.requests.lock().unwrap();
     let writes: Vec<_> = requests.iter().filter(|r| !r.starts_with("GET ") &&
         !r.starts_with("POST /player/dm-ticket ") && !r.starts_with("POST /modpack/infos ")).cloned().collect();
@@ -1153,3 +1139,5 @@ fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
         format!("DELETE /hosts/{host}/members/{friend}"),
     ]);
 }
+
+mod contract;

@@ -295,7 +295,8 @@ fn draft_files_edit_config_in_test_and_published_archive() {
     };
     use crate::mcp::tests::{call, call_text, context_with_ui, runtime};
     use serde_json::json;
-    let (mut context, _ui) = context_with_ui();
+    let (mut context, ui) = context_with_ui();
+    crate::mcp::tests::local_account(&ui);
     let runtime = runtime();
     let dir = TestDir::new("rdi-draft-file-test");
     context.drafts = Drafts::new(dir.join("drafts"));

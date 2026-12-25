@@ -8,6 +8,8 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod tools;
+pub(crate) mod dispatch;
+mod help;
 mod host_creation;
 mod host_members;
 mod hosts;
@@ -165,11 +167,11 @@ impl Controller {
         let _guard = self.runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener).context("AI助手无法开始监听")?;
         let context = self.context.clone();
-        let handler: server::Handler = std::sync::Arc::new(move |body| {
+        let handler: server::Handler = std::sync::Arc::new(move |headers, body| {
             let context = context.clone();
-            Box::pin(async move { handle(&context, &body).await })
+            Box::pin(async move { handle(&context, &headers, &body).await })
         });
-        self.running = Some(server::spawn(listener, port, self.context.agent.clone(), handler));
+        self.running = Some(server::spawn(listener, port, handler));
         Ok(Started { port, port_changed })
     }
 
@@ -204,38 +206,49 @@ impl Controller {
     }
 }
 
-/// One JSON-RPC body; `None` for a notification.
-pub async fn handle(context: &tools::Context, body: &[u8]) -> Option<Value> {
-    let request = match protocol::parse(body) {
+/// One request chooses its own binding. Never retry a failed operation on the other one.
+pub async fn handle(context: &tools::Context, headers: &hyper::HeaderMap, body: &[u8]) -> protocol::Reply {
+    use protocol::{Edition::*, RpcError};
+    let body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return RpcError::new(protocol::PARSE_ERROR, "parse error").reply(&Value::Null),
+    };
+    let request = match protocol::Request::parse(&body, headers) {
         Ok(request) => request,
-        Err(error) => return Some(protocol::error(None, error.code, &error.message)),
+        Err(error) => return error.reply(&body["id"]),
     };
-    let notification = request.id.is_none();
-    let result = match request.method.as_str() {
-        "initialize" => {
-            context.agent.initialize(&request.params);
-            Ok(protocol::initialize(&request.params, &context.launcher_version))
-        }
-        "ping" => Ok(serde_json::json!({})),
-        "tools/list" => Ok(tools::list()),
-        "tools/call" => match request.params.get("name").and_then(Value::as_str) {
-            Some(name) => {
-                let arguments = request.params.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
-                let arguments = if arguments.is_null() { serde_json::json!({}) } else { arguments };
-                tools::call(context, name, &arguments).await
-            }
-            None => Err(protocol::RpcError::invalid_params("missing parameter name")),
-        },
-        method if method.starts_with("notifications/") => return None,
-        method => Err(protocol::RpcError::new(protocol::METHOD_NOT_FOUND, format!("method not found: {method}"))),
+    let agent = headers.get(hyper::header::USER_AGENT).and_then(|v| v.to_str().ok());
+    let params = request.params;
+    let Some(id) = request.id else {
+        // Notifications must never start work, even if the method names a tool.
+        return if request.edition == Legacy && request.method.starts_with("notifications/") {
+            (hyper::StatusCode::ACCEPTED, None)
+        } else {
+            (hyper::StatusCode::BAD_REQUEST, None)
+        };
     };
-    if notification {
-        return None;
+    match (request.edition, request.method) {
+        (Modern, _) => context.agent.identify(&params["_meta"][protocol::CLIENT], agent, Modern),
+        (Legacy, "initialize") => context.agent.identify(&params["clientInfo"], agent, Legacy),
+        (Legacy, _) => context.agent.request(agent),
     }
-    Some(match result {
-        Ok(result) => protocol::success(request.id, result),
-        Err(error) => protocol::error(request.id, error.code, &error.message),
-    })
+    let result = match (request.edition, request.method) {
+        (Legacy, "initialize") | (Modern, "server/discover") => Ok(request.discovery(&context.launcher_version)),
+        (Legacy, "ping") => Ok(serde_json::json!({})),
+        (_, "tools/list") => Ok(tools::list()),
+        (_, "tools/call") => match params["name"].as_str() {
+            Some(name) => {
+                let empty = serde_json::json!({});
+                tools::call(context, name, params.get("arguments").unwrap_or(&empty)).await
+            }
+            None => Err(RpcError::invalid_params("missing parameter name")),
+        },
+        (_, method) => Err(RpcError::new(protocol::METHOD_NOT_FOUND, format!("method not found: {method}"))),
+    };
+    match result {
+        Ok(result) => request.finish(id, result, &context.launcher_version),
+        Err(error) => error.reply(id),
+    }
 }
 
 /// Setup instructions copied from both the AI menu and the upload guide.
@@ -244,11 +257,11 @@ pub fn prompt(port: u16) -> String {
         "请一步步指导我在当前AI软件的设置中手动添加RDI启动器的MCP服务器。若不支持，请直接告诉我。
 
 名称：rdi
-类型：Streamable HTTP
+类型：Streamable HTTP（MCP 2026-07-28或2025-11-25）
 地址：http://127.0.0.1:{port}/mcp
 无需认证
 
-如需重启AI软件，请提醒我。配置完成后，请通过MCP工具调用launcher_status_get确认连接。"
+已有配置请刷新工具清单。如需重启AI软件，请提醒我。配置完成后，请通过MCP工具调用launcher_status_get确认连接。"
     )
 }
 

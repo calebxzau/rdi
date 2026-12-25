@@ -25,7 +25,7 @@ fn schema(jvm: bool) -> Value {
     let mut props = json!({
         "jar_path":{"type":"string","minLength":1,"description":"Absolute path of a regular local .jar file on the launcher's computer. Read offline."},
         "platform":{"type":"string","enum":["mr","cf"]},
-        "sha1":{"type":"string","pattern":"^[a-fA-F0-9]{40}$","description":"Optional expected SHA-1, e.g. digests.sha1 from mod_get."},
+        "sha1":{"type":"string","pattern":"^[a-fA-F0-9]{40}$","description":"Optional expected SHA-1, e.g. digests.sha1 from mod_catalog_query action=get."},
         "minecraft":{"type":"string","const":"1.21.1","description":"Paired with loader. Semantic views default to 1.21.1 NeoForge. For local files this selects rules only."},
         "loader":{"type":"string","pattern":"^[Nn][Ee][Oo][Ff][Oo][Rr][Gg][Ee]$"},
         "query":{"type":"string","minLength":1,"maxLength":256,"description":"Literal substring, case-insensitive for ASCII. Mutually exclusive with resource_id."},
@@ -46,45 +46,7 @@ fn schema(jvm: bool) -> Value {
         .as_object_mut()
         .unwrap()
         .extend(specialized.as_object().unwrap().clone());
-    let mut rules = vec![
-        json!({"not":{"required":["query","resource_id"]}}),
-        json!({"if":{"required":["minecraft"]},"then":{"required":["loader"]}}),
-        json!({"if":{"required":["loader"]},"then":{"required":["minecraft"]}}),
-    ];
-    let mut only = |key: &str, views: &[&str], default: bool| {
-        let mut allowed = json!({"properties":{"view":{"enum":views}}});
-        if !default {
-            allowed["required"] = json!(["view"]);
-        }
-        rules.push(json!({"if":{"required":[key]},"then":allowed}));
-    };
-    for key in ["kind", "resource_id"] {
-        only(
-            key,
-            &[if jvm { "registrations" } else { "resources" }],
-            true,
-        );
-    }
-    if jvm {
-        only(
-            "class_name",
-            &["members", "calls", "strings", "annotations"],
-            false,
-        );
-        only("method", &["calls", "strings", "annotations"], false);
-        rules.push(json!({"if":{"required":["method"]},"then":{"required":["class_name"]}}));
-    } else {
-        only("section", &["resources"], true);
-        only("path", &["read"], false);
-        only("query", &["resources", "entries"], true);
-        rules.push(
-            json!({"if":{"required":["view"],"properties":{"view":{"const":"read"}}},
-            "then":{"required":["path"],"not":{"required":["limit"]}}}),
-        );
-    }
-    json!({"type":"object","properties":props,"additionalProperties":false,
-        "oneOf":[{"required":["jar_path"],"not":{"anyOf":IDS.map(|k|json!({"required":[k]}))}},
-                 {"required":IDS,"not":{"required":["jar_path"]}}],"allOf":rules})
+    json!({"type":"object","properties":props,"additionalProperties":false})
 }
 
 fn parse(jvm: bool, args: &Value) -> Result<Value, Error> {

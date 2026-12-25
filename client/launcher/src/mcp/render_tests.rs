@@ -19,7 +19,7 @@ fn status_lists_games_and_tasks_or_says_there_are_none() {
     let idle = json!({"launcher_version": "6.8.0", "signed_in": false, "player": null, "games": [], "active_tasks": []});
     assert_eq!(
         text("launcher_status_get", idle),
-        "Not signed in. mod_search, mod_get and mod_dependency_resolve work without a draft. Ask for sign-in only when required. Launcher 6.8.0. No running games or active tasks."
+        "Not signed in. mod_catalog_query action=search, mod_catalog_query action=get and mod_catalog_query action=resolve_dependencies work without a draft. Ask for sign-in only when required. Launcher 6.8.0. No running games or active tasks."
     );
 }
 
@@ -121,7 +121,7 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
     assert_eq!(
         summary,
         "draft_id=d9 ready\n\
-         Upload as: a new modpack\n\
+         Upload as: a new modpack\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\n\
          Pack: curseforge export 甲包 1.0, Minecraft 1.21.1 neoforge, at C:\\Downloads\\甲包.zip\n\
          Form: name 甲包; version 1.0; categories tech, magic; info (empty); icon https://x/icon.png; source (empty)\n\
          Form problems:\n  - 简介需要10到100个字\n\
@@ -170,9 +170,9 @@ fn a_draft_still_reading_has_no_mod_lines() {
     reading["reading_task_id"] = json!("t50");
     let checked = text("modpack_upload_draft_create", reading.clone());
     assert!(checked.starts_with("created draft_id=d9 reading the modpack (task_id=t50) (not uploaded)"), "{checked}");
-    assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: task_get id=t50, then modpack_upload_draft_get."), "{checked}");
-    let preflight = checked.find("modpack_upload_draft_analyze").unwrap();
-    assert!(preflight < checked.find("modpack_upload_draft_test").unwrap());
+    assert!(checked.contains("\nSteps: ") && checked.ends_with("\nNext: task_get id=t50, then modpack_upload_draft_query action=get."), "{checked}");
+    let preflight = checked.find("modpack_upload_draft_query action=analyze").unwrap();
+    assert!(preflight < checked.find("modpack_upload_draft_manage action=test").unwrap());
     assert!(checked.contains("loading_configs candidates and related mods"), "{checked}");
     assert!(checked.contains("player approves the target, version, form and mod sides"), "{checked}");
     assert!(!checked.contains("Mods:"));
@@ -186,7 +186,7 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
     let mut edited = draft();
     edited["sides_changed"] = json!(2);
     let out = text("modpack_upload_draft_edit", edited);
-    assert!(out.starts_with("updated draft_id=d9 sides_changed=2\nUpload as: a new modpack\nForm:"), "{out}");
+    assert!(out.starts_with("updated draft_id=d9 sides_changed=2\nUpload as: a new modpack\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\nForm:"), "{out}");
     assert!(out.contains("\nThe test results below are from before the side change; a passed test no longer counts.\nTests:"), "{out}");
     assert!(out.contains("log: C:") && !out.contains("boom") && !out.contains("Last 1 line"), "the console was already read: {out}");
     assert!(!out.contains(" | jei |"), "no mod rows");
@@ -223,20 +223,18 @@ fn client_mods_with_content_are_named_before_and_after_join() {
 
 #[test]
 fn upload_actions_are_one_sentence_and_a_next_step() {
-    assert!(text("modpack_upload_draft_mod_download", json!({"result": "started", "task_id": "t51", "mods": 12})).starts_with("started mods=12 task_id=t51\nNext: "));
-    assert!(text("modpack_upload_draft_mod_download", json!({"result": "complete"})).starts_with("complete"));
     let join = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "join"}));
     assert!(join.starts_with("started task_id=t52 target=join") && join.contains("Keep the game open"), "{join}");
     assert!(join.contains("task_get id=t52"), "{join}");
     assert!(!join.contains("diagnostics=exceptions"), "{join}");
     let recording = text("modpack_upload_draft_test", json!({"result":"started","task_id":"t52","target":"join","record_exceptions":true}));
     assert!(recording.contains("JFR enabled"), "{recording}");
-    assert!(recording.contains("modpack_upload_test_diagnose target=client before editing"), "{recording}");
+    assert!(recording.contains("modpack_upload_draft_query action=diagnose target=client before editing"), "{recording}");
     assert!(text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t53", "target": "server"})).starts_with("started task_id=t53 target=server"));
     let submit = text("modpack_upload_draft_submit", json!({"result": "started", "task_id": "t54"}));
     assert!(submit.starts_with("started task_id=t54"), "{submit}");
     assert!(submit.contains("task_get id=t54. Verify publication and local installation separately"), "{submit}");
-    assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "already_running task_id=t54\nNext: task_get id=t54. Verify publication and local installation separately.");
+    assert_eq!(text("modpack_upload_draft_submit", json!({"result": "already_running", "task_id": "t54"})), "already_running task_id=t54\nNext: task_get id=t54. Verify publication and local installation separately. Use modpack_query action=version_mod_list and action=installed_list.");
     assert_eq!(text("modpack_upload_draft_discard", json!({"result": "discarded"})), "discarded");
     let mine = json!({"modpacks": [{"id": "p1", "name": "甲包", "versions": ["1.2", "1.1"], "categories": ["tech"]}]});
     assert_eq!(text("modpack_uploadable_list", mine), "1 modpack can take a new version:\n  modpack_id=p1 甲包; categories tech; versions 1.2, 1.1 (newest first)");
@@ -252,22 +250,21 @@ fn mod_filters_parse_their_names_only() {
 
 #[test]
 fn registered_tools_have_non_json_responses() {
-    for tool in super::tools::list()["tools"].as_array().unwrap() {
-        let name = tool["name"].as_str().unwrap();
+    for &(_, op) in super::dispatch::TOOLS.iter().flat_map(|t| t.actions) {
+        let name = op.key();
         if name == "game_tool_call" { continue; }
         // An empty mapping serializes to "{}" in both YAML and JSON.
         let sample = match name {
             "host_creation_options_get" | "host_get" => json!({"type":"dm"}),
             _ => json!({}),
         };
-        let response = super::tools::response(name, &json!({}), &sample);
+        let response = super::tools::response(op, &json!({}), &sample);
         assert!(response.get("structuredContent").is_none());
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("No result description") && !text.starts_with(['[', '{']), "{name}: {text}");
     }
     let output = text("modpack_upload_draft_exec", json!({"exit_code":1,"stdout":"{\"n\":1}\n","stderr":"oops","truncated":true}));
     assert!(output.starts_with("The command failed with exit code 1.") && output.contains("truncated") && output.contains("{\"n\":1}\n") && output.ends_with("oops"));
-    assert!(super::tools::response("modpack_upload_draft_mod_download", &json!({}), &json!({"result":"complete"})).get("structuredContent").is_none());
     let game = super::render::game_response(json!({"content":[{"type":"text","text":"{\"y\":20}"}],"structuredContent":{"y":20}}));
     assert_eq!(game["content"].as_array().unwrap().len(), 1);
     assert!(game["content"][0]["text"].as_str().unwrap().contains("y is 20"));
@@ -347,8 +344,8 @@ fn inspection_preserves_raw_file_text_and_retry_hints() {
 
 #[test]
 fn nested_feedback_retains_callable_arguments_and_failure_during_transfer() {
-    let action = json!({"kind":"diagnose","tool":"modpack_upload_test_diagnose",
-        "arguments":{"draft_id":"003","target":"join_server","thread_dump":true},"instruction":"Inspect the logs."});
+    let action = json!({"kind":"diagnose","tool":"modpack_upload_draft_query",
+        "arguments":{"action":"diagnose","draft_id":"003","target":"join_server","thread_dump":true},"instruction":"Inspect the logs."});
     let out = text("task_get", json!({"id":"t1","title":"upload","status":"failed","error":"network failure",
         "transfer":{"completed":5,"total":10},"event_id":123,"next_action":action}));
     assert!(out.contains("network failure") && out.contains("event_id=123"), "{out}");

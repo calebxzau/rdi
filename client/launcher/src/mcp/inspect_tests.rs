@@ -52,14 +52,14 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
     ctx.search = Handle::new(|| panic!("Local inspection must not initialize a platform client"));
     let live = Live::with_context(ctx.clone());
     let list = live.rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
-    for name in [FILE, JVM] {
+    for name in ["mod_jar_inspect"] {
         let tool = list["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .find(|v| v["name"] == name)
             .unwrap();
-        assert_eq!(tool["inputSchema"]["oneOf"].as_array().unwrap().len(), 2);
+        assert_eq!(tool["inputSchema"]["required"], json!(["action"]));
         assert!(tool["inputSchema"]["properties"]["jar_path"].is_object());
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
@@ -78,9 +78,9 @@ fn offline_local_source_default_views_pagination_and_identity_change() {
         format!("{:x}", sha1::Sha1::digest(&bytes))
     );
     let args = json!({"jar_path":path,"view":"read","path":"notes.md"});
-    let read = live.wire(FILE, args.clone(), false);
+    let read = live.wire("mod_jar_inspect", json!({"action":"file","jar_path":path,"view":"read","path":"notes.md"}), false);
     assert!(read.contains("sha256:") && read.contains("next_cursor=") && read.ends_with('🌱'));
-    let classes = live.wire(JVM, json!({"jar_path":path}), false);
+    let classes = live.wire("mod_jar_inspect", json!({"action":"bytecode","jar_path":path}), false);
     assert!(classes.contains("coverage:") && classes.contains("view=registrations"));
     let first = inspect(&live, FILE, args.clone());
     assert_eq!(
@@ -284,7 +284,7 @@ async fn parallel_tools_share_verified_file_and_detect_tampered_cache() {
     let store = Arc::get_mut(&mut copy.inspect).unwrap();
     store.directory = ctx.inspect.directory.clone();
     store.fetch = ctx.inspect.fetch.clone();
-    let again = tools::call(&copy, JVM, &args).await.unwrap();
+    let again = tools::call(&copy, "mod_jar_inspect", &{ let mut a=args.clone(); a["action"]=json!("bytecode"); a }).await.unwrap();
     assert_eq!(again["isError"], false);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let file = fs::read_dir(&ctx.inspect.directory)
@@ -295,7 +295,7 @@ async fn parallel_tools_share_verified_file_and_detect_tampered_cache() {
         .path();
     fs::write(file, b"corrupt").unwrap();
     assert_eq!(
-        tools::call(&ctx, FILE, &args).await.unwrap()["isError"],
+        tools::call(&ctx, "mod_jar_inspect", &{ let mut a=args.clone(); a["action"]=json!("file"); a }).await.unwrap()["isError"],
         false
     );
     assert_eq!(count.load(Ordering::SeqCst), 2);
@@ -335,7 +335,7 @@ async fn platform_identity_digest_size_and_source_restrictions() {
         let root = TestDir::new("inspect-invalid");
         let (ctx, count) = remote(&root, jar(&[("a.txt", b"a")]), edit);
         let args = json!({"platform":"mr","project_id":"Ab12","file_id":"v1"});
-        let out = tools::call(&ctx, JVM, &args).await.unwrap();
+        let out = tools::call(&ctx, "mod_jar_inspect", &{ let mut a=args.clone(); a["action"]=json!("bytecode"); a }).await.unwrap();
         assert_eq!(out["isError"], true, "{out}");
         assert!(out["content"][0]["text"].as_str().unwrap().contains(code), "{out}");
         assert_eq!(count.load(Ordering::SeqCst), hits);
@@ -356,8 +356,8 @@ async fn platform_identity_digest_size_and_source_restrictions() {
     });
     let out = tools::call(
         &ctx,
-        FILE,
-        &json!({"platform":"cf","project_id":"42","file_id":"999"}),
+        "mod_jar_inspect",
+        &json!({"action":"file","platform":"cf","project_id":"42","file_id":"999"}),
     )
     .await
     .unwrap();

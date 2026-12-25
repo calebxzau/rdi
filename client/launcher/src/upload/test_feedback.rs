@@ -14,8 +14,13 @@ pub(super) fn extend(value: &mut Value, feedback: Value) {
     }
 }
 
-fn action(kind: &str, instruction: String, tool: &str, arguments: Value) -> Value {
-    json!({"kind": kind, "instruction": instruction, "tool": tool, "arguments": arguments})
+use crate::mcp::dispatch::{InternalOp, public_call};
+
+pub(super) fn action(kind: &str, instruction: String, op: InternalOp, arguments: Value) -> Value {
+    let mut next = public_call(op, arguments);
+    next["kind"] = json!(kind);
+    next["instruction"] = json!(instruction);
+    next
 }
 
 impl Slot {
@@ -77,12 +82,12 @@ impl Slot {
         let status = self.state.status;
         let wait = || {
             if let Some(id) = task {
-                action("wait", format!("Follow task_get id={id}."), "task_get", json!({"id": id}))
+                action("wait", format!("Follow task_get id={id}."), InternalOp::TaskGet, json!({"id": id}))
             } else {
                 action(
                     "wait",
-                    format!("Check modpack_upload_draft_get draft_id={draft_id} for the test task ID."),
-                    "modpack_upload_draft_get",
+                    format!("Check modpack_upload_draft_query action=get draft_id={draft_id} for the test task ID."),
+                    InternalOp::DraftGet,
                     json!({"draft_id": draft_id}),
                 )
             }
@@ -95,11 +100,11 @@ impl Slot {
             action(
                 kind,
                 instruction,
-                "modpack_upload_test_diagnose",
+                InternalOp::DraftDiagnose,
                 json!({"draft_id": draft_id, "target": target, "thread_dump": true}),
             )
         };
-        let call = format!("modpack_upload_test_diagnose draft_id={draft_id} target={target} thread_dump=true");
+        let call = format!("modpack_upload_draft_query action=diagnose draft_id={draft_id} target={target} thread_dump=true");
         let repeated = self
             .repeated_failure
             .as_ref()
@@ -143,9 +148,9 @@ impl Slot {
                     return action(
                         "cancel_for_exceptions",
                         format!(
-                            "The server is ready and the client diagnostics were inconclusive. Confirm no loading is in progress. Call task_cancel id={id}, then follow task_get until terminal. Retry the unchanged draft once with modpack_upload_draft_test draft_id={draft_id} diagnostics=exceptions."
+                            "The server is ready and the client diagnostics were inconclusive. Confirm no loading is in progress. Call task_cancel id={id}, then follow task_get until terminal. Retry the unchanged draft once with modpack_upload_draft_manage action=test draft_id={draft_id} diagnostics=exceptions."
                         ),
-                        "task_cancel",
+                        InternalOp::TaskCancel,
                         json!({"id": id}),
                     );
                 }
@@ -170,9 +175,9 @@ impl Slot {
             return action(
                 "retry_exceptions",
                 format!(
-                    "{confirm}Retry the unchanged draft once with modpack_upload_draft_test draft_id={draft_id} diagnostics=exceptions.{failure_hint}"
+                    "{confirm}Retry the unchanged draft once with modpack_upload_draft_manage action=test draft_id={draft_id} diagnostics=exceptions.{failure_hint}"
                 ),
-                "modpack_upload_draft_test",
+                InternalOp::DraftTest,
                 json!({"draft_id": draft_id, "diagnostics": "exceptions"}),
             );
         }
@@ -181,9 +186,9 @@ impl Slot {
             Status::Passed => action(
                 "review_draft",
                 format!(
-                    "Use modpack_upload_draft_get draft_id={draft_id} mods=review to verify the current target, version, form and mod sides. Confirm them with the player before submission."
+                    "Use modpack_upload_draft_query action=get draft_id={draft_id} mods=review to verify the current target, version, form and mod sides. Confirm them with the player before submission."
                 ),
-                "modpack_upload_draft_get",
+                InternalOp::DraftGet,
                 json!({"draft_id": draft_id, "mods": "review"}),
             ),
             Status::Failed if monitor.is_some() => {
@@ -199,9 +204,9 @@ impl Slot {
             Status::Failed => action(
                 "inspect_failure",
                 format!(
-                    "Check the failure and use modpack_upload_draft_analyze draft_id={draft_id} to review preflight evidence.{failure_hint}"
+                    "Check the failure and use modpack_upload_draft_query action=analyze draft_id={draft_id} to review preflight evidence.{failure_hint}"
                 ),
-                "modpack_upload_draft_analyze",
+                InternalOp::DraftAnalyze,
                 json!({"draft_id": draft_id}),
             ),
             Status::Stopped if !server && jfr == JfrStatus::Available && !observed.jfr_inspected => diagnose(
@@ -213,8 +218,8 @@ impl Slot {
             }
             _ => action(
                 "review_preflight",
-                format!("Review modpack_upload_draft_analyze draft_id={draft_id} before starting a join test."),
-                "modpack_upload_draft_analyze",
+                format!("Review modpack_upload_draft_query action=analyze draft_id={draft_id} before starting a join test."),
+                InternalOp::DraftAnalyze,
                 json!({"draft_id": draft_id}),
             ),
         }

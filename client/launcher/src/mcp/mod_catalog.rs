@@ -95,19 +95,12 @@ pub fn schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,
         "properties":{"query":text,"platform":{"type":"string","enum":["mr","cf"]},
-            "project_id":text,"minecraft":text,"loader":text,"draft_id":text,
+            "minecraft":text,"loader":text,
             "sort":{"type":"string","enum":["default","downloads","updated"],"default":"default",
                 "description":"Platform default (Modrinth relevance, CurseForge Featured), downloads or last update."},
             "limit":{"type":"integer","minimum":1,"maximum":50,"default":10,"description":"Projects per platform."},
             "cursor":text},
-        "oneOf":[
-            {"required":["query"],"not":{"required":["project_id"]}},
-            {"required":["platform","project_id"],
-                "not":{"anyOf":[{"required":["query"]},{"required":["sort"]},{"required":["limit"]},{"required":["cursor"]}]},
-                "dependentRequired":{"minecraft":["loader"]},
-                "anyOf":[{"required":["draft_id"]},{"required":["minecraft","loader"]}]}
-        ],
-        "dependentRequired":{"loader":["minecraft"]}
+        "required":["query"]
     })
 }
 
@@ -170,7 +163,7 @@ async fn parse(ctx: &Context, args: &Value) -> Result<Request, Value> {
             name.as_str(),
             "query" | "platform" | "project_id" | "minecraft" | "loader" | "draft_id" | "sort" | "cursor"
         ) {
-            return Err(invalid("arguments", "Unsupported mod_search argument."));
+            return Err(invalid("arguments", "Unsupported mod_catalog_query action=search argument."));
         }
         if value.as_str().is_none_or(|v| v.trim().is_empty()) {
             return Err(invalid(name, "Provide a non-blank string or omit the field."));
@@ -242,7 +235,7 @@ async fn parse(ctx: &Context, args: &Value) -> Result<Request, Value> {
             error(
                 "draft_unavailable",
                 "draft_id",
-                "Draft missing or expired. Check modpack_upload_draft_list.",
+                "Draft missing or expired. Check modpack_upload_draft_query action=list.",
             )
         })?;
         let draft = normalize(scanner::version_label(&mc), &l)?;

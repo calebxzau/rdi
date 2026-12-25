@@ -819,7 +819,7 @@ pub(super) fn prepare(
     let result = run(&effective, db, &ctx.cancel, &|i, n| {
         ctx.progress(format!("预检Mod字节码 {i}/{n}"), None)
     })?;
-    ctx.event(format!("Preflight: {} JARs, {} cached, {} high-risk findings. Inspect modpack_upload_draft_analyze.",result["summary"]["scanned"],result["summary"]["cached"],result["summary"]["high"]));
+    ctx.event(format!("Preflight: {} JARs, {} cached, {} high-risk findings. Inspect modpack_upload_draft_query action=analyze.",result["summary"]["scanned"],result["summary"]["cached"],result["summary"]["high"]));
     Ok(result)
 }
 

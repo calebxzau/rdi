@@ -414,10 +414,9 @@ impl Tests {
             }));
             response["join_attempts"] = json!(join_attempts);
             response["jfr_status"] = json!(JfrStatus::Off.name());
-            response["next_action"] = json!({
-                "kind": "review_draft", "tool": "modpack_upload_draft_get", "arguments": {"draft_id": draft_id},
-                "instruction": format!("Check the server test result with modpack_upload_draft_get draft_id={draft_id}."),
-            });
+            response["next_action"] = feedback::action("review_draft",
+                format!("Check the server test result with modpack_upload_draft_query action=get draft_id={draft_id}."),
+                crate::mcp::dispatch::InternalOp::DraftGet, json!({"draft_id":draft_id}));
         }
         Ok(response)
     }

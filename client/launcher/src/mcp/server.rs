@@ -5,7 +5,6 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +13,7 @@ pub const PATH: &str = "/mcp";
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Answers one JSON-RPC body; `None` for a notification.
-pub type Handler = Arc<dyn Fn(Bytes) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send + Sync>;
+pub type Handler = Arc<dyn Fn(HeaderMap, Bytes) -> Pin<Box<dyn Future<Output = super::protocol::Reply> + Send>> + Send + Sync>;
 
 /// A running server; dropping it or calling `stop` closes the listener and every connection.
 pub struct Running {
@@ -35,14 +34,12 @@ impl Drop for Running {
 
 struct Checks {
     port: u16,
-    /// Who sends the accepted requests, for the title bar.
-    seen: super::agent::Seen,
 }
 
 /// Serves `listener` until stopped. Must be called inside the tokio runtime.
-pub fn spawn(listener: tokio::net::TcpListener, port: u16, seen: super::agent::Seen, handler: Handler) -> Running {
+pub fn spawn(listener: tokio::net::TcpListener, port: u16, handler: Handler) -> Running {
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let checks = Arc::new(Checks { port, seen });
+    let checks = Arc::new(Checks { port });
     tokio::spawn(async move {
         let mut accept_stop = stopped.clone();
         loop {
@@ -89,7 +86,6 @@ async fn respond(request: Request<Incoming>, checks: &Checks, handler: &Handler)
         }
         return plain(status);
     }
-    checks.seen.request(parts.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()));
     let bytes = match Limited::new(body, MAX_BODY).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(error) if error.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
@@ -100,18 +96,16 @@ async fn respond(request: Request<Incoming>, checks: &Checks, handler: &Handler)
             return plain(StatusCode::BAD_REQUEST);
         }
     };
-    match handler(bytes).await {
-        Some(answer) => {
-            let mut response = Response::new(Full::new(Bytes::from(answer.to_string())));
-            response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
-            response
-        }
-        None => {
-            let mut response = Response::new(Full::new(Bytes::new()));
-            *response.status_mut() = StatusCode::ACCEPTED;
-            response
-        }
-    }
+    let (status, answer) = handler(parts.headers, bytes).await;
+    let mut response = if let Some(answer) = answer {
+        let mut response = Response::new(Full::new(Bytes::from(answer.to_string())));
+        response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        response
+    } else {
+        Response::new(Full::new(Bytes::new()))
+    };
+    *response.status_mut() = status;
+    response
 }
 
 /// Every check before the body is read, in order: `Host`, `Origin`, path, method,

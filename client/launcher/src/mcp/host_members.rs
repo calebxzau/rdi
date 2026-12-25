@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) fn schema(name: &str) -> Value {
-    let host = json!({"type": "string", "description": "Host ID from host_list."});
+    let host = json!({"type": "string", "description": "Host ID from host_query action=list."});
     let qq = json!({"type": "string", "pattern": "^[0-9]{1,20}$", "description": "The player's QQ number."});
     let properties = match name {
         "player_get" => json!({"qq": qq}),
@@ -21,7 +21,7 @@ pub(super) fn schema(name: &str) -> Value {
         "host_member_add" => json!({"host_id": host, "qq": qq}),
         "host_member_remove" => json!({
             "host_id": host,
-            "player_id": {"type": "string", "description": "Player ID from host_member_list or player_get."}
+            "player_id": {"type": "string", "description": "Player ID from host_query action=member_list or player_get."}
         }),
         "host_rename" => json!({"host_id": host, "name": {"type": "string", "minLength": 1}}),
         _ => unreachable!("unknown host member tool"),

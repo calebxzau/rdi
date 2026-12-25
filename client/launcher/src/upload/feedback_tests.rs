@@ -11,7 +11,8 @@ async fn call(ctx: &mcp::tools::Context, name: &str, arguments: Value) -> (Strin
 }
 
 fn client_run(dir: &TestDir) -> Result<(mcp::tools::Context, String, Tests, Context, u64)> {
-    let (mut ctx, _ui) = context_with_ui();
+    let (mut ctx, ui) = context_with_ui();
+    mcp::tests::local_account(&ui);
     ctx.drafts = Drafts::new(dir.join("root"));
     let draft = ctx.drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
     let tests = ctx.drafts.with(&draft, |d| Ok(d.tests.clone()))?;
@@ -79,8 +80,8 @@ async fn unexplained_stall_recommends_recording_only_after_cancellation_finishes
     let (text, stalled) = call(&ctx, "task_get", poll.clone()).await;
     assert!(!text.contains("Call task_get again"), "{text}");
     let action = &stalled["next_action"];
-    assert_eq!(action["tool"], "modpack_upload_test_diagnose");
-    assert_eq!(action["arguments"], json!({"draft_id":draft,"target":"client","thread_dump":true}));
+    assert_eq!(action["tool"], "modpack_upload_draft_query");
+    assert_eq!(action["arguments"], json!({"action":"diagnose","draft_id":draft,"target":"client","thread_dump":true}));
     let (_, inspected) = call(&ctx, "modpack_upload_test_diagnose", action["arguments"].clone()).await;
     let cancel = &inspected["next_action"];
     assert_eq!(cancel["tool"], "task_cancel", "{inspected}");
@@ -96,10 +97,10 @@ async fn unexplained_stall_recommends_recording_only_after_cancellation_finishes
     task.complete(Err(anyhow!("cancelled")));
     let (text, finished) = call(&ctx, "task_get", poll).await;
     assert_eq!(finished["status"], "cancelled");
-    assert_eq!(finished["next_action"]["tool"], "modpack_upload_draft_test", "{finished}");
+    assert_eq!(finished["next_action"]["tool"], "modpack_upload_draft_manage", "{finished}");
     assert_eq!(
         finished["next_action"]["arguments"],
-        json!({"draft_id":draft,"diagnostics":"exceptions"})
+        json!({"action":"test","draft_id":draft,"diagnostics":"exceptions"})
     );
     assert!(text.contains("diagnostics=exceptions"), "{text}");
     Ok(())
@@ -114,7 +115,7 @@ async fn passed_task_leads_to_review_once_then_player_approval() -> Result<()> {
     tests.publish_feedback(&task, &draft, run);
     task.complete(Ok(()));
     let (_, passed) = call(&ctx, "task_get", json!({"id":task.id()})).await;
-    assert_eq!(passed["next_action"]["tool"], "modpack_upload_draft_get", "{passed}");
+    assert_eq!(passed["next_action"]["tool"], "modpack_upload_draft_query", "{passed}");
     let (_, view) = call(&ctx, "modpack_upload_draft_get", passed["next_action"]["arguments"].clone()).await;
     let action = &view["tests"]["join"]["next_action"];
     assert_eq!(action["kind"], "confirm_submission", "{view}");
@@ -125,11 +126,11 @@ async fn passed_task_leads_to_review_once_then_player_approval() -> Result<()> {
 #[tokio::test]
 async fn misplaced_recording_option_points_to_the_start_tool() {
     let (ctx, _ui) = context_with_ui();
-    let args = json!({"draft_id":"unused","target":"client","diagnostics":"exceptions"});
-    let result = mcp::tools::call(&ctx, "modpack_upload_test_diagnose", &args).await.unwrap();
+    let args = json!({"action":"diagnose","draft_id":"unused","target":"client","diagnostics":"exceptions"});
+    let result = mcp::tools::call(&ctx, "modpack_upload_draft_query", &args).await.unwrap();
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("modpack_upload_draft_test") && text.contains("diagnostics"), "{text}");
+    assert!(text.contains("modpack_upload_draft_manage action=test") && text.contains("diagnostics"), "{text}");
 }
 
 #[tokio::test]
@@ -139,9 +140,13 @@ async fn poll_and_diagnose_stall_using_only_public_mcp_text() -> Result<()> {
     tests.lock().join.monitors[1].simulate_stall();
     tests.publish_feedback(&task, &draft, run);
     let mut params = json!({"name":"task_get","arguments":{"id":task.id(),"wait_seconds":0}});
-    for next in ["modpack_upload_test_diagnose", "task_cancel"] {
+    for next in ["modpack_upload_draft_query", "task_cancel"] {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
-        let response = mcp::handle(&ctx, &serde_json::to_vec(&request)?).await.unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("mcp-protocol-version", mcp::protocol::LEGACY.parse()?);
+        let (status, result) = mcp::handle(&ctx, &headers, &serde_json::to_vec(&request)?).await;
+        assert_eq!(status, 200);
+        let response = result.unwrap();
         let result = &response["result"];
         assert_eq!(result["isError"], false, "{response}");
         assert!(result.get("structuredContent").is_none());

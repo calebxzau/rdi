@@ -84,7 +84,7 @@ fn sample_pack(dir: &TestDir) -> Loaded {
     }
 }
 
-fn deps(dir: &TestDir, runtime: &tokio::runtime::Runtime) -> Deps {
+pub(super) fn deps(dir: &TestDir, runtime: &tokio::runtime::Runtime) -> Deps {
     let server = crate::api::server::ServerApi::from_dir("http://127.0.0.1:1".into(), dir).unwrap();
     let http = server.http.clone();
     Deps {
@@ -264,16 +264,10 @@ fn standalone_search_never_uses_the_bridge_and_reports_limits() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|v| v["name"] == "mod_search")
+        .filter(|v| v["name"] == "mod_catalog_query")
         .collect();
     assert_eq!(tools.len(), 1);
-    assert!(tools[0]["inputSchema"]["required"].is_null());
-    assert!(
-        tools[0]["description"]
-            .as_str()
-            .unwrap()
-            .contains("No local Chinese alias index")
-    );
+    assert_eq!(tools[0]["inputSchema"]["required"],json!(["action"]));
     let p = request(&live, json!({"query":" Example "}));
     assert_eq!(p.is_error, false, "{p:?}");
     let v = &p.data;

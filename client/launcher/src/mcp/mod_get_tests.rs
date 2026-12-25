@@ -54,7 +54,7 @@ fn public_get_resolves_slug_and_preserves_main_jar_and_declared_dependencies() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "mod_get")
+        .find(|t| t["name"] == "mod_catalog_query")
         .unwrap();
     assert!(entry["inputSchema"]["properties"].get("draft_id").is_none());
     let mut args = json!({"platform":"mr","slug":"factory","view":"all","minecraft":"1.21.1",

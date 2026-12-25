@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 const DIR_PREFIX: &str = "upload-draft-";
-pub const GONE: &str = "上传草稿不存在或已过期，请重新调用modpack_upload_draft_create";
+pub const GONE: &str = "上传草稿不存在或已过期，请重新调用modpack_upload_draft_manage action=create";
 /// `MODPACK_UPLOAD_MCA_WARNING`.
 pub const MCA_WARNING: &str = "可能含有内置地图，请创建地图模板，详见说明书。";
 const READING: &str = "整合包正在读取中，请等读取任务完成后再试";
@@ -201,7 +201,7 @@ impl Draft {
             None => {}
         }
         if let Phase::Failed(reason) = &self.phase {
-            bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_create");
+            bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_manage action=create");
         }
         Ok(())
     }
@@ -210,7 +210,7 @@ impl Draft {
         ensure!(self.published.is_none(), "整合包已发布，仅可重试安装");
         match &self.phase {
             Phase::Reading { .. } => bail!(READING),
-            Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_create"),
+            Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_manage action=create"),
             Phase::Ready => {}
         }
         self.pack.as_mut().ok_or_else(|| anyhow::anyhow!(READING))
@@ -653,7 +653,7 @@ impl Drafts {
     }
 
     pub fn list(&self) -> Value {
-        let rows=self.lock().values().map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
+        let rows=self.slot.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|d| !Self::expired(d)).map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
             "status":match d.phase {Phase::Reading{..}=>"reading",Phase::Failed(_)=>"failed",Phase::Ready if d.tests.busy()=>"testing",Phase::Ready=>"ready"},
             "published":d.published,"test":d.tests.view(&d.id)["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
         json!({"drafts":rows})
@@ -710,6 +710,13 @@ impl Drafts {
     }
 
     /// Runs `f` on the draft `id`.
+    /// Queries may fill in-memory caches, but never retire, checkpoint or extend drafts.
+    pub(crate) fn peek<T>(&self, id: &str, f: impl FnOnce(&mut Draft) -> Result<T>) -> Result<T> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let draft = slot.get_mut(id).filter(|d| !Self::expired(d)).context(GONE)?;
+        f(draft)
+    }
+
     pub fn with<T>(&self, id: &str, f: impl FnOnce(&mut Draft) -> Result<T>) -> Result<T> {
         let mut slot = self.lock();
         match slot.get_mut(id) {
@@ -985,8 +992,9 @@ impl Drafts {
         Ok((input, tests))
     }
 
-    /// Starts a download of the jars the content store does not hold yet, so the agent can
-    /// inspect every mod (`queueMissingModDownload`). `None` when every jar is local.
+    /// The standalone download is used only by the live upload test. The launcher
+    /// downloads missing jars as part of preflight and test preparation.
+    #[cfg(test)]
     pub fn start_download(&self, deps: Deps, id: &str) -> Result<Option<(String, usize)>> {
         let missing = self.with(id, |draft| Ok(prepare::missing_mods(&deps.store.root, &draft.pack_mut()?.mods)))?;
         if missing.is_empty() {

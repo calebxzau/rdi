@@ -1,7 +1,8 @@
 //! Which agent uses the launcher MCP, for the title bar capsule (owner, 2026-11-25). The name and
-//! version come from `initialize`'s `clientInfo`, else from the HTTP User-Agent. HTTP is
+//! version come from request metadata or the legacy handshake, else from the HTTP User-Agent. HTTP is
 //! stateless, so an agent counts as connected while its requests keep coming: `IDLE` after the
 //! last one it is gone, and at once when the assistant is turned off.
+use super::protocol::Edition;
 use serde_json::Value;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -89,6 +90,7 @@ pub struct Agent {
 #[derive(Default)]
 struct Entry {
     client: Option<(String, String)>,
+    legacy_client: Option<(String, String)>,
     user_agent: Option<String>,
     last: Option<Instant>,
 }
@@ -109,22 +111,27 @@ impl Seen {
 
     fn request_at(&self, user_agent: Option<&str>, now: Instant) {
         let mut entry = self.entry();
-        if let Some(ua) = user_agent.map(str::trim).filter(|ua| !ua.is_empty()) {
-            entry.user_agent = Some(ua.to_owned());
+        if entry.last.is_some_and(|last| now.saturating_duration_since(last) > IDLE) {
+            entry.legacy_client = None;
         }
+        entry.client = entry.legacy_client.clone();
+        entry.user_agent = user_agent.map(str::to_owned);
         entry.last = Some(now);
     }
 
-    /// `initialize`: a new session of an agent, maybe another one than before.
-    pub fn initialize(&self, params: &Value) {
-        let info = &params["clientInfo"];
+    /// Modern metadata applies only to this request. A missing clientInfo resets stale labels.
+    pub fn identify(&self, info: &Value, user_agent: Option<&str>, edition: Edition) {
         let name = info["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
         let mut entry = self.entry();
         entry.client = name.map(|n| (n.to_owned(), info["version"].as_str().unwrap_or("").trim().to_owned()));
+        if edition == Edition::Legacy {
+            entry.legacy_client = entry.client.clone();
+        }
+        entry.user_agent = user_agent.map(str::to_owned);
         entry.last = Some(Instant::now());
     }
 
-    /// The agent unless the assistant has been idle for `IDLE`.
+    /// The agent for the title bar, while it is active.
     pub fn current(&self) -> Option<Agent> {
         self.current_at(Instant::now())
     }
@@ -189,7 +196,9 @@ mod tests {
     fn the_client_info_names_the_agent_and_idle_time_ends_it() {
         let seen = Seen::default();
         assert_eq!(seen.current(), None);
-        seen.initialize(&json!({"clientInfo": {"name": "claude-code", "version": "2.1.3"}}));
+        seen.identify(&json!({"name":"claude-code","version":"2.1.3"}), None, Edition::Legacy);
+        seen.identify(&json!({"name":"test"}), None, Edition::Modern);
+        assert_eq!(seen.current().unwrap().detail, "test");
         seen.request(Some("node"));
         let agent = seen.current().unwrap();
         assert_eq!((agent.label.as_str(), agent.brand, agent.detail.as_str()), ("Claude", Some(Brand::Claude), "claude-code 2.1.3"));
@@ -211,7 +220,7 @@ mod tests {
         assert_eq!((agent.label.as_str(), agent.detail.as_str()), ("通义千问", "qwen-code 0.0.9"));
 
         let seen = Seen::default();
-        seen.initialize(&json!({"clientInfo": {"name": "a-very-long-unknown-agent-name"}}));
+        seen.identify(&json!({"name":"a-very-long-unknown-agent-name"}), None, Edition::Modern);
         let agent = seen.current().unwrap();
         assert_eq!(agent.brand, None);
         assert_eq!(agent.label, "a-very-long-unk…");
