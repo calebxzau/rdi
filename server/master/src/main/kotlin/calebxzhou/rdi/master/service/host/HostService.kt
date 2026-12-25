@@ -6,7 +6,7 @@ import calebxzhou.rdi.common.model.*
 import calebxzhou.rdi.common.util.str
 import calebxzhou.rdi.master.DB
 import calebxzhou.rdi.master.HOSTS_DIR
-import calebxzhou.rdi.master.Host2Dir
+import calebxzhou.rdi.master.HostV2Dir
 import calebxzhou.rdi.master.exception.ParamError
 import calebxzhou.rdi.master.net.idPathParam
 import calebxzhou.rdi.master.net.isClientDisconnect
@@ -49,7 +49,7 @@ com.github.dockerjava.api.exception.InternalServerErrorException: Status 500: {"
  */
 val Host.dir get() =
     when (realVersion) {
-        2 -> Host2Dir.resolve(_id.str)
+        2 -> HostV2Dir.resolve(_id.str)
         1 -> HOSTS_DIR.resolve(_id.str)
         else -> throw RequestError("无效房间版本")
     }

@@ -9,6 +9,10 @@ import calebxzhou.rdi.common.model.ModLoader
 import calebxzhou.rdi.common.model.Modpack
 import calebxzhou.rdi.common.serdesJson
 import calebxzhou.rdi.common.exception.RequestError
+import calebxzhou.rdi.master.AppConfig
+import calebxzhou.rdi.master.HOSTS_DIR
+import calebxzhou.rdi.master.HostV2Dir
+import net.peanuuutz.tomlkt.Toml
 import org.bson.types.ObjectId
 import calebxzhou.rdi.master.service.host.HostInstallService.writeServerProperties
 import kotlin.test.Test
@@ -19,6 +23,32 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class HostInstallServiceTest {
+    @Test
+    fun `host v2 keeps its existing TOML storage key`() {
+        val config = Toml.decodeFromString(
+            AppConfig.serializer(),
+            """
+            [storage]
+            hostsDir = "first"
+            host2Dir = "second"
+            """.trimIndent(),
+        )
+
+        assertEquals("first", config.storage.hostsDir)
+        assertEquals("second", config.storage.hostV2Dir)
+        val encoded = Toml.encodeToString(AppConfig.serializer(), config)
+        assertTrue("host2Dir" in encoded)
+        assertFalse("hostV2Dir" in encoded)
+    }
+
+    @Test
+    fun `host directories stay separate by version`() {
+        val host = testHost()
+        val id = host._id.toHexString()
+        assertEquals(HOSTS_DIR.resolve(id), host.dir)
+        assertEquals(HostV2Dir.resolve(id), host.copy(version = 2).dir)
+    }
+
     @Test
     fun createHostRequiresMc20ForBothLatestAndExplicitVersion() {
         for (mc in listOf(McVersion.V071, McVersion.V201, McVersion.V211)) {

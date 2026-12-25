@@ -2,6 +2,7 @@ package calebxzhou.rdi.master
 
 import calebxzhou.rdi.common.ProxyConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import net.peanuuutz.tomlkt.Toml
 import java.io.File
@@ -86,7 +87,7 @@ data class StorageConfig(
     val worldBackupDir: String? = null,
     val gameLibsDir: String? = null,
     val crashReportDir: String? = null,
-    val host2Dir: String? = null
+    @SerialName("host2Dir") val hostV2Dir: String? = null
 )
 
 @Serializable

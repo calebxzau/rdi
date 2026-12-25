@@ -6,7 +6,7 @@ import calebxzau.rdi.common.model.HostWorldImportStatus
 import calebxzau.rdi.common.util.uuid7j
 import calebxzhou.rdi.common.exception.RequestError
 import calebxzhou.rdi.common.util.humanFileSize
-import calebxzhou.rdi.master.Host2Dir
+import calebxzhou.rdi.master.HostV2Dir
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -91,7 +91,7 @@ fun ImportJournalStatus.toDto(): HostWorldImportStatus = when (this) {
  * is part of the metadata. Callers serialize mutations of one host's sessions.
  */
 class HostWorldImportStore(
-    private val root: File = Host2Dir.resolve(".world-imports"),
+    private val root: File = HostV2Dir.resolve(".world-imports"),
     private val maxArchiveSize: Long = MAX_ARCHIVE_SIZE,
     private val clock: Clock = Clock.systemUTC(),
     private val partSize: Int = PART_SIZE,

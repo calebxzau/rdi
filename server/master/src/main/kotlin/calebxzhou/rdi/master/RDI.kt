@@ -89,7 +89,7 @@ private fun storageDir(path: String?, defaultName: String): File {
 val CRASH_REPORT_DIR = storageDir(CONF.storage.crashReportDir, "crash-report")
 val MODPACK_DATA_DIR = storageDir(CONF.storage.modpackDir, "modpack")
 val HOSTS_DIR = storageDir(CONF.storage.hostsDir, "hosts")
-val Host2Dir = storageDir(CONF.storage.host2Dir, "host2")
+val HostV2Dir = storageDir(CONF.storage.hostV2Dir, "host2")
 val GAME_LIBS_DIR = storageDir(CONF.storage.gameLibsDir, "game-libs")
 val BaseWorldDir = storageDir(CONF.storage.baseWorldDir, "base-world")
 val WORLDS_DIR = storageDir(CONF.storage.worldsDir, "worlds")
