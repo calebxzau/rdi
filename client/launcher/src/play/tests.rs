@@ -91,7 +91,7 @@ fn same_process(entry: &recovery::Entry) -> bool {
 }
 
 #[test]
-fn running_games_are_recorded_recovered_and_stopped() {
+fn orphan_games_hold_leases_without_becoming_controllable() {
     let dir = std::env::temp_dir().join(format!("rdi-recovery-{}", uuid::Uuid::now_v7()));
     let journal = dir.join("running_games.json");
     let first = Sessions::default();
@@ -114,29 +114,24 @@ fn running_games_are_recorded_recovered_and_stopped() {
     second.set_journal(journal.clone());
     assert_eq!(second.recover_matching(same_process), 2);
     assert_eq!(second.recover_matching(same_process), 0, "already in the list");
-    let views = second.views();
-    assert!(views.iter().all(|v| v.running && !v.preparing));
+    assert!(second.views().is_empty());
     assert_eq!(second.alive_count("pack_1"), 1);
-    assert_eq!(second.recovered_room_port(), Some(55668));
-    assert!(second.lines(&room)[0].starts_with("[RDI] 已恢复对此游戏的管理"));
-    assert!(
-        second.admit_room("游玩 房间", "pack_1", false).unwrap().is_none(),
-        "a recovered game counts as running"
-    );
-
-    // Both launchers run in the test process. Unlike a real orphan, the child still
-    // needs this parent to reap it while the recovered session waits for its PID to go.
-    let stop = |id: &str, child: Arc<Mutex<std::process::Child>>| {
-        let reaper = std::thread::spawn(move || child.lock().unwrap().wait());
-        second.stop(id, true).unwrap();
-        assert!(reaper.join().unwrap().is_ok());
-    };
-    stop(&room, child);
-    assert_eq!(recovery::read(&journal).unwrap().len(), 1);
-    assert_eq!(second.recovered_room_port(), None);
-    stop(&local, local_child);
+    assert!(second.admit_room("游玩 房间", "pack_1", true).is_err());
+    assert!(second.reserve_pack_removal("LOCAL_A").is_err());
+    assert!(second.stop(&room, true).is_err());
+    second.stop_all(true);
+    for proc in [child, local_child] {
+        let mut proc = proc.lock().unwrap();
+        assert!(proc.try_wait().unwrap().is_none());
+        proc.kill().unwrap();
+        proc.wait().unwrap();
+    }
+    for _ in 0..50 {
+        if recovery::read(&journal).unwrap().is_empty() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(recovery::read(&journal).unwrap().is_empty());
-    first.stop_all(true);
+    assert!(second.reserve_pack_removal("LOCAL_A").is_ok());
 
     // Nothing matches any more: the next launcher finds nothing and keeps the file empty.
     let third = Sessions::default();

@@ -450,7 +450,6 @@ fn game_tools_state(ai: &crate::play::GameAi) -> &'static str {
     match ai {
         crate::play::GameAi::Ready(_) => "available",
         crate::play::GameAi::Waiting => "starting",
-        crate::play::GameAi::Recovered => "unavailable_recovered",
         crate::play::GameAi::Unsupported => "unsupported",
     }
 }
@@ -642,7 +641,6 @@ async fn restart_game(context: &Context, arguments: &Value) -> Result<Value> {
 
 const GAME_STARTING: &str = "游戏还在启动，请稍后再试";
 const GAME_UNSUPPORTED: &str = "这个游戏不支持AI操作";
-const GAME_RECOVERED: &str = "这个游戏是启动器重启后找回的，不能AI操作；结束游戏后重新进入即可";
 
 /// The in-game MCP address of the given game, or of the only running game that has one.
 pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Result<(crate::play::SessionView, String)> {
@@ -662,7 +660,6 @@ pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Re
             match ready.as_slice() {
                 [one] => (*one).clone(),
                 [] if views.iter().any(|v| alive(v) && v.ai == GameAi::Waiting) => bail!(GAME_STARTING),
-                [] if views.iter().any(|v| alive(v) && v.ai == GameAi::Recovered) => bail!(GAME_RECOVERED),
                 [] if views.iter().any(alive) => bail!(GAME_UNSUPPORTED),
                 [] => bail!("没有正在运行的游戏"),
                 many => {
@@ -678,7 +675,6 @@ pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Re
             Ok((view, url))
         }
         GameAi::Waiting => bail!(GAME_STARTING),
-        GameAi::Recovered => bail!(GAME_RECOVERED),
         GameAi::Unsupported => bail!(GAME_UNSUPPORTED),
     }
 }

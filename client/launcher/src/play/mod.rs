@@ -1,8 +1,7 @@
 //! J5a: game sessions in Rust (`McPlayStore`, `McGameSession`, `RunningGameGuard`) and the local
 //! pack start of `McPlayController.startSession` for `withRdiCore = false`, offline or with a
 //! Microsoft identity (`crate::msa_play`, J5c). Rooms start here too (`room`, J5b; GTNH and Fabric
-//! since J5c). Since J5c every game of the launcher is one of these sessions. Rust games survive
-//! a launcher crash (`recovery`).
+//! since J5c). Since J5c every game of the launcher is one of these sessions. Surviving processes keep file leases only.
 //! No Slint types here, so the planned launcher MCP can call these functions.
 pub mod core;
 pub mod mods_sync;
@@ -23,14 +22,6 @@ use std::sync::{Arc, Mutex};
 
 const MAX_LOG_LINES: usize = 5000;
 
-/// A game process: started by this launcher, or recovered after a launcher crash.
-#[derive(Clone)]
-enum Proc {
-    Child(Arc<Mutex<std::process::Child>>),
-    /// Only the identity is known: no output, no exit code (`RecoveredGameProcess`).
-    Recovered { pid: u32, started_at: u64 },
-}
-
 /// One game: preparing until its process is attached, then running until it exits.
 struct Session {
     id: String,
@@ -38,7 +29,7 @@ struct Session {
     version_id: String,
     preparing: bool,
     stop_requested: bool,
-    child: Option<Proc>,
+    child: Option<Arc<Mutex<std::process::Child>>>,
     exit_message: Option<String>,
     console: std::collections::VecDeque<String>,
     cancel: Cancellation,
@@ -48,11 +39,11 @@ struct Session {
     record: Option<recovery::Entry>,
     /// The in-game RMCP address, for the launcher MCP's game tools.
     ai: GameAi,
-    /// How to start it again; `None` for recovered games and save import marking launches.
+    /// How to start it again; `None` for save import marking launches.
     relaunch: Option<Relaunch>,
     /// Stopped for a restart that has not started the new game yet.
     restarting: bool,
-    /// Unix milliseconds of the admission, or of the recovered process start.
+    /// Unix milliseconds of the admission.
     started_at: i64,
 }
 
@@ -80,8 +71,6 @@ pub enum Relaunch {
 pub enum GameAi {
     /// Started without the RDI core (local packs) or with no RMCP (GTNH 1.7.10).
     Unsupported,
-    /// Recovered after a launcher crash: its output, and so its address, is not seen.
-    Recovered,
     /// Started with the RDI core; the address line has not appeared yet.
     Waiting,
     /// `http://127.0.0.1:<port>/mcp`.
@@ -127,6 +116,8 @@ pub struct SessionView {
 #[derive(Default)]
 struct Inner {
     list: Vec<Session>,
+    // Surviving processes hold files but cannot be controlled by a new launcher.
+    leases: Vec<recovery::Entry>,
     packs: PackLocks,
     revision: u64,
     /// Called once no room game is alive any more (`stopLocalMcProxy`).
@@ -221,6 +212,7 @@ impl Sessions {
     fn admit_kind(&self, title: &str, version_id: &str, allow_duplicate: bool, room: bool) -> Result<Option<String>> {
         self.with(|inner| {
             inner.packs.check(version_id, None)?;
+            ensure!(!inner.leases.iter().any(|e| e.version_id.eq_ignore_ascii_case(version_id)), "请先关闭上次启动的游戏");
             ensure!(
                 !inner.list.iter().any(|s| s.version_id.eq_ignore_ascii_case(version_id) && s.preparing && s.stop_requested),
                 "正在停止游戏，请稍后再启动"
@@ -306,6 +298,7 @@ impl Sessions {
         ensure!(!inner.packs.frozen, "游戏运行记录异常，已暂停整合包操作");
         for id in ids {
             inner.packs.check(id, recovery)?;
+            ensure!(!inner.leases.iter().any(|e| e.version_id.eq_ignore_ascii_case(id)), "请先关闭上次启动的游戏");
         }
         if inner
             .list
@@ -437,7 +430,7 @@ impl Sessions {
         }
         let attached = self.with(|inner| match inner.list.iter_mut().find(|s| s.id == id) {
             Some(s) if !s.stop_requested && identity.as_ref().is_some_and(|(start, name)| *start != 0 && !name.is_empty()) => {
-                s.child = Some(Proc::Child(child.clone()));
+                s.child = Some(child.clone());
                 s.preparing = false;
                 s.record = Some(recovery::Entry {
                     session_id: s.id.clone(),
@@ -510,6 +503,7 @@ impl Sessions {
                     .iter()
                     .filter(|s| s.alive())
                     .filter_map(|s| s.record.clone())
+                    .chain(inner.leases.iter().cloned())
                     .collect::<Vec<_>>(),
             )
         };
@@ -519,8 +513,7 @@ impl Sessions {
         }
     }
 
-    /// Takes the games in `running_games.json` that still run back into the list, then rewrites
-    /// the file with only those. Each one is watched until it exits. Returns how many came back.
+    /// Preserve verified file leases without restoring a game, proxy, or control handle.
     pub fn recover(&self) -> usize {
         self.recover_matching(|entry| match recovery::running(entry) {
             Ok(alive) => alive,
@@ -540,80 +533,47 @@ impl Sessions {
             Ok(entries) => entries,
             Err(error) => {
                 self.0.lock().unwrap().packs.frozen = true;
-                tracing::warn!(error = %format!("{error:#}"), "读取运行中的游戏记录失败，跳过找回游戏");
+                tracing::warn!(error = %format!("{error:#}"), "读取运行中的游戏记录失败，暂停整合包操作");
                 return 0;
             }
         };
-        let mut recovered = vec![];
+        let mut count = 0;
         for entry in entries {
-            if self.contains(&entry.session_id) || !matches(&entry) {
+            if !matches(&entry) {
                 continue;
             }
-            let (pid, started_at) = (entry.pid, entry.started_at);
-            self.with(|inner| {
-                let mut console = std::collections::VecDeque::new();
-                console.push_back("[RDI] 已恢复对此游戏的管理，之前的游戏输出无法显示".to_owned());
-                inner.list.push(Session {
-                    id: entry.session_id.clone(),
-                    title: entry.title.clone(),
-                    version_id: entry.version_id.clone(),
-                    preparing: false,
-                    stop_requested: false,
-                    child: Some(Proc::Recovered { pid, started_at }),
-                    exit_message: None,
-                    console,
-                    cancel: Cancellation::default(),
-                    room: entry.room,
-                    record: Some(entry.clone()),
-                    ai: GameAi::Recovered,
-                    relaunch: None,
-                    restarting: false,
-                    started_at: entry.started_at.saturating_mul(1000) as i64,
-                });
+            let id = entry.session_id.clone();
+            let inserted = self.with(|inner| {
+                if inner.list.iter().any(|s| s.id == id) || inner.leases.iter().any(|e| e.session_id == id) {
+                    return false;
+                }
+                inner.leases.push(entry.clone());
+                true
             });
-            tracing::info!(pid, version = %entry.version_id, room = entry.room, "已找回运行中的游戏");
-            recovered.push(entry);
+            if !inserted { continue; }
+            count += 1;
+            let sessions = self.clone();
+            let spawned = std::thread::Builder::new().name("mc-file-lease".into()).spawn(move || {
+                loop {
+                    match recovery::strict_identity(entry.pid) {
+                        Ok(None) => break,
+                        Ok(Some((started, _))) if started != 0 && started != entry.started_at => break,
+                        Err(error) => tracing::warn!(%error, "无法确认游戏是否退出，保留文件占用"),
+                        _ => {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                sessions.with(|inner| inner.leases.retain(|e| e.session_id != id));
+                sessions.persist();
+            });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "无法监视旧游戏，保留文件占用");
+            }
         }
         self.persist();
-        for entry in &recovered {
-            self.watch_recovered(entry.session_id.clone(), entry.pid, entry.started_at);
-        }
-        recovered.len()
+        count
     }
 
-    /// The port a recovered, still running room game connects to.
-    pub fn recovered_room_port(&self) -> Option<u16> {
-        let inner = self.0.lock().unwrap();
-        inner
-            .list
-            .iter()
-            .filter(|s| s.room && matches!(s.child, Some(Proc::Recovered { .. })))
-            .find_map(|s| s.record.as_ref().and_then(|r| r.room_port))
-    }
-
-    fn watch_recovered(&self, id: String, pid: u32, started_at: u64) {
-        let sessions = self.clone();
-        let spawned = std::thread::Builder::new().name("mc-recovered-watch".into()).spawn(move || {
-            while sessions.contains(&id) {
-                match recovery::strict_identity(pid) {
-                    Ok(None) => break,
-                    Ok(Some((started, _))) if started != 0 && started != started_at => break,
-                    Err(error) => tracing::warn!(%error, "无法确认游戏是否退出"),
-                    _ => {}
-                }
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            // No exit code is known; Kotlin's recovered process reports 0.
-            let line = mc_launch::exit_line(Some(0));
-            sessions.append(&id, line.clone());
-            sessions.mark_exited(&id, Some(line));
-        });
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "启动找回游戏的状态监视失败");
-        }
-    }
-
-    /// `McGameSession.markExited`.
     pub fn mark_exited(&self, id: &str, message: Option<String>) {
         let had_process = self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id)?;
@@ -651,40 +611,9 @@ impl Sessions {
             Ok::<_, anyhow::Error>((s.child.clone(), s.cancel.clone()))
         })?;
         cancel.cancel();
-        match &child {
-            Some(Proc::Child(child)) => kill(child, force),
-            Some(Proc::Recovered { pid, started_at }) => recovery::kill(*pid, *started_at, force),
-            None => {}
-        }
-        let exited = match child {
-            // Only the preparation worker knows when its last directory write has finished.
-            None => return Ok(()),
-            Some(Proc::Child(child)) => restart::wait_exit(
-                &child,
-                std::time::Duration::from_millis(if force || cfg!(windows) { 500 } else { 0 }),
-            ),
-            Some(Proc::Recovered { pid, started_at }) => {
-                let mut gone = false;
-                for attempt in 0..25 {
-                    match recovery::strict_identity(pid) {
-                        Ok(None) => {
-                            gone = true;
-                            break;
-                        }
-                        Ok(Some((start, _))) if start != 0 && start != started_at => {
-                            gone = true;
-                            break;
-                        }
-                        // On Unix a process can lose its image before its parent reaps it.
-                        // Retry within the existing deadline, keeping the lease on uncertainty.
-                        Err(error) if attempt == 24 => return Err(error),
-                        _ => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    }
-                }
-                gone
-            }
-        };
-        if !exited {
+        let Some(child) = child else { return Ok(()) };
+        kill(&child, force);
+        if !restart::wait_exit(&child, std::time::Duration::from_millis(if force || cfg!(windows) { 500 } else { 0 })) {
             ensure!(
                 !force || !self.0.lock().unwrap().list.iter().any(|s| s.id == id && s.child.is_some()),
                 "无法确认游戏退出，仍保留版本占用"
@@ -706,7 +635,9 @@ impl Sessions {
 
     /// `McPlayStore.aliveCount`, also the running-game guard of installs (`RunningGameGuard`).
     pub fn alive_count(&self, version_id: &str) -> usize {
-        self.0.lock().unwrap().list.iter().filter(|s| s.version_id == version_id && s.alive()).count()
+        let inner = self.0.lock().unwrap();
+        inner.list.iter().filter(|s| s.version_id == version_id && s.alive()).count()
+            + inner.leases.iter().filter(|e| e.version_id.eq_ignore_ascii_case(version_id)).count()
     }
 
     pub fn views(&self) -> Vec<SessionView> {
@@ -754,10 +685,7 @@ impl Sessions {
     /// The child process of a running game, to wait for its exit.
     fn child(&self, id: &str) -> Option<Arc<Mutex<std::process::Child>>> {
         let inner = self.0.lock().unwrap();
-        match inner.list.iter().find(|s| s.id == id)?.child.as_ref()? {
-            Proc::Child(child) => Some(child.clone()),
-            Proc::Recovered { .. } => None,
-        }
+        inner.list.iter().find(|s| s.id == id)?.child.clone()
     }
 
     /// A restart that failed: the old game stays in the list as ended.

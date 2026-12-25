@@ -1,8 +1,5 @@
-//! J5b B5: games Rust started survive a launcher crash. `<data>/running_games.json` lists every
-//! game process with its identity (process id, start time, Java image name); a launcher started
-//! later takes the ones that still match back into its game list (Kotlin `GameRecovery`).
-//! A recovered game has no console output and no exit code; stopping it still works.
-//! No tokens and no launch arguments are written. Compose does not read this file.
+//! The launch journal protects files still used by a surviving game. Verify its
+//! identity before releasing a lease. An old PID never grants control of the game.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -173,29 +170,6 @@ fn confirm_absent(pid: u32) -> Result<()> {
 /// The same process as when it was recorded: alive, same start time, a Java image.
 pub fn matches(entry: &Entry) -> bool {
     identity(entry.pid).is_some_and(|(started, image)| started == entry.started_at && is_java(&image))
-}
-
-/// Ends a recovered process: a request to end on macOS/Linux unless forced, as Java's `destroy`.
-pub fn kill(pid: u32, started_at: u64, force: bool) {
-    let Ok(mut system) = sysinfo::System::new() else {
-        tracing::warn!(pid, "读取进程信息失败，无法结束游戏");
-        return;
-    };
-    let id = sysinfo::Pid::from_u32(pid);
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[id]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing(),
-    );
-    let Some(process) = system.process(id).filter(|p| p.start_time() == started_at) else {
-        return;
-    };
-    if !force && cfg!(unix) && process.kill_with(sysinfo::Signal::Term) == Some(true) {
-        return;
-    }
-    if !process.kill() {
-        tracing::warn!(pid, "结束游戏进程失败");
-    }
 }
 
 #[cfg(test)]
