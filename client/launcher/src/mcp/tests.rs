@@ -491,6 +491,10 @@ fn port_is_saved_and_a_busy_port_is_replaced() {
     assert!(!started.port_changed, "nothing saved yet, so nothing changed");
     let saved: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(saved.port, started.port);
+    assert!(!first.configured());
+    context.agent.initialize(&json!({"clientInfo":{"name":"test"}}));
+    first.remember_connection().unwrap();
+    assert!(first.configured());
     assert_eq!(first.prompt(), Some(prompt(started.port)));
     first.stop();
     std::thread::sleep(Duration::from_millis(100));
@@ -499,6 +503,7 @@ fn port_is_saved_and_a_busy_port_is_replaced() {
     let restarted = again.start().unwrap();
     assert_eq!(restarted, Started { port: started.port, port_changed: false }, "same address after a restart");
     assert_eq!(again.prompt(), Some(prompt(started.port)));
+    assert!(again.configured());
     again.stop();
     std::thread::sleep(Duration::from_millis(100));
 
@@ -508,7 +513,7 @@ fn port_is_saved_and_a_busy_port_is_replaced() {
     assert!(fallback.port_changed);
     assert_ne!(fallback.port, started.port);
     let resaved: Saved = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(resaved, Saved { port: fallback.port, enabled: true });
+    assert_eq!(resaved, Saved { port: fallback.port, enabled: true, configured: false });
     assert_eq!(moved.prompt(), Some(prompt(fallback.port)));
     drop(busy);
     moved.stop();
@@ -1082,7 +1087,7 @@ fn the_assistant_starts_by_itself_until_the_player_turns_it_off() {
     let mut upgraded = make();
     let started = upgraded.start().unwrap();
     let settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(settings, json!({"port": started.port, "enabled": true}));
+    assert_eq!(settings, json!({"port": started.port, "enabled": true, "configured": false}));
     upgraded.stop();
 }
 

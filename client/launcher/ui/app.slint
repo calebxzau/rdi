@@ -229,7 +229,7 @@ export component AppWindow inherits Window {
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
-    out property <bool> modal-open: root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
+    out property <bool> modal-open: root.host-guide != "" || root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
     in-out property <string> action-error;
     in-out property <string> duplicate-host;
     callback confirm-duplicate();
@@ -304,10 +304,12 @@ export component AppWindow inherits Window {
     in property <image> mcp-agent-icon;
     in property <bool> mcp-agent-has-icon;
     in property <bool> mcp-connected;
+    in property <bool> mcp-configured;
+    private property <string> host-guide;
     in property <bool> mcp-hint;
     in property <[image]> mcp-brand-icons;
     /// Starts the assistant; true when it runs and the prompt should be copied now.
-    callback mcp-start() -> bool;
+    callback mcp-start(copy-setup: bool) -> bool;
     callback mcp-stop();
     callback mcp-copied();
     function copy-to-ai(message: string) {
@@ -319,8 +321,18 @@ export component AppWindow inherits Window {
     function open-mcp-menu() {
         if root.mcp-state == 1 {
             root.mcp-menu = true;
-        } else if root.mcp-start() {
+        } else if root.mcp-start(true) {
             root.copy-to-ai(root.mcp-prompt);
+            root.mcp-menu = true;
+        }
+    }
+    function create-host() {
+        if root.mcp-state != 1 && !root.mcp-start(false) { return; }
+        if root.mcp-configured {
+            root.copy-to-ai("连接rdi mcp开始创建房间流程");
+            root.host-guide = "已复制提示词。请将提示词粘贴到AI助手的对话框中并发送，开始创建房间。";
+        } else {
+            root.host-guide = "请按右上角的指示配置AI助手。配置完成后，再点击“创建房间”。";
             root.mcp-menu = true;
         }
     }
@@ -538,7 +550,7 @@ export component AppWindow inherits Window {
             glyph: "\u{f067}";
             accessible-label: "创建房间";
             enabled: first-shortcut.enabled;
-            clicked => {root.request-host("请帮我创建一个多人房间。");}
+            clicked => {root.create-host();}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
             hint: "创建房间";
@@ -837,17 +849,20 @@ export component AppWindow inherits Window {
     if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; visible: root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
-        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : "与朋友一起冒险";
-        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        x: (parent.width - self.width) / 2;
+        // Leave the upper-right setup steps visible even at the minimum window height.
+        y: max((parent.height - self.height) / 2, root.host-guide != "" && root.mcp-menu ? (root.mcp-hint ? 300px : 256px) : 0px);
+        visible: root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
+        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
+        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
         confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
-        cancel-visible: root.update-restart == "" && root.action-error == "";
+        cancel-visible: root.update-restart == "" && root.action-error == "" && root.host-guide == "";
         dismissed => {
             if root.update-restart == "" {
-                root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.gallery-dialog = false;
+                root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;
             }
         }
-        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.gallery-dialog = false;} }
+        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;} }
     }
     if Rooms.modal: RoomDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if RoomPages.modal: RoomPageDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
@@ -870,7 +885,7 @@ export component AppWindow inherits Window {
         // Off: turn it on first, as the title bar button does; a failure closes this for the error.
         copy-connect => {
             if root.mcp-state == 1 { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
-            else if root.mcp-start() { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
+            else if root.mcp-start(true) { mcp-clip.text = root.mcp-prompt; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); }
             else { root.upload-guide = false; }
         }
         copy-request => { mcp-clip.text = root.task-request != "" ? root.task-request : root.upload-guide-request; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
@@ -968,14 +983,15 @@ export component AppWindow inherits Window {
     }
     if root.mcp-menu: McpMenu {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
+        with-dialog: root.host-guide != "";
         anchor-x: title-bar.mcp-x + 14px; anchor-y: 44px; status: root.mcp-status; running: root.mcp-state == 1;
         connected: root.mcp-connected; hint: root.mcp-hint; brand-icons: root.mcp-brand-icons;
         dismiss => {root.mcp-menu = false;}
-        copy-prompt => { root.mcp-menu = false; root.copy-to-ai(root.mcp-prompt); root.mcp-copied(); }
+        copy-prompt => { root.mcp-menu = false; root.host-guide = ""; root.copy-to-ai(root.mcp-prompt); root.mcp-copied(); }
         // Off stays in the menu; on again copies the prompt, as the title bar button does.
         toggle => {
             if root.mcp-state == 1 { root.mcp-stop(); }
-            else if root.mcp-start() { root.copy-to-ai(root.mcp-prompt); }
+            else if root.mcp-start(true) { root.copy-to-ai(root.mcp-prompt); }
         }
     }
     if root.toast-message != "": Toast { x: (parent.width - self.width) / 2; y: parent.height - 64px; width: min(560px, parent.width - 48px); message: root.toast-message; dismissed => {root.toast-message = "";} }

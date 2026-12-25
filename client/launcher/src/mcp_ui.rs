@@ -69,11 +69,11 @@ impl McpUi {
         let this = Rc::new(RefCell::new(Self { controller: Controller::new(mcp::settings_path(), runtime, context), requests, shown: None, icons: Default::default(), started: None, connected_once: false, hint: false }));
         let weak = Rc::downgrade(&this);
         let ui_weak = ui.as_weak();
-        ui.on_mcp_start(move || {
+        ui.on_mcp_start(move |copy_setup| {
             let (Some(this), Some(ui)) = (weak.upgrade(), ui_weak.upgrade()) else {
                 return false;
             };
-            this.borrow_mut().start(&ui)
+            this.borrow_mut().start(&ui, copy_setup)
         });
         let weak = Rc::downgrade(&this);
         let ui_weak = ui.as_weak();
@@ -106,16 +106,18 @@ impl McpUi {
         }
     }
 
-    /// Starts the server and fills the prompt; the caller copies it when this returns true.
-    fn start(&mut self, ui: &AppWindow) -> bool {
+    /// The home shortcut has its own dialog and may copy the creation prompt instead.
+    fn start(&mut self, ui: &AppWindow, copy_setup: bool) -> bool {
         match self.controller.start() {
             Ok(started) => {
                 self.started = Some(std::time::Instant::now());
                 self.connected_once = false;
                 self.render(ui);
-                ui.invoke_notify(
-                    if started.port_changed { "AI助手已开启，地址有变化，请把新复制的内容发给AI" } else { "AI助手已开启，已复制给AI的内容" }.into(),
-                );
+                if copy_setup {
+                    ui.invoke_notify(
+                        if started.port_changed { "AI助手已开启，地址有变化，请把新复制的内容发给AI" } else { "AI助手已开启，已复制给AI的内容" }.into(),
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -174,6 +176,10 @@ impl McpUi {
             (None, State::Stopped) => "AI助手已关闭".into(),
         }
         .into());
+        if let Err(error) = self.controller.remember_connection() {
+            tracing::warn!(error = %format!("{error:#}"), "保存AI助手连接状态失败");
+        }
+        ui.set_mcp_configured(self.controller.configured());
         ui.set_mcp_connected(agent.is_some());
         self.connected_once |= agent.is_some();
         self.shown = agent;

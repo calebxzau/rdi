@@ -10,6 +10,7 @@ export component McpMenu inherits Rectangle {
     in property <length> anchor-y;
     in property <string> status;
     in property <bool> running;
+    in property <bool> with-dialog;
     /// An agent is connected: the guide gives way to the status.
     in property <bool> connected;
     /// Nothing connected for a while after turning on.
@@ -19,7 +20,7 @@ export component McpMenu inherits Rectangle {
     callback dismiss();
     callback copy-prompt();
     callback toggle();
-    TouchArea { clicked => {root.dismiss();} }
+    if !root.with-dialog: TouchArea { clicked => {root.dismiss();} }
     Rectangle {
         width: 252px; height: menu-items.preferred-height;
         x: max(8px, min(root.anchor-x - self.width / 2, root.width - self.width - 8px)); y: root.anchor-y;

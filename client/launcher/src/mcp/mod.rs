@@ -62,6 +62,9 @@ struct Saved {
     /// off (owner, 2026-12-02: on by default).
     #[serde(default = "on")]
     enabled: bool,
+    /// An agent has connected to this port, even if it is now idle.
+    #[serde(default)]
+    configured: bool,
 }
 
 fn on() -> bool {
@@ -83,11 +86,12 @@ pub struct Controller {
     context: tools::Context,
     state: State,
     running: Option<server::Running>,
+    configured: bool,
 }
 
 impl Controller {
     pub fn new(settings: PathBuf, runtime: tokio::runtime::Handle, context: tools::Context) -> Self {
-        Self { settings, runtime, context, state: State::Stopped, running: None }
+        Self { settings, runtime, context, state: State::Stopped, running: None, configured: false }
     }
 
     pub fn state(&self) -> &State {
@@ -155,7 +159,8 @@ impl Controller {
         };
         let port = listener.local_addr().context("AI助手无法开始监听")?.port();
         // Rewrite legacy settings without the old bearer token.
-        save(&self.settings, &Saved { port, enabled: true })?;
+        self.configured = saved.is_some_and(|s| s.port == port && s.configured);
+        save(&self.settings, &Saved { port, enabled: true, configured: self.configured })?;
         listener.set_nonblocking(true).context("AI助手无法开始监听")?;
         let _guard = self.runtime.enter();
         let listener = tokio::net::TcpListener::from_std(listener).context("AI助手无法开始监听")?;
@@ -166,6 +171,20 @@ impl Controller {
         });
         self.running = Some(server::spawn(listener, port, self.context.agent.clone(), handler));
         Ok(Started { port, port_changed })
+    }
+
+    pub fn configured(&self) -> bool {
+        self.configured
+    }
+
+    /// Save once per address. An idle agent still has the same connection settings.
+    pub fn remember_connection(&mut self) -> Result<()> {
+        let State::Running { port } = self.state else { return Ok(()) };
+        if !self.configured && self.agent().is_some() {
+            self.configured = true;
+            save(&self.settings, &Saved { port, enabled: true, configured: true })?;
+        }
+        Ok(())
     }
 
     /// The agent using the assistant, while it runs.
