@@ -131,6 +131,28 @@ fn launch_commands_match_the_kotlin_fixture() {
 }
 
 #[test]
+fn older_and_unknown_java_keep_zgc() {
+    for major in [Some(17), Some(21), Some(24), None] {
+        assert_eq!(
+            heap_args(8000, major, &[]),
+            ["-Xmx8000M", "-Xms512M", "-XX:SoftMaxHeapSize=6000M", "-XX:+UseZGC", "-XX:ZUncommitDelay=60"]
+        );
+    }
+}
+
+#[test]
+fn explicit_collector_does_not_conflict_with_defaults() {
+    for gc in ["-XX:+UseZGC", "-XX:+UseG1GC", "-XX:+UseShenandoahGC"] {
+        let args = heap_args(8000, Some(25), &[gc.into()]);
+        // The player's flag is appended by command() after heap_args().
+        assert!(!args.iter().any(|a| a.starts_with("-XX:+Use") && a.ends_with("GC")));
+        assert_eq!(args.iter().any(|a| a == "-XX:-UseJVMCICompiler"), gc == "-XX:+UseShenandoahGC");
+        assert_eq!(args.iter().any(|a| a.starts_with("-XX:Shenandoah")), gc == "-XX:+UseShenandoahGC");
+        assert_eq!(args.iter().any(|a| a.starts_with("-XX:ZUncommitDelay=")), gc == "-XX:+UseZGC");
+    }
+}
+
+#[test]
 fn masking_hides_only_the_token() {
     let args: Vec<String> = ["java", "--accessToken", "secret", "--username", "a", "--accessToken"].map(String::from).into();
     assert_eq!(mask_secrets(&args), ["java", "--accessToken", "***", "--username", "a", "--accessToken"]);

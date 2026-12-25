@@ -1,8 +1,7 @@
 //! J5a/J5b: the launch command and the game process, ported from `client/mclaunch`
 //! (`MinecraftLauncher.launchInternal`) for Forge 1.20.1 and NeoForge 1.21.1, without RDI runtimes
-//! (local packs) or with them (rooms). The command must equal Kotlin's; `protocol/fixtures/j5a.json`
-//! and `j5b-launch.json` are written by the Kotlin tests `J5aLaunchCommandFixtureTest` and
-//! `J5bLaunchCommandFixtureTest` and checked here (decision D6).
+//! (local packs) or with them (hosts). The Kotlin-derived J5 fixtures track the full command,
+//! including the launcher's JVM defaults.
 pub mod gtnh;
 pub mod manifest;
 #[cfg(test)]
@@ -119,6 +118,41 @@ pub fn release_major(java: &Path) -> Option<u32> {
 
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn heap_args(max_memory: u64, java_major: Option<u32>, extra: &[String]) -> Vec<String> {
+    let mut args = vec![
+        format!("-Xmx{max_memory}M"),
+        "-Xms512M".into(),
+        format!("-XX:SoftMaxHeapSize={}M", max_memory * 3 / 4),
+    ];
+    let modern = java_major.is_some_and(|major| major >= 25);
+    if modern {
+        args.push("-XX:+UseCompactObjectHeaders".into());
+    }
+    // A player's collector selection is appended later. HotSpot rejects two enabled collectors.
+    let selected = extra.iter().map(String::as_str).find(|arg| {
+        matches!(*arg, "-XX:+UseZGC" | "-XX:+UseShenandoahGC" | "-XX:+UseG1GC" | "-XX:+UseParallelGC" | "-XX:+UseSerialGC" | "-XX:+UseEpsilonGC")
+    });
+    let collector = selected.unwrap_or(if modern { "-XX:+UseShenandoahGC" } else { "-XX:+UseZGC" });
+    if selected.is_none() {
+        args.push(collector.into());
+    }
+    if modern && collector == "-XX:+UseShenandoahGC" {
+        // GraalVM 25's JVMCI compiler cannot compile for Shenandoah. Keep tiered C1/C2.
+        args.extend([
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:-UseJVMCICompiler",
+            "-XX:ShenandoahGCMode=generational",
+            "-XX:+UseStringDeduplication",
+            "-XX:ShenandoahUncommitDelay=3000",
+            "-XX:ShenandoahGuaranteedYoungGCInterval=5000",
+            "-XX:ShenandoahGuaranteedOldGCInterval=60000",
+        ].map(String::from));
+    } else if collector == "-XX:+UseZGC" {
+        args.push("-XX:ZUncommitDelay=60".into());
+    }
+    args
 }
 
 /// Builds the full command, `java` first. Pure apart from reading which files exist.
@@ -257,17 +291,8 @@ pub fn command(request: &Request, env: &Environment) -> Result<Vec<String>> {
             if free > 8192 { free } else { 8192 }
         }
     };
-    jvm.push(format!("-Xmx{max_memory}M"));
-    jvm.extend([
-        "-Xms512M".into(),
-        "-XX:+UseZGC".into(),
-        format!("-XX:SoftMaxHeapSize={}M", max_memory * 3 / 4),
-        "-XX:ZUncommitDelay=60".into(),
-    ]);
     let major = if java == env.java { Some(env.java_major) } else { release_major(Path::new(&java)) };
-    if major.unwrap_or(0) >= 25 {
-        jvm.push("-XX:+UseCompactObjectHeaders".into());
-    }
+    jvm.extend(heap_args(max_memory, major, request.extra_jvm_args));
     jvm.push(format!("-XX:ErrorFile={}", text(&version_dir.join("logs").join("hs_err_pid%p.log"))));
     jvm.extend(UTF8_LOGGING.iter().map(|s| s.to_string()));
     if let Some(rdi) = &request.rdi {
