@@ -96,6 +96,161 @@ mod windows {
         assert_ne!(result, 0);
         assert_ne!(member, 0);
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            TerminateProcess, WaitForSingleObject,
+        };
+
+        const FIXTURE: &str = "RDI_PROCESS_GUARD_FIXTURE";
+
+        fn fixture(name: &str) -> Command {
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    &format!("{module}::{name}"),
+                    "--nocapture",
+                ])
+                .env(FIXTURE, name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            command
+        }
+
+        #[test]
+        #[ignore = "child process fixture"]
+        fn blocked_game() {
+            if std::env::var(FIXTURE).as_deref() == Ok("blocked_game") {
+                // No Core or shutdown hook. Bound the lifetime even if the protection fails.
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+
+        #[test]
+        #[ignore = "child process fixture"]
+        fn launcher() {
+            if std::env::var(FIXTURE).as_deref() != Ok("launcher") {
+                return;
+            }
+            let mut first = spawn(fixture("blocked_game")).unwrap();
+            let mut suspended = fixture("blocked_game");
+            suspended.creation_flags(CREATE_SUSPENDED);
+            let second = spawn(suspended).unwrap();
+            println!("games {} {}", first.id(), second.id());
+            let mut input = std::io::stdin().lock();
+            let mut command = [0];
+            if input.read_exact(&mut command).is_ok() && command == [b's'] {
+                terminate_and_reap(&mut first).unwrap();
+                let _ = input.read_exact(&mut command);
+            }
+            // Return normally with the remaining game running. Only job closure should stop it.
+        }
+
+        struct Launcher(Child);
+
+        impl Drop for Launcher {
+            fn drop(&mut self) {
+                let _ = terminate_and_reap(&mut self.0);
+            }
+        }
+
+        struct Game(OwnedHandle);
+
+        impl Drop for Game {
+            fn drop(&mut self) {
+                // SAFETY: Only a live, owned fixture handle can reach this cleanup.
+                unsafe {
+                    if WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT {
+                        TerminateProcess(self.0.as_raw_handle(), 1);
+                        WaitForSingleObject(self.0.as_raw_handle(), 5000);
+                    }
+                }
+            }
+        }
+
+        fn observe(pid: u32) -> Game {
+            // SAFETY: The fixture reports its own direct children while both are still alive.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+            // SAFETY: OpenProcess returned an owned process handle.
+            Game(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+
+        fn start_launcher() -> (Launcher, [Game; 2]) {
+            let mut host = Launcher(
+                fixture("launcher")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let stdout = host.0.stdout.take().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(ids) = line.strip_prefix("games ") {
+                        let _ = send.send(ids.to_owned());
+                    }
+                }
+            });
+            let ids = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (first, second) = ids.split_once(' ').unwrap();
+            let games = [
+                observe(first.parse().unwrap()),
+                observe(second.parse().unwrap()),
+            ];
+            (host, games)
+        }
+
+        fn assert_running(game: &Game) {
+            // SAFETY: The owned handle remains live through the nonblocking wait.
+            assert_eq!(
+                unsafe { WaitForSingleObject(game.0.as_raw_handle(), 0) },
+                WAIT_TIMEOUT
+            );
+        }
+
+        fn assert_exited(game: &Game) {
+            // SAFETY: The owned handle remains live through the bounded wait.
+            assert_eq!(
+                unsafe { WaitForSingleObject(game.0.as_raw_handle(), 5000) },
+                WAIT_OBJECT_0
+            );
+        }
+
+        #[test]
+        fn launcher_exit_reaps_only_its_games() {
+            let (mut normal, [first, second]) = start_launcher();
+            let (mut crash, other_games) = start_launcher();
+            assert_running(&first);
+            assert_running(&second);
+            normal.0.stdin.as_mut().unwrap().write_all(b"s").unwrap();
+            assert_exited(&first);
+            assert_running(&second);
+            drop(normal.0.stdin.take());
+            assert!(normal.0.wait().unwrap().success());
+            assert_exited(&second);
+            for game in &other_games {
+                assert_running(game);
+            }
+            crash.0.kill().unwrap();
+            assert!(!crash.0.wait().unwrap().success());
+            for game in &other_games {
+                assert_exited(game);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

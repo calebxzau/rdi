@@ -127,7 +127,7 @@ pub fn validate_body(codec: Codec, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(super) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         (1..=MAX_NAME_LEN).contains(&name.len()),
         "invalid IPC name length"
@@ -148,7 +148,7 @@ fn validate_fragment(more: bool, data: &[u8]) -> Result<()> {
 }
 
 impl Packet {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         let req_id = match self {
             Self::Hello { .. } | Self::Ping { .. } | Self::Pong { .. } | Self::Event { .. } => None,
             Self::RpcReq { req_id, .. }
