@@ -1,304 +1,98 @@
-## Project Overview
+# RDI5
 
-This project is a Minecraft multiplayer hosting system.
+Players upload Minecraft modpacks, create a host and invite friends to play.
 
-Users can upload Minecraft modpacks, create a host, and invite friends to play together.
+- Use player terminology. Prefer `host` over `Docker container`. Hide orchestration and deployment details unless specifically needed.
+- In English identifiers, docs and chat, use **host** for 房间. Leave existing `room` module names unchanged unless asked.
 
-When designing user-facing features, prefer Minecraft/player terminology over infrastructure terminology. Hide unnecessary implementation details from users whenever possible.
+## Product design principle
 
-For example:
-- Prefer `host`（房间） over `Docker container`.
-- Do not expose backend orchestration or deployment details unless the user specifically needs them.
-- User-facing text should describe what the feature means to a Minecraft player rather than how the backend implements it.
+**凡是AI擅长的认知工作，都尽可能交给Agent。RDI集中做好AI需要调用的确定性工具。**
 
-In English (identifiers, docs, chat), 房间 is **host**, not "room". Do not rename existing `room` modules unless asked.
+When designing or reviewing a feature, first consider whether an agent can meet the player's need with existing tools or a small extension.
 
----
+- Let agents interpret player intent, explain trade-offs, recommend options and plan next steps.
+- Keep data retrieval, validation, permission checks and execution in RDI. Expose reusable tools that return verifiable results or explicit failures.
+- For example, an agent recommends mods for a play style. RDI checks available versions and dependencies, runs tests and reports the results.
 
-## 1. Agent Workflow
+## Workflow
 
 Write all Git commit messages in English, including the subject and body.
 
 Before making code changes, explain the proposed changes and provide a concrete implementation plan.
 
-Execute and validate within the approved scope; revisit the plan only when new evidence requires a material change.
+Execute and validate within the approved scope. Revisit the plan only when new evidence requires a material change.
 
 Production changes on rdi6 require the owner's explicit approval. Test operations that change data (modpacks, hosts, accounts) against a local master, never against production.
 
 Use only the restricted `rdi-deploy` SSH account for release operations on rdi6, including transfer, staging, verification and rollback. Never use personal SSH accounts or SMB for releases, even as a fallback. Check legacy release tools for SMB defaults before running them.
 
----
-
-## 2. Project Structure
-
-There is no root `gradlew` for the entire repository. Run Gradle from the module's own directory (see section 9), and Cargo from the crate's own directory.
-
-Some modules have their own `AGENTS.md` (for example `server/mc/1.20.1-forge/`). Read it when working there.
-
-### `client/launcher/`
-
-The Rust + Slint launcher, crate `rdi-launcher`. Windows runs `start.exe`. Linux and macOS run `start`. New launcher features go here.
-Build and test with Cargo from this directory (Windows toolchain, through `pwsh.exe`).
-Releases use the WSL entry `client/launcher/release.sh` (forwards to Python 3.11+ `release.py`, `prepare`, `publish`, `rollback`, `cleanup`, backed by Windows native `rdi-release.exe`); follow `client/launcher/N3-RUNBOOK.md` (historical 2026-12-09 switch record lives in `client/launcher/J6-PLAN.md`). Production operations require explicit owner approval.
-
-Launcher assets and fonts live in `client/launcher/assets/`. The default development data directory is `client/launcher/run/`. Keep legacy data fixtures in `client/launcher/protocol/fixtures/` and retain the migration scripts in `client/launcher/nix/`.
-
-### `client/game-runtime/`
-
-Run the standalone `gameRuntime` Gradle task here to export the game runtime jars for the launcher.
-
-### `client/` shared Kotlin libraries
-
-Use the wrapper in `client/` for the Kotlin libraries, media tests, database and Mod catalog tools. The shared version catalog is `client/gradle/libs.versions.toml`. The launcher packages `client/mod-catalog/src/main/resources/mod_catalog.db`. See `client/README.md` for tasks and archive recovery.
-
-### `client/installer/`
-
-Rust `rdi-installer.exe` for fresh installs. It embeds the launcher package.
-
-### `client/mc/` and `server/mc/`
-
-The RDI mods per Minecraft version and loader (`1.7.10-forge`, `1.20.1-forge`, `1.20.1-fabric`, `1.21.1-neoforge`): the client side in `client/mc/`, the host side in `server/mc/`. Each version folder has its own `gradlew.bat`.
-
-### `common/`
-
-Shared code used by multiple modules.
-
-Contains:
-
-* Shared models
-* DTOs
-* Network helpers
-* Parsing services
-* Shared utilities
-
-Rust crates shared by several programs live here too (`anvilrw-rs`, `session-resume-rs`).
-
-When changing a shared DTO or model:
-
-1. Update `common` first.
-2. Then update client/server callers.
-
-### `server/master/`
-
-Main backend.
-
-Technologies include:
-
-* Ktor
-* MongoDB and PostgreSQL (Exposed + Flyway)
-* Host orchestration
-
-### `server/proxy-rs/`
-
-Rust game proxy service. Build and test with Cargo from this directory.
-
-`server/proxy2` is obsolete, replaced by `proxy-rs`. Leave it alone unless asked.
-
-### `server/dm-master/` and `server/dm-gateway/`
-
-Rust services for DM (Distributed Multiplayer): a player hosts from their own game and others join through the gateway. See their `README.md`.
-
----
-
-## 3. UI Guidelines
-
-### Slint launcher (`client/launcher/ui`)
-
-* For icon-based actions, consider `CircleIconButton` (`ui/components/glass_button.slint`) before introducing another button style.
-* Hover hints use `hint: "...";` (drawn by `HintLayer`), never Slint's `Tooltip`: its delay cannot be shortened.
-* Paged lists load the next page on scroll with `AutoLoad` (`ui/components/auto_load.slint`). No 加载更多 button; a retry button appears only after a failed page.
-* Times in lists use `crate::human_time::relative_now` (昨天14:37, 3天前), phrased `{time}安装` / `{time}上传`. Detail views keep exact times.
-* Test the UI through the `slint-ui` MCP with `cargo preview-run` or `cargo preview-ship` (aliases in `client/launcher/.cargo/config.toml`), not with native mouse and keyboard scripts.
-* Launcher MCP tool names are `[namespace_]resource_action` in snake_case, verb last (`modpack_version_mod_add`).
-* Check macOS and Linux builds with `cargo-zigbuild` locally; anything it cannot build goes to GitHub Actions.
-
----
-
-## 4. Kotlin Style and Naming
-
-Use UTF-8, 4-space indentation and the standard Kotlin naming conventions.
-
-Enum entries use `UpperCamelCase` (`ContentPlatform.CurseForge`), not `UPPER_SNAKE_CASE`.
-
-### Package Names
-
-Only newly created packages should use the prefix:
-
-```text
-calebxzau.*
-```
-
-When adding or modifying a class in an existing package, preserve that package's
-name, including existing `calebxzhou.*` packages. Do not migrate existing packages
-as part of this rule.
-
-### String Templates
-
-When a Kotlin string template variable directly touches surrounding text, always use braces.
-
-Prefer:
-
-```kotlin
-"测试${abc}测试测试"
-```
-
-Do not write:
-
-```kotlin
-"测试$abc测试测试"
-```
-
-Simple unambiguous templates separated by whitespace may remain unbraced.
-
----
-
-## 5. UUIDs
-
-When introducing a model that requires a UUID, use UUIDv7.
-
-Do not introduce UUIDv4 for new model identifiers unless there is a specific compatibility requirement.
-
----
-
-## 6. Fallible Kotlin Operations
-
-Functions that can reasonably fail should normally expose that failure explicitly.
-
-Examples include:
-
-* Disk I/O
-* Network I/O
-* File parsing
-* External process execution
-* Remote API calls
-* Other operations with expected runtime failure modes
-
-Prefer:
-
-```kotlin
-fun loadSomething(): Result<Something>
-```
-
-over silently returning `null` for failures.
-
-### Handling `Result`
-
-At the call site, prefer explicit handling such as:
-
-```kotlin
-runCatching {
-    ...
-}.getOrElse { exception ->
-    logger.error("Failed to ...", exception)
-    ...
-}
-```
-
-or:
-
-```kotlin
-result.getOrThrow()
-```
-
-when propagation is appropriate.
-
-Reduce the use of:
-
-```kotlin
-getOrNull()
-```
-
-for failures that should be observable.
-
-Exceptions should normally be:
-
-* Explicitly logged with the exception attached, or
-* Propagated/thrown when the caller is responsible for handling them.
-
-Do not silently swallow meaningful failures.
-
----
-
-## 7. Line Endings
-
-All text files use LF, except `*.bat` and `*.cmd`, which use CRLF.
-The root `.gitattributes` enforces this. Do not commit line-ending-only changes.
-
----
-
-## 8. Chinese Text Formatting
-
-Do not add unnecessary spaces between Chinese characters and numbers or Latin letters.
-
-Prefer:
-
-```text
-Mod数量8个
-```
-
-Do not write:
-
-```text
-Mod 数量 8 个
-```
-
-Follow the same convention for user-facing Chinese text unless spacing is required for readability or syntax.
-
----
-
-## 9. WSL and Windows
-
-When running inside WSL:
-
-### Gradle Cache
-
-If Gradle cache contents need to be inspected, use the Windows host Gradle cache.
-
-Do not inspect the WSL `~/.gradle` cache as the authoritative project cache.
-
-### Running Gradle
-
-Run Gradle through Windows `pwsh.exe` and the module-local `gradlew.bat`.
-
----
-
-## 10. Minecraft Source Code References
-
-Minecraft/loader source code is available locally and may be inspected when implementation behavior needs to be verified.
-
-### Minecraft 1.21.1 + NeoForge
-
-Source location:
-
-```text
-client/mc/1.21.1-neoforge/build/moddev/artifacts/neoforge-${neoforge-version}-sources
-```
-
-### Minecraft 1.20.1 + Forge
-
-Source location:
-
-```text
-client/mc/1.20.1-forge/build/moddev/artifacts/forge-1.20.1-${forge-version}-sources
-```
-
-Prefer consulting these sources when behavior depends on Minecraft, Forge, or NeoForge internals rather than guessing their implementation.
-
----
-
-## 11. Testing
-
-Kotlin tests use Kotlin Test on the JUnit Platform, in files named `*Test.kt`.
-
-### Modpack Changes
-
-Whenever an agent changes Modpack server-side logic, run the focused
-`modpackServiceTest` task from `server/master` through Windows `pwsh.exe` and the
-module-local wrapper:
-
-```powershell
-.\gradlew.bat modpackServiceTest --no-daemon -x :net:compileTestKotlin
-```
-
-If the task cannot run, report the exact blocker and do not claim that
-ModpackService validation passed.
+## Module instructions
+
+Read the applicable `AGENTS.md` files along the path to the code you work on.
+Check these instructions even when starting a task from the repository root.
+
+- For launcher work, including UI testing and releases, read [client/launcher/AGENTS.md](client/launcher/AGENTS.md).
+- For Master work, read [server/master/AGENTS.md](server/master/AGENTS.md).
+  Any server-side Modpack logic change requires the `modpackServiceTest` procedure there,
+  even when the changed file lives outside Master.
+- For Forge 1.20.1 host work, read [server/mc/1.20.1-forge/AGENTS.md](server/mc/1.20.1-forge/AGENTS.md).
+
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| `client/launcher/` | Rust + Slint launcher. Add new launcher features here. |
+| `client/installer/` | Rust `rdi-installer.exe` embeds the launcher for fresh installs. |
+| `client/game-runtime/` | Run the standalone Gradle task `gameRuntime` here to export launcher runtime JARs. |
+| `client/` | Use its wrapper for shared Kotlin libraries, media tests and the player database. See `client/README.md` for tasks and archive recovery. |
+| `client/mc/`, `server/mc/` | Client and host mods. Each version/loader directory has its own `gradlew.bat`. |
+| `common/` | Shared models, DTOs, networking, parsers, utilities and Rust crates (`anvilrw-rs`, `session-resume-rs`). |
+| `server/master/` | Ktor backend, host orchestration, MongoDB and PostgreSQL (Exposed + Flyway). |
+| `server/proxy-rs/` | Rust game proxy. Build and test here with Cargo. Leave obsolete `server/proxy2` alone unless asked. |
+| `server/dm-master/`, `server/dm-gateway/` | Rust Distributed Multiplayer services. Players host from their game and others join through the gateway. See each README. |
+
+Update shared DTOs and models in `common/` first, then update client and server callers.
+
+The shared version catalog is `client/gradle/libs.versions.toml`.
+The launcher embeds `client/launcher/assets/mod_slug_map.tsv.zst`. Refresh the CurseForge and Modrinth slug mapping offline as described in [the conversion guide](client/launcher/tools/mod_slug_map.md).
+
+## Build and test
+
+- Run Cargo from the crate directory and Gradle from the module directory. There is no root Gradle wrapper.
+- In WSL, run Gradle through Windows `pwsh.exe` using the module's `gradlew.bat`.
+- Inspect the Windows host Gradle cache. Do not rely on WSL's `~/.gradle` for project dependencies.
+- Write Kotlin tests in `*Test.kt` using Kotlin Test on the JUnit Platform.
+
+### Minecraft sources
+
+Mod directories include `1.7.10-forge`, `1.20.1-forge`, `1.20.1-fabric` and `1.21.1-neoforge`.
+Prefer checking local sources when behavior depends on Minecraft or loader internals.
+
+- NeoForge 1.21.1 — `client/mc/1.21.1-neoforge/build/moddev/artifacts/neoforge-${neoforge-version}-sources`
+- Forge 1.20.1 — `client/mc/1.20.1-forge/build/moddev/artifacts/forge-1.20.1-${forge-version}-sources`
+
+## Code and text conventions
+
+- Use UUIDv7 for new model identifiers requiring UUIDs. Use UUIDv4 only for a specific compatibility requirement.
+- Use LF for text files except `*.bat` and `*.cmd`, which use CRLF per `.gitattributes`.
+  Do not commit line-ending-only changes.
+- In Chinese text, including UI copy, omit spaces between Chinese characters and numbers or Latin letters
+  (`Mod数量8个`) unless syntax or readability requires them.
+
+### Kotlin
+
+- Use UTF-8, four-space indentation and standard Kotlin naming.
+- Use UpperCamelCase for enum entries (`ContentPlatform.CurseForge`).
+- Use `calebxzau.*` only for new packages. Preserve existing package names, including `calebxzhou.*`,
+  when adding or editing classes. Do not migrate existing packages.
+- Brace template variables touching surrounding text (`"测试${abc}测试"`).
+  Simple, unambiguous variables separated by whitespace may remain unbraced.
+
+### Kotlin error handling
+
+- Expose expected failures explicitly. Prefer `Result<T>` over silent nulls for disk or network I/O,
+  parsing, external processes, remote APIs and other fallible operations.
+- Handle failures explicitly at the call site or propagate with `getOrThrow()`.
+- Normally log the exception with its stack trace or propagate it to the responsible caller.
+- Avoid `getOrNull()` for observable failures. Never silently swallow meaningful failures.
