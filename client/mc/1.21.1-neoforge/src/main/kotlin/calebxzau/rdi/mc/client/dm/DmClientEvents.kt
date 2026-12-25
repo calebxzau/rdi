@@ -78,12 +78,17 @@ class DmClientEvents {
         fun onLoggingOut(@Suppress("UNUSED_PARAMETER") event: ClientPlayerNetworkEvent.LoggingOut) {
             onClientThread {
                 DmParticipantSession.onLoggingOut(Minecraft.getInstance())
-                DmHostCreationService.cancel()
-                // A host saving and quitting stays connected until onServerStopped has uploaded the final checkpoint.
-                if (!DmHostService.beginLeaving()) {
-                    DmWorldCheckpointService.stop()
-                    DmHostService.stop()
-                }
+                leaveWorld()
+            }
+        }
+
+        // Closing the window fires GameShuttingDown before LoggingOut. Minecraft waits for the
+        // integrated server thread, so keep the host connected until onServerStopped finishes.
+        private fun leaveWorld() {
+            DmHostCreationService.cancel()
+            if (!DmHostService.beginLeaving()) {
+                DmWorldCheckpointService.stop()
+                DmHostService.stop()
             }
         }
 
@@ -118,9 +123,7 @@ class DmClientEvents {
             onClientThread {
                 DmParticipantSession.stop()
                 DmTakeoverService.cancel()
-                DmWorldCheckpointService.stop()
-                DmHostCreationService.cancel()
-                DmHostService.stop()
+                leaveWorld()
             }
         }
 

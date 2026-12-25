@@ -268,6 +268,7 @@ object DmHostService {
      */
     fun beginLeaving(): Boolean {
         val current = active ?: return false
+        if (current.leaving) return true
         if (current.state != State.Retrying && (current.state != State.Connected || current.sessionId == null)) return false
         // Minecraft.disconnect clears singleplayerServer before LoggingOut fires; the server thread is still running.
         if (current.owner.isShutdown) return false
