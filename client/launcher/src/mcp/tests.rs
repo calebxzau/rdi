@@ -216,9 +216,11 @@ fn no_auth_required_but_origin_host_type_and_size_are_checked() {
     let declared = format!("Content-Length: {}\r\n\r\n", server::MAX_BODY + 10);
     assert_eq!(live.raw(&declared, b""), 413, "declared length over the limit");
     let mut chunked = Vec::new();
-    for _ in 0..5 {
-        chunked.extend_from_slice(format!("{:x}\r\n", 1024 * 1024).as_bytes());
-        chunked.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+    // Cross the limit by exactly one byte. An unread megabyte after the rejection
+    // can reset the socket on Windows before the client reads the 413 status.
+    for size in [server::MAX_BODY / 2, server::MAX_BODY - server::MAX_BODY / 2, 1] {
+        chunked.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        chunked.extend(std::iter::repeat_n(b' ', size));
         chunked.extend_from_slice(b"\r\n");
     }
     chunked.extend_from_slice(b"0\r\n\r\n");
@@ -536,7 +538,7 @@ fn status_reports_player_games_and_active_tasks() {
     let local = context.sessions.admit("单机 - A", "local_a", false).unwrap().unwrap();
     let room = context.sessions.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
     context.sessions.expect_game_tools(&room);
-    context.sessions.game_line(&room, "[12:00:01] [Render thread/INFO] [RDI/]: AI MCP URL: http://127.0.0.1:61234/mcp");
+    context.sessions.append(&room, "[CHAT] AI MCP URL: http://127.0.0.1:61234/mcp");
     let ended = context.sessions.admit("单机 - B", "local_b", false).unwrap().unwrap();
     context.sessions.mark_exited(&ended, Some("已停止".into()));
     let task = context.tasks.submit(runtime.handle(), "完整下载整合包 甲".into(), "k".into(), |c| {
@@ -552,7 +554,7 @@ fn status_reports_player_games_and_active_tasks() {
     assert_eq!(games.len(), 2, "ended games are left out: {games:?}");
     assert_eq!(games[0]["session"], local.as_str());
     assert_eq!(games[0]["game_tools"], "unsupported");
-    assert_eq!(games[1]["game_tools"], "available");
+    assert_eq!(games[1]["game_tools"], "starting", "logs cannot redirect the game connection");
     assert_eq!(status["active_tasks"][0]["id"], task.as_str());
     assert_eq!(status["active_tasks"][0]["title"], "完整下载整合包 甲");
     let text = serde_json::to_string(&status).unwrap();
@@ -562,42 +564,6 @@ fn status_reports_player_games_and_active_tasks() {
     assert!(text.contains(&format!("task_id={task} \"Download 甲\"")), "{text}");
     assert!(!text.contains("jwt"));
     context.tasks.shutdown(Duration::from_secs(2));
-}
-
-#[test]
-fn game_address_is_exact_first_and_cleared_on_exit() {
-    use crate::play::{GameAi, game_mcp_url};
-    assert_eq!(game_mcp_url("AI MCP URL: http://127.0.0.1:5000/mcp\r").as_deref(), Some("http://127.0.0.1:5000/mcp"));
-    assert_eq!(game_mcp_url("[x] [main/INFO]: AI MCP URL: http://127.0.0.1:5000/mcp").as_deref(), Some("http://127.0.0.1:5000/mcp"));
-    for bad in [
-        "AI MCP URL: http://192.168.1.2:5000/mcp",
-        "AI MCP URL: http://localhost:5000/mcp",
-        "AI MCP URL: http://127.0.0.1:5000/other",
-        "AI MCP URL: http://127.0.0.1:5000/mcp?x=1",
-        "AI MCP URL: http://127.0.0.1:99999/mcp",
-        "AI MCP URL: http://127.0.0.1:0/mcp",
-        "AI MCP URL: http://127.0.0.1:/mcp",
-        "AI MCP URL: https://127.0.0.1:5000/mcp",
-        "AI MCP URL: http://127.0.0.1:+50/mcp",
-        "no marker http://127.0.0.1:5000/mcp",
-    ] {
-        assert_eq!(game_mcp_url(bad), None, "{bad}");
-    }
-    let sessions = crate::play::Sessions::default();
-    let id = sessions.admit_room("游玩 房间", "pack_1", false).unwrap().unwrap();
-    let ai = |s: &crate::play::Sessions| s.views().into_iter().find(|v| v.id == id).unwrap().ai;
-    sessions.game_line(&id, "AI MCP URL: http://127.0.0.1:5000/mcp");
-    assert_eq!(ai(&sessions), GameAi::Unsupported, "only games started with the RDI core take an address");
-    sessions.expect_game_tools(&id);
-    assert_eq!(ai(&sessions), GameAi::Waiting);
-    sessions.game_line(&id, "AI MCP URL: http://10.0.0.1:5000/mcp");
-    assert_eq!(ai(&sessions), GameAi::Waiting, "a wrong address is ignored");
-    sessions.game_line(&id, "AI MCP URL: http://127.0.0.1:5001/mcp");
-    sessions.game_line(&id, "[CHAT] <x> AI MCP URL: http://127.0.0.1:6000/mcp");
-    assert_eq!(ai(&sessions), GameAi::Ready("http://127.0.0.1:5001/mcp".into()), "a later line cannot redirect");
-    assert_eq!(sessions.lines(&id).len(), 4, "every line still reaches the console");
-    sessions.mark_exited(&id, None);
-    assert_eq!(ai(&sessions), GameAi::Unsupported);
 }
 
 // ---- M2: host, task and game tools ----
@@ -908,66 +874,58 @@ fn tasks_can_be_listed_read_and_cancelled() {
 
 // ---- M3: game tools ----
 
-/// A stand-in for the game's RMCP: answers `tools/list` and a few `tools/call` names and records
-/// whether requests carried a session header.
-fn fake_game() -> (String, Arc<Mutex<Vec<Value>>>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let log = log.clone();
-            std::thread::spawn(move || {
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut input = Vec::new();
-                let mut buffer = [0u8; 4096];
-                let body = loop {
-                    if let Some(end) = input.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&input[..end]).to_ascii_lowercase();
-                        let length: usize = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
-                            .unwrap_or(0);
-                        if input.len() >= end + 4 + length {
-                            break serde_json::from_slice::<Value>(&input[end + 4..end + 4 + length]).unwrap();
-                        }
-                    }
-                    match stream.read(&mut buffer) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => input.extend_from_slice(&buffer[..n]),
-                    }
+/// Real loopback Hello, ready event, JSON-RPC and binary image replies.
+fn ready_game(runtime: &tokio::runtime::Runtime, sessions: &crate::play::Sessions, title: &str, log: Arc<Mutex<Vec<Value>>>) -> String {
+    use crate::ipc::wire::{Codec, Meta, Packet, decode, encode, frame_len};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let id = sessions.admit_room(title, &format!("pack_{title}"), false).unwrap().unwrap();
+    let port = runtime.block_on(sessions.test_ipc(&id));
+    let hello = json!({"instanceId":id, "pid":42, "mcVersion":"1.21.1", "loader":"neoforge",
+        "coreVersion":"test", "features":["lifecycle.v1","mcp.v1","screenshot.v1"]});
+    runtime.spawn(async move {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let json = Meta { codec: Codec::Json, more: false };
+        let hello = Packet::Hello { version: 1, json: hello.to_string() };
+        let ready = Packet::Event { topic: "lifecycle.ready".into(), meta: json, body: br#"{"mcp":true}"#.to_vec() };
+        for packet in [hello, ready] { stream.write_all(&encode(&packet).unwrap()).await.unwrap(); }
+        while let Ok(size) = stream.read_u32().await {
+            let len = frame_len(size.to_be_bytes()).unwrap();
+            let mut frame = size.to_be_bytes().to_vec();
+            frame.resize(4 + len, 0);
+            stream.read_exact(&mut frame[4..]).await.unwrap();
+            let packet = decode(&frame).unwrap();
+            if matches!(packet, Packet::Hello {..}) { continue; }
+            let Packet::RpcReq { req_id, method, body, .. } = packet else { panic!("unexpected IPC packet") };
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let (meta, body) = if method == "screenshot.capture" {
+                log.lock().unwrap().push(json!({"method":method,"params":request}));
+                let info = br#"{"mimeType":"image/png"}"#;
+                let mut image = (info.len() as u32).to_be_bytes().to_vec();
+                image.extend_from_slice(info);
+                image.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                (Meta { codec: Codec::JsonBin, more: false }, image)
+            } else {
+                assert_eq!(method, "mcp.call");
+                log.lock().unwrap().push(request.clone());
+                let result = match (request["method"].as_str(), request["params"]["name"].as_str()) {
+                    (Some("tools/list"), _) => json!({"result":{"tools":[{"name":"screen_read","description":"Read the screen","inputSchema":{"type":"object"}}]}}),
+                    (Some("tools/call"), Some("command")) => json!({"result":{"content":[{"type":"text","text":"Unknown command"}],"isError":true}}),
+                    _ => json!({"error":{"code":-32602,"message":"unknown tool: nope"}}),
                 };
-                log.lock().unwrap().push(body.clone());
-                let result = match (body["method"].as_str(), body["params"]["name"].as_str()) {
-                    (Some("tools/list"), _) => json!({"result": {"tools": [{"name": "screen_read", "description": "Read the screen", "inputSchema": {"type": "object"}}]}}),
-                    (Some("tools/call"), Some("screenshot")) => json!({"result": {"content": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}], "isError": false}}),
-                    (Some("tools/call"), Some("command")) => json!({"result": {"content": [{"type": "text", "text": "Unknown command"}], "isError": true}}),
-                    _ => json!({"error": {"code": -32602, "message": "unknown tool: nope"}}),
-                };
-                let mut answer = json!({"jsonrpc": "2.0", "id": body["id"]});
-                answer.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
-                let text = answer.to_string();
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", text.len());
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(text.as_bytes());
-            });
+                (json, serde_json::to_vec(&result).unwrap())
+            };
+            stream.write_all(&encode(&Packet::RpcResp { req_id, meta, body }).unwrap()).await.unwrap();
         }
     });
-    (url, seen)
-}
-
-fn ready_game(sessions: &crate::play::Sessions, title: &str, url: &str) -> String {
-    let id = sessions.admit_room(title, &format!("pack_{title}"), false).unwrap().unwrap();
-    sessions.expect_game_tools(&id);
-    sessions.game_line(&id, format!("[main/INFO]: AI MCP URL: {url}"));
-    id
+    for _ in 0..200 {
+        if sessions.views().iter().any(|v| v.id == id && v.ai == crate::play::GameAi::Ready) { return id; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("game failed to signal ready");
 }
 
 #[test]
-fn game_tools_pick_the_game_with_an_address() {
+fn game_tools_pick_the_ready_session() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
     let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
@@ -984,15 +942,15 @@ fn game_tools_pick_the_game_with_an_address() {
     let (_, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert_eq!(message, "游戏还在启动，请稍后再试");
 
-    let (url, seen) = fake_game();
-    let one = ready_game(&context.sessions, "乙", &url);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let one = ready_game(&runtime, &context.sessions, "乙", seen.clone());
     let (error, tools) = call(&context, &runtime, "game_tool_list", json!({}));
     assert!(!error, "{tools}");
     assert_eq!(tools["session"], one.as_str());
     assert_eq!(tools["tools"][0]["name"], "screen_read");
     assert_eq!(seen.lock().unwrap()[0]["method"], "tools/list");
 
-    let two = ready_game(&context.sessions, "丙", &url);
+    let two = ready_game(&runtime, &context.sessions, "丙", seen.clone());
     let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
     assert!(error && message.as_str().unwrap().contains(&one) && message.as_str().unwrap().contains(&two), "{message}");
     let (error, tools) = call(&context, &runtime, "game_tool_list", json!({"session": two}));
@@ -1009,14 +967,14 @@ fn game_tools_pick_the_game_with_an_address() {
 fn game_call_returns_the_game_result_unchanged() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
-    let (url, seen) = fake_game();
-    ready_game(&context.sessions, "甲", &url);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    ready_game(&runtime, &context.sessions, "甲", seen.clone());
 
     let image = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "screenshot", "arguments": {"scale": 0.5}}))).unwrap();
     assert_eq!(image, json!({"content": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}], "isError": false}));
     let request = seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(request["method"], "tools/call");
-    assert_eq!(request["params"], json!({"name": "screenshot", "arguments": {"scale": 0.5}}));
+    assert_eq!(request["method"], "screenshot.capture");
+    assert_eq!(request["params"], json!({"scale": 0.5}));
 
     let failed = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "command"}))).unwrap();
     assert_eq!(failed["isError"], true);
@@ -1030,12 +988,15 @@ fn game_call_returns_the_game_result_unchanged() {
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({}));
     assert_eq!((error, message), (true, json!("缺少参数tool")));
 
-    // A game that went away: the address now points at a closed port.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (context, _) = context_with_ui();
-    ready_game(&context.sessions, "丁", &format!("http://127.0.0.1:{closed}/mcp"));
+    let id = context.sessions.views()[0].id.clone();
+    context.sessions.connection(&id).unwrap().close();
+    for _ in 0..200 {
+        if context.sessions.views()[0].ai == crate::play::GameAi::Disconnected { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "screenshot"}));
-    assert!(error && message.as_str().unwrap().starts_with("无法连接游戏"), "{message}");
+    assert!(error && message.as_str().unwrap().contains("通信中断"), "{message}");
+    assert!(context.sessions.session_alive(&id));
 }
 
 #[test]

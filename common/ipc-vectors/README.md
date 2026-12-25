@@ -17,6 +17,20 @@ python3 common/ipc-vectors/generate.py
 python3 common/ipc-vectors/generate.py --check
 ```
 
+## 双端互操作
+
+在`client/launcher`目录使用Windows Cargo和JDK25。Java不在PATH时，将`RDI_IPC_JDK`设为JDK目录。
+
+```powershell
+cargo test --locked --bin start ipc::
+cargo test --locked --bin start ipc::interop -- --ignored --nocapture
+cargo test --locked --bin start managed_java_shutdown -- --ignored --nocapture
+```
+
+[Interop.java](interop/Interop.java)与实际Java客户端一起编译。混合负载测试用30次2～4MiB合成图像响应穿插1000个控制请求，输出启动器写队列等待P99、往返P99和两端进程驻留内存采样峰值。采样结束后再校验两组并发回显（16+32MiB和32+32MiB）。Linux另测JVM暂停后恢复。关停测试使用启动器的游戏启动入口和三个独立JVM，覆盖最终回执成功、失败和丢失。它们不打开真实存档。
+
+在`client/mc/1.21.1-neoforge`目录运行`.\gradlew.bat :c-mc-common:ipcTest`，单独验证Java编解码、队列、重组及会话状态。
+
 ## 单帧样本
 
 所有整数均为无符号大端序。前4字节的`len`包含包号和负载，单帧总长为`4 + len`。例如`ping`的完整字节为`00 00 00 09 01 fe dc ba 98 76 54 32 10`，`pong`只将包号改为`02`。

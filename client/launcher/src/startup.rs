@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 const LOCK_FILE: &str = "launcher.lock";
 /// Written by a launcher that began closing (`closing`): one started meanwhile waits for its lock.
 const CLOSING_FILE: &str = "launcher.closing";
-/// A closing launcher keeps the lock while games end, background work stops (up to 3s) and its
-/// async runtime shuts down (up to 2s); a launcher started meanwhile waits this long for it.
-const CLOSING_WAIT: Duration = Duration::from_secs(8);
+/// Covers world saving and the separate final sync budget. An interactive wait may
+/// take longer. A second launcher still cannot acquire the lock in that case.
+const CLOSING_WAIT: Duration = Duration::from_secs(90);
 /// A mark this old is left by a launcher that died while closing, not one closing now.
 const CLOSING_STALE: Duration = Duration::from_secs(30);
 const LOG_DIR: &str = "logs";

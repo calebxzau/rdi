@@ -203,9 +203,9 @@ fn retired_names_never_reach_a_handler() {
 fn errors_and_notifications_cannot_replay_game_operations() {
     for edition in [true, false] {
         let (ctx, _) = context_with_ui();
-        let (url, seen) = fake_game();
-        ready_game(&ctx.sessions, "test", &url);
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let live = Live::with_context(ctx);
+        ready_game(&live.runtime, &live.controller.context.sessions, "test", seen.clone());
         let call = json!({"name":"game_tool_call","arguments":{"tool":"command"}});
         let body = modern("tools/call", call.clone());
         for (k, v) in [
@@ -256,7 +256,10 @@ fn errors_and_notifications_cannot_replay_game_operations() {
             shot["result"]["content"],
             json!([{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}])
         );
-        assert_eq!(seen.lock().unwrap().iter().filter(|v| v["method"] == "tools/call").count(), 2);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "tools/call");
+        assert_eq!(requests[1]["method"], "screenshot.capture");
     }
 }
 

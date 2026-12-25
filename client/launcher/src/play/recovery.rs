@@ -32,37 +32,21 @@ pub fn path() -> PathBuf {
     crate::paths::data_dir().join("running_games.json")
 }
 
-/// A missing file is an empty list; a file of another schema is ignored.
-pub fn read(path: &Path) -> Result<Vec<Entry>> {
-    read_with_schema(path, false)
-}
-
+/// Only a missing journal is equivalent to an empty journal.
 pub fn read_strict(path: &Path) -> Result<Vec<Entry>> {
-    read_with_schema(path, true)
-}
-
-fn read_with_schema(path: &Path, strict: bool) -> Result<Vec<Entry>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error).with_context(|| format!("读取运行中的游戏记录失败: {}", path.display())),
     };
     let journal: Journal = serde_json::from_str(&text).with_context(|| format!("运行中的游戏记录格式无效: {}", path.display()))?;
-    if journal.schema != SCHEMA {
-        anyhow::ensure!(!strict, "无法识别运行记录版本");
-        tracing::warn!(schema = journal.schema, "运行中的游戏记录版本不同，已忽略");
-        return Ok(vec![]);
-    }
-    if strict {
-        let mut ids = std::collections::HashSet::new();
-        anyhow::ensure!(
-            journal
-                .games
-                .iter()
-                .all(|e| e.pid > 0 && !e.version_id.trim().is_empty() && !e.session_id.trim().is_empty() && ids.insert(&e.session_id)),
-            "运行中的游戏记录不完整"
-        );
-    }
+    anyhow::ensure!(journal.schema == SCHEMA, "无法识别运行记录版本");
+    let mut ids = std::collections::HashSet::new();
+    anyhow::ensure!(
+        journal.games.iter().all(|e| e.pid > 0 && e.started_at > 0 && !e.version_id.trim().is_empty()
+            && !e.session_id.trim().is_empty() && ids.insert(&e.session_id)),
+        "运行中的游戏记录不完整"
+    );
     Ok(journal.games)
 }
 
@@ -167,9 +151,12 @@ fn confirm_absent(pid: u32) -> Result<()> {
     anyhow::bail!("游戏仍在运行或无法确认进程状态")
 }
 
-/// The same process as when it was recorded: alive, same start time, a Java image.
-pub fn matches(entry: &Entry) -> bool {
-    identity(entry.pid).is_some_and(|(started, image)| started == entry.started_at && is_java(&image))
+/// An unverifiable process must prevent cleanup just like a live game.
+pub(crate) fn runtime_in_use(path: &Path) -> Result<bool> {
+    for entry in read_strict(path)? {
+        if running(&entry)? { return Ok(true); }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -189,19 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn journal_round_trips_and_tolerates_missing_or_other_schema() {
+    fn journal_round_trips_and_rejects_unknown_schemas() {
         let dir = std::env::temp_dir().join(format!("rdi-running-games-{}", uuid::Uuid::now_v7()));
         let file = dir.join("running_games.json");
-        assert!(read(&file).unwrap().is_empty());
+        assert!(read_strict(&file).unwrap().is_empty());
         write(&file, &[entry(42, 7)]).unwrap();
-        assert_eq!(read(&file).unwrap(), [entry(42, 7)]);
+        assert_eq!(read_strict(&file).unwrap(), [entry(42, 7)]);
         assert!(!file.with_extension("json.tmp").exists());
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("token") && text.contains("\"startedAt\""));
         std::fs::write(&file, r#"{"schema":9,"games":[]}"#).unwrap();
-        assert!(read(&file).unwrap().is_empty());
+        assert!(read_strict(&file).is_err());
         std::fs::write(&file, "{").unwrap();
-        assert!(read(&file).is_err());
+        assert!(read_strict(&file).is_err());
     }
 
     #[test]
@@ -214,8 +201,8 @@ mod tests {
     fn identity_matches_only_the_same_live_java_process() {
         let (started, image) = identity(std::process::id()).unwrap();
         assert!(started > 0 && !image.is_empty());
-        // The test binary is not Java, so even the right start time does not match.
-        assert!(!matches(&entry(std::process::id(), started)));
-        assert!(!matches(&entry(u32::MAX - 1, started)));
+        // An unexpected process image cannot be treated as proof of exit.
+        assert!(running(&entry(std::process::id(), started)).is_err());
+        assert!(!running(&entry(std::process::id(), started + 1)).unwrap());
     }
 }

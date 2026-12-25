@@ -17,6 +17,49 @@ fn pack_removal_and_game_admission_exclude_each_other() {
     assert!(sessions.admit("单机", "local_a", false).unwrap().is_some());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires JDK 25"]
+async fn managed_java_shutdown_keeps_the_lease_and_requires_a_final_receipt() {
+    use crate::ipc::interop::{compile_fixture, jdk_command};
+    use std::time::Duration;
+    let root = crate::test_dir::TestDir::new("managed-ipc");
+    compile_fixture(&root).unwrap();
+    let sessions = Sessions::default();
+    let journal = root.join("running_games.json");
+    sessions.set_journal(journal.clone());
+    let mut ids = vec![];
+    for outcome in ["confirmed", "failed", "lost"] {
+        let id = sessions.admit_room(outcome, outcome, false).unwrap().unwrap();
+        let mut cmd = vec![jdk_command("java").get_program().to_string_lossy().to_string()];
+        sessions.ipc_args(&id, &mut cmd).await.unwrap();
+        cmd.extend(["-cp".into(), root.display().to_string(), "Interop".into(), outcome.into()]);
+        sessions.expect_game_tools(&id);
+        spawn_and_watch(&sessions, &id, &cmd, &root, outcome, None, Some(("1.21.1", "neoforge"))).unwrap();
+        ids.push(id);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ids.iter().all(|id| sessions.connection(id).is_ok_and(|link| {
+            link.events().borrow().state.as_ref().is_some_and(|s| s["hosting"] == true)
+        })) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    sessions.stop(&ids[0], false).unwrap();
+    assert!(!sessions.stop_requested(&ids[1]));
+    sessions.begin_close();
+    assert!(sessions.reserve_pack_removal("failed").is_err());
+    assert!(sessions.awaiting_games());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sessions.awaiting_games() || !recovery::read_strict(&journal).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    for (view, expected) in sessions.views().iter().zip(["同步完成", "同步失败", "同步未确认"]) {
+        let message = view.exit_message.as_deref().unwrap();
+        assert!(message.contains(expected), "{message}, {:?}", sessions.lines(&view.id));
+        assert_eq!(sessions.0.lock().unwrap().list.iter().find(|s| s.id == view.id).unwrap().lifecycle.restart_safe(), expected == "同步完成");
+    }
+    assert!(recovery::read_strict(&journal).unwrap().is_empty());
+}
+
 #[test]
 fn offline_accounts_match_java_name_uuids() {
     // UUID.nameUUIDFromBytes("OfflinePlayer:Steve") in Java.
@@ -74,6 +117,24 @@ fn stop_kills_a_running_process_and_attach_after_stop_kills_it_too() {
     assert!(s.attach(&late, sleeper(), None).is_none());
 }
 
+#[test]
+fn shutdown_during_spawn_keeps_the_child_until_it_exits() {
+    let sessions = Sessions::default();
+    let id = sessions.admit_room("test", "version", false).unwrap().unwrap();
+    sessions.expect_game_tools(&id);
+    sessions.begin_spawn(&id).unwrap();
+    let process = sleeper();
+    sessions.begin_close();
+    assert!(sessions.admit("new", "other", true).is_err());
+    let child = sessions.attach(&id, process, None).unwrap();
+    sessions.force_stalled(&id);
+    assert!(child.lock().unwrap().try_wait().unwrap().is_none());
+    assert!(sessions.awaiting_games());
+    assert!(sessions.reserve_pack_removal("version").is_err());
+    sessions.stop(&id, true).unwrap();
+    assert!(!sessions.awaiting_games());
+}
+
 fn sleeper() -> std::process::Child {
     if cfg!(windows) {
         std::process::Command::new("cmd")
@@ -100,7 +161,7 @@ fn orphan_games_hold_leases_without_becoming_controllable() {
     let child = first.attach(&room, sleeper(), Some(55668)).unwrap();
     let local = first.admit("单机 - A", "local_a", false).unwrap().unwrap();
     let local_child = first.attach(&local, sleeper(), Some(1)).unwrap();
-    let recorded = recovery::read(&journal).unwrap();
+    let recorded = recovery::read_strict(&journal).unwrap();
     assert_eq!(recorded.len(), 2);
     assert_eq!((recorded[0].room, recorded[0].room_port), (true, Some(55668)));
     assert_eq!(
@@ -127,10 +188,10 @@ fn orphan_games_hold_leases_without_becoming_controllable() {
         proc.wait().unwrap();
     }
     for _ in 0..50 {
-        if recovery::read(&journal).unwrap().is_empty() { break; }
+        if recovery::read_strict(&journal).unwrap().is_empty() { break; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(recovery::read(&journal).unwrap().is_empty());
+    assert!(recovery::read_strict(&journal).unwrap().is_empty());
     assert!(second.reserve_pack_removal("LOCAL_A").is_ok());
 
     // Nothing matches any more: the next launcher finds nothing and keeps the file empty.
@@ -138,7 +199,7 @@ fn orphan_games_hold_leases_without_becoming_controllable() {
     third.set_journal(journal.clone());
     recovery::write(&journal, &recorded).unwrap();
     assert_eq!(third.recover_matching(same_process), 0);
-    assert!(recovery::read(&journal).unwrap().is_empty());
+    assert!(recovery::read_strict(&journal).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

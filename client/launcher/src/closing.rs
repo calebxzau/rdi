@@ -5,6 +5,7 @@
 //! runtime down and releases the lock before it hides the window. A launcher started while this
 //! one closes waits for the lock (`startup::lock_instance`).
 use crate::AppWindow;
+use slint::ComponentHandle;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,11 +40,17 @@ impl Closing {
         if let Err(error) = crate::startup::mark_closing(&self.data) {
             tracing::warn!(error = %format!("{error:#}"), "A launcher started now will say this one still runs");
         }
-        app.end_games();
+        let play = app.end_games();
+        let games = play.clone();
+        let data = self.data.clone();
+        let weak = ui.as_weak();
         let tasks = app.tasks();
         let done = Arc::new(AtomicBool::new(false));
         let stopped = done.clone();
         let spawned = std::thread::Builder::new().name("launcher-closing".into()).spawn(move || {
+            while games.awaiting_games() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             tasks.shutdown(TASK_WAIT);
             dev_delay();
             stopped.store(true, Ordering::Release);
@@ -53,14 +60,33 @@ impl Closing {
             done.store(true, Ordering::Release);
         }
         let quit = Cell::new(false);
+        let mut refreshed = std::time::Instant::now();
         self.timer.start(slint::TimerMode::Repeated, Duration::from_millis(30), move || {
-            if done.load(Ordering::Acquire) && !quit.replace(true) {
+            if refreshed.elapsed() >= Duration::from_secs(5) {
+                if let Err(error) = crate::startup::mark_closing(&data) { tracing::warn!(%error, "刷新关闭标记失败"); }
+                refreshed = std::time::Instant::now();
+            }
+            if let Some(ui) = weak.upgrade() {
+                refresh_prompt(&ui, &play);
+                let fallback = if restart { RESTARTING_TEXT } else { CLOSING_TEXT };
+                let text = play.waiting_text().unwrap_or(fallback);
+                if ui.get_closing_text() != text { ui.set_closing_text(text.into()); }
+            }
+            if done.load(Ordering::Acquire) && !play.awaiting_games() && !quit.replace(true) {
                 tracing::info!("Background work stopped; leaving the event loop");
                 if let Err(error) = slint::quit_event_loop() {
                     tracing::error!(?error, "Closing window failed");
                 }
             }
         });
+    }
+}
+
+pub fn refresh_prompt(ui: &AppWindow, play: &crate::play::Sessions) {
+    let (id, title) = play.prompt().unwrap_or_default();
+    if ui.get_stalled_game() != id.as_str() {
+        ui.set_stalled_title(title.into());
+        ui.set_stalled_game(id.into());
     }
 }
 

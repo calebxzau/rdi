@@ -260,6 +260,8 @@ export component AppWindow inherits Window {
     callback restart-launcher();
     // 正在关闭启动器 while the launcher closes (src/closing.rs); covers everything and takes all input.
     in property <string> closing-text;
+    in property <string> stalled-game;
+    in property <string> stalled-title;
     callback close-launcher();
     in property <bool> ui-proof;
     in property <[ProofRow]> proof-rows;
@@ -407,7 +409,7 @@ export component AppWindow inherits Window {
         clip: true;
     shell-focus := FocusScope { x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(e) => {
-            if root.closing-text != "" {return accept;}
+            if root.closing-text != "" || root.stalled-game != "" {return accept;}
             if e.text == Key.Escape && root.account-menu {root.account-menu = false; return accept;}
             if e.text == Key.Escape && root.mcp-menu {root.mcp-menu = false; return accept;}
             if e.text == Key.Escape && root.upload-guide {root.upload-guide = false; return accept;}
@@ -846,8 +848,8 @@ export component AppWindow inherits Window {
         y: max((parent.height - self.height) / 2, root.host-guide != "" && root.mcp-menu ? (root.mcp-hint ? 300px : 256px) : 0px);
         visible: root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
         title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
-        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出将终止任务和正在运行的游戏。是否继续？" : "游戏仍在运行，退出将终止游戏。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
-        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? (root.tasks-running ? "终止并退出" : "终止游戏并退出") : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
+        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? "关闭并退出" : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
         cancel-visible: root.update-restart == "" && root.action-error == "" && root.host-guide == "";
         dismissed => {
             if root.update-restart == "" {
@@ -1001,7 +1003,7 @@ export component AppWindow inherits Window {
     // Above every screen and dialog; takes no input.
     HintLayer { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if !root.window-maximized: ResizeHandles { x: 0px; y: 0px; width: parent.width; height: parent.height; start(edge) => { root.window-resize(edge); } }
-    // Above the title bar too: nothing more can be clicked once the launcher closes.
+    // Keep the save prompt accessible above the closing screen.
     if root.closing-text != "": Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009;
         TouchArea { mouse-cursor: wait; }
         Rectangle { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
@@ -1010,6 +1012,24 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.stalled-game != "": Rectangle {
+        width: parent.width; height: parent.height; background: #0009;
+        TouchArea {}
+        Rectangle {
+            width: min(460px, parent.width - 30px); height: 194px;
+            x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+            border-radius: 22px; background: #f3f4ec;
+            VerticalLayout {
+                padding: 22px; spacing: 12px;
+                Text { text: "仍在等待「" + root.stalled-title + "」退出"; overflow: elide; font-size: 19px; color: Theme.ink; }
+                Text { text: "游戏可能仍在保存。请尽量在游戏内保存并退出，强制结束可能丢失进度或损坏存档。"; wrap: word-wrap; font-size: 15px; color: Theme.ink; }
+                HorizontalLayout { spacing: 12px;
+                    GlassButton { label: "继续等待"; filled: true; clicked => { root.game-action("wait", root.stalled-game); } }
+                    GlassButton { label: "强制结束"; clicked => { root.game-action("force", root.stalled-game); } }
+                }
+            }
+        }
+    }
     }
     }
     if !root.window-maximized: window-outline := Rectangle {

@@ -54,6 +54,32 @@ pub fn icon_jvm_arg(icon: &Path) -> String {
     format!("-Drdi.window.icon={}", icon.display())
 }
 
+/// Reapply after the loader has finished installing its own title and icon.
+/// The JVM properties also cover early frames and games without IPC.
+pub(super) async fn apply(link: &crate::ipc::Session, args: Vec<String>) -> Result<()> {
+    use crate::ipc::wire::{Codec, MAX_MESSAGE_BYTES};
+    for arg in args {
+        let (method, codec, body) = if let Some(title) = arg.strip_prefix("-Drdi.window.title=") {
+            ("window.set_title", Codec::Json, serde_json::to_vec(&serde_json::json!({"title":title}))?)
+        } else if let Some(path) = arg.strip_prefix("-Drdi.window.icon=") {
+            let path = PathBuf::from(path);
+            let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                use std::io::Read;
+                let meta = path.symlink_metadata()?;
+                ensure!(meta.is_file() && meta.len() <= (MAX_MESSAGE_BYTES - 6) as u64, "图标文件无效");
+                let mut body = Vec::with_capacity(meta.len() as usize + 6);
+                body.extend_from_slice(b"\0\0\0\x02{}");
+                std::fs::File::open(path)?.take(MAX_MESSAGE_BYTES as u64).read_to_end(&mut body)?;
+                Ok(body)
+            }).await??;
+            ("window.set_icon", Codec::JsonBin, body)
+        } else { continue };
+        let (codec, result) = link.call(method, codec, body, Duration::from_secs(5)).await?;
+        ensure!(codec == Codec::Json && serde_json::from_slice::<serde_json::Value>(&result)?["accepted"] == true, "窗口更新未确认");
+    }
+    Ok(())
+}
+
 /// Kotlin's download timeout for the pack icon.
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 

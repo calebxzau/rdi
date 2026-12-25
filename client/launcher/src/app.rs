@@ -592,14 +592,18 @@ impl App {
                 return;
             };
             let play = app.pack_ui.borrow().play.clone();
-            // 结束游戏 kills at once, as the old 终止游戏 button did. A game that ended while the
-            // player confirmed keeps its own exit message.
             let alive = |id: &str| play.views().iter().any(|v| v.id == id && (v.preparing || v.running));
             let result = match action.as_str() {
                 "stop" if !alive(&id) => Ok(()),
-                "stop" => play.stop(&id, true),
+                "stop" => play.stop(&id, false),
+                "wait" => { play.wait_longer(&id); Ok(()) }
+                "force" => {
+                    let id = id.to_string();
+                    app.runtime.spawn_blocking(move || play.force_stalled(&id));
+                    Ok(())
+                }
                 "stop-all" => {
-                    play.stop_all(true);
+                    play.stop_all(false);
                     Ok(())
                 }
                 "remove" => play.remove(&id),
@@ -1340,12 +1344,17 @@ impl App {
         self.pack_ui.borrow().tasks()
     }
     pub fn shutdown_tasks(&self) {
-        self.end_games();
+        let play = self.end_games();
+        // An event loop failure can bypass the closing overlay. Leave the runtime up for saves.
+        while play.awaiting_games() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         self.pack_ui.borrow().shutdown_tasks();
     }
-    /// The exit dialog says running games end with the launcher.
-    pub fn end_games(&self) {
-        self.pack_ui.borrow().play.stop_all(true);
+    pub fn end_games(&self) -> crate::play::Sessions {
+        let play = self.pack_ui.borrow().play.clone();
+        play.begin_close();
+        play
     }
     /// The 游戏 menu, its title bar dot, the running flag and the install guard from the Rust
     /// sessions. A game being restarted counts as alive.
@@ -1390,6 +1399,7 @@ impl App {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
+        crate::closing::refresh_prompt(&ui, &self.pack_ui.borrow().play);
         // Served before anything that waits for focus: the agent works while the player looks away.
         let requests = self.mcp_ui.borrow().take_requests();
         for request in requests {

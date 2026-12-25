@@ -283,6 +283,31 @@ pub fn ensure_installed(state: &crate::pack_install::State) -> Result<()> {
     }
 }
 
+/// Until spawn_run takes ownership, dropping the caller must release the preparation.
+struct PendingStart<'a> {
+    sessions: &'a super::Sessions,
+    id: &'a str,
+    exit_message: Option<String>,
+}
+
+impl<'a> PendingStart<'a> {
+    fn new(sessions: &'a super::Sessions, id: &'a str) -> Self {
+        Self { sessions, id, exit_message: Some("启动已取消".into()) }
+    }
+
+    fn hand_off(mut self) {
+        self.exit_message = None;
+    }
+}
+
+impl Drop for PendingStart<'_> {
+    fn drop(&mut self) {
+        if let Some(message) = self.exit_message.take() {
+            self.sessions.mark_exited(self.id, Some(message));
+        }
+    }
+}
+
 /// Check the refreshed host and reserve the game locally before sending any start request.
 pub async fn start(deps: &RoomDeps, request: RoomStart) -> Result<RoomOutcome> {
     let pack = host_pack(deps, &request.host_id).await?;
@@ -320,6 +345,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
     let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate)? else {
         return Ok(RoomOutcome::Admitted(Admitted::Duplicate));
     };
+    let mut pending = PendingStart::new(&deps.play.sessions, &session);
     let check_start = || -> Result<()> {
         ensure!(!deps.play.sessions.stop_requested(&session), "启动已取消");
         if let Some(expected) = &request.expected {
@@ -336,7 +362,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
     }
     .await;
     if let Err(error) = start.and_then(|_| check_start()) {
-        deps.play.sessions.mark_exited(&session, Some(error.to_string()));
+        pending.exit_message = Some(error.to_string());
         return Err(error);
     }
     let play_arg = play_arg(
@@ -353,7 +379,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
     }
 
     if let Err(error) = check_start() {
-        deps.play.sessions.mark_exited(&session, Some(error.to_string()));
+        pending.exit_message = Some(error.to_string());
         return Err(error);
     }
     deps.play.sessions.set_relaunch(&session, super::Relaunch::Room { host_id: host.clone() });
@@ -371,6 +397,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
         overrides: LaunchOverrides::default(),
     };
     spawn_run(deps, &session, title, prepared, request.window);
+    pending.hand_off();
     Ok(RoomOutcome::Admitted(Admitted::Started(session)))
 }
 
@@ -780,6 +807,16 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let runtime = crate::play::runtime::GameRuntime::load(&deps.runtime_dir)?;
     let mut jvm: Vec<String> = snapshot.custom_jvm_args.iter().filter(|a| !is_window_jvm_arg(a)).cloned().collect();
     jvm.extend(p.overrides.extra_jvm_args.iter().filter(|a| !a.starts_with("-Drdi.play=") && !is_window_jvm_arg(a)).cloned());
+    jvm.retain(|a| !a.starts_with("-Drdi.ipc."));
+    let ipc = has_game_tools(p.mc_version).then_some((p.mc_version, p.loader));
+    if ipc.is_some() {
+        sessions.ipc_args(session, &mut jvm).await?;
+        sessions.with(|inner| {
+            if let Some(s) = inner.list.iter_mut().find(|s| s.id == session) {
+                s.lifecycle.window = window_args.clone();
+            }
+        });
+    }
     jvm.extend(window_args);
     if let Some(jdwp) = &snapshot.jdwp_jvm_arg {
         jvm.push("-Xlog:os+exit=trace".into());
@@ -872,12 +909,25 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         return Ok(());
     }
     let room_port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
-    super::spawn_and_watch(sessions, session, &command, &p.version_dir, &p.version_id, room_port, has_game_tools(p.mc_version))
+    super::spawn_and_watch(sessions, session, &command, &p.version_dir, &p.version_id, room_port, ipc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_room_start_releases_preparation_before_spawn() {
+        let sessions = super::super::Sessions::default();
+        let id = sessions.admit_room("test", "version", false).unwrap().unwrap();
+        let starting = async {
+            let _pending = PendingStart::new(&sessions, &id);
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), starting).await.is_err());
+        assert!(!sessions.session_alive(&id));
+        assert!(sessions.admit_room("next", "version", false).unwrap().is_some());
+    }
 
     fn m(slug: &str, side: Side) -> Mod {
         serde_json::from_value(serde_json::json!({"platform":"cf","projectId":format!("p-{slug}"),"slug":slug,"fileId":"1","hash":"h","side":side})).unwrap()

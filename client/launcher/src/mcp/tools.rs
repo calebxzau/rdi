@@ -448,7 +448,8 @@ pub fn task_summary(task: &Value) -> Value {
 
 fn game_tools_state(ai: &crate::play::GameAi) -> &'static str {
     match ai {
-        crate::play::GameAi::Ready(_) => "available",
+        crate::play::GameAi::Disconnected => "disconnected",
+        crate::play::GameAi::Ready => "available",
         crate::play::GameAi::Waiting => "starting",
         crate::play::GameAi::Unsupported => "unsupported",
     }
@@ -497,12 +498,35 @@ pub(super) async fn signed_in(context: &Context) -> Result<super::bridge::Accoun
 
 async fn get_status(context: &Context) -> Result<Value> {
     let account = context.bridge.account().await?;
+    let mut games = running_games(&context.sessions);
+    let mut queries = tokio::task::JoinSet::new();
+    for (index, game) in games.iter_mut().enumerate() {
+        let Some(id) = game["session"].as_str() else { continue };
+        let Ok(link) = context.sessions.connection(id) else { continue };
+        let status = link.events().borrow().clone();
+        if let Some(state) = status.state {
+            game["game_state"] = state["state"].clone();
+            if state["hosting"] == true && status.responsive && status.ready && link.supports("dm.v1") {
+                queries.spawn(async move {
+                    let result = super::game::dm_status(&link).await;
+                    (index, result)
+                });
+            }
+        }
+        if let Some(progress) = status.progress {
+            game["shutdown"] = progress;
+        }
+    }
+    while let Some(result) = queries.join_next().await {
+        let (index, result) = result?;
+        games[index]["dm"] = result.unwrap_or_else(|error| json!({"error":error.to_string()}));
+    }
     let tasks: Vec<Value> = context.tasks.list().iter().filter(|t| t["terminal"] != true).map(task_summary).collect();
     Ok(json!({
         "launcher_version": context.launcher_version,
         "signed_in": account.is_some(),
         "player": account.map(|a| a.name),
-        "games": running_games(&context.sessions),
+        "games": games,
         "active_tasks": tasks,
     }))
 }
@@ -642,8 +666,7 @@ async fn restart_game(context: &Context, arguments: &Value) -> Result<Value> {
 const GAME_STARTING: &str = "游戏还在启动，请稍后再试";
 const GAME_UNSUPPORTED: &str = "这个游戏不支持AI操作";
 
-/// The in-game MCP address of the given game, or of the only running game that has one.
-pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Result<(crate::play::SessionView, String)> {
+pub fn game_connection(sessions: &crate::play::Sessions, given: Option<&str>) -> Result<(crate::play::SessionView, crate::ipc::Session)> {
     use crate::play::GameAi;
     let alive = |v: &crate::play::SessionView| v.preparing || v.running;
     let view = match given {
@@ -656,10 +679,11 @@ pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Re
         }
         None => {
             let views = sessions.views();
-            let ready: Vec<&crate::play::SessionView> = views.iter().filter(|v| alive(v) && matches!(v.ai, GameAi::Ready(_))).collect();
+            let ready: Vec<&crate::play::SessionView> = views.iter().filter(|v| alive(v) && matches!(v.ai, GameAi::Ready)).collect();
             match ready.as_slice() {
                 [one] => (*one).clone(),
                 [] if views.iter().any(|v| alive(v) && v.ai == GameAi::Waiting) => bail!(GAME_STARTING),
+                [] if views.iter().any(|v| alive(v) && v.ai == GameAi::Disconnected) => bail!("游戏通信中断或暂时无响应"),
                 [] if views.iter().any(alive) => bail!(GAME_UNSUPPORTED),
                 [] => bail!("没有正在运行的游戏"),
                 many => {
@@ -670,18 +694,19 @@ pub fn game_address(sessions: &crate::play::Sessions, given: Option<&str>) -> Re
         }
     };
     match &view.ai {
-        GameAi::Ready(url) => {
-            let url = url.clone();
-            Ok((view, url))
+        GameAi::Ready => {
+            let link = sessions.connection(&view.id)?;
+            Ok((view, link))
         }
+        GameAi::Disconnected => bail!("游戏通信中断或暂时无响应"),
         GameAi::Waiting => bail!(GAME_STARTING),
         GameAi::Unsupported => bail!(GAME_UNSUPPORTED),
     }
 }
 
 async fn game_tools(context: &Context, arguments: &Value) -> Result<Value> {
-    let (view, url) = game_address(&context.sessions, optional_string(arguments, "session")?)?;
-    let result = context.game.request(&url, "tools/list", json!({})).await?;
+    let (view, link) = game_connection(&context.sessions, optional_string(arguments, "session")?)?;
+    let result = context.game.request(&link, "tools/list", json!({})).await?;
     Ok(json!({"session": view.id, "title": view.title, "tools": result.get("tools").cloned().unwrap_or_else(|| json!([]))}))
 }
 
@@ -692,9 +717,9 @@ async fn game_call(context: &Context, arguments: &Value) -> Result<Value> {
         Some(value @ Value::Object(_)) => value.clone(),
         Some(_) => bail!("参数arguments必须是对象"),
     };
-    let (view, url) = game_address(&context.sessions, optional_string(arguments, "session")?)?;
+    let (view, link) = game_connection(&context.sessions, optional_string(arguments, "session")?)?;
     tracing::info!(tool, session = %view.id, "AI助手调用游戏工具");
-    let result = context.game.request(&url, "tools/call", json!({"name": tool, "arguments": inner})).await?;
+    let result = context.game.request(&link, "tools/call", json!({"name": tool, "arguments": inner})).await?;
     ensure!(result.is_object() && result.get("_meta").is_none_or(Value::is_object), "游戏返回的工具结果无效");
     Ok(result)
 }

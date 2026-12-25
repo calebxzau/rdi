@@ -203,7 +203,20 @@ fn task_line(t: &Value) -> String {
 }
 
 fn game_line(g: &Value) -> String {
-    format!("session={} \"{}\" {}, game tools {}", s(&g["session"]), s(&g["title"]), s(&g["state"]), s(&g["game_tools"]))
+    let mut line = format!("session={} \"{}\" {}, game tools {}", s(&g["session"]), s(&g["title"]), s(&g["state"]), s(&g["game_tools"]));
+    if let Some(state) = g["game_state"].as_str() {
+        let _ = write!(line, ", {state}");
+    }
+    let dm = &g["dm"];
+    if let Some(error) = dm["error"].as_str() {
+        let _ = write!(line, ", DM query failed ({error})");
+    } else if dm["hosting"] == true {
+        let _ = write!(line, ", DM host={} state={} writer={}", s(&dm["hostId"]), s(&dm["state"]), s(&dm["writer"]));
+    }
+    if let Some(phase) = g["shutdown"]["phase"].as_str() {
+        let _ = write!(line, ", shutdown={phase} sync={}", s(&g["shutdown"]["sync"]));
+    }
+    line
 }
 
 fn status(v: &Value) -> String {

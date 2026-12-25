@@ -410,8 +410,8 @@ pub(crate) fn remove_orphans_with_games(install: &Install, running_games_path: &
 
     // On Unix unlinking an open jar succeeds, so we must check running game state explicitly
     // and defer whenever any game is alive or the journal cannot be read.
-    let defer_game_runtime = match crate::play::recovery::read(running_games_path) {
-        Ok(games) => games.iter().any(crate::play::recovery::matches),
+    let defer_game_runtime = match crate::play::recovery::runtime_in_use(running_games_path) {
+        Ok(in_use) => in_use,
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "无法确认运行中的游戏状态，延后清理旧运行库");
             true

@@ -822,6 +822,18 @@ async fn remove_orphans_respects_pending_and_running_game_state() {
     assert!(old_jar.is_file());
     assert!(!old_catalog.exists());
 
+    std::fs::write(&no_games, r#"{"schema":999,"games":[]}"#).unwrap();
+    assert_eq!(apply::remove_orphans_with_games(&install, &no_games).unwrap(), 0);
+    assert!(old_jar.is_file());
+    let (started_at, _) = crate::play::recovery::identity(std::process::id()).unwrap();
+    let unknown = crate::play::recovery::Entry {
+        session_id: "unknown".into(), title: "unknown".into(), version_id: "test".into(),
+        pid: std::process::id(), started_at, room: false, room_port: None,
+    };
+    crate::play::recovery::write(&no_games, &[unknown]).unwrap();
+    assert_eq!(apply::remove_orphans_with_games(&install, &no_games).unwrap(), 0);
+    assert!(old_jar.is_file());
+
     // 3. Clean running_games.json (no running games) -> old unreferenced jar is removed.
     std::fs::remove_file(&no_games).unwrap();
     assert!(apply::remove_orphans_with_games(&install, &no_games).unwrap() >= 1);

@@ -1,55 +1,67 @@
-//! Requests forwarded to a running game's own MCP server (RMCP, `mc/rmcp`). The game answers
-//! JSON-RPC on `http://127.0.0.1:<port>/mcp` without a session header, so `tools/list` and
-//! `tools/call` need no `initialize` first. The address comes only from the game's own output
-//! (`crate::play::GameAi`).
-use anyhow::{Context as _, Result, bail};
+//! Forward JSON-RPC over the registered game's IPC connection. Only the outer MCP
+//! response needs a Base64 image. No per-game HTTP listener is required.
+use crate::ipc::{
+    Session,
+    wire::{Codec, split_json_bin},
+};
+use anyhow::{Context as _, Result, bail, ensure};
+use base64::Engine;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Sends JSON-RPC requests to games; cheap to clone.
-#[derive(Clone)]
-pub struct Forwarder {
-    /// A client that could not be built makes every game tool fail with the reason.
-    http: std::result::Result<reqwest::Client, String>,
+pub(super) async fn dm_status(link: &Session) -> Result<Value> {
+    let (codec, body) = link
+        .call("dm.query", Codec::Json, b"{}".to_vec(), Duration::from_secs(2))
+        .await?;
+    ensure!(codec == Codec::Json, "房间状态格式无效");
+    let status: Value = serde_json::from_slice(&body)?;
+    ensure!(
+        status["writer"] == "game" && status["layout"] == "1.21.1",
+        "房间存档布局或写入方不符"
+    );
+    Ok(status)
 }
 
+#[derive(Clone, Default)]
+pub struct Forwarder;
+
 impl Forwarder {
-    /// No system proxy: the game listens on loopback only.
     pub fn new() -> Self {
-        let http = reqwest::Client::builder().no_proxy().timeout(TIMEOUT).build().map_err(|error| {
-            tracing::error!(%error, "创建游戏连接失败");
-            format!("创建游戏连接失败: {error}")
-        });
-        Self { http }
+        Self
     }
 
-    /// The game's `result`, or its JSON-RPC error as the error message.
-    pub async fn request(&self, url: &str, method: &str, params: Value) -> Result<Value> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let http = self.http.as_ref().map_err(|message| anyhow::anyhow!("{message}"))?;
-        let response = http.post(url).json(&body).send().await.map_err(|error| {
-            if error.is_timeout() {
-                anyhow::anyhow!("游戏30秒内没有回应，可能正在加载或卡住了")
-            } else {
-                anyhow::anyhow!("无法连接游戏，游戏可能已经关闭: {error}")
-            }
-        })?;
-        let status = response.status();
-        let answer: Value = response.json().await.with_context(|| format!("游戏的回应无法读取（HTTP {status}）"))?;
+    pub async fn request(&self, link: &Session, method: &str, params: Value) -> Result<Value> {
+        if method == "tools/call" && params["name"] == "screenshot" {
+            ensure!(link.supports("screenshot.v1"), "游戏不支持截图");
+            let (codec, body) = link
+                .call(
+                    "screenshot.capture",
+                    Codec::Json,
+                    serde_json::to_vec(&params["arguments"])?,
+                    TIMEOUT,
+                )
+                .await?;
+            ensure!(codec == Codec::JsonBin, "游戏截图格式无效");
+            let (meta, data) = split_json_bin(&body)?;
+            let info: Value = serde_json::from_str(meta)?;
+            ensure!(
+                info["mimeType"] == "image/png" && data.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "游戏截图不是PNG"
+            );
+            let data = base64::engine::general_purpose::STANDARD.encode(data);
+            return Ok(json!({"content":[{"type":"image","data":data,"mimeType":"image/png"}],"isError":false}));
+        }
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let (codec, body) = link
+            .call("mcp.call", Codec::Json, serde_json::to_vec(&request)?, TIMEOUT)
+            .await?;
+        ensure!(codec == Codec::Json, "游戏的回应格式无效");
+        let answer: Value = serde_json::from_slice(&body).context("游戏的回应无法读取")?;
         if let Some(error) = answer.get("error") {
             bail!("游戏返回错误：{}", error["message"].as_str().unwrap_or("未知错误"));
         }
-        if !status.is_success() {
-            bail!("游戏返回错误：HTTP {status}");
-        }
         answer.get("result").cloned().context("游戏的回应缺少结果")
-    }
-}
-
-impl Default for Forwarder {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -1,5 +1,4 @@
-//! Restarting a game from the 游戏 menu or the launcher MCP: the game is asked to close (killed
-//! after a while), then started the way it was started before. The new game takes the old one's
+//! Restarting a game from the 游戏 menu or the launcher MCP: the game is asked to close, then started the way it was started before. The new game takes the old one's
 //! place in the list and the old log goes. No Slint types.
 use super::room::{self, RoomDeps};
 use super::{Admitted, Relaunch, Sessions};
@@ -8,10 +7,19 @@ use std::process::Child;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a game asked to close may take before it is killed.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to wait for confirmed exit before cancelling a restart.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+struct RestartGuard<'a> {
+    sessions: &'a Sessions,
+    id: &'a str,
+    replaced: bool,
+}
+
+impl Drop for RestartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.replaced {
+            self.sessions.end_restart(self.id);
+        }
+    }
+}
 
 /// Restarts the game `id` and returns the new game's id. `on_link` gets the Microsoft sign-in page
 /// when a 正版 local pack needs a new login. A failed restart leaves the old game as ended.
@@ -23,26 +31,32 @@ pub async fn restart(
     window: (u32, u32),
     on_link: impl FnOnce(String) + Send,
 ) -> Result<String> {
+    restart_with(sessions, id, |relaunch| start_again(api, deps, relaunch, window, on_link)).await
+}
+
+async fn restart_with<F, Fut>(sessions: &Sessions, id: &str, start: F) -> Result<String>
+where
+    F: FnOnce(Relaunch) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
     let (relaunch, alive) = sessions.begin_restart(id)?;
+    let mut guard = RestartGuard { sessions, id, replaced: false };
     let started = async {
         if alive {
             stop_and_wait(sessions, id).await?;
         }
-        anyhow::ensure!(
-            !sessions.session_alive(id),
-            "请等待游戏退出后再试"
-        );
-        start_again(api, deps, relaunch, window, on_link).await
+        ensure_restart_safe(sessions, id)?;
+        start(relaunch).await
     }
     .await;
     match started {
         Ok(new) => {
             sessions.replace(id, &new);
+            guard.replaced = true;
             Ok(new)
         }
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "重新启动游戏失败");
-            sessions.end_restart(id);
             Err(error)
         }
     }
@@ -60,33 +74,21 @@ pub fn open_sign_in(link: String) {
     }
 }
 
-/// Asks the game to close and waits for its process, killing it when it takes too long.
+/// The child watcher releases ownership after exit. A stalled save is resolved by the player.
 async fn stop_and_wait(sessions: &Sessions, id: &str) -> Result<()> {
-    let child = sessions.child(id);
     sessions.stop(id, false)?;
-    let Some(child) = child else {
-        let deadline = Instant::now() + CLOSE_TIMEOUT;
-        while sessions.session_alive(id) {
-            if Instant::now() >= deadline {
-                bail!("游戏还未停止，已取消重新启动");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        return Ok(());
-    };
-    tokio::task::spawn_blocking(move || {
-        if !wait_exit(&child, CLOSE_TIMEOUT) {
-            tracing::warn!("游戏没有按时结束，改为强制结束");
-            super::kill(&child, true);
-            if !wait_exit(&child, KILL_TIMEOUT) {
-                anyhow::bail!("游戏进程仍未结束，已取消重新启动");
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("等待游戏结束失败")??;
-    sessions.mark_exited(id, Some("已停止".into()));
+    while sessions.session_alive(id) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+fn ensure_restart_safe(sessions: &Sessions, id: &str) -> Result<()> {
+    let inner = sessions.0.lock().unwrap();
+    anyhow::ensure!(!inner.closing, "启动器正在关闭，已取消重启");
+    let s = inner.list.iter().find(|s| s.id == id).context("找不到这个游戏")?;
+    anyhow::ensure!(!s.alive(), "请等待游戏退出后再试");
+    anyhow::ensure!(s.lifecycle.restart_safe(), "房间存档同步未确认，请核对存档后手动启动");
     Ok(())
 }
 
@@ -196,4 +198,32 @@ async fn restart_waits_for_cancelled_preparation() {
     sessions.finish_cancelled_preparation(&id);
     stop.await.unwrap();
     assert!(sessions.admit("next", "test", false).unwrap().is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropping_restart_while_waiting_does_not_relaunch() {
+    let sessions = Sessions::default();
+    let id = sessions.admit_room("test", "test", false).unwrap().unwrap();
+    sessions.set_relaunch(&id, Relaunch::Solo { version_id: "test".into() });
+    let restart = restart_with(&sessions, &id, |_| async { panic!("unexpected relaunch") });
+    assert!(tokio::time::timeout(Duration::from_millis(20), restart).await.is_err());
+    assert!(sessions.stop_requested(&id));
+    assert!(!sessions.views()[0].restarting);
+    sessions.finish_cancelled_preparation(&id);
+    assert!(sessions.successor(&id).is_none());
+    assert!(sessions.remove(&id).is_ok());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ended_game_still_checks_restart_safety() {
+    let sessions = Sessions::default();
+    let id = sessions.admit_room("test", "test", false).unwrap().unwrap();
+    sessions.set_relaunch(&id, Relaunch::Solo { version_id: "test".into() });
+    sessions.mark_exited(&id, None);
+    sessions.begin_close();
+    let result = restart_with(&sessions, &id, |_| async { panic!("unexpected relaunch") }).await;
+    assert!(result.unwrap_err().to_string().contains("关闭"));
+    assert!(!sessions.views()[0].restarting);
 }

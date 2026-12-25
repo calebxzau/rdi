@@ -10,6 +10,8 @@ pub mod restart;
 pub mod room;
 pub mod runtime;
 mod kotlin_migration;
+mod lifecycle;
+mod dm_ipc;
 pub mod window;
 #[cfg(test)]
 mod tests;
@@ -37,7 +39,7 @@ struct Session {
     room: bool,
     /// What `running_games.json` keeps while the process lives.
     record: Option<recovery::Entry>,
-    /// The in-game RMCP address, for the launcher MCP's game tools.
+    lifecycle: lifecycle::Lifecycle,
     ai: GameAi,
     /// How to start it again; `None` for save import marking launches.
     relaunch: Option<Relaunch>,
@@ -71,24 +73,9 @@ pub enum Relaunch {
 pub enum GameAi {
     /// Started without the RDI core (local packs) or with no RMCP (GTNH 1.7.10).
     Unsupported,
-    /// Started with the RDI core; the address line has not appeared yet.
     Waiting,
-    /// `http://127.0.0.1:<port>/mcp`.
-    Ready(String),
-}
-
-/// The game prints its RMCP address once at startup (`RDIMain`: `AI MCP URL: <url>`).
-pub const GAME_MCP_MARKER: &str = "AI MCP URL: ";
-
-/// The address in a game line, only when it is exactly `http://127.0.0.1:<port>/mcp`.
-pub fn game_mcp_url(line: &str) -> Option<String> {
-    let (_, rest) = line.split_once(GAME_MCP_MARKER)?;
-    let port = rest.trim_end().strip_prefix("http://127.0.0.1:")?.strip_suffix("/mcp")?;
-    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
-    Some(format!("http://127.0.0.1:{port}/mcp"))
+    Ready,
+    Disconnected,
 }
 
 impl Session {
@@ -116,6 +103,8 @@ pub struct SessionView {
 #[derive(Default)]
 struct Inner {
     list: Vec<Session>,
+    closing: bool,
+    server: Arc<tokio::sync::OnceCell<crate::ipc::IpcServer>>,
     // Surviving processes hold files but cannot be controlled by a new launcher.
     leases: Vec<recovery::Entry>,
     packs: PackLocks,
@@ -211,6 +200,7 @@ impl Sessions {
 
     fn admit_kind(&self, title: &str, version_id: &str, allow_duplicate: bool, room: bool) -> Result<Option<String>> {
         self.with(|inner| {
+            ensure!(!inner.closing, "启动器正在关闭");
             inner.packs.check(version_id, None)?;
             ensure!(!inner.leases.iter().any(|e| e.version_id.eq_ignore_ascii_case(version_id)), "请先关闭上次启动的游戏");
             ensure!(
@@ -234,6 +224,7 @@ impl Sessions {
                 cancel: Cancellation::default(),
                 room,
                 record: None,
+                lifecycle: Default::default(),
                 ai: GameAi::Unsupported,
                 relaunch: None,
                 restarting: false,
@@ -330,27 +321,6 @@ impl Sessions {
         });
     }
 
-    /// A line of the game's own output. The first valid RMCP address line of a game that waits
-    /// for one becomes its address; later lines (chat, mods) cannot change it.
-    pub fn game_line(&self, id: &str, line: impl Into<String>) {
-        let line = line.into();
-        let url = line.contains(GAME_MCP_MARKER).then(|| game_mcp_url(&line)).flatten();
-        self.with(|inner| {
-            if let Some(s) = inner.list.iter_mut().find(|s| s.id == id) {
-                if let Some(url) = url
-                    && s.ai == GameAi::Waiting
-                {
-                    s.ai = GameAi::Ready(url);
-                }
-                if s.console.len() >= MAX_LOG_LINES {
-                    s.console.pop_front();
-                }
-                s.console.push_back(line);
-            }
-        });
-    }
-
-    /// Marks a game about to start with the RDI core as one whose RMCP address will appear.
     pub fn expect_game_tools(&self, id: &str) {
         self.with(|inner| {
             if let Some(s) = inner.list.iter_mut().find(|s| s.id == id) {
@@ -417,7 +387,10 @@ impl Sessions {
             Ok::<_, anyhow::Error>(())
         })?;
         self.persist();
-        ensure!(!self.frozen(), "无法保存启动记录，已取消启动");
+        if self.frozen() {
+            self.mark_exited(id, Some("无法保存启动记录，已取消启动".into()));
+            anyhow::bail!("无法保存启动记录，已取消启动");
+        }
         Ok(())
     }
 
@@ -429,7 +402,7 @@ impl Sessions {
             tracing::warn!(pid, "读取游戏进程身份失败，取消启动");
         }
         let attached = self.with(|inner| match inner.list.iter_mut().find(|s| s.id == id) {
-            Some(s) if !s.stop_requested && identity.as_ref().is_some_and(|(start, name)| *start != 0 && !name.is_empty()) => {
+            Some(s) if (!s.stop_requested || (s.record.is_some() && !s.lifecycle.forced)) && identity.as_ref().is_some_and(|(start, name)| *start != 0 && !name.is_empty()) => {
                 s.child = Some(child.clone());
                 s.preparing = false;
                 s.record = Some(recovery::Entry {
@@ -451,7 +424,7 @@ impl Sessions {
                 return Some(child);
             }
         }
-        kill(&child, true);
+        kill(&child);
         if restart::wait_exit(&child, std::time::Duration::from_secs(5)) {
             self.mark_exited(id, Some("游戏启动已取消".into()));
         } else {
@@ -581,7 +554,11 @@ impl Sessions {
                 return None;
             }
             s.preparing = false;
-            s.exit_message = message;
+            s.lifecycle.refresh();
+            if let Some(server) = inner.server.get() { server.forget(id); }
+            if let Some(link) = s.lifecycle.link.take() { link.close(); }
+            let message = if s.lifecycle.forced && s.child.is_some() { Some("已强制结束".into()) } else { message };
+            s.exit_message = s.lifecycle.exit_message(message);
             s.ai = GameAi::Unsupported;
             s.child.take();
             Some(s.record.take().is_some())
@@ -605,22 +582,32 @@ impl Sessions {
 
     /// `McGameSession.requestStop`.
     pub fn stop(&self, id: &str, force: bool) -> Result<()> {
-        let (child, cancel) = self.with(|inner| {
+        let (child, cancel, managed) = self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id).context("该游戏已结束")?;
+            let managed = s.ai != GameAi::Unsupported || s.lifecycle.link.is_some();
+            s.lifecycle.forced |= force;
+            if !force {
+                s.lifecycle.refresh();
+                s.lifecycle.request(std::time::Instant::now());
+            }
             s.stop_requested = true;
-            Ok::<_, anyhow::Error>((s.child.clone(), s.cancel.clone()))
+            Ok::<_, anyhow::Error>((s.child.clone(), s.cancel.clone(), managed))
         })?;
         cancel.cancel();
         let Some(child) = child else { return Ok(()) };
-        kill(&child, force);
-        if !restart::wait_exit(&child, std::time::Duration::from_millis(if force || cfg!(windows) { 500 } else { 0 })) {
+        if !force {
+            if !managed { lifecycle::request_native_close(&child); }
+            return Ok(());
+        }
+        kill(&child);
+        if !restart::wait_exit(&child, std::time::Duration::from_millis(500)) {
             ensure!(
-                !force || !self.0.lock().unwrap().list.iter().any(|s| s.id == id && s.child.is_some()),
+                !self.0.lock().unwrap().list.iter().any(|s| s.id == id && s.child.is_some()),
                 "无法确认游戏退出，仍保留版本占用"
             );
             return Ok(());
         }
-        self.mark_exited(id, Some(if force { "已强制结束" } else { "已停止" }.into()));
+        self.mark_exited(id, Some("已强制结束".into()));
         Ok(())
     }
 
@@ -680,12 +667,6 @@ impl Sessions {
             s.restarting = true;
             Ok((relaunch, s.alive()))
         })
-    }
-
-    /// The child process of a running game, to wait for its exit.
-    fn child(&self, id: &str) -> Option<Arc<Mutex<std::process::Child>>> {
-        let inner = self.0.lock().unwrap();
-        inner.list.iter().find(|s| s.id == id)?.child.clone()
     }
 
     /// A restart that failed: the old game stays in the list as ended.
@@ -773,20 +754,8 @@ pub fn bounded_lines(lines: Vec<String>) -> Vec<String> {
     out.into()
 }
 
-/// Java's `destroy` asks the game to end (SIGTERM on macOS/Linux); `destroyForcibly` kills it.
-/// On Windows both terminate the process, as in Java.
-fn kill(child: &Arc<Mutex<std::process::Child>>, force: bool) {
+fn kill(child: &Arc<Mutex<std::process::Child>>) {
     let mut child = child.lock().unwrap();
-    #[cfg(unix)]
-    if !force {
-        let pid = child.id().to_string();
-        match std::process::Command::new("kill").args(["-TERM", &pid]).status() {
-            Ok(status) if status.success() => return,
-            Ok(status) => tracing::warn!(?status, "请求结束游戏失败，改为强制结束"),
-            Err(error) => tracing::warn!(%error, "请求结束游戏失败，改为强制结束"),
-        }
-    }
-    let _ = force;
     if let Err(error) = child.kill() {
         tracing::warn!(%error, "结束游戏进程失败");
     }
@@ -981,7 +950,7 @@ async fn run(deps: &Deps, session: &str, request: &LocalStart, account: &Account
         tracing::warn!(error = %format!("{error:#}"), version = %request.version_id, "旧版加载界面清理失败");
         sessions.append(session, format!("[RDI] 旧版加载界面清理失败: {error}"));
     }
-    let mut jvm: Vec<String> = snapshot.custom_jvm_args.iter().filter(|a| !is_window_jvm_arg(a)).cloned().collect();
+    let mut jvm: Vec<String> = snapshot.custom_jvm_args.iter().filter(|a| !is_window_jvm_arg(a) && !a.starts_with("-Drdi.ipc.")).cloned().collect();
     if let Some(jdwp) = &snapshot.jdwp_jvm_arg {
         jvm.push("-Xlog:os+exit=trace".into());
         jvm.push(jdwp.clone());
@@ -1022,7 +991,7 @@ async fn run(deps: &Deps, session: &str, request: &LocalStart, account: &Account
     if stopped() {
         return Ok(());
     }
-    spawn_and_watch(sessions, session, &command, &request.version_dir, &request.version_id, None, false)
+    spawn_and_watch(sessions, session, &command, &request.version_dir, &request.version_id, None, None)
 }
 
 /// The start of `launchInternal`: GTNH's lwjgl3ify mod into `mods`, then every library checked.
@@ -1039,17 +1008,16 @@ pub(crate) async fn check_launch(launch: &crate::mc_install::Launch, version_dir
 }
 
 /// Starts the command, attaches the process to the session and adds the exit line when it ends
-/// (`readProcessOutput`). A session stopped meanwhile kills the new process instead.
-/// `game_tools` (the MCP `game_tool_list`): the game runs the RDI core with RMCP, so its address line is awaited.
-fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], version_dir: &Path, version_id: &str, room_port: Option<u16>, game_tools: bool) -> Result<()> {
-    if game_tools {
-        sessions.expect_game_tools(session);
+/// A stop between spawning and attachment is delivered when the child becomes reachable.
+fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], version_dir: &Path, version_id: &str, room_port: Option<u16>, ipc: Option<(&str, &str)>) -> Result<()> {
+    if let Some((mc, loader)) = ipc {
+        sessions.expect_ipc(session, mc, loader, version_dir)?;
     }
     let (lines, id) = (sessions.clone(), session.to_owned());
     sessions.begin_spawn(session)?;
-    let started = mc_launch::spawn(command, version_dir, move |line| {
+    let started = mc_launch::spawn_game(command, version_dir, move |line| {
         if !line.is_empty() {
-            lines.game_line(&id, line);
+            lines.append(&id, line);
         }
     })
     .inspect_err(|_| sessions.mark_exited(session, Some("游戏启动失败".into())))?;
@@ -1057,6 +1025,11 @@ fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], versi
     let Some(child) = sessions.attach(session, started.child, room_port) else {
         anyhow::bail!("无法安全登记游戏进程，启动已取消");
     };
+    if ipc.is_some() {
+        if let Some(server) = sessions.0.lock().unwrap().server.get() { server.set_pid(session, pid); }
+    } else if sessions.stop_requested(session) {
+        lifecycle::request_native_close(&child);
+    }
     tracing::info!(pid, version = %version_id, "游戏已启动");
     let guard = sessions.clone();
     let (sessions, id) = (sessions.clone(), session.to_owned());
@@ -1075,6 +1048,15 @@ fn spawn_and_watch(sessions: &Sessions, session: &str, command: &[String], versi
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             };
+            // Drain the local socket before closing it. Process exit can beat the last read.
+            let link = sessions.0.lock().unwrap().list.iter().find(|s| s.id == id).and_then(|s| s.lifecycle.link.clone());
+            if let Some(link) = link {
+                let events = link.events();
+                for _ in 0..50 {
+                    if events.borrow().closed { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             let line = mc_launch::exit_line(status.and_then(|s| s.code()));
             sessions.append(&id, line.clone());
             sessions.mark_exited(&id, Some(line));
