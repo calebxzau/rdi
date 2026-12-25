@@ -12,6 +12,7 @@ pub struct ServerApi {
     base: Base,
     jwt: Option<String>,
     dm_list_enabled: bool,
+    pub(super) dm_routes: super::dm_route::Routes,
 }
 
 /// The server address, shared by every clone of one `ServerApi`, so a node entry that moves the
@@ -139,6 +140,7 @@ impl ServerApi {
             base: base.into(),
             jwt: None,
             dm_list_enabled: true,
+            dm_routes: Default::default(),
         })
     }
     /// A token-holding API for tests against a local server.
@@ -150,6 +152,7 @@ impl ServerApi {
             base: base.to_owned().into(),
             jwt: Some(jwt.into()),
             dm_list_enabled: true,
+            dm_routes: Default::default(),
         }
     }
     /// The current server address, such as `https://rdi.calebxzhou.cn:65331`.
@@ -473,6 +476,7 @@ pub(crate) mod tests {
                 base: base.into(),
                 jwt: Some("fake-token".into()),
                 dm_list_enabled: true,
+                dm_routes: Default::default(),
             },
             task,
         )
@@ -651,6 +655,7 @@ pub(crate) mod tests {
             base: format!("http://{addr}").into(),
             jwt: Some("fake".into()),
             dm_list_enabled: true,
+            dm_routes: Default::default(),
         };
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),
@@ -773,6 +778,7 @@ pub(crate) mod tests {
             base: base.into(),
             jwt: Some("fake".into()),
             dm_list_enabled: true,
+            dm_routes: Default::default(),
         };
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),

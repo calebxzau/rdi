@@ -55,13 +55,26 @@ object DmWorldSyncPolicyStore {
 data class DmConfig(
     val baseUri: URI,
     val worldSyncIntervalNanos: Long = DmWorldSyncTiming.DEFAULT_INTERVAL_NANOS,
+    val master: URI? = null,
+    val gateway: DmEndpoint? = null,
 ) {
+    // baseUri identifies the world and cache even when a transport fails over.
+    @Volatile
+    internal var transport: URI = master ?: baseUri
+        private set
+
+    internal fun useDirectMaster() {
+        transport = baseUri
+    }
+
     companion object {
         const val WORLD_SYNC_INTERVAL_PROPERTY = "rdi.dm.world-sync-interval-seconds"
 
         fun fromSystemProperty(
             value: String? = System.getProperty("rdi.dm.server"),
             intervalSeconds: String? = System.getProperty(WORLD_SYNC_INTERVAL_PROPERTY),
+            master: String? = System.getProperty("rdi.dm.master"),
+            gateway: String? = System.getProperty("rdi.dm.gateway"),
         ): Result<DmConfig?> = runCatching {
             val configuredInterval = parseWorldSyncInterval(intervalSeconds)
             val text = value?.trim().orEmpty()
@@ -72,7 +85,16 @@ data class DmConfig(
             require(!uri.host.isNullOrBlank()) { "DM服务器地址缺少主机名" }
             require(uri.query == null && uri.fragment == null) { "DM服务器地址不能包含查询参数或片段" }
             val path = uri.path.ifEmpty { "/" }.let { if (it.endsWith('/')) it else "$it/" }
-            DmConfig(uri.resolve(path), configuredInterval)
+            val accelerated = master?.let {
+                val url = URI(it)
+                require(url.scheme == "https" && !url.host.isNullOrBlank() && url.rawUserInfo == null &&
+                    (url.port == -1 || url.port in 1..65535)) { "DM加速地址无效" }
+                require(url.rawPath in listOf("", "/") && url.rawQuery == null && url.rawFragment == null) {
+                    "DM加速地址不能包含路径、查询参数或片段"
+                }
+                url.resolve("/")
+            }
+            DmConfig(uri.resolve(path), configuredInterval, accelerated, gateway?.let { DmEndpoint.parse(it).getOrThrow() })
         }
 
         private fun parseWorldSyncInterval(value: String?): Long {

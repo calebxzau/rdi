@@ -299,6 +299,7 @@ pub fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route("/info", get(info))
+        .route("/server-entry", get(server_entry))
         .merge(player_routes)
         .merge(session_routes)
         .merge(gateway_routes(&state))
@@ -373,7 +374,7 @@ async fn limit_anonymous(
     next: Next,
 ) -> HttpResponse {
     let path = request.uri().path();
-    if path == "/info"
+    if matches!(path, "/info" | "/server-entry")
         || request
             .extensions()
             .get::<axum::extract::MatchedPath>()
@@ -424,6 +425,39 @@ fn constant_time_eq(expected: &str, presented: &str) -> bool {
             .zip(presented.bytes())
             .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
             == 0
+}
+
+async fn server_entry(State(state): State<AppState>, request: Request) -> HttpResponse {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .and_then(|addr| match addr.ip().to_canonical() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        });
+    let host = request.uri().authority().cloned().or_else(|| {
+        request
+            .headers()
+            .get(header::HOST)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    });
+    let config = &state.config;
+    let entry = config.routing.select(
+        peer,
+        host.as_ref(),
+        tickets::unix_seconds(),
+        config.public_host.as_deref(),
+        config.tunnel_port,
+    );
+    let mut response = json(Response::ok(entry));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 async fn info(State(state): State<AppState>) -> HttpResponse {

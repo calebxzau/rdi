@@ -28,6 +28,24 @@ integration tests, set `DATABASE_URL` to an isolated local PostgreSQL 18 instanc
 with a test role that can create databases, and run `cargo test -- --include-ignored`.
 The fixtures apply the RDI account migration and the DM migrations in each test database.
 
+## Route selection
+
+Public `GET /server-entry` returns the independent DM master and gateway choices
+inside the standard envelope. The launcher fetches it from the direct address
+without credentials. For example, a peak-hour Mobile subscriber may receive
+
+```json
+{"code":0,"msg":"","data":{"master":{"url":"https://rdidmbk.calebxzhou.cn","accelerated":true},"gateway":{"id":1,"name":"联通移动加速","addr":"frp-leg.com:32847"}}}
+```
+
+`master.accelerated=false` keeps the canonical origin (the URL can be null on a
+legacy configuration). Gateway ID 0 uses the existing direct address from
+`/info`. The response is private and must not be cached by intermediary servers.
+See [routing settings](../dm-deploy/README.md#dm独立选路) for rule order and deployment.
+The binary embeds the local IPv4 XDB v3 file. To refresh it, copy the matching
+`server/master/src/main/resources/ip2region_v4.xdb` to this crate root, run
+the routing tests and rebuild. The Kotlin service is not queried for routing.
+
 ## HTTP contract
 
 The master advertises world checkpoint API version 3 in `GET /info`. Ordinary

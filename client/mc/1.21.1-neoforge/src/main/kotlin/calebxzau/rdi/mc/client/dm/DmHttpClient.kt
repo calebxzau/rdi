@@ -145,7 +145,7 @@ class DmHttpClient(
             .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
         val response = DmTransferRetry.send {
             if (stopped()) throw CancellationException("存档下载已取消")
-            client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            sendRequest(request, HttpResponse.BodyHandlers.ofInputStream())
         }
         var total = 0L
         DmDownloadStream(response.body(), ::stopped).use { input ->
@@ -164,7 +164,7 @@ class DmHttpClient(
         val query = request("hosts/$hostId/session/members/$playerId")
             .timeout(Duration.ofSeconds(5))
             .header("X-DM-Session", sessionId.toString()).GET().build()
-        val response = client.send(query, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(query, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         checkAuthenticated(response.statusCode())
         val envelope = JsonParser.parseString(response.body()).asJsonObject
         require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) {
@@ -224,7 +224,7 @@ class DmHttpClient(
 
     /** Tells the master this host is shutting down, so its guests wait for the final checkpoint. */
     fun announceLeaving(hostId: UUID, sessionId: UUID): Result<Unit> = runCatching {
-        val response = client.send(
+        val response = sendRequest(
             request("hosts/$hostId/leaving").header("X-DM-Session", sessionId.toString())
                 .timeout(Duration.ofSeconds(3)).POST(HttpRequest.BodyPublishers.noBody()).build(),
             HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
@@ -232,7 +232,7 @@ class DmHttpClient(
         parseResponse(response.body(), response.statusCode())
     }
 
-    /** Best of three round trips to the master, which runs next to the gateway. */
+    /** Best of three round trips to the selected DM master endpoint. */
     fun measureRttMillis(): Result<Int> = runCatching {
         (1..3).minOf {
             checkActive()
@@ -251,7 +251,7 @@ class DmHttpClient(
             .POST(HttpRequest.BodyPublishers.ofByteArray(payload)).build()
         checkActive()
         val started = System.nanoTime()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         checkActive()
         val elapsed = System.nanoTime() - started
         val received = parseResponse(response.body(), response.statusCode()).getAsJsonPrimitive("bytes")
@@ -266,13 +266,13 @@ class DmHttpClient(
     }
 
     private fun sendUploadJson(builder: HttpRequest.Builder): JsonObject {
-        val response = DmTransferRetry.send { client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
+        val response = DmTransferRetry.send { sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
 
     private fun sendCheckpointJson(builder: HttpRequest.Builder): JsonObject {
         checkActive()
-        val response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         checkActive()
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
@@ -304,7 +304,7 @@ class DmHttpClient(
 
     private fun getJson(request: HttpRequest.Builder): Result<JsonObject> = runCatching {
         checkActive()
-        val response = client.send(request.GET().build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(request.GET().build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         checkActive()
         parseResponse(response.body(), response.statusCode())
     }
@@ -324,7 +324,7 @@ class DmHttpClient(
             addProperty("playerId", playerId.toString())
             add("chunk", chunk.toJson())
         }.toString()
-        val response = client.send(
+        val response = sendRequest(
             request("hosts/$hostId/sync-chunks")
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(10))
@@ -348,7 +348,7 @@ class DmHttpClient(
         if (body == null) builder.method(method, HttpRequest.BodyPublishers.noBody())
         else builder.header("Content-Type", "application/json")
             .method(method, HttpRequest.BodyPublishers.ofString(body, Charsets.UTF_8))
-        val response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         parse(parseSyncResponse(response.body(), response.statusCode()))
     }
 
@@ -428,8 +428,37 @@ class DmHttpClient(
         addProperty("chunkZ", chunkZ)
     }
 
+    private fun <T> sendRequest(request: HttpRequest, handler: HttpResponse.BodyHandler<T>): HttpResponse<T> {
+        val accelerated = config.master ?: return client.send(request, handler)
+        val path = accelerated.relativize(request.uri())
+        if (path.isAbsolute || accelerated == config.baseUri) return client.send(request, handler)
+        val response = try {
+            client.send(request, handler)
+        } catch (error: java.io.IOException) {
+            checkActive()
+            if (error is java.nio.file.FileSystemException) throw error
+            config.useDirectMaster()
+            logger.warn("DM加速连接失败，切换直连", error)
+            // Only replay reads or failures before a connection was established.
+            // Checkpoint writes already have a receipt-aware retry path.
+            if (request.method() != "GET" && error !is java.net.ConnectException &&
+                error !is java.net.http.HttpConnectTimeoutException) throw error
+            null
+        }
+        if (response != null) {
+            if (response.statusCode() != 502 && response.statusCode() != 504) return response
+            config.useDirectMaster()
+            (response.body() as? java.io.InputStream)?.close()
+            // Let DmTransferRetry check the last receipt before retrying an upload.
+            if (request.method() != "GET") throw java.io.IOException("DM加速线路返回HTTP${response.statusCode()}，切换直连")
+        }
+        checkActive()
+        val direct = HttpRequest.newBuilder(request) { _, _ -> true }.uri(config.baseUri.resolve(path)).build()
+        return client.send(direct, handler)
+    }
+
     private fun request(path: String): HttpRequest.Builder = HttpRequest.newBuilder(
-        config.baseUri.resolve(path.trimStart('/')),
+        config.transport.resolve(path.trimStart('/')),
     ).timeout(Duration.ofSeconds(10))
 
     /** For routes any logged-in player may use; session routes prove themselves with their session id instead. */
@@ -449,7 +478,7 @@ class DmHttpClient(
 
     private fun checkpointJson(path: String, sessionId: UUID): JsonObject {
         val response = DmTransferRetry.send {
-            client.send(
+            sendRequest(
                 request(path).header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(10)).GET().build(),
                 HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
             )
@@ -523,6 +552,7 @@ class DmHttpClient(
     private fun JsonObject.intOrNull(name: String): Int? = get(name)?.takeUnless { it.isJsonNull }?.asInt
 
     private companion object {
+        val logger = org.slf4j.LoggerFactory.getLogger(DmHttpClient::class.java)
         // Credentials and endpoints belong to each request, only the transport is shared.
         val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
         const val SPEED_TEST_UPLOAD_BYTES = 512 * 1024

@@ -42,6 +42,7 @@ pub struct Config {
     pub world_checkpoint: WorldCheckpointLimits,
     pub public_host: Option<String>,
     pub tunnel_port: u16,
+    pub routing: std::sync::Arc<crate::routing::Routing>,
     pub ticket_keys: TicketKeys,
     /// The shared secret dm-gateway presents on `/gateway/*`.
     pub gateway_token: Option<String>,
@@ -60,6 +61,7 @@ impl Default for Config {
             world_checkpoint: WorldCheckpointLimits::default(),
             public_host: None,
             tunnel_port: 25566,
+            routing: Default::default(),
             ticket_keys: TicketKeys::default(),
             gateway_token: None,
             max_hosts_per_player: 5,
@@ -69,8 +71,14 @@ impl Default for Config {
 
 impl Config {
     pub fn from_settings(settings: dm_config::Settings) -> Result<Self> {
-        let db = settings.database;
         let master = settings.master;
+        let routing = crate::routing::Routing::new(
+            master.public_url,
+            master.acceleration,
+            settings.peak_hours,
+            settings.gateway.nodes,
+        )?;
+        let db = settings.database;
         let mut keys = TicketKeys::default();
         for key in settings.auth.ticket_public_keys {
             keys.add_base64(&key)?;
@@ -110,6 +118,7 @@ impl Config {
             tls: settings.tls.map(|t| (t.cert, t.key)),
             public_host: Some(settings.gateway.public_host),
             tunnel_port: settings.gateway.port,
+            routing: routing.into(),
             ticket_keys: keys,
             gateway_token: Some(settings.auth.gateway_token),
         })

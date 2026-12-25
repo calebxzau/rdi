@@ -12,6 +12,13 @@ Minecraft1.21.1 NeoForge客户端Mod负责创建和托管DM房间。`dm-master`�
 
 属性缺失、为空或格式无效时，不注册`/rdi host`命令，也不显示DM加入入口。客户端通过master的`GET /info`取得gateway的公网主机和隧道端口。
 
+启动器从直连DM Master的`GET /server-entry`获取两条独立线路，按需增加以下参数。
+
+- `-Drdi.dm.master=https://rdidmbk.calebxzhou.cn`用于DM HTTP请求和世界传输。原`rdi.dm.server`始终标识存档来源，测速缓存按实际线路区分。
+- `-Drdi.dm.gateway=frp-leg.com:32847`用于房主控制连接、数据连接和访客连接。Minecraft握手仍填写房间逻辑端口。房主重连时可回退到直连，访客在交给Minecraft前检查加速TCP端口，连接失败时改用直连。已建立的连接断开后仍需重新加入。
+
+旧启动器不传这两个参数时沿用原有直连逻辑。加速HTTP线路异常时，读取可回退直连，结果不确定的写入不直接重放，存档上传继续由原回执机制处理。
+
 ## 创建和托管
 
 从Slint启动1.21.1 NeoForge整合包的单机模式，进入世界后执行以下命令。房间名由玩家名和整合包名自动生成。

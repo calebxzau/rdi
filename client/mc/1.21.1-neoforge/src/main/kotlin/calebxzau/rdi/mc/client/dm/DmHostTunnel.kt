@@ -30,6 +30,7 @@ class DmHostTunnel internal constructor(
     /** The takeover claim to register with. The master drops it once hosting starts, so reconnects go without it. */
     private var claimId: UUID? = null,
     private val tickets: DmTicketSource = DmTickets,
+    private val direct: DmEndpoint = endpoint,
 ) {
     interface Listener {
         fun onReady(session: UUID, gamePort: Int)
@@ -98,8 +99,9 @@ class DmHostTunnel internal constructor(
 
     private fun supervise() {
         var retry = 0
+        var route = endpoint
         while (!closed.get()) {
-            val attempt = Attempt()
+            val attempt = Attempt(route)
             var installed = false
             synchronized(lifecycleLock) {
                 if (!closed.get()) {
@@ -123,6 +125,9 @@ class DmHostTunnel internal constructor(
                     val temporary = error is DmHttpStatusException &&
                         (error.status == 408 || error.status == 429 || error.status in 500..599)
                     if (error !is IOException && !temporary) throw error
+                    if (attempt.controlSocket != null && error is IOException && direct != endpoint) {
+                        route = if (route == endpoint) direct else endpoint
+                    }
                     retry = if (attempt.session != null) 1 else retry + 1
                     logger.warn("DM host connection failed for host {} (attempt {})", hostId, retry, error)
                     listener.onRetry(retry, error.message ?: error.javaClass.simpleName)
@@ -155,7 +160,7 @@ class DmHostTunnel internal constructor(
         val control = attempt.newSocket()
         attempt.controlSocket = control
         attempt.withSetupDeadline(control) {
-            control.connect(InetSocketAddress(endpoint.host, endpoint.port), 5000)
+            control.connect(InetSocketAddress(attempt.route.host, attempt.route.port), 5000)
         }
         if (!attempt.isOpen()) throw IOException("DM attempt closed while connecting")
         control.tcpNoDelay = true
@@ -236,7 +241,7 @@ class DmHostTunnel internal constructor(
             local.tcpNoDelay = true
             data = attempt.newSocket()
             attempt.withSetupDeadline(data) {
-                data.connect(InetSocketAddress(endpoint.host, endpoint.port), 5000)
+                data.connect(InetSocketAddress(attempt.route.host, attempt.route.port), 5000)
             }
             if (!attempt.isOpen()) throw IOException("DM attempt closed while connecting data tunnel")
             data.tcpNoDelay = true
@@ -320,7 +325,7 @@ class DmHostTunnel internal constructor(
         }
     }
 
-    private inner class Attempt {
+    private inner class Attempt(val route: DmEndpoint) {
         private val lock = Any()
         private val open = AtomicBoolean(true)
         private val sockets = ConcurrentHashMap.newKeySet<Socket>()

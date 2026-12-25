@@ -586,6 +586,95 @@ async fn info_is_public_and_tells_the_server_time(pool: sqlx::PgPool) {
     assert!((tickets::unix_seconds() - reported).abs() < 5);
 }
 
+#[tokio::test]
+async fn entry_uses_only_direct_peer_and_does_not_change_info() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let dir = tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.public_host = Some("direct.test".into());
+    config.tunnel_port = 15567;
+    config.routing = crate::routing::Routing::new(
+        Some("https://direct.test:15566".into()),
+        Some(dm_config::Acceleration {
+            url: "https://accelerated.test".into(),
+            enabled: true,
+            peak_hour_only: true,
+            excluded_carriers: vec!["电信".into()],
+        }),
+        (0..24).collect(),
+        vec![dm_config::GatewayNode {
+            id: 1,
+            name: "联通移动加速".into(),
+            addr: "frp-leg.com:32847".into(),
+            enabled: true,
+            carriers: vec!["联通".into(), "移动".into()],
+            provinces: vec![],
+            peak_hour_only: true,
+            match_outside_china: false,
+        }],
+    )
+    .unwrap()
+    .into();
+    let app = router(unit_state(config));
+    for (peer, host, accelerated, id) in [
+        ("221.179.38.7:23", "direct.test:15566", true, 1),
+        ("202.96.128.86:23", "direct.test:15566", false, 0),
+        ("223.5.5.5:23", "direct.test:15566", true, 0),
+        ("221.179.38.7:23", "accelerated.test", false, 0),
+        ("127.0.0.1:23", "direct.test:15566", false, 0),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/server-entry?myIp=221.179.38.7")
+                    .header(header::HOST, host)
+                    .header("X-Forwarded-For", "221.179.38.7")
+                    .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let entry = &body["data"];
+        assert_eq!(entry["master"]["accelerated"], accelerated);
+        assert_eq!(
+            entry["master"]["url"],
+            if accelerated {
+                "https://accelerated.test"
+            } else {
+                "https://direct.test:15566"
+            }
+        );
+        assert_eq!(entry["gateway"]["id"], id);
+        assert_eq!(
+            entry["gateway"]["addr"],
+            if id == 1 {
+                "frp-leg.com:32847"
+            } else {
+                "direct.test:15567"
+            }
+        );
+    }
+    let response = app
+        .oneshot(Request::builder().uri("/info").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"]["publicHost"], "direct.test");
+    assert_eq!(body["data"]["tunnelPort"], 15567);
+}
+
 async fn create_room(
     app: &Router,
     ticket: &str,

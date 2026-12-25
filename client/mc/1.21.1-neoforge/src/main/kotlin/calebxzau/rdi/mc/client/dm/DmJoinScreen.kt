@@ -117,7 +117,8 @@ internal class DmJoinScreen(
                 val joinTicket = DmTickets.joinTicket(id).getOrThrow()
                 val latestInfo = client.info().getOrThrow()
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
-                val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
+                val direct = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
+                val endpoint = config.gateway?.reachableOr(direct) ?: direct
                 JoinTarget(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,
                     endpoint.gameAddress(gamePort), joinTicket, null,

@@ -1,6 +1,10 @@
 package calebxzau.rdi.mc.client.dm
 
 import com.google.common.net.HostAndPort
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import org.slf4j.LoggerFactory
 
 data class DmEndpoint private constructor(
     val host: String,
@@ -22,6 +26,18 @@ data class DmEndpoint private constructor(
                 require(false) { "IPv6网关地址必须使用方括号" }
             }
             DmEndpoint(host, port, if (host.contains(':')) "[${host}]" else host)
+        }
+    }
+
+    /** Called on the join worker before Minecraft takes ownership of the guest socket. */
+    internal fun reachableOr(direct: DmEndpoint): DmEndpoint {
+        if (this == direct) return direct
+        return try {
+            Socket().use { it.connect(InetSocketAddress(host, port), 2000) }
+            this
+        } catch (error: IOException) {
+            LoggerFactory.getLogger(DmEndpoint::class.java).warn("DM加速网关不可达，切换直连", error)
+            direct
         }
     }
 

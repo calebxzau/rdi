@@ -45,7 +45,7 @@ internal class DmUploadSpeedCache(
     }
 
     private fun environmentKey(): String? = runCatching {
-        network()?.takeIf { it.isNotBlank() }?.let { digest("${cache.origin}\n$it") }
+        network()?.takeIf { it.isNotBlank() }?.let { digest("${cache.config.transport.normalize()}\n$it") }
     }.onFailure { logger.warn("Cannot identify the DM network environment", it) }.getOrNull()
 
     private fun read(environment: String): Long? = runCatching {

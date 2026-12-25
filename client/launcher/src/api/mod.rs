@@ -1,4 +1,5 @@
 pub mod dm;
+mod dm_route;
 pub mod model;
 pub mod server;
 pub mod sse;

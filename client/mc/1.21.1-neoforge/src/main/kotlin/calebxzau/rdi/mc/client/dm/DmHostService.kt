@@ -218,7 +218,8 @@ object DmHostService {
             hosting.cache.session.registrationBase(cancelled) {
                 DmHttpClient(hosting.config, cancelled = cancelled).getHost(hosting.hostId).getOrThrow().version()
             }
-        }, endpoint, hosting.hostId, targetPort, claimId = hosting.claimId, listener = object : DmHostTunnel.Listener {
+        }, hosting.config.gateway ?: endpoint, hosting.hostId, targetPort, direct = endpoint,
+            claimId = hosting.claimId, listener = object : DmHostTunnel.Listener {
             override fun onReady(session: UUID, gamePort: Int) {
                 onClient(minecraft, hosting) {
                     if (hosting.tunnel?.isReady(session) != true) return@onClient

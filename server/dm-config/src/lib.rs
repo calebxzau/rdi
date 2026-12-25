@@ -13,6 +13,8 @@ pub struct Settings {
     pub gateway: Gateway,
     pub auth: Auth,
     pub tls: Option<Tls>,
+    #[serde(default = "peak_hours")]
+    pub peak_hours: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +37,8 @@ pub struct Master {
     pub max_journal_mib: Option<u64>,
     pub max_sync_chunks: Option<usize>,
     pub max_hosts_per_player: Option<usize>,
+    pub public_url: Option<String>,
+    pub acceleration: Option<Acceleration>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +47,48 @@ pub struct Gateway {
     pub public_host: String,
     pub port: u16,
     pub master_url: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<GatewayNode>,
+}
+
+fn peak_hours() -> Vec<u8> {
+    (18..24).collect()
+}
+fn enabled() -> bool {
+    true
+}
+fn excluded_carriers() -> Vec<String> {
+    vec!["电信".into()]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acceleration {
+    pub url: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default = "enabled")]
+    pub peak_hour_only: bool,
+    #[serde(default = "excluded_carriers")]
+    pub excluded_carriers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayNode {
+    pub id: u32,
+    pub name: String,
+    pub addr: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub peak_hour_only: bool,
+    #[serde(default)]
+    pub carriers: Vec<String>,
+    #[serde(default)]
+    pub provinces: Vec<String>,
+    #[serde(default)]
+    pub match_outside_china: bool,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +154,33 @@ impl Settings {
                 line.unwrap_or(1)
             )
         })?;
+        ensure!(
+            s.peak_hours.iter().all(|h| *h < 24),
+            "peak_hours must be 0..23"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for node in &s.gateway.nodes {
+            ensure!(
+                node.id != 0 && ids.insert(node.id),
+                "gateway node IDs must be unique and positive (0 is direct)"
+            );
+            ensure!(
+                !node.name.trim().is_empty() && !node.addr.trim().is_empty(),
+                "missing gateway node name or address"
+            );
+            ensure!(
+                node.match_outside_china || !node.carriers.is_empty() || !node.provinces.is_empty(),
+                "gateway node {} has no selection rules",
+                node.id
+            );
+            ensure!(
+                node.carriers
+                    .iter()
+                    .chain(&node.provinces)
+                    .all(|s| !s.trim().is_empty()),
+                "empty gateway node filter"
+            );
+        }
         let db = &s.database;
         ensure!(
             !db.host.trim().is_empty()
@@ -179,6 +252,36 @@ mod tests {
             "https://example.org"
         );
         assert!(Settings::parse(&tls.replace("15566", "15568")).is_err());
+    }
+
+    #[test]
+    fn legacy_config_and_node_validation() {
+        let config = example();
+        let legacy = format!(
+            "{}[gateway]\npublic_host = 'local'\nport = 15567\n[auth]{}",
+            config
+                .split("public_url =")
+                .next()
+                .unwrap()
+                .split_once("[database]")
+                .unwrap()
+                .1,
+            config.split_once("[auth]").unwrap().1
+        );
+        let s = Settings::parse(&format!("[database]{legacy}")).unwrap();
+        assert!(s.gateway.nodes.is_empty() && s.master.acceleration.is_none());
+        assert_eq!(s.peak_hours, [18, 19, 20, 21, 22, 23]);
+        let node = config
+            .split_once("[[gateway.nodes]]")
+            .unwrap()
+            .1
+            .split_once("[auth]")
+            .unwrap()
+            .0;
+        assert!(Settings::parse(&format!("{config}\n[[gateway.nodes]]{node}")).is_err());
+        assert!(Settings::parse(&config.replace("id = 1", "id = 0")).is_err());
+        assert!(Settings::parse(&config.replace("22, 23", "22, 24")).is_err());
+        assert!(Settings::parse(&config.replace("provinces = []", "provinces = ['']")).is_err());
     }
 
     #[test]

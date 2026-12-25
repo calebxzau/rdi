@@ -4,6 +4,7 @@ pub mod http;
 pub mod model;
 pub mod mods;
 pub mod presence;
+mod routing;
 pub mod snapshot_io;
 pub mod store;
 pub mod sync_chunks;

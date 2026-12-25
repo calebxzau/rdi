@@ -798,8 +798,10 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
+    jvm.retain(|a| !a.starts_with("-Drdi.dm.master=") && !a.starts_with("-Drdi.dm.gateway="));
     jvm.push(dm_jvm_arg(&deps.install.server)?);
     if p.room.is_none() && (p.mc_version, p.loader) == ("1.21.1", "neoforge") && p.overrides.account.is_none() {
+        jvm.extend(deps.install.server.dm_route().await?.jvm_args());
         let context = serde_json::json!({
             "modpackId": uuid_of(&p.pack.id)?,
             "modpackName": p.pack.name,

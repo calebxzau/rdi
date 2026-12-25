@@ -91,16 +91,41 @@ impl Client {
         Ok(ticket)
     }
 
-    async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
-        let base = self.server().dm_base()?;
+    async fn dm_master(&self) -> Result<Option<String>> {
         #[cfg(test)]
-        let base = self.test_dm_base.as_deref().unwrap_or(&base);
-        let request = self.http.request(method, format!("{base}{path}")).timeout(Duration::from_secs(10));
-        let request = if let Some(body) = body { request.json(&body) } else { request };
+        if let Some(base) = &self.test_dm_base {
+            return Ok(Some(base.clone()));
+        }
+        Ok(self.server().dm_route().await?.master)
+    }
+
+    async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
+        let direct = self.server().dm_base()?;
+        let selected = self.dm_master().await?;
+        let base = selected.as_deref().unwrap_or(&direct);
+        let build = |base: &str| {
+            let request = self.http.request(method.clone(), format!("{base}{path}")).timeout(Duration::from_secs(10));
+            if let Some(body) = &body { request.json(body) } else { request }
+        };
         let ticket = self.dm_ticket(None).await?;
-        let response = request.try_clone().context("无法构建房间请求")?.bearer_auth(&ticket).send().await?;
+        let result = build(base).bearer_auth(&ticket).send().await;
+        let unavailable = match &result {
+            Ok(r) => matches!(r.status().as_u16(), 502 | 504),
+            Err(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+        };
+        let (base, response) = if base != direct && unavailable {
+            self.server().dm_master_failed(base).await;
+            // Do not replay a mutation whose outcome is unknown.
+            if method == Method::GET || result.as_ref().is_err_and(|e| e.is_connect()) {
+                (direct.as_str(), build(&direct).bearer_auth(&ticket).send().await?)
+            } else {
+                (base, result?)
+            }
+        } else {
+            (base, result?)
+        };
         let response = if response.status() == StatusCode::UNAUTHORIZED {
-            request.bearer_auth(self.dm_ticket(Some(&ticket)).await?).send().await?
+            build(base).bearer_auth(self.dm_ticket(Some(&ticket)).await?).send().await?
         } else {
             response
         };

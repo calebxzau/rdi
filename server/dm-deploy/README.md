@@ -45,6 +45,33 @@ ORDER BY created_at;
 4. 确保`master.data_dir`指向原存档目录且服务账号可写。核对上传、世界、日志增量、房间数量和同步区块上限。模板的`max_upload_mib`为256，省略时为512。用`/info`核对实际生效的存档限制。
 5. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径。同机部署省略`gateway.master_url`，启用TLS后网关默认连接`http://127.0.0.1:15568`。此端口固定绑定回环地址，只接受带令牌的网关接口，请保持端口空闲。异机部署可显式设置证书匹配的HTTPS地址。省略TLS段时仅监听原HTTP端口。
 
+## DM独立选路
+
+启动器向直连DM Master请求`GET /server-entry`。dm-master用TCP对端IPv4和内置的`ip2region_v4.xdb`判断运营商和地区。它只对与`master.public_url`匹配的直连入口做判断，忽略客户端提交的`myIp`和转发头。保持该入口直达dm-master，避免代理改写来源地址。无法识别地区、私网来源、非直连入口默认直连。原`/info`仍提供直连网关和存档协议参数。
+
+以下设置都在[配置模板](config.example.toml)中。测试环境请将公网域名替换为本地地址或省略选路设置。
+
+- 根级`peak_hours`使用北京时间的整数小时列表，必须写在第一个表之前。默认值为`[18, 19, 20, 21, 22, 23]`，可配置跨午夜时段，例如`[22, 23, 0, 1]`。
+- `master.public_url`为稳定的直连HTTPS地址，主机名和端口需与客户端请求一致。单个`[master.acceleration]`的`url`指定加速HTTPS入口，`enabled`可停用，`peak_hour_only`默认开启，`excluded_carriers`默认排除电信。未知运营商走直连。
+- `[gateway]`的`public_host`和`port`组成默认直连节点（ID 0）。`gateway.master_url`仅供网关向Master上报会话使用。多个`[[gateway.nodes]]`按书写顺序匹配，每个节点必须有唯一正整数ID、名称和公网TCP地址。`enabled`默认开启，`peak_hour_only`默认关闭。
+- `carriers`和`provinces`各自列表内为任选，两项同时配置时必须同时满足。省份按包含匹配，运营商可写“联通”或“中国联通”。列表为空表示该项不限。开启`match_outside_china`后，境外及港澳台可直接命中该节点，仍受时段限制。无地区和运营商条件的节点必须开启境外匹配。将更具体的规则写在通用规则之前。
+- 模板配置下，晚高峰全国联通和移动走`frp-leg.com:32847`，其他玩家走直连网关。Master另外判断非电信加速条件。所有Gateway地址须透传至**同一个**dm-gateway实例，所有Master入口须指向同一份服务和存档。
+
+例如仅让广西移动全天使用专用线路，可将下面的规则插入全国规则之前，替换示例域名后启用。
+
+```toml
+[[gateway.nodes]]
+id = 2
+name = "广西移动"
+addr = "gx.example.com:31000"
+enabled = false
+carriers = ["移动"]
+provinces = ["广西"]
+peak_hour_only = false
+```
+
+两程序共用严格校验的配置。启用新字段前一起更新dm-master和dm-gateway，旧配置可以继续直连。修改规则后重启dm-master，若改变网关监听或上报设置还需重启网关。回滚到旧二进制前同步恢复旧配置。启动器缓存选路结果60秒，缓存过期后查询失败则走直连。游戏在启动时接收选定线路，已建立的游戏连接不会随配置变更迁移。
+
 ## 维护窗口与发布
 
 生产变更须经所有者明确批准。协议有变化时，安排dm-master、网关和游戏Mod一起更新。先通知玩家保存并退出，等待上传完成，停止网关和dm-master，确认进程退出。备份数据库、存档及配置，检查新旧程序与数据格式的兼容性。
