@@ -2,7 +2,7 @@
   "mcpServers": {
     "slint-ui": {
       "type": "http",
-      "url": "http://127.0.0.1:5566/mcp"
+      "url": "http://127.0.0.1:5567/mcp"
     }
   }
 }
