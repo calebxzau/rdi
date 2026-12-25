@@ -4,6 +4,7 @@
 //! including the launcher's JVM defaults.
 pub mod gtnh;
 pub mod manifest;
+mod process_guard;
 #[cfg(test)]
 mod tests;
 
@@ -402,11 +403,30 @@ pub fn spawn_with_input(
     spawn_with(command, working_dir, std::process::Stdio::piped(), on_line)
 }
 
+/// Bind every game to the launcher lifetime, including local games without RDI Core.
+pub fn spawn_game(
+    command: &[String],
+    working_dir: &Path,
+    on_line: impl Fn(String) + Send + 'static,
+) -> Result<Started> {
+    start_process(command, working_dir, std::process::Stdio::null(), on_line, process_guard::spawn)
+}
+
 fn spawn_with(
     command: &[String],
     working_dir: &Path,
     stdin: std::process::Stdio,
     on_line: impl Fn(String) + Send + 'static,
+) -> Result<Started> {
+    start_process(command, working_dir, stdin, on_line, |mut process| process.spawn())
+}
+
+fn start_process(
+    command: &[String],
+    working_dir: &Path,
+    stdin: std::process::Stdio,
+    on_line: impl Fn(String) + Send + 'static,
+    create_child: fn(std::process::Command) -> std::io::Result<std::process::Child>,
 ) -> Result<Started> {
     let (reader, writer) = std::io::pipe().context("创建游戏输出管道失败")?;
     let mut process = std::process::Command::new(&command[0]);
@@ -422,9 +442,8 @@ fn spawn_with(
         // Java's ProcessBuilder does the same: no console window for the game.
         process.creation_flags(0x0800_0000);
     }
-    let child = process.spawn().with_context(|| format!("无法启动游戏进程: {}", command[0]))?;
-    // The Command still holds the write ends; drop it so the reader sees end of file.
-    drop(process);
+    // The spawner consumes the Command, closing its pipe writers before the reader starts.
+    let child = create_child(process).with_context(|| format!("无法启动游戏进程: {}", command[0]))?;
     std::thread::Builder::new()
         .name("mc-log-reader".into())
         .spawn(move || {
