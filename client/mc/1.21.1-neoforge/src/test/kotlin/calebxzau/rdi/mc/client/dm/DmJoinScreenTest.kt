@@ -9,6 +9,8 @@ import calebxzau.rdi.mc.client.syncchunk.SyncChunkIntegratedCommands
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import com.mojang.brigadier.CommandDispatcher
 import net.minecraft.SharedConstants
+import net.minecraft.client.gui.screens.DisconnectedScreen
+import net.minecraft.client.gui.screens.Screen
 import net.minecraft.commands.CommandBuildContext
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
@@ -27,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -34,6 +37,32 @@ class DmJoinScreenTest {
     private val id = UUID.fromString("019b93c4-7e00-7000-8000-000000000001")
     private fun host(state: String?, port: Int? = null, takeover: String? = null) =
         DmHostInfo(id, "房间", state, port, takeover = takeover)
+
+    @Test
+    fun returningToTheMenuKeepsTheSelectedHostWithoutAutomaticallyJoiningAgain() {
+        val parent = object : Screen(Component.empty()) {}
+        val launch = DmLaunch(id.toString())
+        assertEquals("进入房间", launch.label)
+        val first = assertIs<DmJoinScreen>(launch.screen(parent, automatic = true))
+        assertEquals(id, first.initialHostId)
+        assertEquals(launch, first.launch)
+        launch.remember(host("Offline"))
+        launch.remember(host("Online").copy(id = UUID(1, 2), name = "其他房间"))
+        assertEquals("进入房间 · 房间", launch.label)
+        assertNull(launch.screen(parent, automatic = true))
+        val retry = assertIs<DmJoinScreen>(launch.screen(parent))
+        assertEquals(id, retry.initialHostId)
+        assertEquals(launch, retry.launch)
+        assertNull(launch.screen(parent, automatic = true))
+        assertIs<DisconnectedScreen>(DmLaunch("invalid").screen(parent))
+    }
+
+    @Test
+    fun offlineHostOpensWithoutAskingForAnIdOrAnotherClick() {
+        val offline = host("Offline")
+        val result = DmAutoOpenService.waitForHost({ Result.success(offline) }, { error(it) }, sleep = { error("unexpected wait") })
+        assertTrue(result.canOfferTakeover())
+    }
 
     @Test
     fun onlyOnlineHostsWithAValidPortCanBeJoined() {
@@ -66,7 +95,7 @@ class DmJoinScreenTest {
         assertEquals(online, result)
         assertEquals(4, messages.size)
         assertTrue(messages.any { it.contains("保存") })
-        assertTrue(messages.any { it.contains("接管") })
+        assertTrue(messages.any { it.contains("自动进入") })
     }
 
     @Test

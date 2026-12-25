@@ -11,8 +11,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import static calebxzhou.rdi.mc.client.RDIMain.JOIN_BUTTON;
-import static calebxzhou.rdi.mc.client.RDIMain.layoutJoinButton;
+import static calebxzhou.rdi.mc.client.RDIMain.createHostButton;
 
 /**
  * calebxzhou @ 2025-04-15 10:32
@@ -30,7 +29,7 @@ public class mTitleScreen extends Screen {
     }
     @Inject(method = "createNormalMenuOptions", at = @At("HEAD"))
     private void RDI$AddMultiplayerButton(int y, int rowHeight, CallbackInfo ci) {
-        layoutJoinButton(this.width);
-        addRenderableWidget(JOIN_BUTTON);
+        var button = createHostButton(this, this.width);
+        if (button != null) addRenderableWidget(button);
     }
 }

@@ -172,14 +172,16 @@ class DmV3RecoveryTest {
     }
 
     @Test
-    fun escapeAndTimeoutCancelInsteadOfSelectingTheOtherButton() {
+    fun distinguishTimeoutFromCancelWithoutChoosingASave() {
         for (choice in DmWorldSession.Choice.entries) {
             val answer = CompletableFuture<DmWorldSession.Decision>()
             val screen = DmRecoveryScreen(choice) { answer.complete(it) }
             assertTrue(screen.keyPressed(256, 0, 0))
             assertEquals(DmWorldSession.Decision.Cancel, answer.getNow(null))
         }
-        assertEquals(DmWorldSession.Decision.Cancel, DmTakeoverService.awaitRecovery(CompletableFuture(), 0) { false })
+        assertFailsWith<DmTakeoverService.RecoveryTimedOut> {
+            DmTakeoverService.awaitRecovery(CompletableFuture(), 0) { false }
+        }
         assertFailsWith<java.util.concurrent.CancellationException> {
             DmTakeoverService.awaitRecovery(CompletableFuture(), 1_000_000_000L) { true }
         }

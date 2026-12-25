@@ -15,17 +15,17 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
-class DmJoinScreen(
+internal class DmJoinScreen(
     private val parent: Screen,
-    private val initialHostId: UUID? = null,
-    private var autoJoin: Boolean = false,
-    initialMessage: String = "",
-    private val waitForHost: Boolean = false,
-) : Screen(Component.literal("加入房间")) {
+    val launch: DmLaunch? = null,
+    val initialHostId: UUID? = launch?.id,
+) : Screen(Component.literal(launch?.label ?: "加入房间")) {
+    private var autoJoin = initialHostId != null
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
-    private lateinit var hostIdBox: EditBox
-    private var message = Component.literal(initialMessage)
+    private var hostIdBox: EditBox? = null
+    private var message = Component.empty()
+    private val joinLabel = if (launch != null) "重新进入" else "加入/重连"
     private var joinButton: Button? = null
     private var takeoverButton: Button? = null
     private var joining = false
@@ -35,19 +35,20 @@ class DmJoinScreen(
     @Volatile private var acceptedMods: String? = null
 
     override fun init() {
-        val previousId = if (::hostIdBox.isInitialized) hostIdBox.value else initialHostId?.toString()
-        hostIdBox = EditBox(font, width / 2 - 120, height / 2 - 30, 240, 20, Component.literal("房间ID"))
-        hostIdBox.visible = initialHostId == null
-        hostIdBox.setMaxLength(36)
-        previousId?.let { hostIdBox.value = it }
-        hostIdBox.setResponder {
-            forgetOfflineRoom()
-            acceptedMods = null
+        if (initialHostId == null) {
+            val box = EditBox(font, width / 2 - 120, height / 2 - 30, 240, 20, Component.literal("房间ID"))
+            box.setMaxLength(36)
+            hostIdBox?.let { box.value = it.value }
+            box.setResponder {
+                forgetOfflineRoom()
+                acceptedMods = null
+            }
+            box.setEditable(!joining)
+            hostIdBox = addRenderableWidget(box)
         }
-        hostIdBox.setEditable(!joining)
-        addRenderableWidget(hostIdBox)
-        joinButton = addRenderableWidget(Button.builder(Component.literal("加入/重连")) { join() }
-            .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build()).also { it.active = !joining }
+        joinButton = addRenderableWidget(Button.builder(Component.literal(joinLabel)) { join() }
+            .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build())
+        setJoining(joining)
         takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
             .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
             .also { it.visible = offlineRoom != null }
@@ -55,13 +56,13 @@ class DmJoinScreen(
             .bounds(width / 2 - 120, height / 2 + 59, 240, 20).build())
         if (autoJoin) {
             autoJoin = false
-            join(waitForHost)
+            join()
         }
     }
 
-    private fun join(wait: Boolean = false) {
+    private fun join() {
         if (joining) return
-        val id = runCatching { UUID.fromString(hostIdBox.value.trim()) }.getOrElse {
+        val id = initialHostId ?: runCatching { UUID.fromString(requireNotNull(hostIdBox).value.trim()) }.getOrElse {
             message = Component.literal("房间ID格式无效")
             return
         }
@@ -79,15 +80,18 @@ class DmJoinScreen(
         executor.submit {
             runCatching {
                 val client = DmHttpClient(config)
-                val host = if (wait) {
-                    DmAutoOpenService.waitForHost({ client.getHost(id) }, { update(token, it) })
+                val host = if (launch != null) {
+                    DmAutoOpenService.waitForHost(
+                        { client.getHost(id).onSuccess(launch::remember) },
+                        { update(token, it) },
+                    )
                 } else {
                     client.getHost(id).getOrThrow()
                 }
                 val gamePort = host.joinPort()
                 if (gamePort == null) {
                     if (host.canOfferTakeover()) {
-                        if (wait) {
+                        if (launch != null) {
                             Minecraft.getInstance().execute {
                                 if (generation.get() == token) DmTakeoverService.beginManual(id, config, parent)
                             }
@@ -148,8 +152,9 @@ class DmJoinScreen(
 
     private fun setJoining(value: Boolean) {
         joining = value
-        hostIdBox.setEditable(!value)
+        hostIdBox?.setEditable(!value)
         joinButton?.active = !value
+        joinButton?.visible = launch == null || !value
     }
 
     /** Compares the static registries with the room's; [ModCheck.detail] names the differing mods. */
@@ -172,7 +177,7 @@ class DmJoinScreen(
             difference.missing.isNotEmpty() -> "你的整合包缺少房间需要的Mod，无法加入。${mods.detail}"
             difference.changed.isNotEmpty() && acceptedMods != host.modFingerprint -> {
                 acceptedMods = host.modFingerprint
-                "这些Mod和房间里的版本不同，可能无法进入，再点一次「加入/重连」继续。${mods.detail}"
+                "这些Mod和房间里的版本不同，可能无法进入，再点一次「${joinLabel}」继续。${mods.detail}"
             }
             else -> null
         }
@@ -217,10 +222,11 @@ class DmJoinScreen(
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         // Screen.render draws the blurred background first; text drawn before it would be blurred too.
         super.render(guiGraphics, mouseX, mouseY, partialTick)
-        guiGraphics.drawCenteredString(font, title, width / 2, height / 2 - 86, 0xFFFFFF)
+        val heading = launch?.label?.let(Component::literal) ?: title
+        guiGraphics.drawCenteredString(font, heading, width / 2, height / 2 - 86, 0xFFFFFF)
         MultiLineLabel.create(font, Component.literal(DmSyncUi.keepNotice), width - 24)
             .renderCentered(guiGraphics, width / 2, height / 2 - 65, font.lineHeight, 0xFFCC66)
-        val messageY = if (hostIdBox.visible) height / 2 + 90 else height / 2 - 30
+        val messageY = if (hostIdBox != null) height / 2 + 90 else height / 2 - 30
         MultiLineLabel.create(font, message, width - 40).renderCentered(guiGraphics, width / 2, messageY)
     }
 

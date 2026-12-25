@@ -95,6 +95,17 @@ object DmTakeoverService {
     /** True when the takeover screen should offer "back" rather than "cancel". */
     val isFinished: Boolean get() = flow?.finished ?: true
 
+    val canRetryLaunch: Boolean get() {
+        val current = flow ?: return false
+        return current.finished && current.participant.hostId == DmAutoOpenService.launch?.id
+    }
+
+    fun retryLaunch(parent: Screen) {
+        if (!canRetryLaunch) return
+        cancel()
+        DmAutoOpenService.launch?.screen(parent)?.let(Minecraft.getInstance()::setScreen)
+    }
+
     /** True while this player hosts [hostId] because it won an election, not because it chose to. */
     fun isAutomatic(hostId: UUID): Boolean = flow?.let { it.parent == null && it.participant.hostId == hostId } ?: false
 
@@ -119,8 +130,8 @@ object DmTakeoverService {
         val candidateId = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
         val current = Flow(generation.incrementAndGet(), DmParticipantSession.Participant(hostId, config, candidateId), parent)
         flow = current
-        title = OFFLINE_TITLE
-        status = "正在申请接管房间…"
+        title = DmAutoOpenService.launch?.takeIf { it.id == hostId }?.label ?: OFFLINE_TITLE
+        status = "房间还没开放，正在为你打开…"
         logger.info("Taking over offline DM host {} from the join screen", hostId)
         Minecraft.getInstance().setScreen(DmTakeoverScreen(parent))
         executor.submit { run(current) }
@@ -218,11 +229,11 @@ object DmTakeoverService {
             failures = 0
             when (claim) {
                 is DmTakeoverClaim.Pending -> {
-                    status = "房主已离线，正在选择新房主…"
+                    status = "正在确认由谁打开房间…"
                     Thread.sleep(claim.retryAfterMs + 100)
                 }
                 is DmTakeoverClaim.Claimed -> {
-                    status = "其他玩家正在接管房间，稍后自动重连"
+                    status = "其他玩家正在打开房间，稍后会自动进入…"
                     if (!waitForNewHost(current, client)) return
                 }
                 DmTakeoverClaim.HostOnline -> {
@@ -274,7 +285,7 @@ object DmTakeoverService {
         }
         val renewer = executor.submit { renewLoop(current, client, attempt) }
         try {
-            status = "正在下载最新世界…"
+            status = "正在同步房间存档…"
             val mc = Minecraft.getInstance()
             val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.user.profileId)
             val cancelled = { !isCurrent(current) || attempt.claimLost }
@@ -335,7 +346,14 @@ object DmTakeoverService {
         } catch (error: Throwable) {
             renewer.cancel(true)
             if (!isCurrent(current) || current.attempt !== attempt) return false
+            if (error is RecoveryTimedOut) {
+                logger.info("Timed out waiting for a save choice for DM host {}", hostId)
+                release(current, client, claimId)
+                finish(current, "等了2分钟还没选择存档，已暂停进入。存档没有改动，请重新进入并选择存档。")
+                return false
+            }
             if (error is DmWorldSession.RecoveryCancelled) {
+                logger.info("Cancelled save recovery for DM host {}", hostId)
                 onClient(current) {
                     cancel()
                     val mc = Minecraft.getInstance()
@@ -382,6 +400,8 @@ object DmTakeoverService {
         else -> false
     }
 
+    internal class RecoveryTimedOut : TimeoutException()
+
     private fun chooseRecovery(
         current: Flow, choice: DmWorldSession.Choice, cancelled: () -> Boolean,
     ): DmWorldSession.Decision {
@@ -391,6 +411,7 @@ object DmTakeoverService {
         var previous: Screen? = null
         onClient(current) {
             if (answer.isDone || cancelled()) return@onClient
+            logger.info("Waiting for save choice {} for DM host {}", choice, current.participant.hostId)
             previous = mc.screen
             dialog = DmRecoveryScreen(choice) { answer.complete(it) }
             mc.setScreen(dialog)
@@ -409,7 +430,7 @@ object DmTakeoverService {
         val deadline = System.nanoTime() + timeoutNanos
         while (!cancelled()) {
             val remaining = deadline - System.nanoTime()
-            if (remaining <= 0) return DmWorldSession.Decision.Cancel
+            if (remaining <= 0) throw RecoveryTimedOut()
             try {
                 return answer.get(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS)
             } catch (_: TimeoutException) {
@@ -498,7 +519,7 @@ object DmTakeoverService {
     private fun reconnect(current: Flow) {
         onClient(current) {
             flow = null
-            Minecraft.getInstance().setScreen(DmJoinScreen(current.parent ?: TitleScreen(), current.participant.hostId, autoJoin = true))
+            Minecraft.getInstance().setScreen(DmJoinScreen(current.parent ?: TitleScreen(), initialHostId = current.participant.hostId))
         }
     }
 

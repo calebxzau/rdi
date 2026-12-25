@@ -13,8 +13,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import static calebxzhou.rdi.mc.client.RDIMain.JOIN_BUTTON;
-import static calebxzhou.rdi.mc.client.RDIMain.layoutJoinButton;
+import static calebxzhou.rdi.mc.client.RDIMain.createHostButton;
 
 /**
  * calebxzhou @ 2026-01-26 20:41
@@ -37,6 +36,14 @@ public class mMultiScreen extends Screen {
             )
     )
     private void RDI$UseLocalServerList(CallbackInfo ci) {
+        if (!DmUi.useLegacyHost()) {
+            // Hide stale launcher entries in memory only. Do not overwrite the player's servers.dat.
+            for (int i = servers.size() - 1; i >= 0; i--) {
+                var server = servers.get(i);
+                if ("127.0.0.1:55667".equals(server.ip)) servers.remove(server);
+            }
+            return;
+        }
         while (this.servers.size() > 0) {
             this.servers.remove(this.servers.get(0));
         }
@@ -46,10 +53,10 @@ public class mMultiScreen extends Screen {
 
     @Inject(method = "init", at = @At("TAIL"))
     private void RDI$JoinButton(CallbackInfo ci) {
-        layoutJoinButton(this.width);
-        this.addRenderableWidget(JOIN_BUTTON);
+        var button = createHostButton(this, this.width);
+        if (button != null) this.addRenderableWidget(button);
         if (DmUi.isEnabled()) {
-            this.addRenderableWidget(DmUi.createJoinButton(this.width));
+            this.addRenderableWidget(DmUi.createJoinButton(this.width, button != null));
         }
     }
 }

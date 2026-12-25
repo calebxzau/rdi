@@ -1,5 +1,7 @@
 package calebxzhou.rdi.mc.client
 
+import calebxzau.rdi.mc.client.dm.DmAutoOpenService
+import calebxzau.rdi.mc.client.dm.DmUi
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.media.MediaLibrary
 import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
@@ -15,6 +17,7 @@ import net.minecraft.commands.Commands
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.ConnectScreen
+import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.multiplayer.resolver.ServerAddress
@@ -54,9 +57,16 @@ class RDIMain {
                 thread.setDaemon(true)
                 thread
             })
-        @JvmField
-        var JOIN_BUTTON: Button =
-            Button.builder(Component.literal("进入地图 · " + RDI.HOST_NAME), Button.OnPress { _ ->
+        @JvmStatic
+        fun createHostButton(parent: Screen, screenWidth: Int): Button? {
+            val target = DmAutoOpenService.launch
+            if (target != null) {
+                return Button.builder(Component.literal(target.label)) {
+                    target.screen(parent)?.let(Minecraft.getInstance()::setScreen)
+                }.bounds(screenWidth / 2 - 100, 0, 200, 20).build()
+            }
+            if (!DmUi.useLegacyHost()) return null
+            return Button.builder(Component.literal("进入地图 · " + RDI.HOST_NAME)) {
                 val hp = HostAndPort.fromString(RDI.GAME_IP)
                 ConnectScreen.startConnecting(
                     TitleScreen(),
@@ -66,14 +76,7 @@ class RDIMain {
                     false,
                     null
                 )
-            }).bounds(100, 0, 200, 50).build()
-
-        @JvmStatic
-        fun layoutJoinButton(screenWidth: Int) {
-            JOIN_BUTTON.setX(screenWidth / 2 - 100)
-            JOIN_BUTTON.setY(0)
-            JOIN_BUTTON.setWidth(200)
-            JOIN_BUTTON.setHeight(20)
+            }.bounds(screenWidth / 2 - 100, 0, 200, 20).build()
         }
         @SubscribeEvent
         @JvmStatic

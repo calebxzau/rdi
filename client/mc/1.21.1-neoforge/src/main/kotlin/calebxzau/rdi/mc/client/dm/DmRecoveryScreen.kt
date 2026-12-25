@@ -39,7 +39,7 @@ internal class DmRecoveryScreen(
                 button("尝试抢救本机副本", Decision.RescueLocal)
             }
         }
-        button("取消接管", Decision.Cancel)
+        button("取消进入", Decision.Cancel)
     }
 
     override fun onClose() = decide(Decision.Cancel)
@@ -50,5 +50,7 @@ internal class DmRecoveryScreen(
         super.render(guiGraphics, mouseX, mouseY, partialTick)
         guiGraphics.drawCenteredString(font, title, width / 2, top, 0xFFFFFF)
         lines.renderCentered(guiGraphics, width / 2, top + 20, font.lineHeight, 0xAAAAAA)
+        guiGraphics.drawCenteredString(font, "请在2分钟内选择，超时会保留存档并停止进入。", width / 2,
+            top + lines.lineCount * font.lineHeight + 108, 0xAAAAAA)
     }
 }
