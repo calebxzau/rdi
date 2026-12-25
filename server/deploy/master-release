@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Run as rdi-deploy. Stop Master before overwriting its JAR."""
+"""Run as rdi-deploy. Live JAR replacement is allowed. Restart separately after verification."""
 import fcntl
 import hashlib
 import os

@@ -132,7 +132,8 @@ ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 master-status
 ```
 
 - `master-stage <sha256>` 从标准输入接收最多256MiB的Master JAR，校验后保存到`/var/lib/rdi-deploy/master/ihq.candidate.jar`。再次暂存会替换候选。
-- **发布和回滚前先停Master，确认成功后再启动。** `master-release <目标sha256> <当前sha256>`核对候选与现有文件，独立备份旧JAR至`/var/lib/rdi-deploy/master/archive/<当前sha256>.jar`，直接覆盖`/opt/rdi/master/ihq.jar`并回读校验。历史按内容去重，需自行管理磁盘占用。
+- **允许在Master运行中发布或回滚JAR。** `master-release <目标sha256> <当前sha256>`核对候选与现有文件，独立备份旧JAR至`/var/lib/rdi-deploy/master/archive/<当前sha256>.jar`，直接覆盖`/opt/rdi/master/ihq.jar`并回读校验。历史按内容去重，需自行管理磁盘占用。
+- 原地覆盖期间，运行中的JVM若仍需读取JAR，可能出现类或资源加载失败。写入期间不要重启。先用`master-status`确认磁盘上的`live`哈希和备份，再由管理员重启Master并验证接口。仅凭磁盘哈希无法判断新代码已生效。
 - `master-rollback <历史sha256> <当前sha256>`以同样方式恢复。写入报错会尝试恢复原文件。断电或进程被强制终止可能留下残缺JAR，此时用`master-status`读取最新的live哈希作为当前值，选择已知完好的历史版本回滚。以上操作不重启服务，不迁移数据库。
 - `server/master` 的 `出core` 任务会构建、暂存并立即发布。需要分阶段维护时单独使用上述命令。
 
