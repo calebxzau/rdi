@@ -173,7 +173,7 @@ public final class FrameCodec {
         return id;
     }
 
-    private static ByteBuffer name(String text) throws IOException {
+    static ByteBuffer name(String text) throws IOException {
         checkNameLength(text.length());
         ByteBuffer bytes = IpcMeta.encodeText(text);
         checkNameLength(bytes.remaining());
@@ -208,6 +208,12 @@ public final class FrameCodec {
             throw new IOException("Invalid IPC event");
         }
         IpcMeta.validateBody(meta.codec(), body);
+    }
+
+    static void validateEvent(Event event) throws IOException {
+        int topicLength = name(event.topic()).remaining();
+        validateEvent(event.meta(), event.body());
+        checkLength(4 + topicLength + event.body().length);
     }
 
     private static void validateRpc(IpcMeta meta, byte[] body) throws IOException {

@@ -39,8 +39,8 @@ public record IpcMeta(Codec codec, boolean more) {
         }
         switch (codec) {
             case RAW -> {}
-            case JSON -> decodeJson(ByteBuffer.wrap(body));
-            case JSON_BIN -> splitJsonBin(body);
+            case JSON -> validateJson(ByteBuffer.wrap(body));
+            case JSON_BIN -> validateJson(metadata(ByteBuffer.wrap(body)));
         }
     }
 
@@ -48,17 +48,22 @@ public record IpcMeta(Codec codec, boolean more) {
 
     /** The read-only binary view shares the supplied body. */
     public static JsonBin splitJsonBin(byte[] body) throws IOException {
-        if (body.length < Integer.BYTES || body.length > MAX_MESSAGE_BYTES) {
+        ByteBuffer bytes = ByteBuffer.wrap(body);
+        String json = decodeJson(metadata(bytes));
+        return new JsonBin(json, bytes.slice().asReadOnlyBuffer());
+    }
+
+    private static ByteBuffer metadata(ByteBuffer bytes) throws IOException {
+        if (bytes.remaining() < Integer.BYTES || bytes.remaining() > MAX_MESSAGE_BYTES) {
             throw new IOException("Invalid IPC JSON_BIN body length");
         }
-        ByteBuffer bytes = ByteBuffer.wrap(body);
         int length = bytes.getInt();
         if (length <= 0 || length > bytes.remaining()) {
             throw new IOException("Invalid IPC JSON_BIN metadata length");
         }
-        String json = decodeJson(bytes.slice(bytes.position(), length));
+        ByteBuffer json = bytes.slice(bytes.position(), length);
         bytes.position(bytes.position() + length);
-        return new JsonBin(json, bytes.slice().asReadOnlyBuffer());
+        return json;
     }
 
     public static byte[] joinJsonBin(String json, byte[] binary) throws IOException {
@@ -79,6 +84,23 @@ public record IpcMeta(Codec codec, boolean more) {
             throw new IOException("Empty IPC JSON");
         }
         return decodeText(bytes);
+    }
+
+    private static void validateJson(ByteBuffer bytes) throws IOException {
+        if (!bytes.hasRemaining()) {
+            throw new IOException("Empty IPC JSON");
+        }
+        var decoder = StandardCharsets.UTF_8.newDecoder();
+        var scratch = CharBuffer.allocate(Math.min(bytes.remaining(), 4096));
+        while (true) {
+            var result = decoder.decode(bytes, scratch.clear(), true);
+            if (result.isUnderflow()) {
+                return;
+            }
+            if (result.isError()) {
+                result.throwException();
+            }
+        }
     }
 
     static String decodeText(ByteBuffer bytes) throws IOException {
