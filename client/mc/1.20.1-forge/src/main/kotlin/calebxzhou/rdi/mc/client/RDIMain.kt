@@ -1,6 +1,7 @@
 package calebxzhou.rdi.mc.client
 
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
+import calebxzau.rdi.mc.ipc.GameIpc
 import calebxzau.mc.common2021.RdiBatchChannel
 import calebxzau.mc.common2021.RdiPacketRefChannel
 import calebxzau.mc.common2021.RdiZstdStreamChannel
@@ -51,10 +52,7 @@ class RDIMain {
         calebxzau.rdi.mc.client.syncchunk.SyncChunkForgeClient.register()
         calebxzau.rdi.mc.client.syncchunk.SyncChunkIntegratedForge.register()
         McpNetwork.register()
-        // Running from startup lets the AI help on menus too; the shutdown hook stops it on exit.
-        StandardMcpServer.start(McpGameImpl, null)
-            .onSuccess { port -> LogManager.getLogger("rdi").info("AI MCP URL: {}", StandardMcpServer.url(port)) }
-            .onFailure { error -> LogManager.getLogger("rdi").error("Failed to start the AI MCP server", error) }
+        GameIpc.start(McpGameImpl, "forge")
         LogManager.getLogger("rdi").info("❄❄❄❄❄❄❄❄RDI客户端核心模块已加载❄❄❄❄❄❄❄❄")
     }
 

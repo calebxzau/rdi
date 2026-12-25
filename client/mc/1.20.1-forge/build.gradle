@@ -81,12 +81,14 @@ apply from: '../../gradle/target-platform.gradle.kts'
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
+        languageVersion = JavaLanguageVersion.of(25)
     }
+    // Legacy Forge's reobfuscator cannot read Java 25 class files.
     sourceCompatibility = targetCompatibility = JavaVersion.VERSION_21
 }
 kotlin {
-    jvmToolchain(21)
+    jvmToolchain(25)
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
 }
 def mediaLibrary = file(providers.gradleProperty('rdi.media.path')
         .getOrElse('../../../common/media-rs/target/release/' + System.mapLibraryName('rdi_media')))
@@ -112,6 +114,7 @@ tasks.named('test', Test).configure {
 }
 
 sourceSets.main {
+    java.srcDir project(':c-mc-common').file('src/ipc/java')
     java.srcDir '../../../common/media-rs/java'
     kotlin.srcDir '../../../common/media-rs/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'

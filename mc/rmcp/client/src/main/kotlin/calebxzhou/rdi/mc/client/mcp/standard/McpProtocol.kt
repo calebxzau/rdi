@@ -11,6 +11,21 @@ import kotlinx.serialization.json.put
 object StandardMcpProtocol {
     const val PROTOCOL_VERSION = "2025-11-25"
 
+    /** Shared by the HTTP and game IPC transports. Notifications have no JSON-RPC response. */
+    fun handleJsonRpc(body: String, game: McpGameInterface): String? {
+        val request = JsonRpc.parseRequest(body).getOrElse { e ->
+            val rpcError = e as? JsonRpcException
+            return JsonRpc.encode(JsonRpc.error(null, rpcError?.code ?: JsonRpc.PARSE_ERROR, rpcError?.message ?: "parse error"))
+        }
+        return try {
+            handle(request, game)?.let(JsonRpc::encode)
+        } catch (e: JsonRpcException) {
+            JsonRpc.encode(JsonRpc.error(request.id, e.code, e.message, e.errorData))
+        } catch (e: Throwable) {
+            JsonRpc.encode(JsonRpc.error(request.id, JsonRpc.INTERNAL_ERROR, e.message ?: e.javaClass.simpleName))
+        }
+    }
+
     fun handle(request: JsonRpcRequest, game: McpGameInterface): JsonElement? {
         val result = when (request.method) {
             "initialize" -> initialize(game)

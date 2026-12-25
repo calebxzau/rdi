@@ -239,6 +239,10 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
                             .onFailure { logger.warn("DM pending upload did not verify", it) }
                         pool.active()
                         check(expected == null || verified.isSuccess) { "本机上传包已变化" }
+                        if (verified.isSuccess && expected == null) {
+                            DmIpc.inspect(cache, meta, Files.size(body))
+                            pool.active()
+                        }
                         if (verified.isSuccess && confirmChoice(Choice.CompleteUpload) == Decision.RestoreUpload) {
                             val target = verified.getOrThrow().delta.applyTo(latest).getOrThrow()
                             val fresh = scratch.resolve("world")

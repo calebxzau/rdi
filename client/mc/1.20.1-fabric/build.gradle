@@ -86,6 +86,7 @@ tasks.named('test', Test).configure {
 }
 
 sourceSets.main {
+    java.srcDir project(':c-mc-common').file('src/ipc/java')
     java.srcDir '../../../common/media-rs/java'
     kotlin.srcDir '../../../common/media-rs/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/client/kotlin'

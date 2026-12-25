@@ -76,7 +76,10 @@ class RdiWindowPropertiesTest {
     @Test
     fun `transparent PNG is decoded with alpha and both settings are applied`() {
         val pixel = 0x7f12ab34
-        System.setProperty("rdi.window.icon", writePng(pixel).toString())
+        val path = writePng(pixel)
+        val icon = readWindowIcon(Files.readAllBytes(path))
+        assertContentEquals(byteArrayOf(0x12, 0xab.toByte(), 0x34, 0x7f), icon.rgba)
+        System.setProperty("rdi.window.icon", path.toString())
         System.setProperty("rdi.window.title", "测试房间")
         applyProperties()
         assertEquals(listOf(pixel), icons)

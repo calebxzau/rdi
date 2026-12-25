@@ -81,19 +81,9 @@ object StandardMcpServer {
     }
 
     private fun handleJsonRpc(body: String): String? {
-        val request = JsonRpc.parseRequest(body).getOrElse { e ->
-            val rpcError = e as? JsonRpcException
-            return JsonRpc.encode(JsonRpc.error(null, rpcError?.code ?: JsonRpc.PARSE_ERROR, rpcError?.message ?: "parse error"))
-        }
         val currentGame = game
-            ?: return JsonRpc.encode(JsonRpc.error(request.id, JsonRpc.INTERNAL_ERROR, "game unavailable"))
-        return try {
-            StandardMcpProtocol.handle(request, currentGame)?.let(JsonRpc::encode)
-        } catch (e: JsonRpcException) {
-            JsonRpc.encode(JsonRpc.error(request.id, e.code, e.message, e.errorData))
-        } catch (e: Throwable) {
-            JsonRpc.encode(JsonRpc.error(request.id, JsonRpc.INTERNAL_ERROR, e.message ?: e.javaClass.simpleName))
-        }
+            ?: return JsonRpc.encode(JsonRpc.error(null, JsonRpc.INTERNAL_ERROR, "game unavailable"))
+        return StandardMcpProtocol.handleJsonRpc(body, currentGame)
     }
 
     private fun handleHttp(request: HTTPRequest, response: HTTPResponse) {

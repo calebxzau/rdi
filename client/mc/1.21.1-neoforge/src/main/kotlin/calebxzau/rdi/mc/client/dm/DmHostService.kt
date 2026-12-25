@@ -52,6 +52,12 @@ object DmHostService {
         @Volatile var leaving = false
     }
 
+    internal fun ipcSession(): DmIpc.Session? = active?.let {
+        DmIpc.Session(it.hostId, it.sessionId, it.generation, it.leaving, it.state)
+    }
+
+    internal fun hosting(): Boolean = active != null
+
     fun start(hostId: UUID): Result<Unit> {
         val minecraft = Minecraft.getInstance()
         if (active != null) return Result.failure(IllegalStateException("已经在开放房间"))

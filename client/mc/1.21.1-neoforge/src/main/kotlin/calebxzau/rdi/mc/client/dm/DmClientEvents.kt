@@ -97,6 +97,7 @@ class DmClientEvents {
         @JvmStatic
         fun onServerStopping(event: ServerStoppingEvent) {
             val server = event.server as? IntegratedServer ?: return
+            DmIpc.progress("saving_world")
             if (!DmHostService.isLeaving(server)) return
             DmHostService.announceLeaving(server)
             DmWorldCheckpointService.prepareFinal(server)
@@ -111,6 +112,8 @@ class DmClientEvents {
                 if (DmHostService.isLeaving(server)) {
                     DmWorldCheckpointService.runFinal(server)
                     DmHostService.finishLeaving(server)
+                } else {
+                    DmIpc.progress("finished", if (DmIpc.hosting()) "unknown" else "not_applicable")
                 }
             } finally {
                 DmStrictCaptureGuard.end(server)
@@ -121,6 +124,9 @@ class DmClientEvents {
         @JvmStatic
         fun onGameShuttingDown(@Suppress("UNUSED_PARAMETER") event: GameShuttingDownEvent) {
             onClientThread {
+                val mc = Minecraft.getInstance()
+                if (mc.singleplayerServer != null || DmIpc.hosting()) DmIpc.progress("saving_world")
+                else DmIpc.progress("finished", "not_applicable")
                 DmParticipantSession.stop()
                 DmTakeoverService.cancel()
                 leaveWorld()

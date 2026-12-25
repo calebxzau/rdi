@@ -18,12 +18,14 @@ import org.slf4j.LoggerFactory
 object RdiWindow {
     private val logger = LoggerFactory.getLogger("rdi-window")
     private var initialized = false
+    private var supportsIcon = false
     private var customTitle: String? = null
 
     @JvmStatic
     fun apply(window: Window, supportsIcon: Boolean) {
         if (initialized) return
         initialized = true
+        this.supportsIcon = supportsIcon
         RDI.applyWindowProperties(
             { path ->
                 if (supportsIcon) {
@@ -32,10 +34,7 @@ object RdiWindow {
                     logger.error("当前窗口平台不支持通过rdi.window.icon设置图标")
                 }
             },
-            { value ->
-                customTitle = value
-                window.setTitle(value)
-            },
+            { value -> setTitle(window, value) },
             { message, error -> logger.error(message, error) }
         )
     }
@@ -43,7 +42,13 @@ object RdiWindow {
     @JvmStatic
     fun getTitle(): String? = customTitle
 
-    private fun setIcon(window: Window, icon: WindowIcon) {
+    fun setTitle(window: Window, title: String) {
+        window.setTitle(title)
+        customTitle = title
+    }
+
+    internal fun setIcon(window: Window, icon: WindowIcon) {
+        check(supportsIcon) { "当前窗口平台不支持设置图标" }
         val pixels = MemoryUtil.memAlloc(icon.rgba.size)
         try {
             pixels.put(icon.rgba).flip()
@@ -60,8 +65,9 @@ object RdiWindow {
 
 internal class WindowIcon(val size: Int, val rgba: ByteArray)
 
-internal fun readWindowIcon(path: String): WindowIcon {
-    val bytes = Files.readAllBytes(Path.of(path))
+internal fun readWindowIcon(path: String): WindowIcon = readWindowIcon(Files.readAllBytes(Path.of(path)))
+
+internal fun readWindowIcon(bytes: ByteArray): WindowIcon {
     if (AvifCodec.isAvif(bytes)) {
         val image = Avif.decode(bytes, 8192, Avif.Source.STANDARD)
         val width = image.width()

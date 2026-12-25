@@ -1,6 +1,8 @@
 package calebxzau.rdi.mc.v20.fabric.mixin;
 
 import calebxzau.mc.common2021.RdiWindow;
+import calebxzau.rdi.mc.ipc.GameIpc;
+import net.minecraft.CrashReport;
 import calebxzau.rdi.media.MediaLibrary;
 import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
@@ -42,6 +44,32 @@ public abstract class mFabricStartupSound {
     @Inject(method = "onGameLoadFinished", at = @At("TAIL"))
     private void rdi$applyWindowProperties(CallbackInfo ci) {
         RdiWindow.apply(((Minecraft) (Object) this).getWindow(), !Minecraft.ON_OSX);
+        GameIpc.ready();
+    }
+
+    @Inject(method = "tick", at = @At("TAIL"))
+    private void rdi$publishGameState(CallbackInfo ci) {
+        GameIpc.tick();
+    }
+
+    @Inject(method = "crash", at = {
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 1),
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 2),
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 3)
+    })
+    private static void rdi$reportCrash(CrashReport report, CallbackInfo ci) {
+        var saved = report.getSaveFile();
+        GameIpc.crash(report.getTitle(), saved == null ? null : saved.getAbsolutePath().toString());
+    }
+
+    @Inject(method = "destroy", at = @At("HEAD"))
+    private void rdi$beginShutdown(CallbackInfo ci) {
+        GameIpc.progress("saving_world", "not_applicable", 0);
+    }
+
+    @Inject(method = "close", at = @At("TAIL"))
+    private void rdi$finishShutdown(CallbackInfo ci) {
+        GameIpc.progress("finished", "not_applicable", 0);
     }
 
     @Inject(method = "createTitle", at = @At("HEAD"), cancellable = true)

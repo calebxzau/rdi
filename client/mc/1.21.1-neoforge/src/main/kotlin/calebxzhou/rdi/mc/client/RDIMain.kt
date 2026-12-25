@@ -1,6 +1,8 @@
 package calebxzhou.rdi.mc.client
 
 import calebxzau.rdi.mc.client.dm.DmAutoOpenService
+import calebxzau.rdi.mc.client.dm.DmIpc
+import calebxzau.rdi.mc.ipc.GameIpc
 import calebxzau.rdi.mc.client.dm.DmUi
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.media.MediaLibrary
@@ -88,10 +90,7 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientSetup(event: FMLClientSetupEvent) {
-            // Running from startup lets the AI help on menus too; the shutdown hook stops it on exit.
-            StandardMcpServer.start(McpGameImpl, null)
-                .onSuccess { port -> LoggerFactory.getLogger(RDIMain::class.java).info("AI MCP URL: {}", StandardMcpServer.url(port)) }
-                .onFailure { error -> LoggerFactory.getLogger(RDIMain::class.java).error("Failed to start the AI MCP server", error) }
+            GameIpc.start(McpGameImpl, "neoforge", DmIpc::hosting, DmIpc::query)
             // Loading Opus the first time takes a while; keep it off the render thread and the first sound.
             Thread.ofPlatform().daemon().name("rdi-media-warmup").start {
                 runCatching { MediaLibrary.load() }.onFailure { error ->

@@ -213,9 +213,11 @@ object DmWorldCheckpointService {
      * this at most [FINAL_CHECKPOINT_MILLIS]; on failure the room keeps the previous checkpoint.
      */
     fun runFinal(owner: IntegratedServer) {
-        val current = binding?.takeIf { it.owner === owner } ?: return
+        val current = binding?.takeIf { it.owner === owner } ?: return DmIpc.progress("finished", "unknown")
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FINAL_CHECKPOINT_MILLIS)
+        var outcome = "failed"
         try {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FINAL_CHECKPOINT_MILLIS)
+            DmIpc.progress("final_sync", remainingMs = FINAL_CHECKPOINT_MILLIS)
             // Let the previous upload settle before building the final archive.
             while ((current.running != null || current.recovering) && System.nanoTime() < deadline) Thread.sleep(50)
             check(current.running == null && !current.recovering) { "上次同步尚未完成" }
@@ -227,9 +229,11 @@ object DmWorldCheckpointService {
             synchronized(monitor) { current.running = job }
             current.status = "正在上传最终存档"
             logger.info("Uploading the final DM checkpoint for {} before going offline", current.hostId)
+            outcome = "unknown"
             val upload = executor.submit { runJob(job) }
             try {
                 upload.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+                outcome = "confirmed"
             } catch (_: TimeoutException) {
                 job.cancelled.set(true)
                 upload.cancel(true)
@@ -248,6 +252,7 @@ object DmWorldCheckpointService {
                 )
             }
         } finally {
+            DmIpc.progress("finished", outcome)
             stop(owner)
         }
     }

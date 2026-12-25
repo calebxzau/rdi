@@ -2,7 +2,7 @@ package calebxzau.rdi.mc.v20.fabric
 
 import calebxzau.rdi.mc.v20.fabric.mcp.FabricMcpGame
 import calebxzhou.rdi.mc.common.RDI
-import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
+import calebxzau.rdi.mc.ipc.GameIpc
 import calebxzau.rdi.mc.client.chunkcache.ClientRegionZstd
 import calebxzau.rdi.mc.v20.fabric.network.FabricChunkCacheClient
 import calebxzau.rdi.mc.v20.fabric.network.FabricPacketExtensionsClient
@@ -19,9 +19,7 @@ class RDIFabricClient : ClientModInitializer {
         ClientRegionZstd.version()
         FabricRoomNetworking.register()
         FabricPacketExtensionsClient.register()
-        StandardMcpServer.start(FabricMcpGame, null)
-            .onSuccess { port -> logger.info("AI MCP URL: {}", StandardMcpServer.url(port)) }
-            .onFailure { error -> logger.error("Failed to start the AI MCP server", error) }
+        GameIpc.start(FabricMcpGame, "fabric")
         FabricChunkCacheClient.register()
         SyncChunkIntegratedFabric.register()
         logger.info("RDI Fabric client initialized for {} (Zstd magic {})", host, nativeMagic)

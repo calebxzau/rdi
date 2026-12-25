@@ -1,6 +1,9 @@
 package calebxzhou.rdi.mc.client.mixin;
 
 import calebxzau.mc.common2021.RdiWindow;
+import calebxzau.rdi.mc.ipc.GameIpc;
+import net.minecraft.CrashReport;
+import java.io.File;
 import org.lwjgl.glfw.GLFW;
 import calebxzhou.rdi.mc.client.RMcSessionService;
 import calebxzau.rdi.mc.client.preview.ItemPreviewExporter;
@@ -108,6 +111,22 @@ public class mGame {
         int platform = GLFW.glfwGetPlatform();
         RdiWindow.apply(((Minecraft) (Object) this).getWindow(),
                 platform == GLFW.GLFW_PLATFORM_WIN32 || platform == GLFW.GLFW_PLATFORM_X11);
+        GameIpc.ready();
+    }
+
+    @Inject(method = "tick", at = @At("TAIL"))
+    private void rdi$publishGameState(CallbackInfo ci) {
+        GameIpc.tick();
+    }
+
+    @Inject(method = "crash", at = {
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 1),
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 2),
+            @At(value = "INVOKE", target = "Lnet/minecraft/server/Bootstrap;realStdoutPrintln(Ljava/lang/String;)V", ordinal = 3)
+    })
+    private static void rdi$reportCrash(Minecraft minecraft, File gameDirectory, CrashReport report, CallbackInfo ci) {
+        var saved = report.getSaveFile();
+        GameIpc.crash(report.getTitle(), saved == null ? null : saved.toAbsolutePath().toString());
     }
 
     @Inject(method = "createTitle", at = @At("HEAD"), cancellable = true)
