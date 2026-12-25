@@ -1,0 +1,424 @@
+{
+  "vectors": [
+    {
+      "name": "hello_mc",
+      "file": "vectors/hello_mc.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "hello_launcher",
+      "file": "vectors/hello_launcher.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "ping",
+      "file": "vectors/ping.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "pong",
+      "file": "vectors/pong.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_json",
+      "file": "vectors/rpc_req_json.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_json",
+      "file": "vectors/rpc_resp_json.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_err",
+      "file": "vectors/rpc_err.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "event_json",
+      "file": "vectors/event_json.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "cancel",
+      "file": "vectors/cancel.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_raw",
+      "file": "vectors/rpc_req_raw.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_raw",
+      "file": "vectors/rpc_resp_raw.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_raw_empty",
+      "file": "vectors/rpc_req_raw_empty.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_raw_empty",
+      "file": "vectors/rpc_resp_raw_empty.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "event_raw_empty",
+      "file": "vectors/event_raw_empty.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_json_bin",
+      "file": "vectors/rpc_req_json_bin.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_json_bin",
+      "file": "vectors/rpc_resp_json_bin.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "event_json_bin",
+      "file": "vectors/event_json_bin.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "event_max_frame",
+      "file": "vectors/event_max_frame.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_max_method",
+      "file": "vectors/rpc_req_max_method.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "event_max_topic",
+      "file": "vectors/event_max_topic.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_err_max_code",
+      "file": "vectors/rpc_err_max_code.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_full",
+      "file": "vectors/rpc_req_full.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_full",
+      "file": "vectors/rpc_resp_full.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_req_more",
+      "file": "vectors/rpc_req_more.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "rpc_resp_more",
+      "file": "vectors/rpc_resp_more.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "chunk_more",
+      "file": "vectors/chunk_more.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "chunk_tail_full",
+      "file": "vectors/chunk_tail_full.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "chunk_tail_one",
+      "file": "vectors/chunk_tail_one.bin",
+      "kind": "valid"
+    },
+    {
+      "name": "len_zero",
+      "file": "vectors/len_zero.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "len_over_limit",
+      "file": "vectors/len_over_limit.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "len_unsigned_max",
+      "file": "vectors/len_unsigned_max.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "truncated_length",
+      "file": "vectors/truncated_length.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "truncated_packet_id",
+      "file": "vectors/truncated_packet_id.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "truncated_payload",
+      "file": "vectors/truncated_payload.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "trailing_bytes",
+      "file": "vectors/trailing_bytes.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "unknown_packet",
+      "file": "vectors/unknown_packet.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "reserved_packet",
+      "file": "vectors/reserved_packet.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "hello_short_version",
+      "file": "vectors/hello_short_version.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "hello_invalid_utf8",
+      "file": "vectors/hello_invalid_utf8.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "ping_truncated_nonce",
+      "file": "vectors/ping_truncated_nonce.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "pong_extra_byte",
+      "file": "vectors/pong_extra_byte.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "cancel_extra_byte",
+      "file": "vectors/cancel_extra_byte.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_id_zero_req",
+      "file": "vectors/req_id_zero_req.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_id_zero_resp",
+      "file": "vectors/req_id_zero_resp.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_id_zero_error",
+      "file": "vectors/req_id_zero_error.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_id_zero_chunk",
+      "file": "vectors/req_id_zero_chunk.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_id_zero_cancel",
+      "file": "vectors/req_id_zero_cancel.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "meta_reserved_08",
+      "file": "vectors/meta_reserved_08.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "meta_reserved_80",
+      "file": "vectors/meta_reserved_80.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "meta_reserved_codec",
+      "file": "vectors/meta_reserved_codec.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "event_more",
+      "file": "vectors/event_more.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "chunk_reserved_flags",
+      "file": "vectors/chunk_reserved_flags.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "method_empty",
+      "file": "vectors/method_empty.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "topic_empty",
+      "file": "vectors/topic_empty.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "code_empty",
+      "file": "vectors/code_empty.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "method_too_long",
+      "file": "vectors/method_too_long.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "topic_too_long",
+      "file": "vectors/topic_too_long.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "code_too_long",
+      "file": "vectors/code_too_long.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "method_truncated",
+      "file": "vectors/method_truncated.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "topic_invalid_utf8",
+      "file": "vectors/topic_invalid_utf8.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "error_invalid_utf8",
+      "file": "vectors/error_invalid_utf8.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_empty",
+      "file": "vectors/json_empty.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_invalid_utf8",
+      "file": "vectors/json_invalid_utf8.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_bin_short_prefix",
+      "file": "vectors/json_bin_short_prefix.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_bin_empty_metadata",
+      "file": "vectors/json_bin_empty_metadata.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_bin_truncated",
+      "file": "vectors/json_bin_truncated.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_bin_unsigned_max",
+      "file": "vectors/json_bin_unsigned_max.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "json_bin_invalid_utf8",
+      "file": "vectors/json_bin_invalid_utf8.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_short_more",
+      "file": "vectors/req_short_more.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "resp_short_more",
+      "file": "vectors/resp_short_more.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "chunk_short_more",
+      "file": "vectors/chunk_short_more.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "chunk_empty_tail",
+      "file": "vectors/chunk_empty_tail.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "req_oversized",
+      "file": "vectors/req_oversized.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "resp_oversized",
+      "file": "vectors/resp_oversized.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "chunk_oversized",
+      "file": "vectors/chunk_oversized.bin",
+      "kind": "invalid"
+    },
+    {
+      "name": "request_65537",
+      "file": "vectors/request_65537.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "response_131072",
+      "file": "vectors/response_131072.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "interleaved",
+      "file": "vectors/interleaved.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "json_bin_split_utf8",
+      "file": "vectors/json_bin_split_utf8.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "cancel_mid_request",
+      "file": "vectors/cancel_mid_request.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "cancel_after_request",
+      "file": "vectors/cancel_after_request.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "cancel_then_late_response",
+      "file": "vectors/cancel_then_late_response.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "orphan_chunk",
+      "file": "vectors/orphan_chunk.bin",
+      "kind": "sequence"
+    },
+    {
+      "name": "json_bin_overrun_after_reassembly",
+      "file": "vectors/json_bin_overrun_after_reassembly.bin",
+      "kind": "sequence"
+    }
+  ]
+}

@@ -12,11 +12,44 @@ repositories {
     mavenLocal()
     mavenCentral()
 }
-dependencies {
 
+sourceSets {
+    ipc
+    ipcTest {
+        compileClasspath += ipc.output
+        runtimeClasspath += ipc.output
+    }
 }
+
+dependencies {
+    ipcTestImplementation 'org.junit.jupiter:junit-jupiter-api:6.1.1'
+    ipcTestImplementation 'com.google.code.gson:gson:2.11.0'
+    ipcTestRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:6.1.1'
+    ipcTestRuntimeOnly 'org.junit.platform:junit-platform-launcher:6.1.1'
+}
+
 tasks.withType(JavaCompile).configureEach {
     options.encoding = "UTF-8"
+}
+
+tasks.named('compileIpcJava', JavaCompile) {
+    options.release.set(21)
+}
+
+tasks.register('ipcTest', Test) {
+    useJUnitPlatform()
+    testClassesDirs = sourceSets.ipcTest.output.classesDirs
+    classpath = sourceSets.ipcTest.runtimeClasspath
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    })
+    def vectors = layout.projectDirectory.dir('../../../common/ipc-vectors')
+    inputs.dir(vectors)
+    systemProperty 'rdi.ipc.vectors', vectors.asFile.absolutePath
+}
+
+tasks.named('check') {
+    dependsOn 'ipcTest'
 }
 
 // Keep build/libs intact for tooling. Only packCore produces distribution artifacts.

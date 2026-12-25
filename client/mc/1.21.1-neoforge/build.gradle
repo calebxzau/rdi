@@ -234,6 +234,7 @@ tasks.register('generateModMetadata', ProcessResources) {
 }
 
 sourceSets.named('main') {
+    java.srcDir project(':c-mc-common').file('src/ipc/java')
     java.srcDir '../../../common/media-rs/java'
     kotlin.srcDir '../../../common/media-rs/kotlin'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21/kotlin'

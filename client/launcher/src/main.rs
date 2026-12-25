@@ -58,6 +58,7 @@ mod media_library;
 mod java_runtime;
 mod mc_install;
 mod mc_launch;
+mod ipc;
 mod play;
 mod save_import;
 mod base_world;
