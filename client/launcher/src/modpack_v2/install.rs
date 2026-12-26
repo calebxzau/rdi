@@ -291,3 +291,36 @@ pub fn collect_dm(
     }
     Ok(false)
 }
+
+pub(super) fn install_new(
+    sessions: &Sessions,
+    versions: &Path,
+    manifest: &InstallManifest,
+    staging: &Path,
+) -> Result<PathBuf> {
+    let version = manifest.revision.version_id;
+    let main = main_dir(versions, version);
+    let id = main.file_name().unwrap().to_str().unwrap();
+    let _lease = sessions.reserve_pack_mutation(&[id], MutationKind::Install)?;
+    let _lock = lock(versions, version)?;
+    safe(versions, id)?;
+    ensure!(
+        !main.try_exists()?,
+        "该版本已安装或目录已存在，导入不会覆盖本地实例"
+    );
+    journal::apply(&main, manifest, &[staging], false, false)?;
+    Ok(main)
+}
+
+pub(super) fn recover_main(sessions: &Sessions, versions: &Path, version: Uuid) -> Result<()> {
+    let main = main_dir(versions, version);
+    if safe(&main, JOURNAL)?.try_exists()? {
+        let _lease = sessions.reserve_pack_mutation(
+            &[main.file_name().unwrap().to_str().unwrap()],
+            MutationKind::Install,
+        )?;
+        let _lock = lock(versions, version)?;
+        journal::recover(&main)?;
+    }
+    Ok(())
+}

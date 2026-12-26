@@ -25,6 +25,7 @@ mod packs;
 mod tasks;
 mod plaza;
 mod mod_cards;
+mod modpack_v2;
 mod content;
 mod rooms;
 mod rooms_ui;
