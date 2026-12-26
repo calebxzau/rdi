@@ -1,0 +1,16 @@
+[package]
+name = "rdi-modpack-archive"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crc32fast = "1"
+miniz_oxide = "=0.8.9"
+zstd = { version = "=0.13.3", default-features = false }
+
+zip = { version = "=2.4.2", default-features = false, features = ["zstd"] }
+
+[dev-dependencies]
+sha1 = "=0.10.7"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
