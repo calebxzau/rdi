@@ -117,7 +117,8 @@ impl Envelope {
         }
         Ok(())
     }
-    pub(crate) fn read_header(r: &mut impl ReadWire, ty: StreamType) -> Result<Self> {
+    /// Reads only the header. Payloads and the outer digest still require full decoding.
+    pub fn read_header(r: &mut impl ReadWire, ty: StreamType) -> Result<Self> {
         let magic = r.fixed::<5>()?;
         let upload = match ty {
             StreamType::Initial => {
@@ -181,7 +182,7 @@ impl Envelope {
         self.encode_with_frames(out, base, source, |_| Ok(None))
     }
 
-    pub(super) fn encode_with_frames(
+    pub fn encode_with_frames(
         &self,
         out: impl Write,
         base: Option<&Manifest>,
@@ -254,7 +255,21 @@ impl Envelope {
         input: impl Read,
         ty: StreamType,
         base: Option<&Manifest>,
+        lookup: impl FnMut(Key) -> Result<Vec<u8>>,
+        stage: impl FnMut(Key, &[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<Self> {
+        Self::decode_frames_checked(input, ty, base, lookup, |_| Ok(()), stage)
+    }
+
+    /// Validate the header and its base before allowing the caller to reserve
+    /// space or stage the target. An error after this callback leaves objects
+    /// eligible for reuse, but the caller must not publish the target yet.
+    pub fn decode_frames_checked(
+        input: impl Read,
+        ty: StreamType,
+        base: Option<&Manifest>,
         mut lookup: impl FnMut(Key) -> Result<Vec<u8>>,
+        prepare: impl FnOnce(&Self) -> Result<()>,
         mut stage: impl FnMut(Key, &[u8], Option<&[u8]>) -> Result<()>,
     ) -> Result<Self> {
         let limit = if ty == StreamType::Patch {
@@ -265,6 +280,7 @@ impl Envelope {
         let mut r = Hashed(input.take(limit + 1), Sha1::new());
         let header = Self::read_header(&mut r, ty)?;
         let records = header.records(base)?;
+        prepare(&header)?;
         let available = base_keys(base);
         for (i, (k, old)) in records.entries(base.map(|m| &m.records)).enumerate() {
             ensure!(r.var()? == i as u32, "payload order");
@@ -314,14 +330,14 @@ pub(super) fn checked(k: Key, bytes: Vec<u8>) -> Result<Vec<u8>> {
     k.1.verify(&bytes, None)?;
     Ok(bytes)
 }
-pub(super) fn unpack_full(frame: &[u8], size: usize) -> Result<Vec<u8>> {
+pub fn unpack_full(frame: &[u8], size: usize) -> Result<Vec<u8>> {
     ensure!(
         frame.get(4).is_some_and(|b| b & 4 != 0),
         "L7 frame checksum required"
     );
     unpack(frame, &[], size)
 }
-pub(super) fn full(k: Key, raw: &[u8]) -> Result<(u8, Vec<u8>)> {
+pub fn full(k: Key, raw: &[u8]) -> Result<(u8, Vec<u8>)> {
     if k.0 == Kind::Raw {
         return Ok((0, raw.to_vec()));
     }
@@ -354,14 +370,26 @@ pub fn write_world(
     Ok(())
 }
 pub fn read_world(
+    input: impl Read,
+    expected: Version,
+    stage: impl FnMut(Key, &[u8]) -> Result<()>,
+) -> Result<Manifest> {
+    read_world_staged(input, expected, |_| Ok(()), stage)
+}
+
+/// Stage a verified manifest before reading frames so that a later transfer
+/// can revalidate the target and reuse the fully decoded objects.
+pub fn read_world_staged(
     mut input: impl Read,
     expected: Version,
+    prepare: impl FnOnce(&Manifest) -> Result<()>,
     mut stage: impl FnMut(Key, &[u8]) -> Result<()>,
 ) -> Result<Manifest> {
     ensure!(input.fixed::<5>()? == *b"DMWD\x01", "DMWD header");
     let m = unpack_manifest(&input.blob(MAX_PACKED)?)?;
     check_id(m.host)?;
     ensure!(expected == m.version()?, "world version");
+    prepare(&m)?;
     let header = input.fixed::<5>()?;
     ensure!(
         header[..4] == ZSTD && header[4] & 4 != 0,

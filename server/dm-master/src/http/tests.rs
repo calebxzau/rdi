@@ -1588,6 +1588,9 @@ async fn cold_world_is_verified_on_first_read_after_gateway_reconnect(pool: sqlx
     use crate::v3::*;
     let (_dir, state) = auth_state(pool).await;
     let host = room_with_creator(&state, TEST_PLAYER).await;
+    // Startup recovery has exclusive access. Let the previous run's creation
+    // worker finish deleting its upload before simulating a cold restart.
+    assert_staging_empty(&state).await;
     let revision = state.worlds.latest(host).unwrap();
     let root = state.store.host_root(host);
     let interrupted = root.join(format!("transfer-{}", Uuid::now_v7()));

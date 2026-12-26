@@ -55,7 +55,10 @@ pub trait ReadWire: Read {
     fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
         let mut b = Vec::new();
         self.take(n as u64).read_to_end(&mut b)?;
-        ensure!(b.len() == n, "truncated field");
+        ensure!(
+            b.len() == n,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated field")
+        );
         Ok(b)
     }
     fn blob(&mut self, max: usize) -> Result<Vec<u8>> {
@@ -120,7 +123,7 @@ pub trait WriteWire: Write {
 impl<W: Write + ?Sized> WriteWire for W {}
 
 #[derive(Debug)]
-pub(super) struct PatchTooLarge;
+pub struct PatchTooLarge;
 
 impl std::fmt::Display for PatchTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,7 +175,7 @@ impl<W: Write> Write for Limited<W> {
     }
 }
 
-pub(super) fn pack(raw: &[u8], level: i32, dict: &[u8], max: usize) -> Result<Vec<u8>> {
+pub fn pack(raw: &[u8], level: i32, dict: &[u8], max: usize) -> Result<Vec<u8>> {
     let mut enc =
         zstd::stream::Encoder::with_dictionary(Limited::new(Vec::new(), max as u64), level, dict)?;
     enc.include_checksum(true)?;

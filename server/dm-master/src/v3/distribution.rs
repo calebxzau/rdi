@@ -1,6 +1,6 @@
 //! Readers and builders hold Arc<Revision> without holding the registry mutex.
 //! Retired revisions remain reachable by GC through Weak until their last reader exits.
-use super::{binary::*, storage::*, *};
+use super::{storage::*, *};
 use crate::snapshot_io::{atomic_write, cleanup_staging};
 use anyhow::{Context, Result, ensure};
 use sha1::{Digest, Sha1};

@@ -1,18 +1,12 @@
-//! DM v3 wire protocol. Decoders do not publish or mutate a world.
-mod binary;
+//! DM v3 server integration.
 pub mod distribution;
-mod manifest;
 pub mod storage;
-mod stream;
-mod sync;
 
-pub use binary::{ReadWire, WriteWire, raw_hash};
-pub use manifest::*;
-pub use stream::*;
-pub use sync::*;
+pub use rdi_dm::wire::*;
 
 #[cfg(test)]
 mod tests;
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Creation {

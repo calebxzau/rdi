@@ -355,7 +355,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
- "rapidhash",
+ "rdi-dm",
  "rustls",
  "serde",
  "serde_json",
@@ -370,7 +370,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
- "zstd",
 ]
 
 [[package]]
@@ -1270,6 +1269,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "rdi-dm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rapidhash",
+ "serde",
+ "serde_json",
+ "sha1",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]

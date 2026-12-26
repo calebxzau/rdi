@@ -101,7 +101,7 @@ impl Entries {
         r.end()?;
         Ok(Self { target, indices })
     }
-    pub(crate) fn keys(&self, m: &Manifest) -> Result<Vec<Key>> {
+    pub fn keys(&self, m: &Manifest) -> Result<Vec<Key>> {
         self.encode()?;
         check_id(m.host)?;
         ensure!(self.target == m.version()?, "target mismatch");
@@ -139,16 +139,29 @@ impl Entries {
         m: &Manifest,
         mut stage: impl FnMut(Key, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.receive_frames(r, m, |key, raw, _| stage(key, raw))
+    }
+
+    /// Also pass the complete, verified independent frame to an object cache.
+    pub fn receive_frames(
+        &self,
+        r: &mut impl Read,
+        m: &Manifest,
+        mut stage: impl FnMut(Key, &[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
         ensure!(r.byte()? == 1, "response version");
         for (&idx, k) in self.indices.iter().zip(self.keys(m)?) {
             ensure!(r.var()? == idx, "response order");
             let size = k.1.size as usize;
-            let data = match r.byte()? {
-                0 => r.blob(size)?,
-                1 => unpack_full(&r.blob(MAX_ENTRY)?, size)?,
+            let (data, frame) = match r.byte()? {
+                0 => (r.blob(size)?, None),
+                1 => {
+                    let frame = r.blob(MAX_ENTRY)?;
+                    (unpack_full(&frame, size)?, Some(frame))
+                }
                 _ => bail!("entry codec"),
             };
-            stage(k, &checked(k, data)?)?;
+            stage(k, &checked(k, data)?, frame.as_deref())?;
         }
         r.end()
     }

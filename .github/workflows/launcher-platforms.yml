@@ -35,6 +35,9 @@ on:
       - 'common/media-rs/**'
       - '.github/actions/build-media/**'
       - 'common/anvilrw-rs/**'
+      - 'common/dm-rs/**'
+      - 'common/dm-v3-vectors/**'
+      - 'common/dm-client-vectors/**'
       - '.github/workflows/launcher-platforms.yml'
 permissions:
   contents: read
@@ -104,6 +107,17 @@ jobs:
           print("update_e2e=" + json.dumps([e for e in update_e2e if keep(e)]))
           print("game=" + json.dumps([e for e in game if keep(e)]))
           EOF
+
+  dm:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: common/dm-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo test --locked --features client
 
   build-linux:
     if: inputs.os != 'macos'

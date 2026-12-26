@@ -1,0 +1,10 @@
+//! Client-side DM operations. The game adapter alone holds the live Minecraft world.
+use crate::wire::Key;
+use anyhow::Result;
+
+/// Read from verified cache objects or an isolated staging overlay.
+pub trait ObjectSource {
+    fn get(&self, key: Key) -> Result<Vec<u8>>;
+    /// Return the original complete Zstd frame for a region slot.
+    fn payload(&self, key: Key) -> Result<Vec<u8>>;
+}

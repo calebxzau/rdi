@@ -4,10 +4,10 @@
 
 ## 复测
 
-在 `server/dm-master` 下执行
+在 `common/dm-rs` 下执行共享协议测试
 
 ```sh
-cargo test --locked --lib v3
+cargo test --locked --lib wire
 ```
 
 在 `client/mc/1.21.1-neoforge` 下通过Windows PowerShell执行

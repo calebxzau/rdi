@@ -14,7 +14,7 @@ pub struct Version {
     pub cycle: Uuid,
     pub digest: Digest20,
 }
-pub(super) fn check_id(id: Uuid) -> Result<()> {
+pub(crate) fn check_id(id: Uuid) -> Result<()> {
     ensure!(
         id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122,
         "expected UUIDv7"
@@ -120,7 +120,7 @@ pub struct Delta {
     pub records: Records,
 }
 
-fn path(s: &str) -> Result<()> {
+pub(crate) fn path(s: &str) -> Result<()> {
     ensure!(
         !s.is_empty() && s.len() <= 1024 && s.split('/').count() <= 64,
         "path limits"
@@ -154,7 +154,7 @@ fn path(s: &str) -> Result<()> {
     Ok(())
 }
 impl Group {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.folder < 3 && [self.x, self.z].iter().all(|n| n.checked_mul(32).is_some()),
             "invalid group"
@@ -177,7 +177,7 @@ impl Group {
         }
         Ok(())
     }
-    fn kind(&self) -> Kind {
+    pub(crate) fn kind(&self) -> Kind {
         match self.folder {
             0 => Kind::Terrain,
             1 => Kind::Entities,
