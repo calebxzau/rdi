@@ -30,6 +30,8 @@ pub struct Version {
     pub uploader_id: Uuid,
     pub rev_id: i32,
     pub rev_uploader_id: Uuid,
+    pub uploader_name: String,
+    pub rev_uploader_name: String,
     pub loader_version: String,
     pub note: String,
     pub can_revise: bool,

@@ -57,7 +57,7 @@ fn discovery_and_initialization_share_one_catalog() {
     );
     assert_eq!(live.controller.agent().unwrap().detail, "qwen-code 1");
     let list = json!({"jsonrpc":"2.0","id":"r","method":"tools/list","params":{"_meta":{"progressToken":"test"}}});
-    assert_eq!(live.rpc(list.clone())["result"]["tools"].as_array().unwrap().len(), 31);
+    assert_eq!(live.rpc(list.clone())["result"]["tools"].as_array().unwrap().len(), 32);
     for version in ["", "2025-06-18"] {
         assert_eq!(
             live.send(list.to_string().into_bytes(), &[("Mcp-Protocol-Version", version)])
@@ -139,7 +139,7 @@ fn all_help_examples_match_public_schemas_and_round_trip() {
             );
         }
     }
-    assert_eq!((names.len(), ops.len()), (31, 52));
+    assert_eq!((names.len(), ops.len()), (32, 56));
     for args in [
         json!({"action":"search","platform":"mr","project_id":"Ab12","minecraft":"1.20.1","loader":"forge"}),
         json!({"action":"search","query":"x","draft_id":"draft-id"}),
@@ -208,7 +208,7 @@ fn game_discovery_and_dispatch_are_scoped_to_the_live_session() {
     for modern in [false, true] {
         let result = rpc(&live, modern, "tools/list", json!({}));
         let list = result["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 31 + 4);
+        assert_eq!(list.len(), 32 + 4);
         let get = |name: &str| list.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(get("game_screen_get")["annotations"]["readOnlyHint"], true);
         let control = get("game_screen_control");
@@ -245,7 +245,7 @@ fn game_discovery_and_dispatch_are_scoped_to_the_live_session() {
     assert_eq!(others.lock().unwrap().len(), 1);
     sessions.mark_exited(&one, None);
     sessions.mark_exited(&two, None);
-    assert_eq!(rpc(&live, false, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 31);
+    assert_eq!(rpc(&live, false, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 32);
 }
 
 #[test]

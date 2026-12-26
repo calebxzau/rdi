@@ -16,6 +16,7 @@ pub struct Input {
     pub work: PathBuf,
     pub mods: Vec<crate::pack_install::mods::Mod>,
     pub extras: Vec<extras::Content>,
+    pub matched_extras: Vec<super::super::reader::EmbeddedExtra>,
     pub state: super::State,
     pub version: String,
 }
@@ -31,6 +32,7 @@ impl Input {
             work: draft.work_dir.clone(),
             mods: pack.mods.clone(),
             extras: pack.loaded.extras.clone(),
+            matched_extras: pack.loaded.embedded_extras.clone(),
             state: draft.v2.clone().context("缺少V2草稿")?,
             version: draft.form.version.clone(),
         })
@@ -133,7 +135,23 @@ impl Input {
             "原始整合包已改变，请使用新文件重新建草稿和判别地图"
         );
         let scan = Scan::run(&self.id, &self.root, cancel)?;
-        let (worlds, files) = scan.select(&self.state.maps)?;
+        let (worlds, mut files) = scan.select(&self.state.maps)?;
+        // Recognised resource and shader packs remain in the private draft for
+        // editing. Only their verified platform reference belongs in the Rev.
+        let mut matched = std::collections::BTreeSet::new();
+        for extra in &self.matched_extras {
+            let path = self
+                .root
+                .join(crate::content_store::relative(&extra.source_relative)?);
+            crate::content_store::no_symlink_under(&self.root, &path)?;
+            ensure!(
+                hash(&path, Algorithm::Sha1, cancel)? == extra.sha1,
+                "已识别的平台文件发生变化 {}",
+                extra.source_relative
+            );
+            matched.insert(path);
+        }
+        files.retain(|(_, path)| !matched.contains(*path));
         ensure!(
             files.len() <= rdi_modpack::MAX_FILES,
             "覆盖文件数量{}超过上限{}",
@@ -142,19 +160,10 @@ impl Input {
         );
         let mut stage = Prepared::new(&self.work)?;
         let mut overlays = Vec::new();
-        let mut total = 0u64;
         for (path, file) in files {
             cancel.check()?;
             rdi_modpack::validate_path(path)?;
             let entry = stage.overlay(path, file, cancel)?;
-            total = total
-                .checked_add(entry.raw_size)
-                .context("覆盖文件大小溢出")?;
-            ensure!(
-                total <= rdi_modpack::DEFAULT_BYTES,
-                "覆盖文件总大小{total}超过上限{}",
-                rdi_modpack::DEFAULT_BYTES
-            );
             overlays.push(entry);
         }
         let loader = crate::mc_install::meta::loader("1.21.1", "neoforge")?;
@@ -175,7 +184,8 @@ impl Input {
                 files: overlays,
             },
         };
-        draft.validate(rdi_modpack::DEFAULT_BYTES)?;
+        // Only the DM master knows whether this exact publication has a higher allowance.
+        draft.validate(i64::MAX as u64)?;
         stage.draft = Some(draft);
         Ok(stage)
     }
@@ -247,7 +257,7 @@ impl Prepared {
                 zip_profile::install(
                     File::open(&store)?,
                     create(&target)?,
-                    rdi_modpack::DEFAULT_BYTES,
+                    zip_profile::MAX_STORE_BYTES,
                 )?;
                 zip_profile::compress(
                     File::open(&store)?,
@@ -266,7 +276,11 @@ impl Prepared {
             path: name.to_owned(),
             sha1: hash(&target, Algorithm::Sha1, cancel)?,
             raw_size: target.metadata()?.len(),
-            policy: Policy::Managed,
+            policy: if name.starts_with("saves/") {
+                Policy::IfMissing
+            } else {
+                Policy::Managed
+            },
         })
     }
 }

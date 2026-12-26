@@ -756,7 +756,7 @@ impl Drafts {
         let switching = !matches!(target, TargetChange::Keep);
         let (summary, current, revision, path, old_v2) = self.with(id, |draft| {
             draft.check_form_edit()?;
-            ensure!(!draft.tests.busy(), "请等待测试完成");
+            ensure!(draft.v2.is_none() || !draft.tests.busy(), "请等待测试完成");
             Ok((draft.summary.clone(), draft.form_state(), draft.form_revision, draft.path.clone(), draft.v2.is_some()))
         })?;
         let prepared = super::prepare_form(api, &summary, &current, &change, target).await?;
@@ -769,11 +769,11 @@ impl Drafts {
         self.with(id, |draft| {
             draft.check_form_edit()?;
             ensure!(draft.form_revision == revision, "上传信息已更改，请重新编辑");
-            ensure!(!draft.tests.busy(), "请等待测试完成");
+            ensure!((draft.v2.is_none() && route.is_none()) || !draft.tests.busy(), "请等待测试完成");
             if let Some(state) = &draft.v2 {
                 ensure!(state.publication.is_none(), "发布结果待确认，请重试提交");
             }
-            if switching || draft.v2.is_some() != route.is_some() {
+            if (switching && route.is_some()) || draft.v2.is_some() != route.is_some() {
                 ensure!(route.is_none() || draft.pack.as_ref().is_none_or(|p| p.server.is_none()), "请使用原始客户端包重新建立V2草稿");
                 let source_hash = draft.v2.as_ref().and_then(|state| state.source_hash.clone()).or(original);
                 draft.v2 = route.map(super::v2::State::new);

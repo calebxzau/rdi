@@ -181,3 +181,19 @@ fn lease_prevents_concurrent_updates() -> Result<()> {
     assert!(install(&root, &manifest, &root, false, &[]).is_err());
     Ok(())
 }
+
+#[test]
+fn import_cannot_replace_an_existing_instance() -> Result<()> {
+    let root = TestDir::new("mpv2-import-no-replace");
+    let versions = root.join("versions");
+    let staging = root.join("staging");
+    let rev = revision();
+    let m = manifest(rev, &[("config/settings.txt", b"new", Policy::Managed)]);
+    put(&staging, "config/settings.txt", b"new")?;
+    let sessions = Sessions::default();
+    let dir = install_new(&sessions, &versions, &m, &staging)?;
+    put(&dir, "config/settings.txt", b"edited")?;
+    assert!(install_new(&sessions, &versions, &m, &staging).is_err());
+    assert_eq!(fs::read(dir.join("config/settings.txt"))?, b"edited");
+    Ok(())
+}

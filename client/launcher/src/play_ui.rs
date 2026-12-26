@@ -37,7 +37,7 @@ impl PackUi {
             ui.set_action_error("找不到这个整合包，请刷新整合包列表".into());
             return;
         };
-        if crate::local_packs::remote_name(version_id).is_some() {
+        if crate::local_packs::remote_name(version_id).is_some() || crate::local_packs::v2_main(version_id) {
             self.native_play = Some(NativePlay {
                 version_id: version_id.into(),
                 name: String::new(),

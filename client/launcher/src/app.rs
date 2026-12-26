@@ -1097,6 +1097,7 @@ impl App {
         self.mine_refresh.sent(Instant::now());
         tracing::debug!(reset, seq = self.mine_seq, "Asking /host/my again");
         let (tx, epoch, seq) = (self.tx.clone(), self.epoch, self.mine_seq);
+        let sessions = self.pack_ui.borrow().play.clone();
         self.mine_job = Some(self.runtime.spawn(async move {
             tokio::join!(
                 async {
@@ -1105,6 +1106,15 @@ impl App {
                 },
                 async {
                     let result = fetch_dm_hosts(&api).await;
+                    if api.server().dm_list_enabled() && let Ok(rows) = &result {
+                        let hosts = rows.iter().map(|(h,_)|h.clone()).collect();
+                        let api = api.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = crate::modpack_v2::bindings::refresh(api,sessions,hosts).await {
+                                tracing::warn!(%error,"暂缓清理旧DM修订");
+                            }
+                        });
+                    }
                     let _ = tx.send(Event::DmHosts(epoch, seq, result));
                 }
             );

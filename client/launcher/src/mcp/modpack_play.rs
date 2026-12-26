@@ -8,6 +8,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
+use crate::modpack_v2::{self, catalog, install as instances};
+use uuid::Uuid;
 use serde_json::{Value, json};
 
 fn option(name: &str) -> (&'static str, &'static str) {
@@ -23,10 +25,12 @@ pub(super) fn schema(name: &str) -> Value {
     let mut schema = json!({
         "type": "object",
         "properties": {
-            "modpack_id": {"type": "string", "pattern": "^[0-9a-fA-F]{24}$", "description": "Full RDI modpack ID."},
+            "modpack_id": {"type": "string", "description": "V1 ObjectId or V2 UUID."},
+            "version_id":{"type":"string","description":"V2 version UUID. Use with rev_id to pin a revision."},
+            "rev_id":{"type":"integer","minimum":1,"maximum":i32::MAX},
             "version": {"type": "string", "minLength": 1, "description": "Exact published version name."}
         },
-        "required": ["modpack_id", "version"],
+        "required": ["modpack_id"],
         "additionalProperties": false
     });
     schema["properties"][flag] = json!({"type": "boolean", "default": false, "description": description});
@@ -61,17 +65,22 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     let (flag, _) = option(name);
     let fields = arguments.as_object().context("Expected an object.")?;
     for key in fields.keys() {
-        ensure!(matches!(key.as_str(), "modpack_id" | "version") || key == flag, "Unknown field {key} in {name}.");
+        ensure!(matches!(key.as_str(), "modpack_id" | "version" | "version_id" | "rev_id") || key == flag, "Unknown field {key} in {name}.");
     }
     let id = string_arg(arguments, "modpack_id")?.to_ascii_lowercase();
-    let version = string_arg(arguments, "version")?;
-    ensure!(version != "latest" && arguments["version"] == version, "Use the exact published version name.");
-    pack_install::check_ids(&id, version).map_err(|_| anyhow::anyhow!("Invalid modpack_id or version."))?;
     let enabled = match fields.get(flag) {
         Some(value) => value.as_bool().with_context(|| format!("{flag} must be a boolean."))?,
         None => false,
     };
 
+    if let Ok(pack) = Uuid::parse_str(&id) {
+        ensure!(pack.get_version_num() == 7, "V2 needs a UUIDv7.");
+        return v2(context,name,pack,arguments,enabled).await;
+    }
+    ensure!(!fields.contains_key("version_id") && !fields.contains_key("rev_id"), "V2 IDs cannot select a V1 version.");
+    let version = string_arg(arguments, "version")?;
+    ensure!(version != "latest" && arguments["version"] == version, "Use the exact published version name.");
+    pack_install::check_ids(&id, version).map_err(|_| anyhow::anyhow!("Invalid modpack_id or version."))?;
     let mut result = match name {
         "modpack_install" => install(context, &id, version, enabled).await?,
         "modpack_play" => play(context, &id, version, enabled).await?,
@@ -80,6 +89,53 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     result["modpack_id"] = json!(id);
     result["version"] = json!(version);
     Ok(result)
+}
+
+async fn v2(context:&Context, name:&str, pack:Uuid, args:&Value, enabled:bool) -> Result<Value> {
+    let version = args.get("version").map(|_|string_arg(args,"version")).transpose()?;
+    let id = args.get("version_id").map(|_|Uuid::parse_str(string_arg(args,"version_id")?).context("Invalid version_id")).transpose()?;
+    let number = args.get("rev_id").map(|n|n.as_i64().and_then(|n|i32::try_from(n).ok()).filter(|n|*n>0).context("Invalid rev_id")).transpose()?;
+    ensure!(number.is_none() || id.is_some(), "Specify version_id with rev_id.");
+    let account = super::tools::signed_in(context).await?;
+    let revision = if let (Some(version_id),Some(rev_id)) = (id,number) {
+        rdi_modpack::Revision{modpack_id:pack,version_id,rev_id}
+    } else {
+        let v = catalog::versions(&account.api,pack).await?.into_iter()
+            .find(|v|id.is_none_or(|id|id==v.version_id) && version.is_none_or(|n|n==v.name))
+            .context("No matching published V2 revision.")?;
+        rdi_modpack::Revision{modpack_id:pack,version_id:v.version_id,rev_id:v.rev_id}
+    };
+    let m = modpack_v2::manifest(&account.api,revision,None).await?;
+    ensure!(version.is_none_or(|n|n==m.version_name),"The version name does not match the V2 revision.");
+    let dir = instances::main_dir(&context.versions,revision.version_id);
+    let mut out = if let Some(task) = context.tasks.active(&crate::plaza::v2::task_key(revision)) {
+        json!({"result":"installing","task_id":task})
+    } else if name == "modpack_install" {
+        let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
+        ensure!(kit.api.uid()?==account.api.uid()?,"Account changed.");
+        let deps = tokio::task::spawn_blocking(kit.deps).await?;
+        let task = crate::plaza::v2::start(kit.api,deps,m.clone())?;
+        json!({"result":"started","task_id":task})
+    } else if !instances::installed(&dir)?.is_some_and(|local| local.revision==revision && local.content==m.content) {
+        json!({"result":"need_install"})
+    } else if (context.java)()==java_runtime::State::Missing {
+        json!({"result":"java_missing"})
+    } else {
+        let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
+        ensure!(kit.api.uid()?==account.api.uid()?,"Account changed.");
+        let request = SoloStart {version_id:format!("v2-{}",revision.version_id),window:kit.window,allow_duplicate:enabled};
+        let deps=tokio::task::spawn_blocking(kit.deps).await?;
+        match room::start_revision(&deps,request,&m,None).await? {
+            Admitted::Duplicate => json!({"result":"duplicate"}),
+            Admitted::Started(session) => json!({"result":"started","session":session}),
+        }
+    };
+    out["modpack"]=json!(m.name);
+    out["modpack_id"]=json!(pack);
+    out["version"]=json!(m.version_name);
+    out["version_id"]=json!(revision.version_id);
+    out["rev_id"]=json!(revision.rev_id);
+    Ok(out)
 }
 
 async fn install(context: &Context, id: &str, version: &str, include_extras: bool) -> Result<Value> {

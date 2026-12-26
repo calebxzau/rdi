@@ -1,5 +1,5 @@
-//! Host identity selects the service. DM host IDs stay UUIDs, while their modpacks
-//! use the same ObjectId, version directory and install tasks as traditional hosts.
+//! Host identity selects the service. A DM host can pin an immutable V2 revision.
+use crate::modpack_v2::{self,install as instances};
 use super::tools::{self, Context, HostId, NOT_SIGNED_IN, bool_arg, string_arg};
 use crate::api::{Client, dm};
 use crate::dm::capabilities;
@@ -174,6 +174,22 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
         HostId::Dm(id) => {
             let (host, pack) = dm_pack(&kit.api, id).await?;
             ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
+            if let Some(r) = host.revision()? {
+                ensure!(!include_extras && update == pack_install::Update::default(), "DM修订不支持迁移单人存档或替换其他版本");
+                let key = dm_task(r);
+                if let Some(task) = deps.tasks.active(&key) { return Ok(json!({"result":"installing","task_id":task})); }
+                let task = deps.tasks.begin(format!("安装房间整合包 {} Rev{}",pack.name,r.rev_id),key).context("正在安装房间整合包")?;
+                let run = task.id().to_owned();
+                tokio::spawn(async move {
+                    let result = async {
+                        let m = modpack_v2::manifest(&kit.api, r, Some(id)).await?;
+                        modpack_v2::install_online(&kit.api,&deps,&m,Some(id),&task.cancel).await?;
+                        Ok(())
+                    }.await;
+                    task.complete(result);
+                });
+                return Ok(json!({"result":"started","task_id":run,"modpack":pack.name,"modpack_version":host.pack_ver,"rev_id":r.rev_id}));
+            }
             match pack_install::state(&deps, &pack.id, &host.pack_ver) {
                 pack_install::State::Installed => room::PackCheck::Installed,
                 pack_install::State::Installing(task) => room::PackCheck::Installing(task),
@@ -217,6 +233,10 @@ fn dm_summary(host: &dm::Host, pack: Option<&Brief>) -> Value {
     })
 }
 
+fn dm_task(r:rdi_modpack::Revision) -> String {
+    format!("dm-modpack-v2-{}-{}",r.version_id,r.rev_id)
+}
+
 async fn dm_list(api: &Client) -> Result<Value> {
     let hosts = api.dm_hosts().await?.into_iter().map(|host| {
         let id = match room::dm_pack_id(&host) {
@@ -228,7 +248,7 @@ async fn dm_list(api: &Client) -> Result<Value> {
         };
         (host, id)
     }).collect::<Vec<_>>();
-    let ids: HashSet<_> = hosts.iter().filter_map(|(_, id)| id.as_ref()).collect();
+    let ids: HashSet<_> = hosts.iter().filter(|(h,_)| h.modpack_source==rdi_modpack::Source::V1).filter_map(|(_, id)| id.as_ref()).collect();
     let mut packs = HashMap::new();
     if !ids.is_empty() {
         match api.post::<Vec<Brief>>("/modpack/infos", &json!(ids)).await {
@@ -236,10 +256,21 @@ async fn dm_list(api: &Client) -> Result<Value> {
             Err(error) => tracing::warn!(%error, "Cannot load DM modpacks"),
         }
     }
+    for (host,id) in &hosts {
+        if let (Ok(Some(r)),Some(id)) = (host.revision(),id) && !packs.contains_key(id) {
+            match modpack_v2::manifest(api,r,Some(host.id)).await {
+                Ok(m) => { packs.insert(id.clone(), room::v2_brief(&m)); }
+                Err(e) => tracing::warn!(%e,host=%host.id,"Cannot load DM revision"),
+            }
+        }
+    }
     let mut missing = 0;
     let rows = hosts.into_iter().map(|(host, id)| {
         let pack = id.as_ref().and_then(|id| packs.get(id));
         let mut row = dm_summary(&host, pack);
+        row["modpack_source"] = json!(host.modpack_source);
+        row["version_id"] = json!(host.modpack_version_id);
+        row["rev_id"] = json!(host.modpack_rev_id);
         row["member_count"] = json!(host.member_count);
         row["modpack_version"] = json!(host.pack_ver);
         if let Some(id) = id {
@@ -265,14 +296,20 @@ async fn dm_pack(api: &Client, id: Uuid) -> Result<(dm::Host, Brief)> {
     let host = api.dm_host(id).await.context("获取DM房间信息失败")?;
     ensure!(host.id == id, "DM房间编号与请求不符");
     let pack_id = room::dm_pack_id(&host)?;
-    let pack = room::pack_brief(api.server(), &pack_id).await?;
+    let pack = if let Some(r) = host.revision()? {
+        room::v2_brief(&modpack_v2::manifest(api, r, Some(host.id)).await?)
+    } else { room::pack_brief(api.server(), &pack_id).await? };
     Ok((host, pack))
 }
 
 async fn dm_detail(context: &Context, id: Uuid) -> Result<Value> {
     let account = tools::signed_in(context).await?;
     let (host, pack) = dm_pack(&account.api, id).await?;
-    let state = pack_install::state_in(&context.tasks, &context.versions, &pack.id, &host.pack_ver);
+    let state = if let Some(r) = host.revision()? {
+        if let Some(task) = context.tasks.active(&dm_task(r)) { pack_install::State::Installing(task) }
+        else if instances::installed(&instances::select(&context.versions,r,true)?)?.is_some_and(|m| m.revision==r) {pack_install::State::Installed}
+        else {pack_install::State::Missing}
+    } else { pack_install::state_in(&context.tasks, &context.versions, &pack.id, &host.pack_ver) };
     Ok(dm_detail_value(&host, &pack, state))
 }
 
@@ -290,6 +327,11 @@ fn dm_detail_value(host: &dm::Host, pack: &Brief, state: pack_install::State) ->
         "can_leave": !owner,
     });
     detail["modpack"] = json!({"id": pack.id, "name": pack.name, "version": host.pack_ver});
+    if host.modpack_source == rdi_modpack::Source::V2 {
+        detail["modpack"]["source"] = json!("v2");
+        detail["modpack"]["version_id"] = json!(host.modpack_version_id);
+        detail["modpack"]["rev_id"] = json!(host.modpack_rev_id);
+    }
     detail["supported"] = json!(capabilities::for_pack(pack).join);
     detail["modpack_on_this_computer"] = installation(state);
     detail
@@ -307,7 +349,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
     };
     super::render::table(&mut out, &value["hosts"], &[
         "type", "host_id", "name", "status", "role", "can_play", "modpack", "modpack_id", "modpack_version",
-        "supported", "online_players", "member_count",
+        "modpack_source", "version_id", "rev_id", "supported", "online_players", "member_count",
     ]);
     if let Some(warnings) = value["warnings"].as_array() {
         for warning in warnings.iter().filter_map(Value::as_str) {

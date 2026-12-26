@@ -4,6 +4,7 @@ use crate::{
     digests::{Algorithm, hash},
     pack_install::Deps,
 };
+use anyhow::bail;
 use rdi_modpack::{FileEntry, Policy};
 use rdi_modpack_archive::zip_profile;
 use std::{
@@ -124,7 +125,32 @@ async fn stage_with_source(
     let temp = dest.join(format!(".rdi-stage-{}", Uuid::now_v7()));
     fs::create_dir(&temp)?;
     let temp = Temp(temp);
-    platform_files(api, &m.content.items, dest, cancel).await?;
+    let mut missing = m.content.items.clone();
+    if let Some(root) = source {
+        let (root, target, check) = (root.to_owned(), dest.to_owned(), cancel.clone());
+        missing = tokio::task::spawn_blocking(move || {
+            let mut download = vec![];
+            for item in missing {
+                check.check()?;
+                let from = root.join(&item.target_path);
+                no_symlink_under(&root, &from)?;
+                if from.is_file()
+                    && from.metadata()?.len() == item.file_size
+                    && hash(&from, super::platforms::digest(&item)?.algorithm, &check)? == item.hash
+                {
+                    let path = target.join(&item.target_path);
+                    no_symlink_under(&target, &path)?;
+                    fs::create_dir_all(path.parent().context("平台文件路径无效")?)?;
+                    fs::copy(from, &path)?;
+                } else {
+                    download.push(item);
+                }
+            }
+            Ok::<_, anyhow::Error>(download)
+        })
+        .await??;
+    }
+    platform_files(api, &missing, dest, cancel).await?;
     let mut verified = std::collections::HashMap::<&str, PathBuf>::new();
     for file in &m.content.files {
         cancel.check()?;
@@ -170,11 +196,7 @@ pub(crate) async fn install_staged(
     {
         // A missing binding must never be inferred from an incomplete list.
         let hosts = api.dm_hosts().await?;
-        for host in hosts {
-            if let Some(rev) = host.revision()? {
-                pinned.push(rev);
-            }
-        }
+        pinned = super::bindings::pinned(&deps.versions, api.uid()?, &hosts)?;
     }
     let (sessions, versions, m, staging) = (
         deps.sessions.clone(),

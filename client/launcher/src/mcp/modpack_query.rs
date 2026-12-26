@@ -11,6 +11,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
+use crate::modpack_v2::{self, catalog};
+use uuid::Uuid;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fmt::Write as _};
 
@@ -19,6 +21,8 @@ pub(super) fn schema(name: &str) -> Value {
         "modpack_search" => json!({
             "type": "object", "additionalProperties": false,
             "properties": {
+                "source": {"type":"string","enum":["all","v1","v2"],"default":"all"},
+                "before": {"type":"string","description":"V2 cursor. Continue with source=v2."},
                 "keyword": {"type": "string", "description": "Text in the modpack name or description."},
                 "mc_version": {"type": "string", "description": "Minecraft version, e.g. 1.20.1 or 1.21.1."},
                 "loader": {"type": "string", "description": "forge, fabric or neoforge, case-insensitive."},
@@ -28,7 +32,7 @@ pub(super) fn schema(name: &str) -> Value {
         }),
         "modpack_version_list" => json!({
             "type": "object", "additionalProperties": false, "required": ["modpack_id"],
-            "properties": {"modpack_id": {"type": "string", "pattern": "^[0-9a-fA-F]{24}$",
+            "properties": {"modpack_id": {"type": "string", "minLength": 1,
                 "description": "The RDI modpack ID from modpack_query action=search."}}
         }),
         _ => unreachable!("unknown modpack query"),
@@ -38,6 +42,8 @@ pub(super) fn schema(name: &str) -> Value {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Search {
+    source: String,
+    before: Option<Uuid>,
     keyword: String,
     mc_version: String,
     loader: String,
@@ -46,6 +52,9 @@ struct Search {
 
 impl Search {
     fn query(&self) -> Result<Vec<(&'static str, String)>> {
+        ensure!(matches!(self.source.as_str(), ""|"v1"|"v2"|"all"),"source must be v1, v2 or all.");
+        ensure!(self.before.is_none() || self.source=="v2","Use before with source=v2.");
+        ensure!(self.source!="v2" || self.offset==0,"V2 uses before instead of offset.");
         ensure!(self.offset >= 0, "offset must be a non-negative integer.");
         let mut query = vec![("offset", self.offset.to_string()), ("limit", PAGE_SIZE.to_string())];
         let keyword = self.keyword.trim();
@@ -77,18 +86,83 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
             let search: Search = serde_json::from_value(arguments.clone()).context("Invalid modpack search arguments")?;
             let query = search.query()?;
             let api = signed_in(context).await?.api;
-            let page: Page = api.get_query("/modpack/search", &query).await?;
-            search_result(context, &search, page)
+            let v1 = search.source != "v2";
+            let v2 = search.source != "v1" && search.offset == 0
+                && query.iter().all(|(k, v)| *k != "mcVer" || v == "1.21.1")
+                && (search.loader.trim().is_empty() || search.loader.trim().eq_ignore_ascii_case("neoforge"));
+            let mut result = json!({"offset":search.offset,"modpacks":[]});
+            let mut errors = vec![];
+            let mut succeeded = false;
+            if v1 {
+                match api.get_query("/modpack/search", &query).await.and_then(|page| search_result(context, &search, page)) {
+                    Ok(value) => { result = value; succeeded = true; }
+                    Err(e) if v2 => errors.push(format!("V1 unavailable ({e})")),
+                    Err(e) => return Err(e),
+                }
+            }
+            if v2 {
+                match catalog::list(&api, "listed", search.keyword.trim(), search.before, PAGE_SIZE as u32).await {
+                    Ok(page) => {
+                        result["next_before"] = json!(page.next);
+                        let rows = result["modpacks"].as_array_mut().unwrap();
+                        for card in page.items {
+                            let (install, task) = match (card.version_id, card.rev_id) {
+                                (Some(version_id), Some(rev_id)) => v2_state(context, rdi_modpack::Revision {modpack_id:card.modpack_id, version_id, rev_id}),
+                                _ => ("unavailable",None),
+                            };
+                            rows.push(json!({"source":"v2","modpack_id":card.modpack_id,"name":card.name,
+                                "author":card.owner_id,"mc_version":"1.21.1","loader":"neoforge",
+                                "latest_version":card.version_name,"version_id":card.version_id,"rev_id":card.rev_id,
+                                "can_contribute":card.can_contribute,"can_manage":card.can_manage,
+                                "updated_at":card.published_at.and_then(|ms|uploaded_at(ms as u64)),
+                                "install":install,"task_id":task}));
+                        }
+                    }
+                    Err(e) if succeeded => errors.push(format!("V2 unavailable ({e})")),
+                    Err(e) => return Err(e.context(errors.join(", "))),
+                }
+            }
+            result["warnings"] = json!(errors);
+            Ok(result)
         }
         "modpack_version_list" => {
             let id = string_arg(arguments, "modpack_id")?;
             ensure!(arguments.as_object().is_some_and(|obj| obj.len() == 1), "Only modpack_id is accepted.");
-            ensure!(pack_id(id), "modpack_id must be a 24-digit hexadecimal ID.");
+            if let Ok(pack) = Uuid::parse_str(id) {
+                ensure!(pack.get_version_num() == 7, "V2 needs a UUIDv7.");
+                let api = signed_in(context).await?.api;
+                let mut rows = vec![];
+                for v in catalog::versions(&api,pack).await? {
+                    let r = rdi_modpack::Revision{modpack_id:pack,version_id:v.version_id,rev_id:v.rev_id};
+                    let (install, task) = v2_state(context,r);
+                    rows.push(json!({"version":v.name,"version_id":v.version_id,"rev_id":v.rev_id,"status":"ready",
+                        "size":crate::packs::human_file_size(v.size as u64),"can_revise":v.can_revise,"install":install,
+                        "uploaded_at":uploaded_at(v.published_at as u64),"task_id":task,"uploader_id":v.uploader_id,
+                        "rev_uploader_id":v.rev_uploader_id}));
+                }
+                return Ok(json!({"source":"v2","modpack_id":pack,"mc_version":"1.21.1","loader":"neoforge","versions":rows}));
+            }
+            ensure!(pack_id(id), "modpack_id must be an ObjectId or V2 UUID.");
             let api = signed_in(context).await?.api;
             let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await?;
             version_result(context, id, &detail, &api.uid()?, api.is_dav)
         }
         _ => unreachable!("unknown modpack query"),
+    }
+}
+
+fn v2_state(context: &Context,r:rdi_modpack::Revision) -> (&'static str,Option<String>) {
+    if let Some(task) = context.tasks.active(&crate::plaza::v2::task_key(r)) {
+        return ("installing",Some(task));
+    }
+    let dir = modpack_v2::install::main_dir(&context.versions,r.version_id);
+    match modpack_v2::install::installed(&dir) {
+        Ok(Some(m)) if m.revision==r => ("installed",None),
+        Ok(_) => ("missing",None),
+        Err(e) => {
+            tracing::warn!(%e,"Cannot inspect Modpack V2 installation");
+            ("repair",None)
+        }
     }
 }
 
@@ -130,7 +204,7 @@ fn search_result(context: &Context, search: &Search, page: Page) -> Result<Value
             None => (None, None),
         };
         packs.push(json!({
-            "modpack_id": card.id, "name": card.name, "author": card.author_name,
+            "source":"v1", "modpack_id": card.id, "name": card.name, "author": card.author_name,
             "mc_version": mc_version_name(&card.mc_ver).unwrap_or(&card.mc_ver),
             "loader": card.modloader.to_ascii_lowercase(),
             "latest_version": card.latest_version, "install": install, "task_id": task_id,
@@ -153,7 +227,7 @@ fn version_result(context: &Context, id: &str, detail: &Detail, uid: &str, is_da
         }));
     }
     Ok(json!({
-        "modpack_id": id, "name": detail.name, "author": detail.author_name,
+        "source":"v1", "modpack_id": id, "name": detail.name, "author": detail.author_name,
         "mc_version": mc_version_name(&detail.mc_ver).unwrap_or(&detail.mc_ver),
         "loader": detail.modloader.to_ascii_lowercase(), "versions": versions
     }))
@@ -166,10 +240,16 @@ pub(super) fn render(name: &str, value: &Value) -> String {
             let count = value["modpacks"].as_array().map_or(0, Vec::len);
             let _ = write!(out, "RDI plaza, offset={}, matches on this page={count}", value["offset"]);
             super::render::table(&mut out, &value["modpacks"], &[
-                "modpack_id", "name", "author", "mc_version", "loader", "latest_version", "install", "task_id", "updated_at", "plays",
+                "source", "modpack_id", "name", "author", "mc_version", "loader", "latest_version", "version_id", "rev_id", "can_contribute", "can_manage", "install", "task_id", "updated_at", "plays",
             ]);
             if let Some(next) = value["next_offset"].as_u64() {
-                let _ = write!(out, "\nContinue with offset={next} and the same filters.");
+                let _ = write!(out, "\nContinue with source=v1 offset={next} and the same filters.");
+            }
+            if let Some(next) = value["next_before"].as_str() {
+                let _ = write!(out, "\nContinue with source=v2 before={next} and the same filters.");
+            }
+            for w in value["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let _ = write!(out, "\n{w}");
             }
         }
         "modpack_version_list" => {
@@ -178,7 +258,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
                 out.push_str("\nNo visible versions.");
             } else {
                 super::render::table(&mut out, &value["versions"], &[
-                    "version", "status", "mods", "size", "uploaded_at", "install", "task_id",
+                    "version", "version_id", "rev_id", "uploader_id", "rev_uploader_id", "can_revise", "status", "mods", "size", "uploaded_at", "install", "task_id",
                 ]);
             }
         }
@@ -194,6 +274,31 @@ mod tests {
 
     const PACK: &str = "66c000000000000000000002";
     const ME: &str = "66a000000000000000000001";
+
+    #[test]
+    fn v2_search_and_exact_revision_stay_on_the_dm_api() {
+        let pack=Uuid::now_v7();
+        let version=Uuid::now_v7();
+        let owner=Uuid::now_v7();
+        let runtime=runtime();
+        let (context,ui)=context_with_ui();
+        let server=FakeServer::new(vec![
+            ("/player/dm-ticket".into(),json!("ticket")),
+            ("/modpacks".into(),json!({"next":pack,"items":[{"modpackId":pack,"name":"同名包","summary":"",
+                "ownerId":owner,"openContributions":true,"status":"listed","canManage":false,"canContribute":true,
+                "versionId":version,"versionName":"1.0","revId":4}]})),
+            (format!("/modpacks/{pack}/versions"),json!([{"versionId":version,"name":"1.0","uploaderId":owner,
+                "revId":4,"revUploaderId":owner,"uploaderName":"A","revUploaderName":"B","loaderVersion":"21.1.265","note":"","canRevise":true,"publishedAt":1000,"size":4}]))
+        ]);
+        signed_in(&ui,&server);
+        let page=runtime.block_on(checked(&context,"modpack_search",json!({"source":"v2"})));
+        assert_eq!(page.data["modpacks"][0]["source"],"v2");
+        assert_eq!(page.data["next_before"],pack.to_string());
+        let listed=runtime.block_on(checked(&context,"modpack_version_list",json!({"modpack_id":pack})));
+        assert_eq!(listed.data["versions"][0]["rev_id"],4);
+        assert!(listed.text.contains(&version.to_string()));
+        assert!(server.hits.lock().unwrap().iter().all(|path| !path.starts_with("/modpack/")));
+    }
 
     #[test]
     fn invalid_arguments_fail_before_sign_in() {

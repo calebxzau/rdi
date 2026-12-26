@@ -206,7 +206,13 @@ impl Plaza {
             )
             .into(),
         );
-        ui.set_plaza_uploader_name("".into());
+        ui.set_plaza_uploader_name(
+            format!(
+                "{} · 修订者{}",
+                version.uploader_name, version.rev_uploader_name
+            )
+            .into(),
+        );
         ui.set_plaza_base_world_manage(false);
         ui.set_plaza_base_world(
             if manifest

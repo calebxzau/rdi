@@ -136,3 +136,23 @@ fn archive_transport_restores_the_exact_test_bytes_without_changing_original() {
     assert_eq!(entry.raw_size, restored.len() as u64);
     assert_eq!(fs::read(root.join("pack.jar")).unwrap(), original);
 }
+
+#[test]
+fn bundled_author_world_validates_as_one_initial_copy() -> Result<()> {
+    let root = TestDir::new("mpv2-bundled-map");
+    let path = "saves/world/level.dat";
+    write(&root, path, b"author");
+    let stage = Prepared::new(&root)?;
+    let file = stage.overlay(path, &root.join(path), &Cancellation::default())?;
+    assert_eq!(file.policy, rdi_modpack::Policy::IfMissing);
+    let content = rdi_modpack::Content {
+        mc_version: "1.21.1".into(),
+        loader: "neoforge".into(),
+        loader_version: "21.1.265".into(),
+        items: vec![],
+        files: vec![file],
+    };
+    content.check(rdi_modpack::DEFAULT_BYTES, &["saves/world".into()])?;
+    assert!(content.check(rdi_modpack::DEFAULT_BYTES, &[]).is_err());
+    Ok(())
+}

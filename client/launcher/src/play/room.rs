@@ -9,6 +9,8 @@ use crate::download::Progress;
 use crate::mc_launch::{self, Account};
 use crate::pack_install::mods::{Mod, Side};
 use crate::route;
+use crate::modpack_v2::{self, install};
+use rdi_modpack::{InstallManifest, Revision};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -163,6 +165,7 @@ pub fn forgeguard_jvm_arg(agent: &Path) -> String {
 }
 
 struct Prepared {
+    pinned: Option<Revision>,
     pack: Brief,
     /// `None` for an RDI pack played alone (`rdiPackPlayArgs`): no room mods, no host id.
     room: Option<Detail>,
@@ -260,6 +263,7 @@ pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Adm
         return Ok(Admitted::Duplicate);
     };
     let prepared = Prepared {
+        pinned: None,
         version_dir: pack.version_dir,
         pack: pack.detail.modpack.clone(),
         dm_host: None,
@@ -386,6 +390,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
     }
     deps.play.sessions.set_relaunch(&session, super::Relaunch::Room { host_id: host.clone() });
     let prepared = Prepared {
+        pinned: None,
         version_dir,
         pack: detail.modpack.clone(),
         dm_host: None,
@@ -534,9 +539,16 @@ pub struct SoloStart {
 /// `rdiPackPlayArgs` + `startSession`: the room flow with the RDI core and the room connection, but
 /// no room mods, no room start and no host id. The room line of `-Drdi.play` is `test`, port 55555.
 pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted> {
+    if let Some(id) = request.version_id.strip_prefix("v2-") {
+        let version = uuid::Uuid::parse_str(id)?;
+        let dir = install::main_dir(&deps.install.versions, version);
+        ensure!(dir == deps.install.versions.join(&request.version_id), "实例目录不正确");
+        let m = install::installed(&dir)?.context("请先安装整合包")?;
+        return start_revision(deps, request, &m, None).await;
+    }
     let (pack_id, _) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
     let pack = pack_brief(&deps.install.server, &pack_id).await?;
-    prepare_solo(deps, request, pack, None).await
+    prepare_solo(deps, request, pack, None, None).await
 }
 
 pub async fn enter_dm(
@@ -553,6 +565,22 @@ pub async fn enter_dm(
     let id = uuid::Uuid::parse_str(&request.host_id)?;
     let host = api.dm_host(id).await?;
     ensure!(host.id == id, "DM房间编号与请求不符");
+    if let Some(r) = host.revision()? {
+        ensure!(request.expected.is_none(), "房间整合包已变化，请重新进入");
+        let m = modpack_v2::manifest(api, r, Some(id)).await?;
+        check_dm_play(&v2_brief(&m), &host)?;
+        let deps = tokio::task::spawn_blocking(deps).await.context("准备游玩失败")?;
+        let mut dir = install::select(versions, r, true)?;
+        if !install::installed(&dir)?.is_some_and(|local| local.revision == r && local.content == m.content) {
+            dir = modpack_v2::install_online(api, &deps.install, &m, Some(id), &Default::default()).await?;
+        }
+        let version_id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let solo = SoloStart { version_id, window: request.window, allow_duplicate: request.allow_duplicate };
+        return Ok(match start_revision(&deps, solo, &m, Some((id, host.name))).await? {
+            Admitted::Duplicate => Entered::Duplicate,
+            Admitted::Started(id) => Entered::Started(id),
+        });
+    }
     let pack_id = dm_pack_id(&host)?;
     let version = host.pack_ver.clone();
     let pack = pack_brief(api.server(), &pack_id).await?;
@@ -572,13 +600,14 @@ pub async fn enter_dm(
     let deps = tokio::task::spawn_blocking(deps).await.context("准备游玩失败")?;
     let version_id = crate::pack_install::version_id(&pack_id, &version);
     let solo = SoloStart { version_id, window: request.window, allow_duplicate: request.allow_duplicate };
-    Ok(match prepare_solo(&deps, solo, pack, Some((host.id, host.name))).await? {
+    Ok(match prepare_solo(&deps, solo, pack, Some((host.id, host.name)), None).await? {
         Admitted::Duplicate => Entered::Duplicate,
         Admitted::Started(id) => Entered::Started(id),
     })
 }
 
 pub(crate) fn dm_pack_id(host: &Host) -> Result<String> {
+    if let Some(r) = host.revision()? { return Ok(r.modpack_id.to_string()); }
     let pack_id = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).context("房间整合包信息有误")?;
     crate::pack_install::check_ids(&pack_id, &host.pack_ver)?;
     Ok(pack_id)
@@ -597,23 +626,45 @@ fn check_dm_play(pack: &Brief, host: &Host) -> Result<()> {
 }
 
 pub async fn start_dm(deps: &RoomDeps, host: Host, window: (u32, u32), allow_duplicate: bool) -> Result<Admitted> {
+    if let Some(r) = host.revision()? {
+        let dir = install::select(&deps.install.versions, r, true)?;
+        let m = install::installed(&dir)?.context("请先安装房间所需的整合包版本")?;
+        ensure!(m.revision == r, "已安装的整合包修订与房间不符");
+        check_dm_play(&v2_brief(&m), &host)?;
+        let version_id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        return start_revision(deps, SoloStart {version_id, window, allow_duplicate}, &m, Some((host.id, host.name))).await;
+    }
     let pack_id = dm_pack_id(&host)?;
     let version_id = crate::pack_install::version_id(&pack_id, &host.pack_ver);
     ensure!(deps.install.versions.join(&version_id).is_dir(), "请先安装房间所需的整合包版本");
     let pack = pack_brief(&deps.install.server, &pack_id).await?;
     check_dm_play(&pack, &host)?;
-    prepare_solo(deps, SoloStart { version_id, window, allow_duplicate }, pack, Some((host.id, host.name))).await
+    prepare_solo(deps, SoloStart { version_id, window, allow_duplicate }, pack, Some((host.id, host.name)), None).await
 }
 
-async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host: Option<(uuid::Uuid, String)>) -> Result<Admitted> {
-    let (pack_id, version_name) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
+pub(crate) fn v2_brief(m: &InstallManifest) -> Brief {
+    Brief { id: m.revision.modpack_id.to_string(), name: m.name.clone(), mc_ver: default_mc_ver(), modloader: default_loader(), icon: None }
+}
+
+pub(crate) async fn start_revision(deps: &RoomDeps, request: SoloStart, m: &InstallManifest, host: Option<(uuid::Uuid, String)>) -> Result<Admitted> {
+    modpack_v2::validate_manifest(m)?;
+    let expected = install::select(&deps.install.versions, m.revision, host.is_some())?;
+    ensure!(expected.file_name().and_then(|f| f.to_str()) == Some(&request.version_id), "实例与目标修订不符");
+    prepare_solo(deps, request, v2_brief(m), host, Some(m)).await
+}
+
+async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host: Option<(uuid::Uuid, String)>, manifest: Option<&InstallManifest>) -> Result<Admitted> {
+    let (pack_id, version_name) = match manifest {
+        Some(m) => (pack.id.clone(), m.version_name.clone()),
+        None => crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?,
+    };
     let server = deps.install.server.clone();
     let Some((mc_version, loader)) = supported(&pack) else {
         bail!("暂不支持这个整合包的游戏版本: {} {}", pack.mc_ver, pack.modloader);
     };
     let uuid = uuid_of(&deps.uid)?;
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
-    let active = if kotlin_migration::supported(mc_version, loader) {
+    let active = if manifest.is_none() && kotlin_migration::supported(mc_version, loader) {
         let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
         match server.get::<Version>(&path).await {
             Ok(version) => version.mods,
@@ -630,12 +681,18 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     let Some(session) = deps.play.sessions.admit_room(&title, &request.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
     };
+    let pending = PendingStart::new(&deps.play.sessions, &session);
+    if let Some(m) = manifest {
+        let current = install::installed(&deps.install.versions.join(&request.version_id))?.context("请先安装整合包")?;
+        ensure!(current.revision == m.revision && current.content == m.content, "整合包修订已变化，请重新启动");
+    }
     let relaunch = match dm_host.as_ref() {
         Some((host_id, _)) => super::Relaunch::DmHost { host_id: *host_id },
         None => super::Relaunch::Solo { version_id: request.version_id.clone() },
     };
     deps.play.sessions.set_relaunch(&session, relaunch);
     let prepared = Prepared {
+        pinned: manifest.map(|m| m.revision),
         version_dir: deps.install.versions.join(&request.version_id),
         pack,
         room: None,
@@ -649,6 +706,7 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
         overrides: LaunchOverrides::default(),
     };
     spawn_run(deps, &session, title, prepared, request.window);
+    pending.hand_off();
     Ok(Admitted::Started(session))
 }
 
@@ -757,6 +815,20 @@ async fn sync_room_mods(deps: &RoomDeps, session: &str, p: &Prepared, room: &Det
     Ok(())
 }
 
+fn dm_context(pack: &Brief, version: &str, pinned: Option<Revision>) -> Result<serde_json::Value> {
+    Ok(match pinned {
+        Some(r) => {
+            r.validate()?;
+            ensure!(r.modpack_id.to_string() == pack.id, "整合包修订不匹配");
+            serde_json::json!({
+                "modpackSource": "v2", "modpackId": r.modpack_id, "modpackVersionId": r.version_id,
+                "modpackRevId": r.rev_id, "modpackName": pack.name, "packVer": version
+            })
+        }
+        None => serde_json::json!({"modpackId": uuid_of(&pack.id)?, "modpackName": pack.name, "packVer": version}),
+    })
+}
+
 async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -> Result<()> {
     let sessions = &deps.play.sessions;
     let stopped = || sessions.stop_requested(session);
@@ -776,14 +848,16 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         }
     }
 
-    if kotlin_migration::supported(p.mc_version, p.loader) {
+    if p.pinned.is_none() && kotlin_migration::supported(p.mc_version, p.loader) {
         cancel.check()?;
         prepare_kotlin_mods(deps, session, p, &mods_dir).await?;
     }
 
     cancel.check()?;
-    for name in mods_sync::cleanup_removed(&p.version_dir, fabric)? {
-        sessions.append(session, format!("[RDI] 已移除不兼容Mod {name}"));
+    if p.pinned.is_none() {
+        for name in mods_sync::cleanup_removed(&p.version_dir, fabric)? {
+            sessions.append(session, format!("[RDI] 已移除不兼容Mod {name}"));
+        }
     }
     let status = |line: String| sessions.append(session, format!("[RDI] {line}"));
     let core_progress = progress_lines(sessions, session, "下载RDI核心");
@@ -873,11 +947,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         ).await?;
         sessions.append(session, format!("[RDI] DM联机模式为{backend}"));
         dm_identity = Some(identity);
-        let context = serde_json::json!({
-            "modpackId": uuid_of(&p.pack.id)?,
-            "modpackName": p.pack.name,
-            "packVer": p.version_name,
-        });
+        let context = dm_context(&p.pack, &p.version_name, p.pinned)?;
         let context = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&context)?);
         jvm.push(format!("-Drdi.dm.pack={context}"));
     }
@@ -968,6 +1038,22 @@ mod tests {
 
     fn m(slug: &str, side: Side) -> Mod {
         serde_json::from_value(serde_json::json!({"platform":"cf","projectId":format!("p-{slug}"),"slug":slug,"fileId":"1","hash":"h","side":side})).unwrap()
+    }
+
+    #[test]
+    fn v2_dm_context_preserves_native_revision_only() {
+        let r = Revision { modpack_id:uuid::Uuid::now_v7(),version_id:uuid::Uuid::now_v7(),rev_id:27 };
+        let mut brief = Brief {id:r.modpack_id.to_string(),name:"中文".into(),mc_ver:default_mc_ver(),modloader:default_loader(),icon:None};
+        let v = dm_context(&brief,"1.0",Some(r)).unwrap();
+        assert_eq!(v["modpackSource"],"v2");
+        assert_eq!(v["modpackId"],r.modpack_id.to_string());
+        assert_eq!(v["modpackVersionId"],r.version_id.to_string());
+        assert_eq!(v["modpackRevId"],27);
+        brief.id = "66c000000000000000000002".to_string();
+        assert!(dm_context(&brief,"1.0",Some(r)).is_err());
+        let v1 = dm_context(&brief,"1.0",None).unwrap();
+        assert!(v1.get("modpackSource").is_none());
+        assert_eq!(v1["modpackId"],uuid_of(&brief.id).unwrap());
     }
 
     #[test]

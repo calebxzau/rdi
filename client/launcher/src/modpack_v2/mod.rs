@@ -1,6 +1,6 @@
 //! V2 uses native IDs, the DM player API, and verified platform originals.
 use crate::{api::Client, tasks::Cancellation};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rdi_modpack::{InstallManifest, PreflightResult, Publish, Receipt, Revision, Status, Target};
 use reqwest::Method;
 use serde_json::json;
@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 use uuid::Uuid;
+pub(crate) mod bindings;
 pub(crate) mod catalog;
 pub(crate) mod install;
 mod platforms;
@@ -100,6 +101,13 @@ pub(crate) async fn publish(
         PreflightResult::Upload { missing } => missing,
     };
     let mut remaining = missing.iter().collect::<HashSet<_>>();
+    let paths = request
+        .draft
+        .content
+        .files
+        .iter()
+        .map(|f| f.path.to_lowercase())
+        .collect::<HashSet<_>>();
     for file in &request.draft.content.files {
         if !remaining.remove(&file.sha1) {
             continue;
@@ -116,12 +124,7 @@ pub(crate) async fn publish(
             || file.path.to_ascii_lowercase().ends_with(".zip");
         let zipped = profile
             && transport.try_exists()?
-            && !request
-                .draft
-                .content
-                .files
-                .iter()
-                .any(|e| files.join(&e.path) == transport);
+            && !paths.contains(&format!("{}.zst", file.path.to_lowercase()));
         let path = if zipped { &transport } else { &raw };
         crate::content_store::no_symlink_under(files, path)?;
         let mut input = std::fs::File::open(path)
@@ -196,13 +199,8 @@ async fn poll(
     loop {
         ensure!(receipt.publication_id == id, "发布回执标识不符");
         match receipt.status {
-            Status::Ready => return Ok(receipt),
             Status::Building => {}
-            _ => bail!(
-                "整合包未发布（{:?}）{}",
-                receipt.status,
-                receipt.fail_reason.unwrap_or_default()
-            ),
+            _ => return Ok(receipt),
         }
         cancel.check()?;
         ensure!(
