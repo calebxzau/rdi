@@ -1,5 +1,6 @@
 package calebxzhou.rdi.mc.client.mixin;
 
+import com.llamalad7.mixinextras.MixinExtrasBootstrap;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
@@ -26,6 +27,9 @@ public final class RMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public void onLoad(String mixinPackage) {
+        // A minimal installed pack may load our handshake and save mixins before
+        // the loader processes MixinExtras' own config. init() is idempotent.
+        MixinExtrasBootstrap.init();
     }
 
     @Override
