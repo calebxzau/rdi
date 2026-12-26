@@ -1,0 +1,268 @@
+use super::*;
+use crate::{
+    client::{
+        cache::{CachePaths, WorldPool},
+        transfer::Sample,
+    },
+    wire::{Manifest, Records},
+};
+use std::collections::VecDeque;
+
+struct Script {
+    environment: Option<String>,
+    requests: VecDeque<(Method, String, Value, Value)>,
+}
+
+impl Script {
+    fn new() -> Self {
+        Self {
+            environment: Some("environment".into()),
+            requests: VecDeque::new(),
+        }
+    }
+
+    fn expect(&mut self, method: Method, path: impl Into<String>, body: Value, result: Value) {
+        self.requests.push_back((method, path.into(), body, result));
+    }
+
+    fn report(&mut self, candidate: Candidate, metrics: Value) {
+        for _ in 0..3 {
+            self.expect(Method::Get, "/info", Value::Null, json!({"code":0}));
+        }
+        self.expect(
+            Method::Put,
+            format!("/hosts/{}/candidates/{}", candidate.host, candidate.id),
+            metrics,
+            json!({"code":0}),
+        );
+    }
+}
+
+impl Transport for Script {
+    fn send(&mut self, request: Request<'_>, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+        check()?;
+        let (method, path, body, result) =
+            self.requests.pop_front().expect("unexpected DM request");
+        assert_eq!(request.method, method);
+        assert_eq!(request.path, path);
+        assert_eq!(request.authenticated, path != "/info");
+        match request.body {
+            Body::Json(json) if path.contains("/candidates/") => {
+                let mut metrics = json.clone();
+                assert!(metrics["rttMs"].is_u64());
+                metrics.as_object_mut().unwrap().remove("rttMs");
+                if body["uploadBps"] == "measured" {
+                    assert!(metrics["uploadBps"].as_u64().unwrap() > 0);
+                    metrics["uploadBps"] = json!("measured");
+                }
+                assert_eq!(metrics, body);
+            }
+            Body::Json(json) => assert_eq!(*json, body),
+            Body::Empty => assert_eq!(body, Value::Null),
+            Body::Probe(bytes) => {
+                assert_eq!(request.timeout, Duration::from_secs(60));
+                assert_eq!(body, json!(bytes));
+            }
+        }
+        Ok(result)
+    }
+
+    fn environment(&self) -> Option<String> {
+        self.environment.clone()
+    }
+}
+
+#[test]
+fn candidate_claim_and_lease_are_bound_to_one_host() -> Result<()> {
+    let host = Uuid::now_v7();
+    assert!(Candidate::new(host, false).is_err());
+    let candidate = Candidate::new(host, true)?;
+    let claim = Uuid::now_v7();
+    let version = Version {
+        sequence: 3,
+        cycle: Uuid::now_v7(),
+        digest: [3; 20],
+    };
+    let mut transport = Script::new();
+    let path = format!("/hosts/{host}/takeover");
+    let body = json!({"candidateId":candidate.id(), "completed": version});
+    for data in [
+        json!({"outcome":"Pending","retryAfterMs":3000}),
+        json!({"outcome":"Granted","leaseMs":30000,"claimId":claim}),
+    ] {
+        transport.expect(
+            Method::Post,
+            &path,
+            body.clone(),
+            json!({"code":0,"data":data}),
+        );
+    }
+    let check = || Ok(());
+    let Decision::Pending(delay) = candidate.claim(&mut transport, Some(version), &check)? else {
+        panic!("pending")
+    };
+    assert_eq!(delay, Duration::from_millis(3100));
+    let Decision::Granted(mut lease) = candidate.claim(&mut transport, Some(version), &check)?
+    else {
+        panic!("granted")
+    };
+    assert_eq!(lease.claim_id(), claim);
+    assert_eq!(lease.candidate_id(), candidate.id());
+    assert!(lease.renew_in() <= Duration::from_secs(10));
+    let path = format!("{path}/{claim}");
+    transport.expect(
+        Method::Put,
+        &path,
+        Value::Null,
+        json!({"code":0,"data":{"leaseMs":30000}}),
+    );
+    lease.renew(&mut transport, &check)?;
+    lease.active()?;
+    transport.expect(
+        Method::Put,
+        &path,
+        Value::Null,
+        json!({"code":1,"data":{"reason":"ClaimLost"}}),
+    );
+    assert!(
+        lease
+            .renew(&mut transport, &check)
+            .unwrap_err()
+            .is::<Rejected>()
+    );
+    assert!(lease.active().is_err());
+    assert!(lease.renew(&mut transport, &check).is_err());
+    transport.expect(Method::Delete, &path, Value::Null, json!({"code":0}));
+    lease.release(&mut transport)?;
+    assert!(transport.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn other_winner_requires_an_online_port_or_a_fresh_election() -> Result<()> {
+    let host = Uuid::now_v7();
+    let candidate = Candidate::new(host, true)?;
+    let mut transport = Script::new();
+    let path = format!("/hosts/{host}");
+    transport.expect(
+        Method::Post,
+        format!("{path}/takeover"),
+        json!({"candidateId":candidate.id()}),
+        json!({"code":0,"data":{"outcome":"Claimed","retryAfterMs":2000}}),
+    );
+    let Decision::WaitForHost(wait) = candidate.claim(&mut transport, None, &|| Ok(()))? else {
+        panic!("claimed")
+    };
+    for (state, takeover, port, expected) in [
+        ("Offline", Some("Claimed"), None, Next::PollAfter(HOST_POLL)),
+        ("Leaving", None, None, Next::PollAfter(HOST_POLL)),
+        ("Unavailable", None, None, Next::PollAfter(HOST_POLL)),
+        ("Online", None, Some(0), Next::PollAfter(HOST_POLL)),
+        ("Online", None, Some(22123), Next::Reconnect),
+        ("Offline", None, None, Next::ClaimAgain),
+    ] {
+        transport.expect(
+            Method::Get,
+            &path,
+            Value::Null,
+            json!({"code":0,"data":{"id":host,"state":state,"takeover":takeover,"gamePort":port}}),
+        );
+        assert_eq!(wait.poll(&mut transport, &|| Ok(()))?, expected);
+    }
+    transport.expect(
+        Method::Post,
+        format!("{path}/takeover"),
+        json!({"candidateId":candidate.id()}),
+        json!({"code":1,"data":{"reason":"HostOnline"}}),
+    );
+    assert!(matches!(
+        candidate.claim(&mut transport, None, &|| Ok(()))?,
+        Decision::Reconnect
+    ));
+    assert!(transport.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = Uuid::now_v7();
+    let paths = CachePaths::new(dir.path(), "http://127.0.0.1:15566/", Uuid::now_v7(), host)?;
+    let pool = WorldPool::open(paths.clone(), || false)?;
+    let candidate = Candidate::new(host, true)?;
+    let game = GameMetrics {
+        startup_ms: Some(7400),
+        max_memory_bytes: 8 << 30,
+        cpu_cores: 8,
+        registry_fingerprint: "a".repeat(40),
+    };
+    let mut reporter = Reporter::new(candidate, paths.clone(), game.clone())?;
+    let mut script = Script::new();
+    let mut metrics = serde_json::to_value(&game)?;
+    metrics["uploadBps"] = json!("measured");
+    script.expect(
+        Method::Post,
+        "/speedtest/upload",
+        json!(512 * 1024),
+        json!({"code":0,"data":{"bytes":512*1024}}),
+    );
+    script.report(candidate, metrics.clone());
+    let report = reporter.report(&mut script, &|| Ok(()))?;
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.next_after, Duration::from_secs(300));
+    let mut sample = Sample {
+        manifest: Manifest {
+            host,
+            sequence: 1,
+            cycle: Uuid::now_v7(),
+            records: Records::default(),
+        },
+        poll: Duration::from_secs(180),
+        received_bytes: 0,
+        download_bps: Some(200_000),
+        cleanup_error: None,
+    };
+    reporter.observe(&sample)?;
+    sample.download_bps = None;
+    reporter.observe(&sample)?;
+    metrics["downloadBps"] = json!(200_000);
+    script.report(candidate, metrics);
+    let next = reporter.report(&mut script, &|| Ok(()))?;
+    assert_eq!(next.metrics["uploadBps"], report.metrics["uploadBps"]);
+    drop(pool);
+    let other = Candidate::new(host, true)?;
+    let mut reporter = Reporter::new(other, paths.clone(), game.clone())?;
+    let mut metrics = serde_json::to_value(&game)?;
+    metrics["uploadBps"] = report.metrics["uploadBps"].clone();
+    script.report(other, metrics);
+    reporter.report(&mut script, &|| Ok(()))?;
+
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024 - 1,
+        Duration::from_secs(1),
+        &|| Ok(()),
+    )?;
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024,
+        Duration::from_millis(99),
+        &|| Ok(()),
+    )?;
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024,
+        Duration::from_millis(100),
+        &|| Ok(()),
+    )?;
+    let mut reporter = Reporter::new(other, paths, game.clone())?;
+    let mut metrics = serde_json::to_value(&game)?;
+    metrics["uploadBps"] = json!(512 * 1024 * 10);
+    script.report(other, metrics);
+    reporter.report(&mut script, &|| Ok(()))?;
+    assert!(script.requests.is_empty());
+    Ok(())
+}

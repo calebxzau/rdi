@@ -2,6 +2,13 @@
 use crate::wire::Key;
 use anyhow::Result;
 
+pub mod cache;
+pub mod layout;
+pub mod remote;
+pub mod session;
+pub mod takeover;
+pub mod transfer;
+
 /// Read from verified cache objects or an isolated staging overlay.
 pub trait ObjectSource {
     fn get(&self, key: Key) -> Result<Vec<u8>>;
