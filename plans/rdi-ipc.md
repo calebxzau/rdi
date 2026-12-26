@@ -82,9 +82,10 @@
 - **会话层轻量有状态、业务RPC无状态**：连接仅维护握手信息、在途请求表（`req_id -> responder`）和可选事件订阅表；具体业务RPC（如`screen.get`、`window.set_title`、`screenshot.capture`）自包含完整参数，支持多路并发乱序执行。
 - **退出与通信健康分开处理**。正常关闭走`lifecycle.shutdown`，等待游戏存盘和DM最终同步。通信异常先停止派发新调用，只有独立确认启动器死亡才触发崩溃退出路径。Windows和Linux由平台机制保护握手前及无Core的游戏，macOS的限制见第4.2节。
 
-### D7：MC侧采用Java25+虚拟线程 + 阻塞式`Socket`
+### D7　MC侧采用Java25和阻塞式`Socket`
 
-- Java25已彻底消除`synchronized`导致的虚拟线程pinning（JEP 491），用虚拟线程配`BufferedInputStream`/`BufferedOutputStream`直接`readInt()` + `readNBytes(len)`，比NIO `Selector`代码量减少一半以上、可读性极高，且不占用OS平台线程、不阻塞MC渲染/Tick线程。
+- 游戏通过`BufferedInputStream`和`BufferedOutputStream`读写帧。读循环、业务回调及非Windows平台的写循环使用虚拟线程。Windows每条IPC连接使用一个名为`rdi-ipc-writer`的后台平台线程顺序写出，连接关闭后退出。
+- 2026-12-26在Windows和JDK25上多次复现并发大包回显超时。采集到Java虚拟写线程停在`NioSocketImpl.implWrite`等待可写，读线程等待下一帧。仅替换写线程、保持分片和10秒超时不变，连续6次[混合负载测试](../common/ipc-vectors/README.md#双端互操作)均通过。现有证据不能确定底层故障原因。
 - Java25的`sealed interface Packet` + `record` + 穷尽`switch`模式匹配与Rust的`enum Packet` + `match`严格`1:1`镜像，双端可逐行对照评审。
 - 核心协议层放纯JDK25零依赖模块，仅把JSON负载作为`String`/`byte[]`透传给上层业务或薄适配层，避免在公共基础模块里引入第三方序列化库冲突。
 
@@ -181,7 +182,7 @@ bit 0    : MORE     (1 = 还有后续Chunk；0 = 最后一片，触发重组与�
   "mcVersion": "1.21.1",
   "loader": "neoforge",
   "coreVersion": "5-mc-client-1.21.1-neoforge",
-  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1"]
+  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1", "dm.session.v1"]
 }
 ```
 - `instanceId`必须与启动器启动该进程时通过`-Drdi.ipc.instance=...`传入的会话ID一致；若不匹配或重复绑定同一会话，启动器拒绝并断连。
@@ -192,7 +193,7 @@ bit 0    : MORE     (1 = 还有后续Chunk；0 = 最后一片，触发重组与�
   "launcherVersion": "6.10.1",
   "maxFrameLen": 262144,
   "chunkPayloadSize": 65536,
-  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1"]
+  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1", "dm.session.v1"]
 }
 ```
 - 双方必须支持`lifecycle.v1`，应答只返回`features`交集。其余功能按协商结果启用（例如未加载游戏操作模块或未开启DM时不调用对应方法）。
@@ -281,14 +282,14 @@ Launcher (Rust)                                     MC Client (Java25)
 ### 4.3 双端并发与防队头阻塞模型
 
 - **写队列两级优先（双端一致）**：
-  - 每条连接独立一个写任务（Rust `write_task` / Java 单个写虚拟线程），顺序消费两个有界队列：
+  - 每条连接独立一个写任务（Rust写循环、Java单个写线程），顺序消费两个有界队列：
     1. **高优队列（`high_tx`，容量256）**：`Hello`、`Ping`、`Pong`、`Cancel`、`Event`、以及单帧`RpcReq`/`RpcResp`/`RpcErr`。
     2. **分片队列（`bulk_tx`，容量64）**：大包切出来的`64KiB` `0x07 Chunk`（以及开启`MORE=1`的大包首帧）。
   - 每写完一片先检查控制队列，限制连续高优帧数量，避免大包一直得不到发送机会。保留心跳、关停、取消与最终回执的发送容量。以混合负载下的排队时间和端到端P99实测验收。
 - **取消顺序**。写任务串行裁定首帧和取消的先后。首帧尚未开始写时原子撤掉整个请求，本地完成取消，不发送`Cancel`。首帧已开始写时先写完整帧，撤掉未发续片，再送`Cancel`。响应发送方收到取消时同样移除未发分片。收到对端提前拒绝也停止续传。
 - **取消与完成竞态**。每个请求只完成一次。保留有界的已终止ID记录，跳过这些ID的复用，丢弃对应的迟到片、迟到响应和重复取消。DM写操作另按操作ID确认是否释放写权限，传输取消不代表磁盘写入已撤销。
 - **MC侧线程安全**。
-  - Socket读写、分片重组、JSON解析在虚拟线程完成，严禁在Render Thread或Client Tick Thread做阻塞I/O。
+  - Socket读写和分片重组在后台完成，严禁在Render Thread或Client Tick Thread做阻塞I/O。
   - 需要访问世界、实体、GUI、OpenGL截屏的handler通过`Minecraft.getInstance().execute(...)`投递到主线程，完成后把结果填回`CompletableFuture`由虚拟线程异步写回。
   - 高频非关键事件（如进度上报）在进入写队列前支持按`topic`合并最新值，写队列满时丢旧保新，绝不拖卡游戏帧率。
 
@@ -311,6 +312,12 @@ Launcher (Rust)                                     MC Client (Java25)
 | `screenshot` | `RpcReq screenshot.capture` | RDI→MC | `JSON`→`JSON_BIN` | 采集当前游戏画面，以`JSON_BIN`+`64KiB Chunk`返回元信息与PNG裸字节，零Base64 |
 | `dm` | `dm.query` | RDI→MC | `JSON` | 报告托管状态、房间和会话标识、存档布局与写入方。传入过期的`sessionId`时拒绝 |
 | `dm` | `dm.inspect` | MC→RDI | `JSON` | 恢复时只读核对已冻结的最终上传包，游戏持有离线锁。启动器从实例和房间ID推导固定位置，校验元数据、版本、大小和摘要，不读活动世界。游戏仍负责原有校验、玩家选择和全部写入 |
+| `dm` | `dm.attach`、`dm.detach` | MC→RDI | `JSON` | 绑定本次启动的账号、规范origin、房间、布局和双方支持的操作。解绑等待未完成任务释放资源 |
+| `dm` | `dm.operation`、`dm.cancel` | MC→RDI | `JSON` | 按`dmSessionId`和`operationId`读取进度或请求取消。收到`cancelling`时仍须等任务结束 |
+| `dm` | `Event dm.status` | MC→RDI | `JSON` | 最多每2秒采样一次`dm.query`，仅发送变化。游戏菜单显示当前会话的阶段、确认版本和失败原因 |
+| `dm` | `dm.prefetch` | MC→RDI | `JSON` | 仅显式本地访客试验可请求一次预下载。返回操作状态，完成后提供确认版本、下次轮询间隔和接收字节数 |
+
+`dm.query`和`dm.inspect`保留`dm.v1`兼容路径。其他DM消息还需`dm.session.v1`，仅向已绑定启动身份且提供处理器的实例协商。会话样本见[固定JSON](../common/dm-client-vectors/session.json)，启用范围见[内嵌DM计划](dm/launcher-embedded-rust.md)。
 
 [启动器游戏工具](../client/launcher/src/mcp/game.rs)由Rust注册、校验、执行和格式化。每次调用都会核对目标会话的`operations`，截图另需`screenshot.v1`。游戏返回PNG原始字节，启动器按需缩放，只在对外返回时编码Base64。开发与正式环境统一使用启动器MCP。详见[RMCP迁移与验收](rmcp-rust.md)。
 
@@ -346,7 +353,7 @@ Launcher (Rust)                                     MC Client (Java25)
   - `Packet.java`：`sealed interface Packet permits Hello, Ping, Pong, RpcReq, RpcResp, RpcErr, Event, Chunk, Cancel`及对应`record`。
   - `FrameCodec.java`：基于`DataInputStream`/`DataOutputStream`（或`ByteBuffer`）的无状态定长编解码。
   - `ChunkAssembler.java`按`req_id`重组，与Rust端共用限额和释放规则。
-  - `IpcClient.java`负责引导、虚拟线程收发、`CompletableFuture`匹配、取消、路由和通信健康状态。
+  - `IpcClient.java`负责引导、后台收发、`CompletableFuture`匹配、取消、路由和通信健康状态。
   - `ParentProcessGuard.java`独立监听启动器退出，按第4.2节处理身份不明和进程死亡。
 - **构建边界**。为[共享模块](../client/mc/common/build.gradle)提供独立IPC源码集和JUnit5测试，避免[1.7.10 Forge](../client/mc/1.7.10-forge/build.gradle.kts)直接纳入`common/src/main/java`时连带编译IPC。核对[1.20.1 Forge](../client/mc/1.20.1-forge/build.gradle)对共享模块和Kotlin目标的Java21覆盖，按Java25运行要求验证编译、打包和实际加载。[Fabric](../client/mc/1.20.1-fabric/build.gradle)和[NeoForge](../client/mc/1.21.1-neoforge/build.gradle)已有Java25工具链。
 - **版本适配层接入顺序**：

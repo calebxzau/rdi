@@ -26,7 +26,7 @@ import static calebxzau.rdi.mc.ipc.IpcConstants.*;
 import static calebxzau.rdi.mc.ipc.Packet.*;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
-/** One game session. Socket operations and business callbacks run on virtual threads. */
+/** One game session. Socket I/O and business callbacks run off the game thread. */
 public final class IpcClient implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(IpcClient.class.getName());
     private static final int MAX_TERMINATED = 1024;
@@ -159,7 +159,12 @@ public final class IpcClient implements AutoCloseable {
             timers.scheduleAtFixedRate(this::ping, pingInterval.toNanos(), pingInterval.toNanos(), NANOSECONDS);
             timers.scheduleAtFixedRate(this::expireAssemblies, 1, 1, TimeUnit.SECONDS);
         }
-        Thread.startVirtualThread(() -> writeLoop(output));
+        if (java.io.File.separatorChar == '\\') {
+            // On Windows a large duplex transfer can strand the virtual writer in WEPoll.
+            Thread.ofPlatform().daemon(true).name("rdi-ipc-writer").start(() -> writeLoop(output));
+        } else {
+            Thread.startVirtualThread(() -> writeLoop(output));
+        }
         Thread.startVirtualThread(() -> readLoop(input));
     }
 
