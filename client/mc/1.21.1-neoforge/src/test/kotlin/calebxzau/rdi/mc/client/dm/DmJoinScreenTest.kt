@@ -23,6 +23,7 @@ import net.neoforged.fml.loading.LoadingModList
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent
 import net.neoforged.neoforge.event.RegisterCommandsEvent
 import java.io.IOException
+import java.net.URI
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -55,6 +56,34 @@ class DmJoinScreenTest {
         assertEquals(launch, retry.launch)
         assertNull(launch.screen(parent, automatic = true))
         assertIs<DisconnectedScreen>(DmLaunch("invalid").screen(parent))
+    }
+
+    @Test
+    fun cancelledOrReplacedConnectionsCannotReuseTheGuestTicket() {
+        val config = DmConfig(URI("http://127.0.0.1:15566/"))
+        val address = "127.0.0.1:25565"
+        val guest = DmParticipantSession
+        try {
+            guest.expect(id, config, address, "first", null)
+            guest.onConnecting(address)
+            assertEquals(id, guest.expectedHostId(address))
+            guest.onTitle()
+            assertNull(guest.takeHelloTicket())
+            assertNull(guest.expectedHostId(address))
+            guest.expect(id, config, address, "second", null)
+            guest.onConnecting(address)
+            assertEquals("second", guest.takeHelloTicket())
+            assertNull(guest.takeHelloTicket())
+            guest.onConnecting(address)
+            assertNull(guest.expectedHostId(address))
+            guest.expect(id, config, address, "third", null)
+            guest.onConnecting("127.0.0.1:25566")
+            assertNull(guest.takeHelloTicket())
+            guest.onConnecting(address)
+            assertNull(guest.takeHelloTicket())
+        } finally {
+            guest.stop()
+        }
     }
 
     @Test

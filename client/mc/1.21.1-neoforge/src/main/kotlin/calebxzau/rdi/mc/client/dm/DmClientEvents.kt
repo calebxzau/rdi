@@ -65,19 +65,19 @@ class DmClientEvents {
 
         @SubscribeEvent
         @JvmStatic
-        fun onLoggingIn(@Suppress("UNUSED_PARAMETER") event: ClientPlayerNetworkEvent.LoggingIn) {
+        fun onLoggingIn(event: ClientPlayerNetworkEvent.LoggingIn) {
             if (SyncChunkIntegratedNeoForge.marking) return
             onClientThread {
-                DmParticipantSession.onLoggingIn(Minecraft.getInstance())
+                DmParticipantSession.onLoggingIn(Minecraft.getInstance(), event.connection)
                 DmHostService.autoStartIfAssociated()
             }
         }
 
         @SubscribeEvent
         @JvmStatic
-        fun onLoggingOut(@Suppress("UNUSED_PARAMETER") event: ClientPlayerNetworkEvent.LoggingOut) {
+        fun onLoggingOut(event: ClientPlayerNetworkEvent.LoggingOut) {
             onClientThread {
-                DmParticipantSession.onLoggingOut(Minecraft.getInstance())
+                DmParticipantSession.onLoggingOut(Minecraft.getInstance(), event.connection)
                 leaveWorld()
             }
         }
@@ -149,6 +149,7 @@ class DmClientEvents {
         fun onScreenOpening(event: ScreenEvent.Opening) {
             if (event.newScreen is TitleScreen) {
                 DmIpc.leaveInactive()
+                DmParticipantSession.onTitle()
                 DmParticipantSession.recordStartup()
             }
         }

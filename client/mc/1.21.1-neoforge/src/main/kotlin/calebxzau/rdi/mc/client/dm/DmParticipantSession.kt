@@ -7,6 +7,7 @@ import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import calebxzau.rdi.mc.dm.DmBridge
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
+import net.minecraft.network.Connection
 import net.minecraft.network.chat.Component
 import org.slf4j.LoggerFactory
 import java.lang.management.ManagementFactory
@@ -39,12 +40,14 @@ object DmParticipantSession {
     private var expected: Expected? = null
     private var active: Session? = null
     private var pendingTakeover: Participant? = null
-    @Volatile private var helloTicket: String? = null
+    private var helloTicket: String? = null
     @Volatile private var startupMillis: Long? = null
 
     /** Called on the client thread right before connecting to a DM room at [address]. */
+    @Synchronized
     fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String, downloadBps: Long?) {
         pendingTakeover = null
+        helloTicket = null
         expected = Expected(hostId, config, address, joinTicket, downloadBps)
     }
 
@@ -53,14 +56,17 @@ object DmParticipantSession {
      * fail on the extra bytes, and a ticket works only once anyway.
      */
     @JvmStatic
+    @Synchronized
     fun onConnecting(address: String?) {
-        val joining = expected?.takeIf { address != null && it.address == address }
+        val joining = expected?.takeIf { address != null && it.address == address && it.joinTicket != null }
+        expected = joining
         helloTicket = joining?.joinTicket
         joining?.joinTicket = null
     }
 
     /** The join ticket for the hello packet being written, handed out once. */
     @JvmStatic
+    @Synchronized
     fun takeHelloTicket(): String? {
         val ticket = helloTicket
         helloTicket = null
@@ -68,7 +74,16 @@ object DmParticipantSession {
     }
 
     /** The DM room about to be joined at [address], if any; its chunk cache is kept apart from other worlds. */
+    @Synchronized
     fun expectedHostId(address: String?): UUID? = expected?.takeIf { address != null && it.address == address }?.hostId
+
+    /** A cancelled login can return to the title before the hello packet was written. */
+    @Synchronized
+    fun onTitle() {
+        expected = null
+        helloTicket = null
+        if (DmPrefetchMode.requested) stop()
+    }
 
     /** Game start to the first title screen; a proxy for how long this machine takes to load the modpack's world. */
     fun recordStartup() {
@@ -83,13 +98,16 @@ object DmParticipantSession {
             .onFailure { error -> logger.error("Cannot read the registry fingerprint", error) }
     }
 
-    fun onLoggingIn(minecraft: Minecraft) {
-        val joining = expected
+    @Synchronized
+    fun onLoggingIn(minecraft: Minecraft, connection: Connection) {
+        if (minecraft.connection?.connection !== connection) return
+        val joining = expected?.takeIf { it.joinTicket == null && helloTicket == null }
         expected = null
+        helloTicket = null
         pendingTakeover = null
         active?.cancel()
         active = null
-        // A failed DM connection leaves the expectation behind, so only the same address counts.
+        // A failed DM connection must not activate a later login that never sent this ticket.
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
         if (DmPrefetchMode.requested) {
@@ -103,7 +121,7 @@ object DmParticipantSession {
         }
         val account = minecraft.user.profileId
         val ipc = DmIpc.enter(account, joining.config, joining.hostId, DmIpc.Phase.Guest)
-        val session = Session(participant, minecraft, account, ipc)
+        val session = Session(participant, minecraft, connection, account, ipc)
         active = session
         try {
             session.start(joining.downloadBps)
@@ -113,8 +131,10 @@ object DmParticipantSession {
         }
     }
 
-    fun onLoggingOut(minecraft: Minecraft) {
+    @Synchronized
+    fun onLoggingOut(minecraft: Minecraft, connection: Connection?) {
         val session = active ?: return
+        if (connection != null && session.connection !== connection) return
         active = null
         session.cancel()
         if (DmPrefetchMode.requested) return
@@ -128,6 +148,7 @@ object DmParticipantSession {
         }
     }
 
+    @Synchronized
     fun stop() {
         expected = null
         helloTicket = null
@@ -139,6 +160,7 @@ object DmParticipantSession {
     private class Session(
         val participant: Participant,
         private val minecraft: Minecraft,
+        val connection: Connection,
         account: UUID,
         private val ipc: DmBridge.Session,
     ) {

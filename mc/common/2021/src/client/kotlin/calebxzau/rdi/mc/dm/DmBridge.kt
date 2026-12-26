@@ -21,6 +21,7 @@ internal class DmBridge(
 ) {
     companion object {
         const val FEATURE = "dm.session.v1"
+        val VISITOR_CAPABILITIES = setOf("join", "prefetch")
     }
 
     enum class Connection { Connected, Unresponsive, Disconnected }
@@ -35,6 +36,12 @@ internal class DmBridge(
 
     class Session internal constructor(val id: UUID, val identity: Identity) {
         internal val ready = CompletableFuture<Binding>()
+        internal val ended = CompletableFuture<Unit>()
+
+        internal fun retire() {
+            ready.cancel(false)
+            ended.cancel(false)
+        }
     }
 
     data class Binding(val id: UUID, val capabilities: Set<String>)
@@ -52,7 +59,7 @@ internal class DmBridge(
     fun enter(identity: Identity, id: UUID = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())): Session {
         require(id.version() == 7 && id.variant() == 2)
         return Session(id, identity).also {
-            current?.ready?.cancel(false)
+            current?.retire()
             current = it
             failure = null
             retryBlocked = false
@@ -63,7 +70,7 @@ internal class DmBridge(
     @Synchronized
     fun leave(session: Session?) {
         if (session == null || current !== session) return
-        session.ready.cancel(false)
+        session.retire()
         current = null
         failure = null
         retryBlocked = false
@@ -76,7 +83,9 @@ internal class DmBridge(
         connection = state
         if (state == Connection.Disconnected) {
             binding = null
-            current?.ready?.completeExceptionally(IOException("启动器通信已断开"))
+            val error = IOException("启动器通信已断开")
+            current?.ready?.completeExceptionally(error)
+            current?.ended?.completeExceptionally(error)
         }
         if (state == Connection.Connected) {
             retryBlocked = false
@@ -108,7 +117,8 @@ internal class DmBridge(
 
     fun prefetch(session: Session, operationId: UUID, candidateId: UUID): CompletableFuture<JsonObject> {
         val host = session.identity.hostId
-        if (host == null || binding(session)?.capabilities?.containsAll(setOf("join", "prefetch")) != true) {
+        if (host == null || session.identity.capabilities != VISITOR_CAPABILITIES ||
+            binding(session)?.capabilities != VISITOR_CAPABILITIES || session.ended.isDone) {
             return CompletableFuture.failedFuture(IOException("启动器未确认访客预下载能力"))
         }
         return operation("dm.prefetch", session, operationId, buildJsonObject {
@@ -125,6 +135,9 @@ internal class DmBridge(
     private fun operation(
         method: String, session: Session, operationId: UUID, arguments: JsonObject? = null,
     ): CompletableFuture<JsonObject> {
+        if (connection != Connection.Connected || session.ended.isDone) {
+            return CompletableFuture.failedFuture(IOException("DM通信已中断或会话已结束"))
+        }
         val binding = binding(session) ?: return CompletableFuture.failedFuture(IOException("DM会话尚未绑定或已结束"))
         return call(method, buildJsonObject {
             put("dmSessionId", binding.id.toString())
@@ -191,9 +204,10 @@ internal class DmBridge(
             val capabilities = reply.getValue("capabilities").jsonArray.map {
                 require(it.jsonPrimitive.isString)
                 it.jsonPrimitive.content
-            }.toSet()
+            }
+            require(capabilities.size == capabilities.toSet().size) { "DM会话能力重复" }
             require(identity.capabilities.containsAll(capabilities)) { "DM会话能力超出游戏提供范围" }
-            Binding(session.id, capabilities)
+            Binding(session.id, capabilities.toSet())
         }.whenComplete { result, error ->
             synchronized(this) {
                 pending = false

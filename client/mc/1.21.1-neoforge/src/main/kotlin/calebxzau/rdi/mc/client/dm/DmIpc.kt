@@ -16,7 +16,7 @@ import java.util.UUID
 internal object DmIpc {
     private val logger = LoggerFactory.getLogger(DmIpc::class.java)
     private val bridge = DmBridge(GameIpc::callDm) { message, error -> logger.warn(message, error) }
-    private val capabilities = if (DmPrefetchMode.requested) linkedSetOf("join", "prefetch")
+    private val capabilities = if (DmPrefetchMode.requested) DmBridge.VISITOR_CAPABILITIES
         else linkedSetOf("join", "host", "takeover")
     private const val LAYOUT = "1.21.1"
 

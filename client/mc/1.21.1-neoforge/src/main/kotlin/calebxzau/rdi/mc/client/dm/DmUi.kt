@@ -25,7 +25,10 @@ object DmUi {
         net.minecraft.network.chat.Component.literal(if (hasHost) "加入其他房间" else "加入房间"),
     ) {
         val current = Minecraft.getInstance().screen
-        if (current != null) Minecraft.getInstance().setScreen(DmJoinScreen(current))
+        if (current != null) {
+            val screen = if (DmPrefetchMode.requested) DmAutoOpenService.launch?.screen(current) else DmJoinScreen(current)
+            if (screen != null) Minecraft.getInstance().setScreen(screen)
+        }
     }.bounds(if (hasHost) screenWidth / 2 + 104 else screenWidth / 2 - 100, 0,
         if (hasHost) minOf(100, screenWidth / 2 - 106) else 200, 20).build()
 }

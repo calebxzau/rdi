@@ -104,7 +104,9 @@ private fun fetchTicket(audience: DmTicketAudience, room: UUID?): Result<String>
         append("aud=").append(audience.wireName)
         room?.let { append("&room=").append(URLEncoder.encode(it.toString(), Charsets.UTF_8)) }
     }
-    val request = HttpRequest.newBuilder(URI("${RDI.IHQ_URL.trimEnd('/')}/player/dm-ticket"))
+    val origin = URI(RDI.IHQ_URL)
+    if (DmPrefetchMode.requested) DmPrefetchMode.requireLocal(origin)
+    val request = HttpRequest.newBuilder(URI("${origin.toString().trimEnd('/')}/player/dm-ticket"))
         .timeout(Duration.ofSeconds(10))
         .header("Authorization", "Bearer $token")
         .header("Content-Type", "application/x-www-form-urlencoded")

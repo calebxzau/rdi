@@ -49,9 +49,11 @@ internal class DmJoinScreen(
         joinButton = addRenderableWidget(Button.builder(Component.literal(joinLabel)) { join() }
             .bounds(width / 2 - 120, height / 2 + 5, 240, 20).build())
         setJoining(joining)
-        takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
-            .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
-            .also { it.visible = offlineRoom != null }
+        if (!DmPrefetchMode.requested) {
+            takeoverButton = addRenderableWidget(Button.builder(Component.literal("接管房间")) { takeOver() }
+                .bounds(width / 2 - 120, height / 2 + 32, 240, 20).build())
+                .also { it.visible = offlineRoom != null }
+        }
         addRenderableWidget(Button.builder(Component.literal("返回")) { onClose() }
             .bounds(width / 2 - 120, height / 2 + 59, 240, 20).build())
         if (autoJoin) {
@@ -96,6 +98,7 @@ internal class DmJoinScreen(
                 } else {
                     client.getHost(id).getOrThrow()
                 }
+                require(host.id == id) { "房间编号不符" }
                 val gamePort = host.joinPort()
                 if (gamePort == null) {
                     if (DmPrefetchMode.requested) {
@@ -128,6 +131,9 @@ internal class DmJoinScreen(
                 val latestInfo = client.info().getOrThrow()
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
                 val direct = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
+                if (DmPrefetchMode.requested) {
+                    require(direct.host == "127.0.0.1" || direct.host == "::1") { DmPrefetchMode.GUEST_ONLY }
+                }
                 val endpoint = config.gateway?.reachableOr(direct) ?: direct
                 JoinTarget(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,

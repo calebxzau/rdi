@@ -8,8 +8,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
 import java.io.IOException
+import java.net.URI
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.random.Random
 
 /** An explicit local trial is guest-only for the lifetime of the game process. */
@@ -24,9 +26,14 @@ internal object DmPrefetchMode {
 
     fun validate(mode: String?, launch: UUID?, config: DmConfig, host: UUID) {
         require(mode == "rust" && launch == host && config.master == null && config.gateway == null &&
-            config.baseUri.scheme == "http" && config.baseUri.host in setOf("127.0.0.1", "[::1]") &&
-            config.baseUri.userInfo == null && config.baseUri.rawPath == "/" &&
-            config.baseUri.query == null && config.baseUri.fragment == null) { GUEST_ONLY }
+            config.baseUri.rawPath == "/") { GUEST_ONLY }
+        requireLocal(config.baseUri)
+    }
+
+    fun requireLocal(origin: URI) {
+        require(origin.scheme == "http" && origin.host in setOf("127.0.0.1", "[::1]") &&
+            origin.userInfo == null && origin.query == null && origin.fragment == null &&
+            (origin.port == -1 || origin.port in 1..65535)) { GUEST_ONLY }
     }
 }
 
@@ -36,7 +43,13 @@ internal class DmGuestPrefetch(
     private val session: DmBridge.Session,
     private val candidate: UUID,
     private val confirmed: (Version) -> Unit,
-    private val sleep: (Long) -> Unit = TimeUnit.SECONDS::sleep,
+    private val sleep: (Long) -> Unit = { seconds ->
+        try {
+            session.ended.get(seconds, TimeUnit.SECONDS)
+        } catch (_: TimeoutException) {
+            // The interval elapsed with the same live session.
+        }
+    },
 ) {
     private val logger = LoggerFactory.getLogger(DmGuestPrefetch::class.java)
     private var operation: UUID? = null
@@ -44,7 +57,8 @@ internal class DmGuestPrefetch(
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     fun run() {
-        session.ready.get(10, TimeUnit.SECONDS)
+        val binding = session.ready.get(10, TimeUnit.SECONDS)
+        check(binding.capabilities == DmBridge.VISITOR_CAPABILITIES) { "启动器未确认访客预下载能力" }
         while (!Thread.currentThread().isInterrupted) {
             val id = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
             val start = synchronized(this) {
@@ -55,7 +69,11 @@ internal class DmGuestPrefetch(
             var reply = start.get()
             while (reply.text("state") in setOf("running", "cancelling")) {
                 sleep(1)
-                reply = bridge.operation(session, id).get()
+                val poll = synchronized(this) {
+                    if (stopped) return
+                    bridge.operation(session, id)
+                }
+                reply = poll.get()
             }
             synchronized(this) {
                 if (stopped) return
@@ -67,7 +85,10 @@ internal class DmGuestPrefetch(
                     val version = result.getAsJsonObject("confirmed").asVersion()
                     val delay = result["poll"].asLong
                     require(delay in 30L..900L) { "预下载轮询间隔无效" }
-                    confirmed(version)
+                    synchronized(this) {
+                        if (stopped || session.ended.isDone) return
+                        confirmed(version)
+                    }
                     delay
                 }
                 "failed" -> throw IOException(reply.text("error") ?: reply.text("reason") ?: "访客预下载失败")

@@ -12,6 +12,7 @@ import java.net.URI
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -265,6 +266,96 @@ class DmBridgeTest {
         link.take("dm.attach").complete(JsonObject(vector("attached") + ("capabilities" to joinOnly)))
         val result = bridge.prefetch(session, operationId, id)
         assertFailsWith<CompletionException> { result.join() }
+        assertTrue(link.calls.isEmpty())
+    }
+
+    @Test
+    fun ticketAndGatewayForTheTrialMustStayOnNumericLoopback() {
+        for (origin in listOf("http://127.0.0.1:1234", "http://[::1]:1234")) {
+            DmPrefetchMode.requireLocal(URI(origin))
+        }
+        for (origin in listOf("http://localhost:1234", "http://127.0.0.1:0", "http://user@127.0.0.1",
+            "http://127.0.0.1:1234/?q=1", "https://127.0.0.1:1234", "http://192.168.1.1:1234")) {
+            assertFailsWith<IllegalArgumentException> { DmPrefetchMode.requireLocal(URI(origin)) }
+        }
+    }
+
+    @Test
+    fun guestAttachFailureOrInvalidCapabilitiesCannotStartPrefetch() {
+        for (capabilities in listOf(null, """["join"]""", """["join","prefetch","takeover"]""",
+            """["join","prefetch","prefetch"]""")) {
+            val link = Link()
+            val bridge = link.bridge
+            bridge.connection(DmBridge.Connection.Connected)
+            val session = bridge.enter(identity.copy(capabilities = DmBridge.VISITOR_CAPABILITIES), id)
+            val attach = link.take("dm.attach")
+            if (capabilities == null) {
+                attach.reply.completeExceptionally(IOException("attach failed"))
+            } else {
+                attach.complete(JsonObject(vector("attached") + ("capabilities" to Json.parseToJsonElement(capabilities))))
+            }
+            val worker = DmGuestPrefetch(bridge, session, operationId, { error("unexpected confirmation") })
+            if (capabilities == """["join"]""") {
+                assertFailsWith<IllegalStateException> { worker.run() }
+            } else {
+                assertFailsWith<ExecutionException> { worker.run() }
+            }
+            assertTrue(link.calls.isEmpty())
+            bridge.leave(session)
+            link.take("dm.detach", vector("detach")).complete(vector("detached"))
+        }
+    }
+
+    @Test
+    fun interruptedGuestCannotRefreshOrReportSuccessAfterRejoining() {
+        val link = Link()
+        val bridge = link.bridge
+        bridge.connection(DmBridge.Connection.Connected)
+        val trial = identity.copy(capabilities = DmBridge.VISITOR_CAPABILITIES)
+        val first = bridge.enter(trial, id)
+        val firstAttach = link.take("dm.attach")
+        firstAttach.complete(JsonObject(vector("attached") + ("capabilities" to firstAttach.body.getValue("capabilities"))))
+        val oldReply = bridge.prefetch(first, operationId, id)
+        val stale = link.take("dm.prefetch")
+        bridge.leave(first)
+        val next = bridge.enter(trial)
+        assertNotEquals(first.id, next.id)
+        assertTrue(first.ended.isCancelled)
+        val detach = link.take("dm.detach", vector("detach"))
+        assertTrue(link.calls.isEmpty())
+        detach.complete(vector("detached"))
+        val nextAttach = link.take("dm.attach")
+        nextAttach.complete(JsonObject(vector("attached") + mapOf(
+            "dmSessionId" to JsonPrimitive(next.id.toString()),
+            "capabilities" to nextAttach.body.getValue("capabilities"),
+        )))
+        stale.complete(JsonObject(stale.body + ("state" to JsonPrimitive("completed"))))
+        assertFailsWith<CompletionException> { oldReply.join() }
+        bridge.leave(first)
+        assertEquals(next.id, bridge.binding(next)?.id)
+        bridge.connection(DmBridge.Connection.Disconnected)
+        assertTrue(next.ended.isCompletedExceptionally)
+        assertFailsWith<CompletionException> { bridge.prefetch(next, operationId, id).join() }
+        assertTrue(link.calls.isEmpty())
+    }
+
+    @Test
+    fun failedGuestOperationStopsWithoutRetryingOrConfirming() {
+        val link = Link()
+        val bridge = link.bridge
+        bridge.connection(DmBridge.Connection.Connected)
+        val trial = identity.copy(capabilities = DmBridge.VISITOR_CAPABILITIES)
+        val session = bridge.enter(trial, id)
+        val attach = link.take("dm.attach")
+        attach.complete(JsonObject(vector("attached") + ("capabilities" to attach.body.getValue("capabilities"))))
+        link.onCall = { call ->
+            link.take("dm.prefetch")
+            call.complete(JsonObject(call.body + mapOf(
+                "state" to JsonPrimitive("failed"), "error" to JsonPrimitive("MembershipRevoked"),
+            )))
+        }
+        val worker = DmGuestPrefetch(bridge, session, operationId, { error("unexpected confirmation") })
+        assertEquals("MembershipRevoked", assertFailsWith<IOException> { worker.run() }.message)
         assertTrue(link.calls.isEmpty())
     }
 
