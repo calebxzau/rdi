@@ -2,6 +2,8 @@
 //! Use the launcher's child guard, PID check, IPC dispatcher, shutdown and journal.
 use super::*;
 mod checkpoint;
+mod faults;
+mod group;
 mod registration;
 mod takeover;
 mod writer;
@@ -31,10 +33,15 @@ struct Instance {
 
 impl Instance {
     fn load(root: &Path, name: &str) -> Result<Self> {
+        let config = Self::read_config(root, name)?;
+        ensure!(!config.cwd.join("rdi").exists() && !config.cwd.join("saves").exists());
+        Ok(config)
+    }
+
+    fn read_config(root: &Path, name: &str) -> Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
         ensure!(config.program == "java.exe" && config.cwd.is_absolute());
         ensure!(config.cwd.canonicalize()?.starts_with(root.canonicalize()?));
-        ensure!(!config.cwd.join("rdi").exists() && !config.cwd.join("saves").exists());
         for address in [&config.ticket_url, &config.origin] {
             let url = reqwest::Url::parse(address)?;
             ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
@@ -69,14 +76,20 @@ impl Instance {
         identity.origin.clone_from(&self.origin);
         let mut command = vec![self.program.clone()];
         games.ipc_args(&id, &mut command).await?;
-        let managed = env::var("RDI_DM_LIVE_CASE").is_ok_and(|case| case.starts_with("rust-"));
+        let rollback = label == "rollback";
+        let managed =
+            !rollback && env::var("RDI_DM_LIVE_CASE").is_ok_and(|case| case.starts_with("rust-"));
         if managed {
             identity.select_managed(&self.cwd, &self.cwd)?;
             ensure!(identity.managed);
             command.push("-Drdi.dm.writer=launcher".into());
+            if tunnel() {
+                identity.select_tunnel()?;
+                command.push("-Drdi.dm.tunnel=launcher".into());
+            }
         }
         if let Some(host) = visitor {
-            if !managed {
+            if !rollback && !managed && !group::is_group(&env::var("RDI_DM_LIVE_CASE")?) {
                 identity.configure_visitor(host, &self.cwd)?;
                 ensure!(
                     identity.prefetch_host == Some(host),
@@ -87,6 +100,12 @@ impl Instance {
             command.push(format!("-Drdi.dm.open={host}"));
         }
         command.extend_from_slice(&self.args);
+        if visitor.is_some()
+            && (rollback || managed || group::is_group(&env::var("RDI_DM_LIVE_CASE")?))
+        {
+            // The original owner can rejoin as a visitor with the same cache.
+            command.insert(command.len() - 1, "-Dprobe.role=guest".into());
+        }
         games.bind_dm(&id, identity)?;
         games.expect_game_tools(&id);
         spawn_and_watch(
@@ -120,7 +139,23 @@ impl Instance {
                     ensure!(!status.closed, "game IPC closed before {phase}");
                     let state = status.state.unwrap_or_default();
                     let dm = status.dm.unwrap_or_default();
-                    ensure!(dm["failure"].is_null(), "{dm}");
+                    // A route failure and a deliberately interrupted visitor
+                    // download both have scheduled retries. Neither counts as
+                    // success until the game clears the error and confirms a version.
+                    let interrupted = dm["state"] == "Guest"
+                        && env::var("RDI_DM_LIVE_INTERRUPT").as_deref() == Ok("1")
+                        && dm["failure"]
+                            .as_str()
+                            .is_some_and(|e| e.starts_with("DM download interrupted"));
+                    if dm["failure"].is_string() && (dm["state"] == "Retrying" || interrupted) {
+                        sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    ensure!(
+                        dm["failure"].is_null()
+                            || dm["state"] == "Failed" && phase == "recovery refused",
+                        "{dm}"
+                    );
                     if status.ready && status.responsive && ready(&state, &dm) {
                         println!("{id} {phase}: {state} {dm}");
                         return Ok(link);
@@ -132,6 +167,24 @@ impl Instance {
         .await
         .with_context(|| format!("{id} timeout waiting for {phase}"))?
     }
+}
+
+fn tunnel() -> bool {
+    env::var("RDI_DM_LIVE_TUNNEL").as_deref() == Ok("1")
+}
+
+fn check_writer(status: &Value, managed: bool) -> Result<()> {
+    let mut expected = json!(["join", "host", "takeover"]);
+    if managed {
+        let capabilities = expected.as_array_mut().unwrap();
+        capabilities.extend([json!("prefetch"), json!("launcherWriter")]);
+        if tunnel() {
+            capabilities.push(json!("launcherTunnel"));
+        }
+    }
+    ensure!(status["writer"] == if managed { "launcher" } else { "game" });
+    ensure!(status["capabilities"] == expected, "negotiated {status}");
+    Ok(())
 }
 
 async fn query(games: &Sessions, id: &str, link: &ipc::Session) -> Result<Value> {
@@ -333,19 +386,16 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
         .await?;
     let status = query(games, &id, &link).await?;
     ensure!(status["hosting"] == true);
-    if case.starts_with("rust-") {
-        ensure!(
-            status["writer"] == "launcher"
-                && status["capabilities"]
-                    == json!(["join", "host", "takeover", "prefetch", "launcherWriter"])
-        );
-    } else {
-        ensure!(
-            status["writer"] == "game"
-                && status["capabilities"] == json!(["join", "host", "takeover"])
-        );
-    }
+    check_writer(&status, case.starts_with("rust-"))?;
     let host_id = serde_json::from_value(status["hostId"].clone())?;
+    let reopen = env::var("RDI_DM_LIVE_MANUAL_REJOIN").as_deref() == Ok("1");
+    ensure!(!reopen || case == "rust-title");
+    if case.starts_with("rust-fault-") {
+        faults::exercise(root, games, &host, &id, host_id, &link, case).await?;
+        if case == "rust-fault-timeout" {
+            return Ok(());
+        }
+    }
     if matches!(case, "guest" | "takeover") {
         visit(root, &host, games, host_id, case == "takeover").await?;
     }
@@ -378,6 +428,9 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
                     .as_ref()
                     .is_some_and(|p| p["sync"] == "confirmed")
             );
+            if reopen {
+                takeover::rejoin(&host, games, &id, &link, host_id, &status).await?;
+            }
             games.begin_close();
         }
         "disconnect" => {
@@ -399,7 +452,7 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             fs::write(host.cwd.join("do-stop"), [])?;
         }
         "force" => games.stop(&id, true)?,
-        "rust-force" => {
+        "rust-force" | "rust-esc" => {
             games.begin_close();
             timeout(Duration::from_secs(30), async {
                 loop {
@@ -417,7 +470,7 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             games.force_stalled(&id);
         }
         "takeover" | "rust-takeover" => games.stop(&id, false)?,
-        "launcher" | "guest" | "rust-host" => {
+        "launcher" | "guest" | "rust-host" | "rust-fault-restart" | "rust-fault-wait" => {
             games.begin_close();
             games.begin_close();
             ensure!(games.awaiting_games());
@@ -429,13 +482,13 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     let message = view.exit_message.context("missing exit message")?;
     let progress = link.events().borrow().progress.clone();
     println!("{case} host exit {message} {progress:?}");
-    let received = !matches!(case, "disconnect" | "force" | "rust-force");
+    let received = !matches!(case, "disconnect" | "force" | "rust-force" | "rust-esc");
     if received {
         ensure!(message.contains("已退出") && message.contains("同步完成"));
         let progress = progress.context("missing final event")?;
         // Returning to title already confirmed and detached the host above.
         // Closing the idle game is a separate shutdown with no active world.
-        let expected = if matches!(case, "title" | "rust-title") {
+        let expected = if matches!(case, "title" | "rust-title") && !reopen {
             "not_applicable"
         } else {
             "confirmed"
@@ -444,7 +497,7 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     } else {
         ensure!(message.contains("同步未确认"));
     }
-    if case == "rust-force" {
+    if matches!(case, "rust-force" | "rust-esc") {
         use rdi_dm::client::{
             cache::SessionState,
             session::{self, Choice},
@@ -465,6 +518,13 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             meta.last_confirmed,
             recovery.choice()
         );
+        if case == "rust-esc" {
+            drop(pool);
+            takeover::cancel(root, &host, host_id, meta.last_confirmed).await?;
+        } else if env::var_os("RDI_DM_LIVE_RECOVERY").is_some() {
+            drop(pool);
+            faults::recover(root, &host, host_id, meta.last_confirmed).await?;
+        }
     }
     ensure!(
         games.with(|inner| inner
@@ -484,6 +544,9 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     if case == "takeover" {
         takeover::open(root, games, host_id).await?;
     }
+    if case == "rust-host" && root.join("rollback-core").is_dir() {
+        faults::rollback(root, host, host_id).await?;
+    }
     timeout(Duration::from_secs(5), async {
         while !recovery::read_strict(&root.join("running_games.json"))?.is_empty() {
             sleep(Duration::from_millis(50)).await;
@@ -499,25 +562,54 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
 async fn managed_neoforge_dm() -> Result<()> {
     let root = PathBuf::from(env::var_os("RDI_DM_LIVE_DIR").context("live workspace")?);
     let case = env::var("RDI_DM_LIVE_CASE").unwrap_or_else(|_| "launcher".into());
-    ensure!(matches!(
-        case.as_str(),
-        "launcher"
-            | "guest"
-            | "title"
-            | "game"
-            | "force"
-            | "disconnect"
-            | "takeover"
-            | "writer"
-            | "rust-host"
-            | "rust-title"
-            | "rust-force"
-            | "rust-takeover"
-    ));
+    if case == "rust-reopen" {
+        ensure!(root.is_absolute() && root.join("crashed-games.json").is_file());
+        ensure!(!root.join("running_games.json").exists());
+        let host = Instance::read_config(&root, "host")?;
+        let meta: Value = serde_json::from_slice(&fs::read(root.join("crashed.json"))?)?;
+        ensure!(
+            meta["accountId"] == host.account_id.to_string()
+                && meta["pendingUpload"]["final"] == true
+        );
+        ensure!(meta["origin"] == host.origin && meta["state"] == "FinalUploadTimedOut");
+        fs::remove_file(host.cwd.join("stall-final-upload"))?;
+        return faults::recover(
+            &root,
+            &host,
+            serde_json::from_value(meta["hostId"].clone())?,
+            serde_json::from_value(meta["lastConfirmed"].clone())?,
+        )
+        .await;
+    }
+    ensure!(
+        group::is_group(&case)
+            || matches!(
+                case.as_str(),
+                "launcher"
+                    | "guest"
+                    | "title"
+                    | "game"
+                    | "force"
+                    | "disconnect"
+                    | "takeover"
+                    | "writer"
+                    | "rust-host"
+                    | "rust-title"
+                    | "rust-force"
+                    | "rust-esc"
+                    | "rust-takeover"
+                    | "rust-fault-restart"
+                    | "rust-fault-wait"
+                    | "rust-fault-timeout"
+            )
+    );
+    ensure!(!tunnel() || case.starts_with("rust-"));
     ensure!(root.is_absolute() && !root.join("running_games.json").exists());
     let games = Sessions::default();
     games.set_journal(root.join("running_games.json"));
-    let result = if case == "writer" {
+    let result = if group::is_group(&case) {
+        group::run(&root, &games, &case).await
+    } else if case == "writer" {
         writer::replay(&root, &games).await
     } else {
         scenario(&root, &games, &case).await

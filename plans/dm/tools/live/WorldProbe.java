@@ -23,6 +23,7 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import net.neoforged.api.distmarker.Dist;
@@ -40,18 +41,20 @@ public class WorldProbe {
     private static final boolean HOST = "host".equals(System.getProperty("probe.role"));
     private static final boolean TAKEOVER = "takeover".equals(System.getProperty("probe.role"));
     private static final boolean LIVE_TAKEOVER = "rust-takeover".equals(System.getProperty("probe.case"));
+    private static final BlockPos CHEST = new BlockPos(1, -60, 1);
     private static final Path RESTORED = TAKEOVER
         ? Path.of("rdi", "dm", "hosting", UUID.fromString(System.getProperty("rdi.probe.host")).toString())
         : null;
     private static final String WORLD = "IPC_Probe";
     private static boolean opened;
+    private static volatile boolean checkingLan = HOST && Boolean.getBoolean("probe.checkLan");
     private static volatile boolean saved;
     private static boolean creating;
     private static UUID markedGuest;
     private static long guestJoinedAt;
     private static boolean guestVerified;
 
-    private static void report(String name, String message) {
+    static void report(String name, String message) {
         try {
             Files.writeString(Path.of(name), message);
         } catch (Exception error) {
@@ -63,6 +66,14 @@ public class WorldProbe {
     @SubscribeEvent
     public static void onTick(ClientTickEvent.Post event) throws java.io.IOException {
         var mc = Minecraft.getInstance();
+        RecoveryProbe.tick(mc);
+        if ("rust-esc".equals(System.getProperty("probe.case")) && !HOST && mc.screen != null
+                && mc.screen.getClass().getSimpleName().equals("DmRecoveryScreen")
+                && !Files.exists(Path.of("esc"))) {
+            var title = mc.screen.getTitle().getString();
+            if (!mc.screen.keyPressed(256, 0, 0)) throw new IllegalStateException("ESC was ignored");
+            report("esc", title);
+        }
         if (Files.exists(Path.of("do-stop"))) {
             mc.stop();
             return;
@@ -87,6 +98,7 @@ public class WorldProbe {
             return;
         }
         if (!HOST) {
+            IdleProbe.guest(mc);
             if (mc.player != null && mc.level != null && !mc.isLocalServer() && !Files.exists(Path.of("joined"))) {
                 report("joined", "connected as guest");
             }
@@ -96,11 +108,29 @@ public class WorldProbe {
             }
             return;
         }
+        if (checkingLan && mc.getSingleplayerServer() != null && mc.player != null
+                && mc.level != null && mc.getOverlay() == null && mc.screen == null) {
+            var server = mc.getSingleplayerServer();
+            if (server.getPlayerList().getMaxPlayers() != 8
+                    || !server.publishServer(null, false, 0) || !server.isPublished()
+                    || server.getPlayerList().getMaxPlayers() != 8) {
+                report("failed", "unexpected singleplayer or LAN player limit");
+                return;
+            }
+            report("lan-limit", "8 before and after LAN publication");
+            mc.level.disconnect();
+            mc.disconnect(new GenericMessageScreen(Component.translatable("menu.savingLevel")));
+            mc.setScreen(new TitleScreen());
+            opened = false;
+            checkingLan = false;
+            return;
+        }
         if (!opened && mc.screen instanceof TitleScreen && mc.getOverlay() == null) {
             opened = true;
-            var settings = new LevelSettings(WORLD, GameType.CREATIVE, false, Difficulty.PEACEFUL,
+            String name = checkingLan ? "LAN_Probe" : WORLD;
+            var settings = new LevelSettings(name, GameType.CREATIVE, false, Difficulty.PEACEFUL,
                 true, new GameRules(), WorldDataConfiguration.DEFAULT);
-            mc.createWorldOpenFlows().createFreshLevel(WORLD, settings,
+            mc.createWorldOpenFlows().createFreshLevel(name, settings,
                 new WorldOptions(53531L, false, false), registry -> registry
                     .registryOrThrow(Registries.WORLD_PRESET)
                     .getHolderOrThrow(WorldPresets.FLAT).value().createWorldDimensions(), mc.screen);
@@ -145,7 +175,9 @@ public class WorldProbe {
 
     @SubscribeEvent
     public static void onServer(ServerTickEvent.Post event) {
+        if (checkingLan) return;
         var server = event.getServer();
+        if (HOST) IdleProbe.host(server);
         if (Files.exists(Path.of("check-alive")) && !Files.exists(Path.of("alive"))) {
             report("alive", Integer.toString(server.getTickCount()));
         }
@@ -164,7 +196,8 @@ public class WorldProbe {
         if (LIVE_TAKEOVER && markedGuest != null && !guestVerified
             && server.getPlayerList().getPlayer(markedGuest) != null) {
             long elapsedMs = (System.nanoTime() - guestJoinedAt) / 1_000_000;
-            if (elapsedMs >= 75_000) {
+            if (elapsedMs >= 75_000 && (!Boolean.getBoolean("probe.activeDownload")
+                    || Files.isRegularFile(Path.of("prefetch-blocked")))) {
                 guestVerified = true;
                 report("guest-75s", Long.toString(elapsedMs));
             }
@@ -173,6 +206,7 @@ public class WorldProbe {
             verifyGuestSave(server);
         }
         verifyWorld(server);
+        if (GroupProbe.COUNT > 2) GroupProbe.tick(server, HOST);
     }
 
     private static void verifyGuestSave(net.minecraft.server.MinecraftServer server) {
@@ -224,6 +258,13 @@ public class WorldProbe {
                 var details = "seed=" + server.overworld().getSeed() + " dimensions=" + dimensions
                     + " storedDiamonds=" + diamonds + " goldBlock=" + marker.is(Blocks.GOLD_BLOCK)
                     + " guestIngots=" + ingots.getCount() + " published=" + server.isPublished();
+                if (LIVE_TAKEOVER) {
+                    if (!(server.overworld().getBlockEntity(CHEST) instanceof ChestBlockEntity chest)
+                            || !chest.getItem(7).is(Items.EMERALD) || chest.getItem(7).getCount() != 19) {
+                        throw new IllegalStateException("missing chest contents after takeover");
+                    }
+                    details += " chestEmeralds=19";
+                }
                 if ((TAKEOVER && server.isPublished()) || diamonds != 37 || !marker.is(Blocks.GOLD_BLOCK)
                     || !ingots.is(Items.GOLD_INGOT) || ingots.getCount() != 11
                     || server.overworld().getSeed() != 53531L || !dimensions.containsAll(java.util.List.of(
@@ -242,6 +283,15 @@ public class WorldProbe {
         var player = server.getPlayerList().getPlayers().getFirst();
         player.getInventory().setItem(3, new ItemStack(Items.DIAMOND, 37));
         server.overworld().setBlockAndUpdate(new BlockPos(0, -60, 0), Blocks.GOLD_BLOCK.defaultBlockState());
+        if (LIVE_TAKEOVER) {
+            server.overworld().setBlockAndUpdate(CHEST, Blocks.CHEST.defaultBlockState());
+            if (!(server.overworld().getBlockEntity(CHEST) instanceof ChestBlockEntity chest)) {
+                report("failed", "could not create fixture chest");
+                return;
+            }
+            chest.setItem(7, new ItemStack(Items.EMERALD, 19));
+            chest.setChanged();
+        }
         saved = true;
         report("saved-marker", "37 diamonds, gold block");
     }

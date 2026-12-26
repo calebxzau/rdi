@@ -1,5 +1,4 @@
-//! Test only. The visitor process has exited. Use a fresh game directory, a
-//! manual claim and the same player account. Never register the restored world.
+//! Local takeover probes. Only the isolated restore skips hosting the opened world.
 use super::*;
 use crate::dm::election::{self, Election};
 use rdi_dm::{
@@ -11,6 +10,41 @@ use rdi_dm::{
     wire::Version,
 };
 use std::sync::mpsc;
+
+/// Enter the same room from the title screen without a new launch or IPC connection.
+pub(super) async fn rejoin(
+    game: &Instance,
+    games: &Sessions,
+    id: &str,
+    link: &ipc::Session,
+    host: Uuid,
+    first: &Value,
+) -> Result<()> {
+    let account = game.account()?;
+    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    identity.origin.clone_from(&game.origin);
+    let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;
+    let meta = WorldPool::open(paths, || false)?
+        .read_session_meta()?
+        .context("missing title checkpoint")?;
+    ensure!(meta.pending_upload.is_none());
+    registration::offline(identity, host, meta.last_confirmed).await?;
+    fs::write(game.cwd.join("manual-rejoin"), host.to_string())?;
+    game.wait(games, id, "manual takeover", |state, dm| {
+        state["state"] == "singleplayer" && dm["state"] == "Connected" && dm["hosting"] == true
+    })
+    .await?;
+    let current = query(games, id, link).await?;
+    check_writer(&current, true)?;
+    ensure!(current["hostId"] == host.to_string());
+    ensure!(current["dmSessionId"].is_string() && current["dmSessionId"] != first["dmSessionId"]);
+    ensure!(
+        current["confirmed"]["sequence"].as_u64().unwrap_or(0)
+            >= u64::from(meta.last_confirmed.sequence)
+    );
+    ensure!(game.cwd.join("takeover-pressed").is_file());
+    Ok(())
+}
 
 fn claim(identity: Identity, host: Uuid) -> Result<(Lease, Election, Version)> {
     let candidate = Candidate::new(host, true)?;
@@ -129,4 +163,45 @@ pub(super) async fn open(root: &Path, games: &Sessions, host: Uuid) -> Result<()
     println!("claim released after {count} renewals");
     ensure!(count > 0, "test ended before the first lease renewal");
     Ok(())
+}
+
+/// Reopen the interrupted instance with its original account and let Minecraft's
+/// recovery screen handle ESC. A fresh session set represents a manual relaunch.
+pub(super) async fn cancel(root: &Path, game: &Instance, host: Uuid, base: Version) -> Result<()> {
+    let account = game.account()?;
+    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    identity.origin.clone_from(&game.origin);
+    registration::offline(identity.clone(), host, base).await?;
+    let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;
+    let meta = paths.hosting().join("session-meta.json");
+    let level = paths.hosting().join("world/level.dat");
+    let before = (fs::read(&meta)?, fs::read(&level)?);
+    let games = Sessions::default();
+    games.set_journal(root.join("running_games.json"));
+    let result = async {
+        let id = game.start(&games, "recovery", Some(host)).await?;
+        game.wait(&games, &id, "cancelled recovery", |state, dm| {
+            state["state"] == "title"
+                && dm["dmSessionId"].is_null()
+                && game.cwd.join("esc").exists()
+        })
+        .await?;
+        games.stop(&id, false)?;
+        exited(&games, &id, "recovery").await?;
+        registration::offline(identity, host, base).await?;
+        ensure!(
+            (fs::read(meta)?, fs::read(level)?) == before,
+            "ESC changed the local save"
+        );
+        println!("cancelled {}", fs::read_to_string(game.cwd.join("esc"))?);
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        games.stop_all(true);
+    }
+    for view in games.views() {
+        fs::write(root.join("recovery.log"), games.lines(&view.id).join("\n"))?;
+    }
+    result
 }

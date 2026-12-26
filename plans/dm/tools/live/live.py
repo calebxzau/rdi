@@ -9,9 +9,12 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import uuid
 import zipfile
+import measure
+from traffic import Traffic
 
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parents[3]
@@ -35,6 +38,11 @@ def require(condition, message):
 def sha256(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def sha1(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha1").hexdigest()
 
 
 def read_classpath(path, embedded):
@@ -86,6 +94,9 @@ def build_services(root):
 
 def prepare(options):
     root = options.workspace.resolve()
+    marker_race = os.environ.get("RDI_DM_LIVE_CHUNK_RACE") == "1"
+    if marker_race:
+        require(os.environ.get("RDI_DM_LIVE_CASE") == "rust-fault-restart", "marker race needs gateway restart")
     root.mkdir(parents=True, exist_ok=False)
     core = root / "core"
     with zipfile.ZipFile(options.core) as archive:
@@ -101,16 +112,30 @@ def prepare(options):
         file.write('\n[[mixins]]\nconfig="ipcprobe.mixins.json"\n')
     (core / "ipcprobe.mixins.json").write_text(json.dumps({
         "required": True, "minVersion": "0.8", "package": "ipcprobe.mixin",
-        "compatibilityLevel": "JAVA_21", "client": ["LocalBind", "BlockAutoStart"] +
-        (["CaptureProbe"] if options.capture else []) + (["InspectProbe"] if options.inspect else []),
+        "compatibilityLevel": "JAVA_21", "client": ["LocalBind", "NoLanBroadcast", "BlockAutoStart"] +
+        (["CaptureProbe"] if options.capture else []) + (["InspectProbe"] if options.inspect else []) +
+        (["CaptureMarker", "DelayedMarker"] if marker_race else []),
         "injectors": {"defaultRequire": 1},
     }))
     cp = [core.as_posix(), *read_classpath(options.classpath, embedded)]
+    rollback = os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
+    if rollback:
+        legacy = root / "rollback-core"
+        with zipfile.ZipFile(rollback) as archive:
+            require("calebxzau/rdi/mc/client/dm/DmHostService.class" in archive.namelist(), "missing legacy DM host")
+            archive.extractall(legacy)
+        with (legacy / "META-INF/neoforge.mods.toml").open("a", encoding="utf-8") as file:
+            file.write('\n[[mixins]]\nconfig="ipcprobe.mixins.json"\n')
+        shutil.copyfile(core / "ipcprobe.mixins.json", legacy / "ipcprobe.mixins.json")
+        (root / "rollback-sha256.txt").write_text(sha256(Path(rollback)))
     (root / "classpath.txt").write_text("-classpath\n" + ";".join(cp) + "\n", encoding="utf-8")
     (root / "classes").mkdir()
     subprocess.run(["javac.exe", "-proc:none", "-encoding", "UTF-8", "@classpath.txt",
-                    "-d", "classes", TOOLS / "LocalBind.java", TOOLS / "WorldProbe.java",
+                    "-d", "classes", TOOLS / "LocalBind.java", TOOLS / "WorldProbe.java", TOOLS / "GroupProbe.java",
+                    TOOLS / "FrameProbe.java", TOOLS / "RecoveryProbe.java", TOOLS / "ChunkProbe.java",
+                    TOOLS / "PayloadCodec.java", TOOLS / "NoLanBroadcast.java", TOOLS / "IdleProbe.java",
                     TOOLS / "BlockAutoStart.java", TOOLS / "LocalTickets.java",
+                    *([TOOLS / "CaptureMarker.java", TOOLS / "DelayedMarker.java"] if marker_race else []),
                     *([TOOLS / "CaptureProbe.java"] if options.capture else []),
                     *([TOOLS / "InspectProbe.java"] if options.inspect else [])], cwd=root, check=True)
 
@@ -147,11 +172,15 @@ def prepare(options):
 def identity():
     return str(uuid.UUID(bytes=secrets.token_bytes(12) + bytes(4)))
 
+def players(case):
+    count = {"rotation": 3, "pressure": 9}.get(case.removeprefix("rust-"), 2)
+    return {**ROLES, **{f"guest{i}": (f"GuestProbe{i}", str(12345678 + i)) for i in range(2, count)}}
 
-def game_config(root, role, account, origin, ticket_port, public_key):
+
+def game_config(root, role, account, origin, ticket_port, public_key, players_by_role):
     game = root / role
     game.mkdir()
-    player, qq = ROLES["guest" if role == "takeover" else role]
+    player, qq = players_by_role["guest" if role == "takeover" else role]
     ticket_base = f"http://127.0.0.1:{ticket_port}"
     context = f"{ticket_base}\n127.0.0.1:1\nLocal\n1\n{account}\n{player}"
     play = base64.b64encode(context.encode()).decode()
@@ -162,9 +191,18 @@ def game_config(root, role, account, origin, ticket_port, public_key):
     args = (root / "program.txt").read_text().splitlines()
     args.extend(["--username", player, "--uuid", account, "--accessToken", "0", "--userType", "legacy"])
     (game / "program.txt").write_text("\n".join(args) + "\n", encoding="utf-8")
-    (game / "options.txt").write_text("renderDistance:5\nsimulationDistance:5\nenableVsync:false\nmaxFps:30\n")
+    pressure = len(players_by_role) == 9
+    if pressure:
+        # Skip FML's optional splash renderer when starting nine windows on one GPU.
+        (game / "config").mkdir(exist_ok=True)
+        (game / "config/fml.toml").write_text("earlyWindowControl = false\n", encoding="utf-8")
+    small_guest = pressure and role != "host"
+    fps = 15 if pressure else 30
+    (game / "options.txt").write_text(f"renderDistance:5\nsimulationDistance:5\nenableVsync:false\nmaxFps:{fps}\n")
     jvm = [
-        "-Xms256m", "-Xmx2500m", "-XX:ActiveProcessorCount=4", "-Dfile.encoding=UTF-8",
+        "-Xms256m", "-Xmx1408m" if small_guest else "-Xmx2500m",
+        "-XX:ActiveProcessorCount=2" if small_guest else "-XX:ActiveProcessorCount=4",
+        "-Dfile.encoding=UTF-8",
         "-Duser.home=" + str(game), "-Djava.io.tmpdir=" + str(game),
         "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=1",
         "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=1", "-Dhttp.nonProxyHosts=127.0.0.1|localhost",
@@ -179,13 +217,32 @@ def game_config(root, role, account, origin, ticket_port, public_key):
     if role == "host" and (root / "classes/ipcprobe/mixin/InspectProbe.class").is_file():
         jvm.insert(-1, "-Dprobe.inspect=true")
     case = os.environ.get("RDI_DM_LIVE_CASE")
-    if case == "rust-host" and role == "host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1":
+    if os.environ.get("RDI_DM_LIVE_IDLE") == "1" and role in ("guest", "host"):
+        require(case in ("rotation", "rust-rotation") and os.environ.get("RDI_DM_LIVE_ROUNDS") == "1",
+                "idle probe requires a single rotation")
+        jvm.insert(-1, "-Dprobe.idle=true")
+    if role == "host" and os.environ.get("RDI_DM_LIVE_MANUAL_REJOIN") == "1":
+        require(case == "rust-title", "manual rejoin requires rust-title")
+        jvm.insert(-1, "-Dprobe.checkLan=true")
+    if role == "host" and os.environ.get("RDI_DM_LIVE_ACTIVE_DOWNLOAD") == "1":
+        jvm.insert(-1, "-Dprobe.activeDownload=true")
+    if role == "host" and os.environ.get("RDI_DM_LIVE_CHUNKS") == "1":
+        require(case == "rust-takeover", "chunk probe needs one host and one guest")
+        jvm.insert(-1, "-Dprobe.chunks=true")
+    if role == "host" and (case == "rust-fault-wait" or
+                           (case == "rust-host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1")):
         jvm.insert(-1, "-Dprobe.slowSave=true")
-    if case == "rust-force" and role == "host":
+    if case in ("rust-force", "rust-esc") and role == "host":
         jvm.insert(-1, "-Dprobe.slowSave=true")
         jvm.insert(-1, "-Dprobe.stall=true")
-    if case == "rust-takeover" or (role == "host" and case == "takeover"):
+    if case in ("rust-takeover", "rust-esc") or (role == "host" and case == "takeover") or len(players_by_role) > 2:
         jvm.insert(-1, "-Dprobe.case=" + case)
+    if len(players_by_role) > 2:
+        jvm.insert(-1, "-Dprobe.count=" + str(len(players_by_role)))
+    if os.environ.get("RDI_DM_LIVE_MEASURE") == "1":
+        (game / "recordings").mkdir()
+        jvm.insert(-1, "-Dprobe.measure=true")
+        jvm.insert(-1, "-XX:StartFlightRecording=settings=" + str(root / "metrics.jfc") + ",dumponexit=true")
     config = {"program": "java.exe", "args": jvm, "cwd": str(game), "accountId": account,
               "qq": qq, "origin": origin, "ticketUrl": ticket_base + "/player/dm-ticket"}
     (root / (role + ".json")).write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -235,22 +292,99 @@ def listening(process, expected):
     return f"127.0.0.1:{expected}" in endpoints
 
 
+def restart_gateway(root, processes, gateway, stop, errors):
+    try:
+        while not stop.wait(0.1):
+            marker = root / "restart-gateway"
+            if not marker.exists():
+                continue
+            marker.unlink()
+            old = processes[-1]
+            old.terminate()
+            old.wait(timeout=10)
+            if stop.wait(2):
+                return
+            new = start(root, "dm-gateway-restarted", old.args)
+            processes.append(new)
+            wait_until(lambda: listening(new, gateway), [new])
+            (root / "gateway-restarted").write_text(str(new.pid))
+            return
+    except Exception as error:
+        errors.append(error)
+
+
 def check_receipt(root, case, final, account, capture):
     host_id, sequence, cycle, manifest, upload = final.split("|")
     require(str(uuid.UUID(host_id)) == host_id and str(uuid.UUID(cycle)) == cycle,
             "unexpected checkpoint identity")
     confirmed = {"sequence": int(sequence), "cycleId": cycle, "manifestSha1": manifest}
-    if case in ("writer", "force", "rust-host", "rust-takeover", "rust-title", "rust-force"):
+    if (root / "rollback-core").is_dir():
+        require(case == "rust-host", "unexpected rollback case")
+        previous = json.loads((root / "rust-final.json").read_text())
+        require(previous["accountId"] == account["host"] and previous["hostId"] == host_id and
+                previous["state"] == "Clean" and previous["lastConfirmed"]["sequence"] < int(sequence),
+                "Rust final checkpoint missing before rollback")
+        require(json.loads((root / "legacy-final.json").read_text()) == confirmed,
+                "Kotlin did not confirm the same version as PostgreSQL")
+        return
+    if len(account) > 2:
+        owner = (root / "last-owner").read_text()
+        path = root / owner / "rdi/dm/hosting" / host_id / "session-meta.json"
+        if case in ("rotation", "pressure") and not path.exists():
+            # The legacy game removes a clean host copy after uploading it.
+            require(not path.parent.exists(), "incomplete legacy host cleanup")
+            require(json.loads((root / "last-confirmed.json").read_text()) == confirmed,
+                    "legacy cache and PG disagree")
+        else:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            require(meta["accountId"] == account[owner] and meta["hostId"] == host_id and
+                    meta["lastConfirmed"] == confirmed and meta["state"] == "Clean", "wrong final group receipt")
+        rounds = 0 if case.endswith("pressure") else int(os.environ.get("RDI_DM_LIVE_ROUNDS", "10"))
+        require(len(list(root.glob("round-*.json"))) == rounds, "incomplete handoffs")
+        current = account["host"]
+        for number in range(1, rounds + 1):
+            report = json.loads((root / f"round-{number}.json").read_text())
+            require(report["host"] == current and report["next"] != current, "incorrect owner chain")
+            current = report["next"]
+        require(current == account[owner], "owner chain and final owner disagree")
+        if not rounds:
+            require((root / "pressure.json").exists(), "missing pressure result")
+            if case == "rust-pressure":
+                require((root / "host/player-limit").exists(), "nine-player limit not checked")
+        else:
+            require((root / "host/slot-cleared").is_file(), "temporary slot was not observed")
+        require((root / "host/fixture").is_file(), "missing Create fixture")
+        if os.environ.get("RDI_DM_LIVE_IDLE") == "1":
+            events = [int((root / path).read_text()) for path in
+                      ("guest/away-start", "host/away-changed", "guest/away-end", "guest/away-restored")]
+            require(events == sorted(events), "idle restore out of order")
+            log = (root / "host/logs/latest.log").read_text(encoding="utf-8", errors="replace")
+            require("Player GuestProbe stepped away" in log and "Player GuestProbe is back" in log,
+                    "missing server idle reports")
+    if case in ("writer", "force", "rust-host", "rust-takeover", "rust-title", "rust-force", "rust-esc",
+                "rust-fault-restart", "rust-fault-wait", "rust-fault-timeout"):
         role = "guest" if case == "rust-takeover" else "host"
         hosting = root / role / "rdi/dm/hosting" / host_id
         meta = json.loads((hosting / "session-meta.json").read_text(encoding="utf-8"))
         require(meta["accountId"] == account[role] and meta["hostId"] == host_id and
                 meta["lastConfirmed"] == confirmed, "local host metadata and PostgreSQL disagree")
-        expected = {"force": "Hosting", "rust-force": "FinalSaveFailed"}.get(case, "Clean")
+        expected = {"force": "Hosting", "rust-force": "FinalSaveFailed", "rust-esc": "FinalSaveFailed",
+                    "rust-fault-timeout": "FinalUploadTimedOut"}.get(case, "Clean")
+        if case in ("rust-force", "rust-fault-timeout") and os.environ.get("RDI_DM_LIVE_RECOVERY") and not os.environ.get("RDI_DM_LIVE_RECOVERY_FAULT"):
+            expected = "Clean"
+            require((root / "host/recovery-selected").is_file(), "missing recovery choice")
         require(meta["state"] == expected, "unexpected local state")
+        if expected == "FinalUploadTimedOut":
+            pending = meta["pendingUpload"]
+            require(pending["final"] and pending["target"]["sequence"] == int(sequence) + 1 and
+                    sha1(hosting / "pending-upload/upload.dmup") == pending["sha1"], "invalid pending final packet")
         require((hosting / "world/level.dat").is_file(), "missing local host world")
-    if case == "rust-host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1":
+    if case == "rust-fault-wait" or (case == "rust-host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1"):
         require(int((root / "host/local-delay-ms").read_text()) >= 15_000, "save delay did not run")
+    if os.environ.get("RDI_DM_LIVE_MANUAL_REJOIN") == "1":
+        require((root / "host/lan-limit").is_file() and (root / "host/takeover-pressed").is_file(),
+                "missing LAN check or manual takeover")
+        require(int(sequence) > meta["openedBase"]["sequence"] >= 3, "missing second final save")
     if case == "rust-takeover":
         require(all((root / "host" / marker).is_file()
                     for marker in ("guest-marker", "guest-75s", "guest-saved")), "incomplete visitor session")
@@ -273,10 +407,66 @@ def check_receipt(root, case, final, account, capture):
         require(digests.count(upload) == 1, "final PG receipt does not identify a unique captured DMUP")
 
 
+def crash_and_reopen(root, args, env):
+    """Terminate only our own launcher after its final packet reaches disk."""
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    journal = root / "running_games.json"
+    with subprocess.Popen(args, cwd=root, env=env) as launcher:
+        deadline = time.monotonic() + 180
+        try:
+            while time.monotonic() < deadline and launcher.poll() is None:
+                if (root / "host/stall-final-upload").exists():
+                    for path in (root / "host/rdi/dm/hosting").glob("*/session-meta.json"):
+                        meta = json.loads(path.read_text(encoding="utf-8"))
+                        if meta.get("pendingUpload", {}).get("final") and meta["state"] == "FinalUploadTimedOut":
+                            break
+                    else:
+                        time.sleep(.05)
+                        continue
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError("no staged final packet at crash point")
+            game, = json.loads(journal.read_text())["games"]
+            require(game["versionId"] == "host", "expected one live game")
+            (root / "crashed.json").write_bytes(path.read_bytes())
+            # A terminated process can still expose counters while Windows
+            # retains an open handle. Wait on this specific JVM's exit signal.
+            handle = api.OpenProcess(0x00100000, False, game["pid"])
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                require(api.WaitForSingleObject(handle, 0) == 258, "expected a running JVM")
+                start = time.monotonic()
+                launcher.terminate()
+                launcher.wait(timeout=10)
+                require(api.WaitForSingleObject(handle, 10000) == 0, "guarded JVM did not exit")
+            finally:
+                api.CloseHandle(handle)
+        finally:
+            if launcher.poll() is None:
+                launcher.terminate()
+                launcher.wait(timeout=10)
+    require(path.read_bytes() == (root / "crashed.json").read_bytes(), "changed pending record")
+    print("crash released game in", round((time.monotonic() - start) * 1000), "ms", flush=True)
+    journal.rename(root / "crashed-games.json")
+    return subprocess.run(args, cwd=root, env={**env, "RDI_DM_LIVE_CASE": "rust-reopen"})
+
+
 def run(options):
     root = options.workspace.resolve(strict=True)
     metadata = json.loads((root / "prepared.json").read_text())
     case = os.environ.get("RDI_DM_LIVE_CASE", "launcher")
+    marker_race = os.environ.get("RDI_DM_LIVE_CHUNK_RACE") == "1"
+    require(marker_race == (root / "classes/ipcprobe/mixin/CaptureMarker.class").is_file(),
+            "marker race configuration changed since preparation")
+    if marker_race:
+        require(case == "rust-fault-restart", "marker race needs gateway restart")
     if case.startswith("rust-"):
         require(not metadata.get("capture") and not metadata.get("inspect"), "use the live writer without Kotlin probes")
     if metadata.get("capture"):
@@ -289,7 +479,21 @@ def run(options):
     require(not (root / "host").exists() and not (root / "guest").exists(), "use a fresh prepared workspace")
     args = options.command[1:] if options.command[:1] == ["--"] else options.command
     require(args and Path(args[0]).is_absolute(), "use an absolute path for the Rust test executable")
-    account = {role: identity() for role in ROLES}
+    roles = players(case)
+    account = {role: identity() for role in roles}
+    if options.accounts_from:
+        require(len(account) > 2, "account replay is limited to group scenarios")
+        previous = options.accounts_from.resolve(strict=True)
+        previous_run = json.loads((previous / "run.json").read_text())
+        require(previous_run["case"] in ("rotation", "rust-rotation", "pressure", "rust-pressure") and
+                previous_run["realClients"] == len(account) and previous_run["simulatedClients"] == 0,
+                "expected a matching group run")
+        for role in roles:
+            player_id = uuid.UUID(json.loads((previous / (role + ".json")).read_text())["accountId"])
+            require(player_id.bytes[-4:] == bytes(4), "unexpected test account ID")
+            account[role] = str(player_id)
+        require(account == previous_run["players"], "fixture accounts differ from run metadata")
+        require(len(set(account.values())) == len(account), "duplicate account IDs")
     if case == "writer":
         require(options.replay is not None, "writer requires --replay with a completed takeover capture")
         replay = options.replay.resolve(strict=True)
@@ -306,6 +510,7 @@ def run(options):
     name = "dm-live-" + uuid.uuid4().hex[:12]
     password = secrets.token_hex(16)
     processes = []
+    meter = None
     config = root / "local.toml"
     ready = root / "signer.ready"
     def sql(statement):
@@ -326,17 +531,18 @@ def run(options):
         wait_until(pg_ready, processes)
         require(sql("SHOW server_version;").startswith("18."), "expected PostgreSQL 18")
         statement = (root / "account.sql").read_text()
-        for role, (player, qq) in ROLES.items():
+        for role, (player, qq) in roles.items():
             statement += ("\nINSERT INTO account(id,name,pwd,qq,skin) VALUES "
                           f"('{account[role]}','{player}','isolated','{qq}','http://127.0.0.1:1/skin');")
         sql(statement)
-        processes.append(start(root, "signer", ["java.exe", "-cp", "classes", "LocalTickets",
-                                                account["host"], account["guest"]]))
+        processes.append(start(root, "signer", ["java.exe", "-cp", "classes", "LocalTickets", *account.values()]))
         wait_until(ready.exists, processes)
-        host_port, guest_port, key = ready.read_text().splitlines()
+        *ports, key = ready.read_text().splitlines()
+        require(len(ports) == len(roles) and len(set(ports)) == len(roles), "invalid signer ports")
         require(len(base64.b64decode(key, validate=True)) == 32, "invalid ticket public key")
         master, gateway = port(), port()
         require(master != gateway, "duplicate service port")
+        chunks = os.environ.get("RDI_DM_LIVE_CHUNKS") == "1"
         config.write_text(f"""[database]
 host='127.0.0.1'
 port={pg_port}
@@ -345,6 +551,7 @@ username='postgres'
 password='{password}'
 [master]
 port={master}
+max_sync_chunks={1 if chunks else 256}
 data_dir='./data'
 [gateway]
 public_host='127.0.0.1'
@@ -357,30 +564,152 @@ ticket_public_keys=['{key}']
             process = start(root, service, [metadata["services"][service]["path"], "--config", str(config)])
             processes.append(process)
             wait_until(lambda: listening(process, number), processes)
-        origin = f"http://127.0.0.1:{master}/"
-        for role, number in zip(ROLES, (host_port, guest_port)):
-            game_config(root, role, account[role], origin, int(number), key)
+        measured = os.environ.get("RDI_DM_LIVE_MEASURE") == "1"
+        fault = os.environ.get("RDI_DM_LIVE_FINAL_FAULT")
+        recovery_fault = os.environ.get("RDI_DM_LIVE_RECOVERY_FAULT")
+        if recovery_fault:
+            require(case == "rust-force" and recovery_fault in ("version", "lease") and
+                    os.environ.get("RDI_DM_LIVE_RECOVERY") == "local", "unexpected recovery fault")
+            meter = Traffic(root, master, recovery_fault=recovery_fault)
+        active_download = os.environ.get("RDI_DM_LIVE_ACTIVE_DOWNLOAD") == "1"
+        if active_download:
+            require(case == "rust-takeover" and os.environ.get("RDI_DM_LIVE_INTERRUPT") != "1",
+                    "active prefetch requires takeover without a separate interruption")
+        if chunks or marker_race or active_download or case == "payload":
+            meter = Traffic(root, master, interrupt_download=chunks and os.environ.get("RDI_DM_LIVE_INTERRUPT") == "1",
+                            active_download=active_download)
+        if fault:
+            require(case == "rust-host" and fault in ("restart", "receipt"), "unexpected final fault")
+            meter = Traffic(root, master, final_fault=fault)
+        if measured:
+            require(len(roles) > 2, "measurement requires rotation or pressure")
+            command("jfr.exe", "configure", "--input", "default", "--output", str(root / "metrics.jfc"),
+                    "jdk.SocketRead#threshold=0ms", "jdk.SocketWrite#threshold=0ms")
+            meter = Traffic(root, master, int(os.environ.get("RDI_DM_LIVE_BYTES_PER_SEC", "0")))
+        origin = f"http://127.0.0.1:{meter.port if meter else master}/"
+        for role, number in zip(roles, ports):
+            game_config(root, role, account[role], origin, int(number), key, roles)
+        if len(roles) > 2:
+            (root / "expected-players").write_text("\n".join(
+                f"{player_id} {10 + index}" for index, player_id in enumerate(account.values())))
+            (root / "run.json").write_text(json.dumps({
+                "case": case, "tunnel": os.environ.get("RDI_DM_LIVE_TUNNEL") == "1",
+                "testSha256": sha256(Path(args[0])), "networkBytesPerSecond": int(os.environ.get("RDI_DM_LIVE_BYTES_PER_SEC", "0")),
+                "coreSha256": metadata["coreSha256"], "services": metadata["services"],
+                "players": account, "worldSeed": 53531, "realClients": len(roles), "simulatedClients": 0
+            }, indent=2))
         if case in ("takeover", "writer"):
-            game_config(root, "takeover", account["guest"], origin, int(guest_port), key)
+            game_config(root, "takeover", account["guest"], origin, int(ports[1]), key, roles)
         print("local services ready", root, flush=True)
         env = isolated_environment(root)
+        if case == "payload":
+            env["RDI_DM_GATEWAY_PORT"] = str(gateway)
         if case == "writer":
             env["RDI_DM_REPLAY_BATCHES"] = str(replay / "host/captures")
             env["RDI_DM_GATEWAY_PORT"] = str(gateway)
-        result = subprocess.run(args, cwd=root, env=env)
+        stop = threading.Event()
+        errors = []
+        controller = None
+        if case == "rust-fault-restart" or fault == "restart":
+            controller = threading.Thread(target=restart_gateway,
+                                          args=(root, processes, gateway, stop, errors))
+            controller.start()
+        try:
+            if measured:
+                result = measure.run(root, roles, args, env, dict(zip(SERVICES, processes[1:])))
+            elif os.environ.get("RDI_DM_LIVE_CRASH") == "1":
+                require(case == "rust-fault-timeout" and env.get("RDI_DM_LIVE_RECOVERY") == "upload",
+                        "crash requires the final timeout and upload recovery")
+                result = crash_and_reopen(root, args, env)
+            else:
+                result = subprocess.run(args, cwd=root, env=env)
+        finally:
+            stop.set()
+            if controller:
+                controller.join()
+        if errors:
+            raise errors[0]
+        if (case == "rust-fault-restart" or fault == "restart") and result.returncode == 0:
+            require((root / "gateway-restarted").exists(), "missing gateway restart")
         receipt = sql("SELECT checkpoint_sequence,upload_sha1 IS NOT NULL,manifest_sha1 IS NOT NULL FROM host;")
         (root / "receipts.txt").write_text(receipt + "\n")
         print("receipt", receipt, flush=True)
         if result.returncode == 0:
-            for role in ("host", "guest", "takeover"):
+            for role in (*roles, "takeover"):
                 failure = root / role / "failed"
                 if failure.exists():
                     raise RuntimeError(f"{role} probe failed: " + failure.read_text(encoding="utf-8"))
             sequence, upload, manifest = receipt.split("|")
-            require(int(sequence) >= (2 if case in ("force", "rust-force") else 3) and upload == manifest == "t",
+            interrupted = case in ("force", "rust-force", "rust-esc", "rust-fault-timeout", "payload")
+            if case in ("rust-force", "rust-fault-timeout") and os.environ.get("RDI_DM_LIVE_RECOVERY") and not recovery_fault:
+                interrupted = False
+            require(int(sequence) >= (2 if interrupted else 3) and upload == manifest == "t",
                     "missing periodic or final server receipt")
             final = sql("SELECT id,checkpoint_sequence,checkpoint_cycle_id,manifest_sha1,upload_sha1 FROM host;")
             (root / "final.txt").write_text(final + "\n")
+            if case == "payload":
+                evidence = json.loads((root / "payload-result.json").read_text())
+                id_, sequence, cycle, manifest, sha = final.split("|")
+                require(evidence["hostId"] == id_ and evidence["uploadSha1"] == sha and
+                        evidence["version"] == {"sequence": int(sequence), "cycleId": cycle, "manifestSha1": manifest},
+                        "payload server receipt mismatch")
+            if chunks:
+                if os.environ.get("RDI_DM_LIVE_INTERRUPT") == "1":
+                    require((root / "download-interruption.json").is_file(), "missing interrupted download")
+                require((root / "host/chunks-complete").is_file(), "missing server-side marker confirmation")
+                mutations = [json.loads(line) for line in (root / "http.jsonl").read_text().splitlines()]
+                mutations = [r for r in mutations if r["endpoint"] == "sync-chunks" and r["method"] != "GET"]
+                # The launcher checks ownership and quota before submitting a request.
+                chat = (root / "guest/logs/latest.log").read_text(encoding="utf-8")
+                require("只有标记者能取消" in chat and "已达到房间的区块标记上限" in chat,
+                        "missing ownership or quota rejection in the guest game")
+                require([r["result"] for r in mutations] == ["Added", "AlreadyPresent", "Removed", "Added"],
+                        f"unexpected marker results {mutations}")
+                rows = sql("SELECT sync_chunk.owner_id,added_revision,sync_chunk_revision FROM sync_chunk JOIN host ON host.id=host_id;")
+                require(rows == account["guest"] + "|4|4", "wrong marker owner or revision after takeover")
+                (root / "chunks.txt").write_text(rows)
+            if marker_race:
+                session = (root / "host/held-marker").read_text().strip()
+                require(session in (root / "dm-gateway.log").read_text(encoding="utf-8") and
+                        session not in (root / "dm-gateway-restarted.log").read_text(encoding="utf-8"),
+                        "wrong original gateway session for held marker")
+                require((root / "host/late-marker").is_file(), "old marker callback was not checked")
+                requests = [json.loads(line) for line in (root / "http.jsonl").read_text().splitlines()]
+                markers = [r for r in requests if r["endpoint"] == "sync-chunks"]
+                require([r.get("result", r["method"]) for r in markers] == ["GET", "Added", "GET", "Removed"],
+                        f"unexpected marker requests {markers}")
+                periodic = next(r for r in requests if r.get("type") == "DMUP")
+                require(markers[1]["endMs"] <= periodic["startMs"] <= markers[2]["startMs"],
+                        "marker did not overlap the original capture")
+                require(sql("SELECT sync_chunk_revision,(SELECT count(*) FROM sync_chunk) FROM host;") == "2|0",
+                        "wrong marker revision or count after replacement")
+            if active_download:
+                cancelled = json.loads((root / "cancelled-read.json").read_text())
+                requests = [json.loads(line) for line in (root / "http.jsonl").read_text().splitlines()]
+                takeover = next(r for r in requests if r.get("mode") == "takeover")
+                require(cancelled["startedMs"] < cancelled["cancelledMs"] <= takeover["startMs"],
+                        "the old prefetch socket did not close before the takeover sync")
+                print("cancelled prefetch to takeover sync (ms)", takeover["startMs"] - cancelled["cancelledMs"])
+            if fault:
+                pending = json.loads((root / "intercepted.json").read_text())
+                _, sequence, cycle, manifest, upload = final.split("|")
+                require(pending["target"] == {"sequence": int(sequence), "cycleId": cycle, "manifestSha1": manifest},
+                        "final checkpoint changed during recovery")
+                if fault == "restart":
+                    require(upload != pending["sha1"], "old session packet was not re-encoded")
+                    require("host registered" in (root / "dm-gateway-restarted.log").read_text(encoding="utf-8"),
+                            "no replacement registration")
+                else:
+                    require(upload == pending["sha1"] and (root / "dropped-receipt").exists(),
+                            "unknown final upload did not resolve to the original packet")
+                print("verified final fault", fault, sequence, cycle, manifest, flush=True)
+            if len(account) > 2:
+                owner = (root / "last-owner").read_text()
+                require(sql("SELECT last_host_id FROM host;") == account[owner], "PG final owner mismatch")
+                require(sql("SELECT count(*) FROM host_member;") == str(len(account)), "PG member count mismatch")
+                fingerprint = sql("SELECT overall_hash FROM host_mods;")
+                require(len(fingerprint) == 40, "missing registry fingerprint")
+                (root / "registry-fingerprint.txt").write_text(fingerprint)
             if metadata.get("inspect"):
                 report = (root / "host/inspection").read_text(encoding="utf-8").splitlines()
                 log = (root / "host/logs/latest.log").read_text(encoding="utf-8", errors="replace")
@@ -388,6 +717,8 @@ ticket_public_keys=['{key}']
                         "missing launcher verification or inspection modified game files")
                 print("inspection", report[0], flush=True)
             check_receipt(root, case, final, account, metadata.get("capture"))
+            if measured:
+                measure.summarize(root, roles)
         if result.returncode == 0 and (root / "legacy-periodic.json").is_file():
             periodic = json.loads((root / "legacy-periodic.json").read_text())["sequence"]
             sequence, upload, manifest = receipt.split("|")
@@ -395,14 +726,18 @@ ticket_public_keys=['{key}']
             print("legacy final checkpoint confirmed", sequence, flush=True)
         return result.returncode
     finally:
-        for process in reversed(processes):
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=10)
-        config.unlink(missing_ok=True)
-        ready.unlink(missing_ok=True)
-        if started:
-            command("docker.exe", "stop", "-t", "2", name)
+        try:
+            if meter:
+                meter.stop()
+        finally:
+            for process in reversed(processes):
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=10)
+            config.unlink(missing_ok=True)
+            ready.unlink(missing_ok=True)
+            if started:
+                command("docker.exe", "stop", "-t", "2", name)
 
 
 def main():
@@ -420,6 +755,7 @@ def main():
     launch = actions.add_parser("run")
     launch.add_argument("--workspace", type=Path, required=True)
     launch.add_argument("--replay", type=Path, help="closed takeover fixture prepared with --capture")
+    launch.add_argument("--accounts-from", type=Path, help="reuse fixture UUIDs, with fresh tickets and database")
     launch.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.action == "prepare":

@@ -86,11 +86,19 @@ public class LocalTickets {
     public static void main(String[] args) throws Exception {
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var pub = key.getPublic().getEncoded();
-        var host = listen(UUID.fromString(args[0]), "LocalProbe", key);
-        var guest = listen(UUID.fromString(args[1]), "GuestProbe", key);
+        if (args.length < 2 || args.length > 9) throw new IllegalArgumentException("Expected 2–9 players");
+        var ports = new StringBuilder();
+        for (int i = 0; i < args.length; i++) {
+            var name = switch (i) {
+                case 0 -> "LocalProbe";
+                case 1 -> "GuestProbe";
+                default -> "GuestProbe" + i;
+            };
+            ports.append(listen(UUID.fromString(args[i]), name, key)).append('\n');
+        }
         var ready = Path.of("signer.ready");
         var tmp = Path.of("signer.tmp");
-        Files.writeString(tmp, host + "\n" + guest + "\n"
+        Files.writeString(tmp, ports
             + Base64.getEncoder().encodeToString(Arrays.copyOfRange(pub, pub.length - 32, pub.length)));
         Files.move(tmp, ready, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
