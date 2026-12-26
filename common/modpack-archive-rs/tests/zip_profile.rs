@@ -159,5 +159,5 @@ fn output_limits_apply_to_actual_bytes() {
     let size = zip_profile::install(Cursor::new(&store), io::sink(), 1 << 20).unwrap();
     out.clear();
     assert!(zip_profile::install(Cursor::new(&store), &mut out, size - 1).is_err());
-    assert!(out.len() as u64 <= size - 1);
+    assert!((out.len() as u64) < size);
 }

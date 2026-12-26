@@ -49,7 +49,7 @@ fn normalize_inner(
     store: impl Write,
     limit: u64,
 ) -> io::Result<u64> {
-    let entries = directory::parse(source, false)?;
+    let entries = directory::parse(source, directory::Format::Source)?;
     let size = 22
         + entries
             .iter()
@@ -127,7 +127,7 @@ pub fn install<R: Read + Seek, W: Write>(
     output: W,
     max_output: u64,
 ) -> io::Result<u64> {
-    let entries = directory::parse(&mut store, true)?;
+    let entries = directory::parse(&mut store, directory::Format::CanonicalStore)?;
     let limit = max_output.min(MAX_ZIP32);
     let mut output = Limited {
         inner: output,

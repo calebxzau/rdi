@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod directory;
+pub mod rdipack3;
 pub mod zip_profile;
 
 use std::io::{self, Write};
