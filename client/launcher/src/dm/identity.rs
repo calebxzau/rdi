@@ -1,5 +1,6 @@
 use crate::{api::server::ServerApi, play::room::uuid_of};
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +40,19 @@ impl Identity {
     }
 
     pub async fn api_ticket(&self) -> Result<String> {
+        if self.prefetch_host.is_some() {
+            return self.bound_api_ticket().await;
+        }
         self.tickets.api(&self.server).await
+    }
+
+    pub(super) async fn bound_api_ticket(&self) -> Result<String> {
+        let ticket = self.tickets.api(&self.server).await?;
+        if let Err(error) = check_account_ticket(&ticket, self.account_id) {
+            self.tickets.invalidate(&ticket).await;
+            return Err(error);
+        }
+        Ok(ticket)
     }
 
     pub async fn invalidate_api_ticket(&self, rejected: &str) {
@@ -53,6 +66,27 @@ impl Identity {
     pub async fn join_ticket(&self, host: Uuid) -> Result<String> {
         issue(&self.server, Audience::Join(host)).await
     }
+}
+
+/// A mismatched login must not populate another player's local cache. The
+/// service still authenticates the ticket before returning any world data.
+fn check_account_ticket(ticket: &str, account: Uuid) -> Result<()> {
+    let (claims, signature) = ticket.split_once('.').context("DM票据格式无效")?;
+    ensure!(
+        !signature.is_empty() && !signature.contains('.'),
+        "DM票据格式无效"
+    );
+    let bytes = URL_SAFE_NO_PAD.decode(claims).context("DM票据格式无效")?;
+    let payload: Value = serde_json::from_slice(&bytes).context("DM票据格式无效")?;
+    ensure!(
+        payload["aud"] == "api" && payload["room"].is_null(),
+        "DM票据用途不符"
+    );
+    ensure!(
+        payload["sub"] == account.to_string(),
+        "DM票据与启动账号不符"
+    );
+    Ok(())
 }
 
 #[derive(Default)]
@@ -129,7 +163,7 @@ impl Audience {
 }
 
 #[derive(Debug)]
-struct LoginExpired;
+pub(super) struct LoginExpired;
 
 impl std::fmt::Display for LoginExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -156,7 +190,7 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
 
     let jwt = usable_jwt(server).ok_or(LoginExpired)?;
     let url = Url::parse(&server.api_url("/player/dm-ticket"))?;
-    let response = server
+    let mut response = server
         .http
         .post(url.clone())
         .bearer_auth(jwt)
@@ -167,10 +201,13 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
     ensure!(response.url() == &url, "DM票据签发地址被重定向");
     let status = response.status();
     ensure!(status != StatusCode::UNAUTHORIZED, LoginExpired);
-    let body: Response = response
-        .json()
-        .await
-        .with_context(|| format!("账号服务返回HTTP{status}"))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= 16 * 1024 - bytes.len(), "DM票据响应过大");
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Response =
+        serde_json::from_slice(&bytes).with_context(|| format!("账号服务返回HTTP{status}"))?;
     if status != StatusCode::OK || body.code != 0 {
         bail!(
             "{}",

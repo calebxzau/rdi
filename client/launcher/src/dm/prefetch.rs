@@ -1,6 +1,6 @@
 //! Single-pass visitor download. The caller runs in a supervised blocking task.
 //! Only a deliberately selected local debug game can opt into this adapter.
-use super::identity::Identity;
+use super::identity::{Identity, LoginExpired};
 use crate::tasks::Cancellation;
 use anyhow::{Context, Result, ensure};
 use hyper::body::Bytes;
@@ -36,6 +36,10 @@ fn loopback(url: &str) -> bool {
         url.scheme() == "http"
             && url.username().is_empty()
             && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.port() != Some(0)
             && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
     })
 }
@@ -54,17 +58,33 @@ impl Identity {
         if !selected.is_absolute() || selected.canonicalize()? != game.canonicalize()? {
             return Ok(());
         }
+        self.configure_local_http()?;
+        self.prefetch_host = Some(host);
+        Ok(())
+    }
+
+    fn configure_local_http(&mut self) -> Result<()> {
         ensure!(
             loopback(&self.origin) && loopback(&self.server.base()),
-            "访客预下载试验仅限本机测试服务"
+            "DM试验仅限本机测试服务"
         );
         self.server.http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .read_timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
             .build()?;
-        self.prefetch_host = Some(host);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn configure_election(&mut self, host: Uuid) -> Result<()> {
+        ensure!(
+            self.prefetch_host.is_none() && !host.is_nil(),
+            "接管试验需要独立的本机测试实例"
+        );
+        self.configure_local_http()
     }
 }
 
@@ -81,7 +101,11 @@ pub(super) fn download(
     let paths = CachePaths::new(root, &identity.origin, identity.account_id, req.host_id)?;
     let cancel = stop.clone();
     let pool = WorldPool::open(paths, move || cancel.cancelled())?;
-    let mut http = Download { identity, stop };
+    let mut http = Download {
+        identity,
+        host: req.host_id,
+        stop,
+    };
     let sample = transfer::sync(&pool, &mut http, req.candidate_id, Mode::Prefetch)?;
     if let Some(error) = sample.cleanup_error {
         tracing::warn!(%error, "房间缓存已确认，清理待重试");
@@ -96,14 +120,17 @@ pub(super) fn download(
 
 // Drive a single pending request or body chunk on the launcher's runtime.
 // Dropping the future on cancellation also drops the in-flight socket reader.
-fn wait<T>(stop: &Cancellation, operation: impl Future<Output = Result<T>>) -> Result<T> {
-    stop.check()?;
+pub(super) fn wait<T>(
+    check: &dyn Fn() -> Result<()>,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    check()?;
     Handle::current().block_on(async {
         tokio::pin!(operation);
         loop {
             tokio::select! {
                 result = &mut operation => return result,
-                _ = tokio::time::sleep(Duration::from_millis(50)) => stop.check()?,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => check()?,
             }
         }
     })
@@ -111,7 +138,36 @@ fn wait<T>(stop: &Cancellation, operation: impl Future<Output = Result<T>>) -> R
 
 struct Download {
     identity: Identity,
+    host: Uuid,
     stop: Cancellation,
+}
+
+#[cfg(test)]
+pub(super) fn takeover(
+    mut identity: Identity,
+    root: &Path,
+    host: Uuid,
+    candidate: Uuid,
+    stop: Cancellation,
+) -> Result<rdi_dm::wire::Version> {
+    identity.configure_election(host)?;
+    ensure!(
+        candidate.get_version_num() == 7 && candidate.get_variant() == uuid::Variant::RFC4122,
+        "接管候选编号无效"
+    );
+    let paths = CachePaths::new(root, &identity.origin, identity.account_id, host)?;
+    let cancel = stop.clone();
+    let pool = WorldPool::open(paths, move || cancel.cancelled())?;
+    let mut http = Download {
+        identity,
+        host,
+        stop,
+    };
+    let sample = transfer::sync(&pool, &mut http, candidate, Mode::Takeover)?;
+    if let Some(error) = sample.cleanup_error {
+        tracing::warn!(%error, "房间缓存已确认，清理待重试");
+    }
+    sample.manifest.version()
 }
 
 impl Transport for Download {
@@ -125,12 +181,18 @@ impl Transport for Download {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Body> {
         check()?;
-        ensure!(self.identity.prefetch_host == Some(host), "房间已切换");
+        ensure!(self.host == host, "房间已切换");
         let url = Url::parse(&self.identity.origin)?.join(&endpoint.path(host))?;
-        let response = wait(&self.stop, async {
+        let response = wait(&|| self.stop.check(), async {
             // Both v3 endpoints read state. A 401 can be retried once with a fresh ticket.
             for attempt in 0..=1 {
-                let ticket = self.identity.api_ticket().await?;
+                let ticket = self.identity.bound_api_ticket().await.map_err(|error| {
+                    if error.is::<LoginExpired>() {
+                        error.context(unauthorized("LoginExpired"))
+                    } else {
+                        error
+                    }
+                })?;
                 let mut response = self
                     .identity
                     .server
@@ -154,6 +216,7 @@ impl Transport for Download {
                     if attempt == 0 {
                         continue;
                     }
+                    return Err(unauthorized("Unauthorized").into());
                 }
                 let retry_after = response
                     .headers()
@@ -168,9 +231,12 @@ impl Transport for Download {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                let reason = serde_json::from_slice::<Value>(&body)
-                    .ok()
-                    .and_then(|v| v["reason"].as_str().map(str::to_owned));
+                let reason = serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+                    v["reason"]
+                        .as_str()
+                        .or_else(|| v["data"]["reason"].as_str())
+                        .map(str::to_owned)
+                });
                 return Err(Failure::Rejected {
                     status: status.as_u16(),
                     reason,
@@ -188,6 +254,14 @@ impl Transport for Download {
     }
 }
 
+fn unauthorized(reason: &str) -> Failure {
+    Failure::Rejected {
+        status: StatusCode::UNAUTHORIZED.as_u16(),
+        reason: Some(reason.to_owned()),
+        retry_after: None,
+    }
+}
+
 struct Body {
     response: Response,
     stop: Cancellation,
@@ -200,7 +274,7 @@ impl Read for Body {
             return Ok(0);
         }
         while self.pending.is_empty() {
-            let chunk = wait(&self.stop, async {
+            let chunk = wait(&|| self.stop.check(), async {
                 Ok(tokio::time::timeout(Duration::from_secs(30), self.response.chunk()).await??)
             })
             .map_err(io::Error::other)?;
@@ -216,13 +290,14 @@ impl Read for Body {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         api::server::ServerApi,
         dm::{capabilities, session::Session},
         test_dir::TestDir,
     };
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rdi_dm::wire::{Cache, File, Manifest, Object, Records, Reply, SyncRequest, write_world};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -230,8 +305,13 @@ mod tests {
         time::timeout,
     };
 
-    fn account(server: &ServerApi) -> Identity {
+    pub(in crate::dm) fn account(server: &ServerApi) -> Identity {
         Identity::new(server, "66a000000000000000000001").unwrap()
+    }
+
+    pub(in crate::dm) fn ticket(account: Uuid, label: &str) -> String {
+        let payload = json!({"sub": account, "aud":"api", "jti":label});
+        format!("{}.test", URL_SAFE_NO_PAD.encode(payload.to_string()))
     }
 
     #[test]
@@ -255,7 +335,7 @@ mod tests {
         Ok(())
     }
 
-    async fn receive(
+    pub(in crate::dm) async fn receive(
         listener: &TcpListener,
         path: &str,
         ticket: &str,
@@ -290,7 +370,11 @@ mod tests {
         Ok((reader.into_inner(), data))
     }
 
-    async fn reply(mut socket: TcpStream, status: &str, body: &[u8]) -> Result<()> {
+    pub(in crate::dm) async fn reply(
+        mut socket: TcpStream,
+        status: &str,
+        body: &[u8],
+    ) -> Result<()> {
         socket
             .write_all(
                 format!(
@@ -303,6 +387,114 @@ mod tests {
         for part in body.chunks(7) {
             socket.write_all(part).await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dm_prefetch_rejects_another_accounts_ticket_before_world_access() -> Result<()> {
+        let root = TestDir::new("dm-wrong-account");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/", listener.local_addr()?);
+        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        identity.origin = origin;
+        identity.select_visitor(Uuid::now_v7(), &root, &root)?;
+        let (sender, request) = tokio::join!(
+            async {
+                let (socket, _) = receive(&listener, "/player/dm-ticket", "login").await?;
+                reply(
+                    socket,
+                    "200 OK",
+                    json!({"code":0,"data":ticket(Uuid::now_v7(), "wrong")})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await
+            },
+            identity.api_ticket()
+        );
+        sender?;
+        assert!(request.unwrap_err().to_string().contains("启动账号"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dm_prefetch_second_401_and_expired_login_terminate_without_replaying() -> Result<()> {
+        let root = TestDir::new("dm-401");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/", listener.local_addr()?);
+        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        identity.origin = origin;
+        let host = Uuid::now_v7();
+        identity.select_visitor(host, &root, &root)?;
+        let account_id = identity.account_id;
+        let server = tokio::spawn(async move {
+            for label in ["first", "second"] {
+                let (socket, _) = receive(&listener, "/player/dm-ticket", "login").await?;
+                let token = ticket(account_id, label);
+                reply(
+                    socket,
+                    "200 OK",
+                    json!({"code":0,"data":token}).to_string().as_bytes(),
+                )
+                .await?;
+                let (socket, _) = receive(&listener, &Endpoint::Sync.path(host), &token).await?;
+                reply(socket, "401 Unauthorized", b"").await?;
+            }
+            let (socket, _) = receive(&listener, "/player/dm-ticket", "login").await?;
+            reply(socket, "401 Unauthorized", b"").await
+        });
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut http = Download {
+                identity,
+                host,
+                stop: Cancellation::default(),
+            };
+            for expected in ["Unauthorized", "LoginExpired"] {
+                let error = http
+                    .post(host, Endpoint::Sync, &[1], &|| Ok(()))
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(error.downcast_ref::<Failure>(), Some(Failure::Rejected { status: 401, reason: Some(reason), .. }) if reason == expected)
+                );
+            }
+        });
+        timeout(Duration::from_secs(8), worker).await??;
+        timeout(Duration::from_secs(2), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dm_prefetch_can_cancel_while_waiting_for_ticket_issuance() -> Result<()> {
+        let root = TestDir::new("dm-ticket-cancel");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/", listener.local_addr()?);
+        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        identity.origin = origin;
+        let host = Uuid::now_v7();
+        identity.select_visitor(host, &root, &root)?;
+        let stop = Cancellation::default();
+        let cancel = stop.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut http = Download {
+                identity,
+                host,
+                stop,
+            };
+            assert!(http.post(host, Endpoint::Sync, &[1], &|| Ok(())).is_err());
+        });
+        let (mut socket, _) = timeout(
+            Duration::from_secs(5),
+            receive(&listener, "/player/dm-ticket", "login"),
+        )
+        .await??;
+        cancel.cancel();
+        timeout(Duration::from_secs(2), worker).await??;
+        let mut buf = [0; 1];
+        assert!(!matches!(
+            timeout(Duration::from_secs(2), socket.read(&mut buf)).await?,
+            Ok(1)
+        ));
         Ok(())
     }
 
@@ -361,9 +553,11 @@ mod tests {
         write_world(&mut world, &target, |_| Ok(content.to_vec()))?;
         let size = world.len();
         let (waiting, stalled) = tokio::sync::oneshot::channel();
+        let account_id = paths.account();
         let server = tokio::spawn(async move {
             let path = Endpoint::Sync.path(host);
-            for (ticket, issued) in [("expired", true), ("valid", false)] {
+            for (label, issued) in [("expired", true), ("valid", false)] {
+                let ticket = ticket(account_id, label);
                 let (s, data) = receive(&listener, "/player/dm-ticket", "login").await?;
                 assert_eq!(
                     serde_json::from_slice::<Value>(&data)?,
@@ -375,7 +569,7 @@ mod tests {
                     json!({"code":0,"data":ticket}).to_string().as_bytes(),
                 )
                 .await?;
-                let (s, data) = receive(&listener, &path, ticket).await?;
+                let (s, data) = receive(&listener, &path, &ticket).await?;
                 assert_eq!(
                     SyncRequest::decode(&data)?,
                     SyncRequest {
@@ -391,11 +585,18 @@ mod tests {
                 }
             }
             for step in 0..3 {
-                let (mut s, data) = receive(&listener, &path, "valid").await?;
+                let (mut s, data) = receive(&listener, &path, &ticket(account_id, "valid")).await?;
                 assert_eq!(SyncRequest::decode(&data)?.cache, Cache::Ready(version));
                 match step {
                     0 => reply(s, "200 OK", &[1, 0, 45, 0]).await?,
-                    1 => reply(s, "403 Forbidden", br#"{"reason":"MembershipRevoked"}"#).await?,
+                    1 => {
+                        reply(
+                            s,
+                            "403 Forbidden",
+                            br#"{"data":{"reason":"MembershipRevoked"}}"#,
+                        )
+                        .await?
+                    }
                     _ => {
                         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n\x01")
                             .await?;
