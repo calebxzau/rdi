@@ -51,22 +51,23 @@ pub(super) async fn list(
     let mut rows:Vec<Summary>=sqlx::query_as(
         "WITH candidates AS (
            SELECT p.id AS modpack_id,p.name,p.summary,p.icon_url,p.owner_id,p.status,p.open_contributions,
-              (p.owner_id=$1 OR m.account_id IS NOT NULL) AS can_manage,
+              (p.owner_id=$1 OR $6) AS can_manage,
+              (p.owner_id=$1 OR m.account_id IS NOT NULL) AS mine,
               (coalesce(a.has_msid,false) AND (p.open_contributions OR p.owner_id=$1 OR m.account_id IS NOT NULL)) AS can_contribute
            FROM modpack p LEFT JOIN modpack_maintainer m ON m.modpack_id=p.id AND m.account_id=$1
            LEFT JOIN modpack_upload_eligibility a ON a.id=$1
            WHERE p.owner_id IS NOT NULL AND ($2::uuid IS NULL OR p.id<$2)
-           AND strpos(lower(p.name),lower(btrim($3)))>0)
+           AND (strpos(lower(p.name),lower(btrim($3)))>0 OR strpos(lower(p.summary),lower(btrim($3)))>0))
          SELECT p.*,v.version_id,v.version_name,v.rev_id,v.published_at FROM candidates p
          LEFT JOIN LATERAL (
            SELECT v.id version_id,v.name version_name,r.id rev_id,(extract(epoch from v.published_at)*1000)::bigint published_at
            FROM modpack_version v JOIN modpack_rev r ON v.id=r.version_id
            WHERE v.modpack_id=p.modpack_id AND r.status='ready'
            ORDER BY v.published_at DESC,v.id DESC,r.id DESC LIMIT 1
-         ) v ON TRUE WHERE CASE $4 WHEN 'mine' THEN p.can_manage
+         ) v ON TRUE WHERE CASE $4 WHEN 'mine' THEN p.mine
            WHEN 'uploadable' THEN p.status='listed' AND p.can_contribute ELSE p.status='listed' END
          ORDER BY p.modpack_id DESC LIMIT $5")
-        .bind(player.id).bind(q.before).bind(q.query).bind(scope).bind(n+1).fetch_all(&s.pool).await?;
+        .bind(player.id).bind(q.before).bind(q.query).bind(scope).bind(n+1).bind(s.repo.is_admin(player.id)).fetch_all(&s.pool).await?;
     let more = rows.len() > n as usize;
     rows.truncate(n as usize);
     let next = if more {
@@ -85,6 +86,8 @@ struct Version {
     uploader_id: Uuid,
     rev_id: i32,
     rev_uploader_id: Uuid,
+    uploader_name: String,
+    rev_uploader_name: String,
     loader_version: String,
     note: String,
     can_revise: bool,
@@ -98,10 +101,12 @@ pub(super) async fn versions(
 ) -> ApiResult {
     let versions:Vec<Version>=sqlx::query_as(
         "SELECT v.id version_id,v.name,v.uploader_id,r.id rev_id,r.uploader_id rev_uploader_id,
+           u.name AS uploader_name,ru.name AS rev_uploader_name,
            r.loader_version,r.note,(extract(epoch from v.published_at)*1000)::bigint published_at,
            c.total_size+f.total_raw_size AS size,coalesce(a.has_msid,false) AND (p.owner_id=$2 OR m.account_id IS NOT NULL
            OR (p.open_contributions AND v.uploader_id=$2)) AS can_revise
          FROM modpack p JOIN modpack_version v ON p.id=v.modpack_id JOIN modpack_rev r ON r.version_id=v.id
+         JOIN account u ON u.id=v.uploader_id JOIN account ru ON ru.id=r.uploader_id
          JOIN modpack_content_snapshot c ON r.content_snapshot_id=c.id
          JOIN modpack_file_manifest f ON r.file_manifest_id=f.id
          LEFT JOIN modpack_maintainer m ON m.modpack_id=p.id AND m.account_id=$2

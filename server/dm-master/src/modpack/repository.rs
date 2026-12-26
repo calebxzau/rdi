@@ -451,6 +451,10 @@ async fn installation(
 }
 
 impl PgModpackRepo {
+    pub(crate) fn is_admin(&self, actor: Uuid) -> bool {
+        self.admins.contains(&actor)
+    }
+
     pub fn new(pool: PgPool, admins: HashSet<Uuid>) -> Self {
         Self { pool, admins }
     }

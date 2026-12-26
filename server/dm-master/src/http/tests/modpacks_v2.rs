@@ -107,6 +107,12 @@ async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
         pack.to_string(),
         "{mine}"
     );
+    assert_eq!(mine["data"]["items"][0]["canManage"], true);
+    let versions = send(&app, "GET", &format!("/modpacks/{pack}/versions"), "").await;
+    assert_eq!(versions["data"][0]["revId"], 1, "{versions}");
+    assert_eq!(versions["data"][0]["size"], 3, "{versions}");
+    assert_eq!(versions["data"][0]["canRevise"], true);
+    assert!(versions["data"][0]["uploaderName"].is_string());
     let url = format!("/modpacks/{pack}/manifest");
     let r = send(&app, "GET", &url, "").await;
     let manifest: wire::InstallManifest =
