@@ -21,6 +21,8 @@ use protocol::{ControlMessage, RegistrationReply};
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_SILENCE: Duration = Duration::from_secs(20);
 const MAX_VISITORS: usize = 128;
+const MAX_WAITING_OPENS: usize = 8;
+const OPEN_WAIT: Duration = Duration::from_secs(2);
 const MAX_TICKET_REFUSALS: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +118,10 @@ enum Admission {
 impl Admission {
     fn allows(self, session_id: Uuid) -> bool {
         self == Self::Automatic || self == Self::Gated(Some(session_id))
+    }
+
+    fn waiting(self, session_id: Uuid) -> bool {
+        matches!(self, Self::Gated(_)) && !self.allows(session_id)
     }
 }
 
@@ -391,13 +397,28 @@ async fn forward(
             };
             match message {
                 ControlMessage::Ping => enqueue(&out, ControlWrite::Pong)?,
-                ControlMessage::Open(connection)
-                    if !admission.borrow().allows(session_id) || visitors.len() >= MAX_VISITORS =>
-                {
-                    enqueue(&out, ControlWrite::Failed(connection))?;
-                }
                 ControlMessage::Open(connection) => {
-                    visitors.spawn(bridge_visitor(gateway, target_port, session_id, connection));
+                    let mode = *admission.borrow();
+                    // Early OPENs have no sockets yet. Bound them separately from
+                    // the relay limit and keep the control reader free for PING.
+                    let limit = if mode.waiting(session_id) {
+                        MAX_WAITING_OPENS
+                    } else {
+                        MAX_VISITORS
+                    };
+                    if visitors.len() >= limit
+                        || (!mode.allows(session_id) && !mode.waiting(session_id))
+                    {
+                        enqueue(&out, ControlWrite::Failed(connection))?;
+                    } else {
+                        visitors.spawn(bridge_visitor(
+                            gateway,
+                            target_port,
+                            session_id,
+                            connection,
+                            admission.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -429,7 +450,16 @@ async fn bridge_visitor(
     target_port: NonZeroU16,
     session: Uuid,
     connection: u64,
+    mut admission: watch::Receiver<Admission>,
 ) -> Option<u64> {
+    // The gateway can send OPEN before the game's next status poll. Each
+    // waiting task belongs to this control connection's JoinSet.
+    let allowed = timeout(OPEN_WAIT, admission.wait_for(|mode| !mode.waiting(session)))
+        .await
+        .is_ok_and(|result| result.is_ok_and(|mode| mode.allows(session)));
+    if !allowed {
+        return Some(connection);
+    }
     let pair = setup(async {
         let local = TcpStream::connect((Ipv4Addr::LOCALHOST, target_port.get())).await?;
         local.set_nodelay(true)?;

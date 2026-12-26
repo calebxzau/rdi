@@ -360,19 +360,22 @@ async fn dm_tunnel_binds_writer_and_forwards_only_to_the_game_port() -> Result<(
     ));
     control.write_u8(4).await?;
     control.write_u64(6).await?;
-    assert_eq!(control.read_u8().await?, 5);
-    assert_eq!(control.read_u64().await?, 6);
+    control.write_u8(6).await?;
+    assert_eq!(timeout(WAIT, control.read_u8()).await??, 7);
+    assert!(
+        timeout(Duration::from_millis(100), game.accept())
+            .await
+            .is_err()
+    );
     assert!(tunnel.accept_visitors(dm_id, session));
     assert!(tunnel.accept_visitors(dm_id, session));
-    control.write_u8(4).await?;
-    control.write_u64(7).await?;
     let (mut local, _) = timeout(WAIT, game.accept()).await??;
     let (mut data, _) = timeout(WAIT, gateway.accept()).await??;
     let mut header = [0; 5];
     data.read_exact(&mut header).await?;
     assert_eq!(&header, b"DMG2\x02");
     assert_eq!(data.read_u128().await?, session_id.as_u128());
-    assert_eq!(data.read_u64().await?, 7);
+    assert_eq!(data.read_u64().await?, 6);
     data.write_all(b"game").await?;
     let mut payload = [0; 4];
     local.read_exact(&mut payload).await?;
@@ -548,8 +551,13 @@ async fn dm_tunnel_drops_a_late_writer_ready_after_disconnect() -> Result<()> {
     timeout(WAIT, hooks.entered.notified()).await?;
     control.write_u8(4).await?;
     control.write_u64(1).await?;
-    assert_eq!(timeout(WAIT, control.read_u8()).await??, 5);
-    assert_eq!(control.read_u64().await?, 1);
+    control.write_u8(6).await?;
+    assert_eq!(timeout(WAIT, control.read_u8()).await??, 7);
+    assert!(
+        timeout(Duration::from_millis(100), game.accept())
+            .await
+            .is_err()
+    );
     let mut raw = tunnel.tunnel.lock().unwrap().as_ref().unwrap().status();
     drop(control);
     timeout(

@@ -552,6 +552,57 @@ async fn accepted_registration_survives_a_coalesced_ready_and_disconnect() {
 }
 
 #[tokio::test]
+async fn early_open_waits_for_current_game_ack_without_blocking_heartbeat() {
+    let gateway = listener().await;
+    let game = listener().await;
+    let tunnel = spawn_gated(config(&gateway, port(&game)), Source::default());
+    let mut control = register_at(&gateway, false, 1).await;
+    send_ready(&mut control, SESSION).await;
+    wait_ready(&mut tunnel.status(), SESSION, 1).await;
+    send_open(&mut control, 1).await;
+    control.write_u8(6).await.unwrap();
+    assert_eq!(read_size(&mut control, 1).await, [7]);
+    assert!(!tunnel.accept_visitors(NEW_SESSION));
+    assert!(
+        timeout(Duration::from_millis(100), game.accept())
+            .await
+            .is_err()
+    );
+    assert!(tunnel.accept_visitors(SESSION));
+    accept_visitor(&gateway, &game, SESSION, 1).await;
+    tunnel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_opens_are_bounded_and_cancelled_when_leaving() {
+    let gateway = listener().await;
+    let game = listener().await;
+    let tunnel = spawn_gated(config(&gateway, port(&game)), Source::default());
+    let mut control = register_at(&gateway, false, 1).await;
+    send_ready(&mut control, SESSION).await;
+    wait_ready(&mut tunnel.status(), SESSION, 1).await;
+    for id in 1..=MAX_WAITING_OPENS as u64 {
+        send_open(&mut control, id).await;
+    }
+    assert_rejected(&mut control, MAX_WAITING_OPENS as u64 + 1).await;
+    tunnel.stop_accepting_visitors();
+    let mut rejected = Vec::new();
+    for _ in 0..MAX_WAITING_OPENS {
+        assert_eq!(control.read_u8().await.unwrap(), 5);
+        rejected.push(control.read_u64().await.unwrap());
+    }
+    rejected.sort_unstable();
+    assert_eq!(rejected, (1..=MAX_WAITING_OPENS as u64).collect::<Vec<_>>());
+    assert!(!tunnel.accept_visitors(SESSION));
+    assert!(
+        timeout(Duration::from_millis(50), game.accept())
+            .await
+            .is_err()
+    );
+    tunnel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn gated_tunnel_requires_a_new_acknowledgement_after_route_switch() {
     let primary = listener().await;
     let fallback = listener().await;
@@ -564,10 +615,11 @@ async fn gated_tunnel_requires_a_new_acknowledgement_after_route_switch() {
     let mut control = register_at(&primary, false, 1).await;
     send_ready(&mut control, SESSION).await;
     wait_ready(&mut status, SESSION, 1).await;
-    assert_rejected(&mut control, 1).await;
+    send_open(&mut control, 1).await;
+    control.write_u8(6).await.unwrap();
+    assert_eq!(read_size(&mut control, 1).await, [7]);
     assert!(tunnel.accept_visitors(SESSION));
-    send_open(&mut control, 2).await;
-    let (mut local, mut data) = accept_visitor(&primary, &game, SESSION, 2).await;
+    let (mut local, mut data) = accept_visitor(&primary, &game, SESSION, 1).await;
     drop(control);
     assert_eof(&mut local).await;
     assert_eof(&mut data).await;
