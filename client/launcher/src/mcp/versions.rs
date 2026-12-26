@@ -257,6 +257,16 @@ pub(super) async fn add(context: &Context, arguments: &Value) -> Result<Value> {
 
 pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
     use crate::plaza::author::{InfoDraft, is_author};
+    let id = string_arg(a, "modpack_id")?;
+    if id.len() != 24 {
+        let pack = uuid::Uuid::parse_str(id).context("V2整合包编号无效")?;
+        let change = v2_change(pack, a)?;
+        let api = signed_in(context).await?.api;
+        let result: Value = api.pack_request(reqwest::Method::POST, &format!("/modpacks/{pack}/manage"),
+            Some(&serde_json::to_vec(&change)?)).await?;
+        return Ok(json!({"modpack_id":pack,"updated":change,"result":result}));
+    }
+    ensure!(a.get("v2").is_none(), "V2管理操作需要V2整合包编号");
     let id = pack_id(a)?;
     let api = signed_in(context).await?.api;
     let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await?;
@@ -280,4 +290,46 @@ pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
     }
     api.server().put::<Value>(&format!("/modpack/{id}/options"), Some(&form.body())).await?;
     Ok(json!({"modpack_id":id,"updated":form.body()}))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
+enum V2Change {
+    Visibility { value: rdi_modpack::Visibility },
+    Contributions { open: bool },
+    Maintainer { #[serde(rename(serialize="accountId"))] account_id: uuid::Uuid, enabled: bool },
+    Yank {
+        #[serde(rename(serialize="versionId"))] version_id: uuid::Uuid,
+        #[serde(rename(serialize="revId"))] rev_id: Option<i32>,
+    },
+}
+
+fn v2_change(pack: uuid::Uuid, arguments: &Value) -> Result<V2Change> {
+    ensure!(pack.get_version_num() == 7, "V2整合包编号无效");
+    ensure!(arguments.as_object().is_some_and(|a| a.len() == 2), "V2管理只接受单项操作");
+    let change: V2Change = serde_json::from_value(arguments.get("v2").context("请提供args.v2管理操作")?.clone())?;
+    if let V2Change::Yank {version_id,rev_id} = &change {
+        rdi_modpack::Revision { modpack_id: pack, version_id: *version_id, rev_id: rev_id.unwrap_or(1) }.validate()?;
+    }
+    Ok(change)
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    #[test]
+    fn management_restricts_operations_and_translates_identifiers() {
+        let pack = uuid::Uuid::now_v7();
+        let version = uuid::Uuid::now_v7();
+        let convert = |args: Value| v2_change(pack,&json!({"modpack_id":pack,"v2":args})).map(|c|serde_json::to_value(c).unwrap());
+        assert_eq!(convert(json!({"action":"visibility","value":"unlisted"})).unwrap()["value"],"unlisted");
+        assert_eq!(convert(json!({"action":"contributions","open":false})).unwrap()["open"],false);
+        assert_eq!(convert(json!({"action":"maintainer","account_id":pack,"enabled":true})).unwrap()["accountId"],pack.to_string());
+        assert_eq!(convert(json!({"action":"yank","version_id":version,"rev_id":2})).unwrap()["revId"],2);
+        for action in ["purge","block","unknown"] {
+            assert!(convert(json!({"action":action,"version_id":version,"rev_id":1})).is_err());
+        }
+        assert!(convert(json!({"action":"yank","version_id":version,"rev_id":0})).is_err());
+        assert!(convert(json!({"action":"contributions","open":false,"value":"listed"})).is_err());
+    }
 }

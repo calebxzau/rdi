@@ -48,7 +48,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         ),
         ModpackVersionList => ("List visible versions of a plaza pack.", json!({"modpack_id":pack})),
         ModpackInstalledList => ("Check local installation separately from publication.", json!({})),
-        ModpackUploadableList => ("List packs that accept uploads from this account.", json!({})),
+        ModpackUploadableList => ("List packs that accept uploads. Set source=v1 or source=v2 for one system. Use before=next_v2 for the next V2 page.", json!({})),
         ModpackVersionModList => (
             "Use the mod column for edits. Use full IDs for duplicate slugs.",
             json!({"modpack_id":pack,"version":"1.0"}),
@@ -58,7 +58,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         PreviewExport => ("Use the installed instance ID from modpack_query action=installed_list. Only include local files selected by the player.", json!({"instance_id":"installed-instance"})),
         ArchiveExport => ("Choose a new file. Missing originals may require downloads. Confirm the preview and selected files first, then follow task_get.", json!({"instance_id":"installed-instance","path":"C:/share/example.rdipack3"})),
         ModpackEdit => (
-            "Author only. Confirm changes first. Omitted fields stay unchanged.",
+            "Confirm changes first. V1 edits metadata. V2 uses args.v2 with one operation: visibility(value=listed|unlisted), contributions(open), maintainer(account_id,enabled), or yank(version_id,rev_id?). Omitting rev_id withdraws all ready revisions of the version.",
             json!({"modpack_id":pack,"name":"Friends"}),
         ),
         ModpackVersionModAdd => (

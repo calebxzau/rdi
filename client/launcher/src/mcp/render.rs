@@ -87,6 +87,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "mod_dependency_resolve" => mod_dependency(value),
         "mod_file_inspect" | "bytecode_inspect" => return super::inspect::render(value),
         "pixel_project_manage" | "pixel_canvas_edit" | "pixel_image_inspect" => s(&value["text"]).to_owned(),
+        "modpack_edit" if value["updated"]["action"] == "yank" => format!("modpack_id={} 已撤回{}个修订", s(&value["modpack_id"]), value["result"]),
         "modpack_edit" => format!("updated modpack_id={}\n{}", s(&value["modpack_id"]), yaml(&value["updated"])),
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
@@ -384,12 +385,22 @@ fn game_tools(v: &Value) -> String {
 
 fn my_modpacks(v: &Value) -> String {
     let packs = list(&v["modpacks"]);
-    if packs.is_empty() {
-        return "No modpack can take a new version; an upload creates a new modpack.".into();
+    if packs.is_empty() && list(&v["missing"]).is_empty() {
+        return "No uploadable modpacks in the selected results.".into();
     }
     let mut out = format!("{} can take a new version:", plural(packs.len(), "modpack", "modpacks"));
+    if let Some(next) = present(&v["next_v2"]) {
+        let _ = write!(out, "\nMore V2 packs: source=v2 before={next}");
+    }
+    for error in list(&v["missing"]) {
+        let _ = write!(out, "\nIncomplete list: {}", s(error));
+    }
     for p in packs {
         let _ = write!(out, "\n  modpack_id={} {}", s(&p["id"]), s(&p["name"]));
+        if p["source"] == "v2" {
+            let _ = write!(out, " V2 can_contribute={} can_manage={} version_id={} rev_id={}",
+                p["can_contribute"], p["can_manage"], s(&p["version_id"]), p["rev_id"]);
+        }
         let categories = joined(&p["categories"], ", ");
         if !categories.is_empty() {
             let _ = write!(out, "; categories {categories}");
