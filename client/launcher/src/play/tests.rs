@@ -1,6 +1,8 @@
 use super::*;
 
 mod game_api;
+#[cfg(all(windows, debug_assertions))]
+mod dm_live;
 
 #[test]
 fn pack_removal_and_game_admission_exclude_each_other() {

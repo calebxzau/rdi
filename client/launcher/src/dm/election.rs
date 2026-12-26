@@ -20,6 +20,17 @@ pub(crate) struct Election {
     origin: Url,
 }
 
+#[derive(Debug)]
+pub(crate) struct WaitingForOffline;
+
+impl std::fmt::Display for WaitingForOffline {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("房间当前不可接管")
+    }
+}
+
+impl std::error::Error for WaitingForOffline {}
+
 impl Election {
     pub(crate) fn new(mut identity: Identity, host: Uuid) -> Result<Self> {
         identity.configure_election(host)?;
@@ -32,6 +43,22 @@ impl Election {
     }
 
     pub(crate) fn offline_version(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Version> {
+        self.read_version(check, false)
+    }
+
+    pub(crate) fn owner_version(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Version> {
+        self.read_version(check, true)
+    }
+
+    pub(crate) async fn tunnel_ticket(&self) -> Result<String> {
+        self.identity.tunnel_ticket(self.host).await
+    }
+
+    fn read_version(
+        &mut self,
+        check: &dyn Fn() -> Result<()>,
+        owner_only: bool,
+    ) -> Result<Version> {
         let reply = self.send(
             Request {
                 method: Method::Get,
@@ -45,6 +72,18 @@ impl Election {
         ensure!(reply["code"] == 0, "无法获取房间权威版本");
         let data = &reply["data"];
         ensure!(data["id"] == self.host.to_string(), "DM房间编号与请求不符");
+        if owner_only {
+            ensure!(
+                data["lastHostId"] == self.identity.account_id.to_string(),
+                "当前账号不是上一次房主"
+            );
+        }
+        if matches!(
+            data["state"].as_str(),
+            Some("Online" | "Leaving" | "Unavailable")
+        ) {
+            return Err(WaitingForOffline.into());
+        }
         ensure!(
             data["state"] == "Offline" && data["gamePort"].is_null(),
             "房间当前不可接管"

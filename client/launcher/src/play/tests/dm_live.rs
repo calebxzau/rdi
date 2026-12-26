@@ -1,0 +1,373 @@
+//! Run only via plans/dm/tools/live in a fresh, isolated Windows workspace.
+//! Use the launcher's child guard, PID check, IPC dispatcher, shutdown and journal.
+use super::*;
+mod checkpoint;
+mod registration;
+mod takeover;
+mod writer;
+use crate::{
+    api::{Client, server::ServerApi},
+    dm::identity::Identity,
+    ipc::{self, wire::Codec},
+};
+use rdi_dm::client::cache::{CachePaths, WorldPool};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{env, fs, time::Duration};
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Instance {
+    program: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    account_id: Uuid,
+    origin: String,
+    ticket_url: String,
+    qq: Option<String>,
+}
+
+impl Instance {
+    fn load(root: &Path, name: &str) -> Result<Self> {
+        let config: Self = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
+        ensure!(config.program == "java.exe" && config.cwd.is_absolute());
+        ensure!(config.cwd.canonicalize()?.starts_with(root.canonicalize()?));
+        ensure!(!config.cwd.join("rdi").exists() && !config.cwd.join("saves").exists());
+        for address in [&config.ticket_url, &config.origin] {
+            let url = reqwest::Url::parse(address)?;
+            ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+        }
+        Ok(config)
+    }
+
+    fn account(&self) -> Result<Client> {
+        let base = self
+            .ticket_url
+            .strip_suffix("/player/dm-ticket")
+            .context("ticket URL")?;
+        let mut server = ServerApi::with_token(base, "local-test-only");
+        server.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let uid = self.account_id.simple().to_string();
+        ensure!(uid.ends_with("00000000"));
+        let mut client = Client::for_test(server, &uid[..24], "LocalProbe");
+        client.test_dm_base = Some(self.origin.trim_end_matches('/').to_owned());
+        Ok(client)
+    }
+
+    async fn start(&self, games: &Sessions, label: &str, visitor: Option<Uuid>) -> Result<String> {
+        let id = games
+            .admit_room(label, label, false)?
+            .context("duplicate game")?;
+        let account = self.account()?;
+        let mut identity = Identity::new(account.server(), &account.uid()?)?;
+        // The isolated dm-master uses an ephemeral port instead of port 15566.
+        identity.origin.clone_from(&self.origin);
+        let mut command = vec![self.program.clone()];
+        games.ipc_args(&id, &mut command).await?;
+        if let Some(host) = visitor {
+            identity.configure_visitor(host, &self.cwd)?;
+            ensure!(
+                identity.prefetch_host == Some(host),
+                "visitor trial missing"
+            );
+            command.push(format!("-Drdi.dm.open={host}"));
+            command.push("-Drdi.dm.prefetch=rust".into());
+        }
+        command.extend_from_slice(&self.args);
+        games.bind_dm(&id, identity)?;
+        games.expect_game_tools(&id);
+        spawn_and_watch(
+            games,
+            &id,
+            &command,
+            &self.cwd,
+            label,
+            None,
+            Some(("1.21.1", "neoforge")),
+        )?;
+        println!("{label} started {id}");
+        Ok(id)
+    }
+
+    async fn wait(
+        &self,
+        games: &Sessions,
+        id: &str,
+        phase: &str,
+        ready: impl Fn(&Value, &Value) -> bool,
+    ) -> Result<ipc::Session> {
+        timeout(Duration::from_secs(180), async {
+            loop {
+                ensure!(games.session_alive(id), "{id} exited before {phase}");
+                if let Ok(error) = fs::read_to_string(self.cwd.join("failed")) {
+                    anyhow::bail!("probe failed: {error}");
+                }
+                if let Ok(link) = games.connection(id) {
+                    let status = link.events().borrow().clone();
+                    ensure!(!status.closed, "game IPC closed before {phase}");
+                    let state = status.state.unwrap_or_default();
+                    let dm = status.dm.unwrap_or_default();
+                    ensure!(dm["failure"].is_null(), "{dm}");
+                    if status.ready && status.responsive && ready(&state, &dm) {
+                        println!("{id} {phase}: {state} {dm}");
+                        return Ok(link);
+                    }
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("{id} timeout waiting for {phase}"))?
+    }
+}
+
+async fn query(games: &Sessions, id: &str, link: &ipc::Session) -> Result<Value> {
+    ensure!(link.supports("dm.session.v1"));
+    let (codec, body) = link
+        .call(
+            "dm.query",
+            Codec::Json,
+            b"{}".to_vec(),
+            Duration::from_secs(10),
+        )
+        .await?;
+    ensure!(codec == Codec::Json);
+    let status: Value = serde_json::from_slice(&body)?;
+    let dm = games.dm_session(id).context("session missing")?;
+    dm.validate_status(&status)?;
+    ensure!(dm.attached() && dm.describe(&status).is_some());
+    Ok(status)
+}
+
+async fn exited(games: &Sessions, id: &str, label: &str) -> Result<()> {
+    timeout(Duration::from_secs(65), async {
+        while games.session_alive(id) || games.alive_count(label) > 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("game or DM worker still holds the version")?;
+    ensure!(games.reserve_pack_removal(label).is_ok());
+    Ok(())
+}
+
+async fn wait_for_marker(host: &Instance, marker: &str) -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        while !host.cwd.join(marker).is_file() {
+            if let Ok(error) = fs::read_to_string(host.cwd.join("failed")) {
+                anyhow::bail!("probe failed: {error}");
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .with_context(|| format!("timeout waiting for {marker}"))?
+}
+
+async fn visit(
+    root: &Path,
+    host: &Instance,
+    games: &Sessions,
+    host_id: Uuid,
+    verify_player: bool,
+) -> Result<()> {
+    let guest = Instance::load(root, "guest")?;
+    ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
+    let owner = host.account()?;
+    owner
+        .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
+        .await?;
+    ensure!(
+        owner
+            .dm_members(host_id)
+            .await?
+            .iter()
+            .any(|m| m.id == guest.account_id)
+    );
+    let id = guest.start(games, "guest", Some(host_id)).await?;
+    let link = guest
+        .wait(games, &id, "prefetched", |s, dm| {
+            s["state"] == "multiplayer" && dm["state"] == "Guest" && !dm["confirmed"].is_null()
+        })
+        .await?;
+    let status = query(games, &id, &link).await?;
+    ensure!(status["capabilities"] == json!(["join", "prefetch"]));
+    ensure!(status["hostId"] == host_id.to_string() && status["hosting"] == false);
+    if verify_player {
+        wait_for_marker(host, "guest-marker").await?;
+    }
+    games.stop(&id, false)?;
+    exited(games, &id, "guest").await?;
+    ensure!(
+        games
+            .views()
+            .iter()
+            .any(|v| v.id == id && v.exit_message.as_deref() == Some("已退出")),
+        "abnormal visitor exit"
+    );
+    if verify_player {
+        wait_for_marker(host, "guest-saved").await?;
+    }
+    let paths = CachePaths::new(&guest.cwd, &guest.origin, guest.account_id, host_id)?;
+    ensure!(!paths.hosting().exists(), "visitor created a hosted world");
+    let pool = WorldPool::open(paths, || false)?;
+    let manifest = pool
+        .current(true)?
+        .context("missing or corrupt visitor cache")?;
+    ensure!(serde_json::to_value(manifest.version()?)? == status["confirmed"]);
+    println!("guest cache verified {}", status["confirmed"]);
+    Ok(())
+}
+
+async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
+    let host = Instance::load(root, "host")?;
+    let id = host.start(games, "host", None).await?;
+    host.wait(games, &id, "singleplayer", |s, _| {
+        s["state"] == "singleplayer" && host.cwd.join("saved-marker").exists()
+    })
+    .await?;
+    fs::write(host.cwd.join("do-create"), [])?;
+    let link = host
+        .wait(games, &id, "periodic save", |_, dm| {
+            dm["state"] == "Connected" && dm["confirmed"]["sequence"].as_u64().unwrap_or(0) >= 2
+        })
+        .await?;
+    let status = query(games, &id, &link).await?;
+    ensure!(
+        status["hosting"] == true && status["capabilities"] == json!(["join", "host", "takeover"])
+    );
+    let host_id = serde_json::from_value(status["hostId"].clone())?;
+    if matches!(case, "guest" | "takeover") {
+        visit(root, &host, games, host_id, case == "takeover").await?;
+    }
+    ensure!(games.reserve_pack_removal("host").is_err());
+    match case {
+        "game" => fs::write(host.cwd.join("do-stop"), [])?,
+        "title" => {
+            fs::write(host.cwd.join("do-leave"), [])?;
+            let title = host
+                .wait(games, &id, "title", |s, dm| {
+                    s["state"] == "title" && dm["dmSessionId"].is_null()
+                })
+                .await?;
+            ensure!(
+                !games
+                    .dm_session(&id)
+                    .context("IPC not reusable")?
+                    .attached()
+            );
+            ensure!(
+                title
+                    .events()
+                    .borrow()
+                    .progress
+                    .as_ref()
+                    .is_some_and(|p| p["sync"] == "confirmed")
+            );
+            games.begin_close();
+        }
+        "disconnect" => {
+            link.close();
+            timeout(Duration::from_secs(5), async {
+                while games.dm_session(&id).is_some() {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await?;
+            fs::write(host.cwd.join("check-alive"), [])?;
+            timeout(Duration::from_secs(10), async {
+                while !host.cwd.join("alive").exists() {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await?;
+            ensure!(games.reserve_pack_removal("host").is_err());
+            fs::write(host.cwd.join("do-stop"), [])?;
+        }
+        "force" => games.stop(&id, true)?,
+        "takeover" => games.stop(&id, false)?,
+        "launcher" | "guest" => {
+            games.begin_close();
+            games.begin_close();
+            ensure!(games.awaiting_games());
+        }
+        _ => anyhow::bail!("unexpected case"),
+    }
+    exited(games, &id, "host").await?;
+    let view = games.views().into_iter().find(|v| v.id == id).unwrap();
+    let message = view.exit_message.context("missing exit message")?;
+    let progress = link.events().borrow().progress.clone();
+    println!("{case} host exit {message} {progress:?}");
+    let received = !matches!(case, "disconnect" | "force");
+    if received {
+        ensure!(message.contains("已退出") && message.contains("同步完成"));
+        let progress = progress.context("missing final event")?;
+        // Returning to title already confirmed and detached the host above.
+        // Closing the idle game is a separate shutdown with no active world.
+        let expected = if case == "title" {
+            "not_applicable"
+        } else {
+            "confirmed"
+        };
+        ensure!(progress["phase"] == "finished" && progress["sync"] == expected);
+    } else {
+        ensure!(message.contains("同步未确认"));
+    }
+    ensure!(
+        games.with(|inner| inner
+            .list
+            .iter()
+            .find(|g| g.id == id)
+            .unwrap()
+            .lifecycle
+            .restart_safe())
+            == received
+    );
+    ensure!(!games.awaiting_games());
+    if case == "takeover" {
+        takeover::open(root, games, host_id).await?;
+    }
+    timeout(Duration::from_secs(5), async {
+        while !recovery::read_strict(&root.join("running_games.json"))?.is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PG18, live NeoForge and local DM services"]
+async fn managed_neoforge_dm() -> Result<()> {
+    let root = PathBuf::from(env::var_os("RDI_DM_LIVE_DIR").context("live workspace")?);
+    let case = env::var("RDI_DM_LIVE_CASE").unwrap_or_else(|_| "launcher".into());
+    ensure!(matches!(
+        case.as_str(),
+        "launcher" | "guest" | "title" | "game" | "force" | "disconnect" | "takeover" | "writer"
+    ));
+    ensure!(root.is_absolute() && !root.join("running_games.json").exists());
+    let games = Sessions::default();
+    games.set_journal(root.join("running_games.json"));
+    let result = if case == "writer" {
+        writer::replay(&root, &games).await
+    } else {
+        scenario(&root, &games, &case).await
+    };
+    if result.is_err() {
+        games.stop_all(true);
+    }
+    for view in games.views() {
+        fs::write(
+            root.join(format!("{}.log", view.title)),
+            games.lines(&view.id).join("\n"),
+        )?;
+    }
+    result
+}

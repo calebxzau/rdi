@@ -16,7 +16,7 @@ use tokio::{runtime::Handle, sync::mpsc};
 const FRAME_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 
-pub(super) struct Http {
+pub(crate) struct Http {
     identity: Identity,
     origin: Url,
     session: Option<Session>,

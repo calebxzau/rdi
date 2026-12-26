@@ -1,0 +1,31 @@
+// Resolve the client2 runtime without launching Minecraft or compiling the project.
+// The fixture supplies its own private, unpacked Core and the probe classes.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.register('exportDmClasspath') {
+        doLast {
+            def output = root.file(root.providers.gradleProperty('dmClasspath').get())
+            if (output.exists()) throw new GradleException("Use a new output file: " + output)
+            def runtime = root.sourceSets.main.runtimeClasspath.files
+            def legacy = root.layout.buildDirectory.file('moddev/client2LegacyClasspath.txt').get().asFile
+            if (!legacy.isFile()) throw new GradleException("Missing client2 legacy classpath: " + legacy)
+            // Keep the exact library versions used by the JVM's legacyClassPath.
+            // Source-set runtime adds the Mod JARs and NeoForge itself.
+            def jars = new LinkedHashMap<String, File>()
+            def shared = root.layout.buildDirectory.dir('shared').get().asFile.toPath()
+            def add = { File file ->
+                if (!file.name.endsWith('.jar') || file.name.startsWith('hash4j-') ||
+                        file.toPath().startsWith(shared)) return
+                def key = file.name.startsWith('kotlin-stdlib-') ? 'kotlin-stdlib' : file.name
+                jars[key] = file
+            }
+            runtime.each(add)
+            legacy.readLines('UTF-8').each { add(root.file(it)) }
+            def missing = jars.values().findAll { !it.isFile() }
+            if (jars.empty || !missing.empty) throw new GradleException("Missing runtime JARs: " + missing)
+            output.parentFile.mkdirs()
+            output.setText('-classpath\n' + jars.values().collect { it.absolutePath.replace('\\', '/') }.join(';') + '\n', 'UTF-8')
+            println "Exported ${jars.size()} runtime jars to ${output}"
+        }
+    }
+}
