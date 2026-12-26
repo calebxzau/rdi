@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.dm.v3.*
+import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import com.google.gson.JsonObject
@@ -36,6 +37,7 @@ object DmHostCreationService {
         val pack: DmPackContext,
         val screen: DmHostCreationScreen,
         val mods: DmModFingerprint,
+        val ipc: DmBridge.Session,
     ) {
         val cancelled = AtomicBoolean(false)
         @Volatile var processing = true
@@ -45,6 +47,7 @@ object DmHostCreationService {
     }
 
     fun create(): Result<Unit> {
+        if (DmPrefetchMode.requested) return Result.failure(IllegalStateException(DmPrefetchMode.GUEST_ONLY))
         val pack = DmPackContext.fromSystemProperty().getOrElse { return Result.failure(it) }
         if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
         val minecraft = Minecraft.getInstance()
@@ -69,10 +72,11 @@ object DmHostCreationService {
                 logger.error("Failed to read the mod fingerprint for a new DM host", error)
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
-        val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods)
         if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
         // Opening the pause screen itself triggers an autosave before the explicit flush.
         DmStrictCaptureGuard.begin(server)
+        val ipc = DmIpc.enter(minecraft.user.profileId, config, null, DmIpc.Phase.Creating)
+        val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods, ipc)
         job = next
         DmHostCreationScreen.update("正在准备", 0f, true, null)
         minecraft.setScreen(next.screen)
@@ -107,6 +111,7 @@ object DmHostCreationService {
         current.minecraft.execute {
             if (job === current) {
                 job = null
+                DmIpc.leave(current.ipc)
                 current.minecraft.setScreen(null)
             }
         }
@@ -201,7 +206,7 @@ object DmHostCreationService {
                 syncDirectory(cache.directory.parent)
                 lease.installed()
             }
-            finishCreated(current, cache)
+            finishCreated(current, cache, version)
         } catch (error: CancellationException) {
             finishCancelled(current)
         } catch (error: Throwable) {
@@ -269,16 +274,23 @@ object DmHostCreationService {
         }
     }
 
-    private fun finishCreated(current: Job, cache: DmWorldCache) {
+    private fun finishCreated(current: Job, cache: DmWorldCache, version: Version) {
         current.minecraft.execute {
             if (job !== current) return@execute
             job = null
             val mc = current.minecraft
-            if (mc.getSingleplayerServer() !== current.server || current.cancelled.get()) return@execute
+            if (mc.getSingleplayerServer() !== current.server || current.cancelled.get()) {
+                DmIpc.leave(current.ipc)
+                return@execute
+            }
+            DmIpc.opening(current.ipc, cache.hostId, version)
             mc.level?.disconnect()
             mc.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
             WorldOpenFlows(mc, LevelStorageSource.createDefault(cache.directory))
-                .openWorld(DmWorldCache.WORLD_NAME) { mc.setScreen(TitleScreen()) }
+                .openWorld(DmWorldCache.WORLD_NAME) {
+                    DmIpc.leave(current.ipc)
+                    mc.setScreen(TitleScreen())
+                }
         }
     }
 
@@ -286,6 +298,7 @@ object DmHostCreationService {
         current.minecraft.execute {
             if (job !== current) return@execute
             job = null
+            DmIpc.leave(current.ipc)
             if (current.minecraft.getSingleplayerServer() === current.server) {
                 current.minecraft.setScreen(null)
                 sendMessage(current.minecraft, message)
@@ -309,6 +322,7 @@ object DmHostCreationService {
         if (error != null) logger.error(message, error)
         current.minecraft.execute {
             if (job === current) {
+                DmIpc.failure(current.ipc, message, terminal = true)
                 DmHostCreationScreen.update(message, 0f, false, hostId, pauseWorld = false)
                 current.minecraft.setScreen(DmHostCreationScreen())
             }

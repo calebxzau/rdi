@@ -95,7 +95,7 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientSetup(event: FMLClientSetupEvent) {
-            GameIpc.start(McpGameImpl, "neoforge", DmIpc::hosting, DmIpc::query)
+            GameIpc.start(McpGameImpl, "neoforge", DmIpc::hosting, DmIpc::query, DmIpc::health)
             // Loading Opus the first time takes a while; keep it off the render thread and the first sound.
             Thread.ofPlatform().daemon().name("rdi-media-warmup").start {
                 runCatching { MediaLibrary.load() }.onFailure { error ->

@@ -1,0 +1,28 @@
+{
+  "attach": {
+    "dmSessionId": "01900000-0000-7000-8000-000000000001",
+    "accountId": "66a00000-0000-0000-0000-000100000000",
+    "origin": "http://127.0.0.1:15566/",
+    "hostId": "01900000-0000-7000-8000-000000000002",
+    "layout": "1.21.1",
+    "capabilities": ["join", "host", "takeover"]
+  },
+  "attached": {
+    "dmSessionId": "01900000-0000-7000-8000-000000000001",
+    "writer": "game",
+    "layout": "1.21.1",
+    "capabilities": ["join", "host", "takeover"]
+  },
+  "operation": {
+    "dmSessionId": "01900000-0000-7000-8000-000000000001",
+    "operationId": "01900000-0000-7000-8000-000000000003"
+  },
+  "cancelled": {
+    "dmSessionId": "01900000-0000-7000-8000-000000000001",
+    "operationId": "01900000-0000-7000-8000-000000000003",
+    "state": "cancelled"
+  },
+  "detach": { "dmSessionId": "01900000-0000-7000-8000-000000000001" },
+  "detached": { "dmSessionId": "01900000-0000-7000-8000-000000000001", "detached": true },
+  "stale": { "dmSessionId": "01900000-0000-7000-8000-000000000004" }
+}

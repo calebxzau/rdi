@@ -4,8 +4,10 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.dm.v3.Mode
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
+import calebxzau.rdi.mc.dm.DmBridge
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
+import net.minecraft.network.chat.Component
 import org.slf4j.LoggerFactory
 import java.lang.management.ManagementFactory
 import java.util.UUID
@@ -90,8 +92,18 @@ object DmParticipantSession {
         // A failed DM connection leaves the expectation behind, so only the same address counts.
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
-        val cache = DmWorldCache(minecraft.gameDirectory.toPath(), joining.hostId, joining.config, minecraft.user.profileId)
-        val session = Session(participant, cache)
+        if (DmPrefetchMode.requested) {
+            try {
+                DmPrefetchMode.validate(joining.config, joining.hostId)
+            } catch (error: IllegalArgumentException) {
+                logger.warn(DmPrefetchMode.GUEST_ONLY, error)
+                minecraft.gui.setOverlayMessage(Component.literal(DmPrefetchMode.GUEST_ONLY), false)
+                return
+            }
+        }
+        val account = minecraft.user.profileId
+        val ipc = DmIpc.enter(account, joining.config, joining.hostId, DmIpc.Phase.Guest)
+        val session = Session(participant, minecraft, account, ipc)
         active = session
         try {
             session.start(joining.downloadBps)
@@ -105,6 +117,7 @@ object DmParticipantSession {
         val session = active ?: return
         active = null
         session.cancel()
+        if (DmPrefetchMode.requested) return
         val participant = session.participant
         pendingTakeover = participant
         // The disconnect screen is set after this event. A new connection invalidates this queued check.
@@ -123,7 +136,16 @@ object DmParticipantSession {
         active = null
     }
 
-    private class Session(val participant: Participant, val cache: DmWorldCache) {
+    private class Session(
+        val participant: Participant,
+        private val minecraft: Minecraft,
+        account: UUID,
+        private val ipc: DmBridge.Session,
+    ) {
+        private val cache by lazy {
+            DmWorldCache(minecraft.gameDirectory.toPath(), participant.hostId, participant.config, account)
+        }
+        private val trial = if (DmPrefetchMode.requested) DmIpc.prefetch(ipc, participant.candidateId) else null
         @Volatile private var cancelled = false
         private val client = DmHttpClient(participant.config, cancelled = ::stopped)
         private val samples = ArrayBlockingQueue<Long>(1)
@@ -137,17 +159,23 @@ object DmParticipantSession {
         }
 
         fun start(initial: Long?) {
+            if (trial != null) {
+                prefetch = submit(trial::run)
+                return
+            }
             prefetch = submit(::prefetchLoop)
             reporter = submit { reportLoop(initial) }
         }
 
         fun cancel() {
             cancelled = true
+            trial?.cancel()
             prefetch?.cancel(true)
             reporter?.cancel(true)
+            DmIpc.leave(ipc)
         }
 
-        private fun submit(task: () -> Unit): Future<*> = executor.submit {
+        private fun submit(task: () -> Unit): Future<*> = executor.submit worker@{
             try {
                 if (!stopped()) task()
             } catch (_: InterruptedException) {
@@ -155,20 +183,34 @@ object DmParticipantSession {
             } catch (_: CancellationException) {
                 logger.debug("DM background task cancelled for {}", participant.hostId)
             } catch (error: Throwable) {
-                if (!stopped()) logger.error("DM background task failed for {}", participant.hostId, error)
+                if (stopped()) return@worker
+                logger.error("DM background task failed for {}", participant.hostId, error)
+                if (trial != null) {
+                    trial.cancel()
+                    val reason = error.cause?.message ?: error.message ?: "启动器通信超时"
+                    DmIpc.failure(ipc, reason)
+                    minecraft.execute {
+                        if (active === this) minecraft.gui.setOverlayMessage(
+                            Component.literal("房间预下载失败，$reason"), false,
+                        )
+                    }
+                }
             }
         }
 
         private fun prefetchLoop() {
             while (!stopped()) {
                 val poll = try {
-                    val sample = cache.sync(client, participant.candidateId, Mode.Prefetch, ::stopped)
+                    val sample = cache.sync(client, participant.candidateId, Mode.Prefetch, ::stopped) { _, latest ->
+                        DmIpc.confirmed(ipc, latest.version())
+                    }
                     if (stopped()) return
                     sample.speed?.let { samples.offer(it) }
                     sample.poll
                 } catch (error: Exception) {
                     checkFailure(error)
                     logger.warn("DM background sync paused", error)
+                    DmIpc.failure(ipc, error.message ?: "后台存档同步失败")
                     if (error is SyncChunkRequestError &&
                         error.reason in setOf("ClientAhead", "NotMember", "HostNotFound", "MembershipRevoked")) return
                     60

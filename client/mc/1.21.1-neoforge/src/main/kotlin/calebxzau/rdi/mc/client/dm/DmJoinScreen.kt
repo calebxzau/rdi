@@ -73,6 +73,14 @@ internal class DmJoinScreen(
             message = Component.literal("未配置房间服务")
             return
         }
+        if (DmPrefetchMode.requested) {
+            try {
+                DmPrefetchMode.validate(config, id)
+            } catch (error: IllegalArgumentException) {
+                message = Component.literal(DmPrefetchMode.GUEST_ONLY)
+                return
+            }
+        }
         val token = generation.incrementAndGet()
         forgetOfflineRoom()
         setJoining(true)
@@ -90,7 +98,9 @@ internal class DmJoinScreen(
                 }
                 val gamePort = host.joinPort()
                 if (gamePort == null) {
-                    if (host.canOfferTakeover()) {
+                    if (DmPrefetchMode.requested) {
+                        update(token, "房间未开放，预下载试验仅支持访客加入")
+                    } else if (host.canOfferTakeover()) {
                         if (launch != null) {
                             Minecraft.getInstance().execute {
                                 if (generation.get() == token) DmTakeoverService.beginManual(id, config, parent)

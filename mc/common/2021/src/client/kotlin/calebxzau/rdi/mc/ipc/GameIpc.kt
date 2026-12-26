@@ -3,6 +3,7 @@ package calebxzau.rdi.mc.ipc
 import calebxzau.mc.common2021.RdiWindow
 import calebxzau.mc.common2021.readWindowIcon
 import calebxzhou.rdi.mc.client.mcp.McpGameInterface
+import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.ipc.IpcClient.Reply
 import calebxzau.rdi.mc.ipc.IpcMeta.Codec
 import kotlinx.serialization.json.Json
@@ -34,18 +35,24 @@ object GameIpc {
     private var readySent = false
     private var lastState: String? = null
     private var lastHosting = false
+    private var dmQuery: ((String) -> String)? = null
+    private var lastDmStatus: String? = null
+    private var lastDmPollNanos: Long? = null
 
     fun start(
         game: McpGameInterface,
         loader: String,
         hosting: () -> Boolean = { false },
         query: ((String) -> String)? = null,
+        dmHealth: ((IpcClient.Health) -> Unit)? = null,
     ) {
         if (System.getProperty("rdi.ipc.port") == null) return
         this.hosting = hosting
+        dmQuery = query
         val version = game.gameVersion()
         val offered = mutableSetOf("lifecycle.v1", "game.v1", "window.v1", "screenshot.v1")
         if (query != null) offered.add("dm.v1")
+        if (query != null && dmHealth != null) offered.add(DmBridge.FEATURE)
         val hello = buildJsonObject {
             put("instanceId", System.getProperty("rdi.ipc.instance"))
             put("pid", ProcessHandle.current().pid())
@@ -54,7 +61,7 @@ object GameIpc {
             put("coreVersion", "5-mc-client-$version-$loader")
             putJsonArray("features") { offered.forEach { add(JsonPrimitive(it)) } }
         }
-        val handler = GameHandler(game, query)
+        val handler = GameHandler(game, query, dmHealth)
         IpcClient.connect(hello.toString(), { response ->
             val features = Json.parseToJsonElement(response).jsonObject.getValue("features").jsonArray
             handler.features = features.map { it.jsonPrimitive.content }.toSet().intersect(offered)
@@ -66,6 +73,7 @@ object GameIpc {
             } else {
                 operations = handler.operations
                 client = connection
+                handler.dmHealthChanged()
                 if ("lifecycle.v1" in connection.features()) {
                     connection.emit("lifecycle.state", Codec.JSON, state("loading", false))
                     Minecraft.getInstance().execute(::tick)
@@ -101,6 +109,7 @@ object GameIpc {
             readySent = connection.emit("lifecycle.ready", Codec.JSON, body.toString().encodeToByteArray())
             if (!readySent) return
         }
+        if (DmBridge.FEATURE in connection.features()) publishDmStatus(connection)
         val mc = Minecraft.getInstance()
         val current = when {
             mc.level != null && mc.isLocalServer -> "singleplayer"
@@ -113,6 +122,21 @@ object GameIpc {
         if (connection.emit("lifecycle.state", Codec.JSON, state(current, isHosting))) {
             lastState = current
             lastHosting = isHosting
+        }
+    }
+
+    private fun publishDmStatus(connection: IpcClient) {
+        val now = System.nanoTime()
+        val previous = lastDmPollNanos
+        if (previous != null && now - previous < TimeUnit.SECONDS.toNanos(2)) return
+        lastDmPollNanos = now
+        try {
+            val status = dmQuery?.invoke("{}") ?: return
+            if (status != lastDmStatus && connection.emit("dm.status", Codec.JSON, status.encodeToByteArray())) {
+                lastDmStatus = status
+            }
+        } catch (error: Exception) {
+            logger.warn("房间状态查询失败", error)
         }
     }
 
@@ -144,7 +168,8 @@ object GameIpc {
 
     fun callDm(method: String, json: String): CompletableFuture<String> {
         val connection = client
-        if (connection == null || "dm.v1" !in connection.features()) {
+        val feature = if (method == "dm.inspect") "dm.v1" else DmBridge.FEATURE
+        if (connection == null || feature !in connection.features()) {
             return CompletableFuture.failedFuture(IOException("DM通信不可用"))
         }
         return connection.call(method, Codec.JSON, json.encodeToByteArray(), Duration.ofSeconds(10)).thenApply { reply ->
@@ -172,13 +197,21 @@ object GameIpc {
     private class GameHandler(
         game: McpGameInterface,
         private val query: ((String) -> String)?,
+        private val dmHealth: ((IpcClient.Health) -> Unit)?,
     ) : IpcClient.Handler {
         @Volatile var features: Set<String> = emptySet()
         private val gameApi = GameOperations(game)
         val operations get() = gameApi.available(features)
         private val unresponsive = AtomicBoolean()
 
+        @Synchronized
+        fun dmHealthChanged() {
+            val connection = client ?: return
+            if (DmBridge.FEATURE in connection.features()) dmHealth?.invoke(connection.health())
+        }
+
         override fun onHealth(health: IpcClient.Health) {
+            dmHealthChanged()
             when (health) {
                 IpcClient.Health.CONNECTED -> if (unresponsive.getAndSet(false)) notifyPlayer("已恢复与启动器的通信")
                 IpcClient.Health.UNRESPONSIVE -> {

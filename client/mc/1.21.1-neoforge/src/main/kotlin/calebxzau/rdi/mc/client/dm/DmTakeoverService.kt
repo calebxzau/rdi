@@ -2,6 +2,7 @@
 
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
@@ -68,7 +69,12 @@ object DmTakeoverService {
     }
 
     /** [parent] is set for a manual takeover: its screen is already shown and returns there. */
-    private class Flow(val generation: Long, val participant: DmParticipantSession.Participant, val parent: Screen? = null) {
+    private class Flow(
+        val generation: Long,
+        val participant: DmParticipantSession.Participant,
+        val ipc: DmBridge.Session,
+        val parent: Screen? = null,
+    ) {
         @Volatile var back: Screen? = parent
         @Volatile var attempt: Attempt? = null
         @Volatile var finished = false
@@ -112,10 +118,14 @@ object DmTakeoverService {
     /** The claim the gateway must see for this player to host [hostId], if this player was elected. */
     fun claimFor(hostId: UUID): UUID? = flow?.takeIf { it.participant.hostId == hostId }?.attempt?.claimId
 
+    internal fun ipcSession(hostId: UUID): DmBridge.Session? =
+        flow?.takeIf { it.participant.hostId == hostId && !it.finished }?.ipc
+
     /** Client thread, while the disconnect screen is up: the takeover screen replaces it at once. */
     fun begin(participant: DmParticipantSession.Participant) {
+        if (DmPrefetchMode.requested) return
         cancel()
-        val current = Flow(generation.incrementAndGet(), participant)
+        val current = newFlow(participant, null)
         flow = current
         title = CHECKING_TITLE
         status = "正在确认房主状态…"
@@ -126,9 +136,10 @@ object DmTakeoverService {
 
     /** Takes over a room nobody hosts, chosen on the join screen; client thread only. */
     fun beginManual(hostId: UUID, config: DmConfig, parent: Screen) {
+        if (DmPrefetchMode.requested) return
         cancel()
         val candidateId = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
-        val current = Flow(generation.incrementAndGet(), DmParticipantSession.Participant(hostId, config, candidateId), parent)
+        val current = newFlow(DmParticipantSession.Participant(hostId, config, candidateId), parent)
         flow = current
         title = DmAutoOpenService.launch?.takeIf { it.id == hostId }?.label ?: OFFLINE_TITLE
         status = "房间还没开放，正在为你打开…"
@@ -137,11 +148,18 @@ object DmTakeoverService {
         executor.submit { run(current) }
     }
 
+    private fun newFlow(participant: DmParticipantSession.Participant, parent: Screen?): Flow {
+        val account = Minecraft.getInstance().user.profileId
+        val ipc = DmIpc.enter(account, participant.config, participant.hostId, DmIpc.Phase.Recovering)
+        return Flow(generation.incrementAndGet(), participant, ipc, parent)
+    }
+
     /** Stops the takeover and gives up the claim, if this player holds one. */
     fun cancel() {
         val current = flow ?: return
         flow = null
         generation.incrementAndGet()
+        if (!DmHostService.ownsIpcSession(current.ipc)) DmIpc.leave(current.ipc)
         current.attempt?.let { attempt ->
             attempt.hosting.complete(HostingResult.Failed)
             attempt.leftWorld.complete(Unit)
@@ -299,7 +317,9 @@ object DmTakeoverService {
                 acquire = { prepare ->
                     cache.sync(client, current.participant.candidateId, calebxzau.rdi.mc.client.dm.v3.Mode.Takeover,
                         cancelled) { pool, latest ->
-                        if (latest.version() != host.version()) throw VersionChanged()
+                        val version = latest.version()
+                        if (version != host.version()) throw VersionChanged()
+                        DmIpc.confirmed(current.ipc, version)
                         prepare(pool, latest)
                     }
                 },
@@ -329,8 +349,10 @@ object DmTakeoverService {
             when (hosting) {
                 HostingResult.Ready -> {
                     logger.info("Took over DM host {}", hostId)
-                    current.attempt = null
-                    flow = null
+                    onClient(current) {
+                        current.attempt = null
+                        flow = null
+                    }
                 }
                 HostingResult.Failed -> {
                     if (attempt.opening) leaveWorld(current, attempt)
@@ -413,6 +435,7 @@ object DmTakeoverService {
             if (answer.isDone || cancelled()) return@onClient
             logger.info("Waiting for save choice {} for DM host {}", choice, current.participant.hostId)
             previous = mc.screen
+            DmIpc.phase(current.ipc, DmIpc.Phase.RecoveryChoice)
             dialog = DmRecoveryScreen(choice) { answer.complete(it) }
             mc.setScreen(dialog)
         }
@@ -420,6 +443,7 @@ object DmTakeoverService {
             return awaitRecovery(answer, TimeUnit.SECONDS.toNanos(120), cancelled)
         } finally {
             answer.cancel(false)
+            DmIpc.phase(current.ipc, DmIpc.Phase.Recovering, expected = DmIpc.Phase.RecoveryChoice)
             mc.execute { if (dialog != null && mc.screen === dialog) mc.setScreen(previous) }
         }
     }
@@ -519,18 +543,20 @@ object DmTakeoverService {
     private fun reconnect(current: Flow) {
         onClient(current) {
             flow = null
+            DmIpc.leave(current.ipc)
             Minecraft.getInstance().setScreen(DmJoinScreen(current.parent ?: TitleScreen(), initialHostId = current.participant.hostId))
         }
     }
 
-    private fun finish(current: Flow, message: String) {
-        if (!isCurrent(current)) return
+    private fun finish(current: Flow, message: String) = onClient(current) {
         status = message
         current.finished = true
+        DmIpc.failure(current.ipc, message, terminal = true)
     }
 
-    private fun abandon(current: Flow) {
-        if (isCurrent(current)) flow = null
+    private fun abandon(current: Flow) = onClient(current) {
+        flow = null
+        if (!DmHostService.ownsIpcSession(current.ipc)) DmIpc.leave(current.ipc)
     }
 
     private fun onClient(current: Flow, action: () -> Unit) {

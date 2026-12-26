@@ -269,6 +269,7 @@ sourceSets.named('main') {
 sourceSets.named('test') {
     resources.srcDir '../../../common/dm-v3-vectors'
     resources.srcDir '../../../common/game-api/vectors'
+    resources.srcDir '../../../common/dm-client-vectors'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21Test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/21Test/kotlin'

@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.dm.DmBridge
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
@@ -39,6 +40,7 @@ object DmHostService {
         val config: DmConfig,
         val cache: DmWorldCache,
         val mods: DmModFingerprint,
+        val ipc: DmBridge.Session,
     ) {
         val claimId = DmTakeoverService.claimFor(hostId)
         var preparation: Future<*>? = null
@@ -58,7 +60,10 @@ object DmHostService {
 
     internal fun hosting(): Boolean = active != null
 
+    internal fun ownsIpcSession(ipc: DmBridge.Session): Boolean = active?.ipc === ipc
+
     fun start(hostId: UUID): Result<Unit> {
+        if (DmPrefetchMode.requested) return Result.failure(IllegalStateException(DmPrefetchMode.GUEST_ONLY))
         val minecraft = Minecraft.getInstance()
         if (active != null) return Result.failure(IllegalStateException("已经在开放房间"))
         if (!minecraft.hasSingleplayerServer() || minecraft.player == null) {
@@ -77,7 +82,8 @@ object DmHostService {
             logger.error("Failed to read the mod fingerprint for DM host {}", hostId, error)
             return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
         }
-        val hosting = Hosting(generationCounter.incrementAndGet(), server, hostId, config, cache, mods)
+        val ipc = DmIpc.startHosting(cache, DmTakeoverService.ipcSession(hostId), opened)
+        val hosting = Hosting(generationCounter.incrementAndGet(), server, hostId, config, cache, mods, ipc)
         active = hosting
         return runCatching {
             prepare(minecraft, hosting) {
@@ -201,6 +207,7 @@ object DmHostService {
     }
 
     fun autoStartIfAssociated() {
+        if (DmPrefetchMode.requested) return
         val minecraft = Minecraft.getInstance()
         val server = minecraft.getSingleplayerServer() ?: return
         val root = server.getWorldPath(LevelResource.ROOT)
@@ -211,6 +218,7 @@ object DmHostService {
         start(id).onFailure { error ->
             logger.warn("DM自动托管失败", error)
             DmTakeoverService.onHostingFailed(id)
+            DmIpc.failOpening(id, error.message ?: "无法开始托管")
             sendMessage(minecraft, "无法开始托管，${error.message}")
         }
     }
@@ -234,7 +242,10 @@ object DmHostService {
                         check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
                     }
                     SyncChunkService.begin(hosting.hostId, session, hosting.owner)
-                    DmWorldCheckpointService.begin(hosting.hostId, session, hosting.owner, hosting.config, hosting.mods, DmModFingerprints.playerId())
+                    DmWorldCheckpointService.begin(
+                        hosting.hostId, session, hosting.owner, hosting.config, hosting.mods,
+                        DmModFingerprints.playerId(), hosting.ipc,
+                    )
                     hosting.state = State.Connected
                     hosting.sessionId = session
                     if (hosting.opened) {
@@ -253,6 +264,7 @@ object DmHostService {
                     sendMessage(minecraft, "房间连接中断，正在重新连接…")
                     hosting.sessionId = null
                     hosting.state = State.Retrying
+                    DmIpc.failure(hosting.ipc, reason)
                     DmWorldCheckpointService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
                     SyncChunkService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
                 }
@@ -299,6 +311,7 @@ object DmHostService {
     fun finishLeaving(server: IntegratedServer) {
         val current = active?.takeIf { it.leaving && it.owner === server } ?: return
         current.tunnel?.close()
+        DmIpc.leave(current.ipc)
         Minecraft.getInstance().execute { if (active === current) stop() }
     }
 
@@ -306,6 +319,11 @@ object DmHostService {
         val current = active ?: return false
         if (current.owner.isPublished) retiredRooms[current.owner] = current.hostId
         active = null
+        if (DmTakeoverService.ipcSession(current.hostId) === current.ipc) {
+            DmIpc.phase(current.ipc, DmIpc.Phase.Recovering)
+        } else {
+            DmIpc.leave(current.ipc)
+        }
         current.preparation?.cancel(true)
         runCatching { current.tunnel?.close() }.onFailure { logger.error("Failed to close DM tunnel", it) }
         runCatching { DmWorldCheckpointService.stop(current.owner) }.onFailure { logger.error("Failed to stop DM checkpoints", it) }

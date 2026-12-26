@@ -5,6 +5,7 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.*
 import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkService
+import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.components.toasts.SystemToast
@@ -44,6 +45,7 @@ object DmWorldCheckpointService {
         val config: DmConfig,
         val mods: DmModFingerprint?,
         val playerId: UUID,
+        val ipc: DmBridge.Session,
     ) {
         val root: Path = owner.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize()
         val session = DmStrictCaptureGuard.begin(owner)
@@ -75,19 +77,23 @@ object DmWorldCheckpointService {
     private class Job(val binding: Binding, val saveTasks: CompletableFuture<Void>?, val keep: Set<SyncChunkKey>, val tick: DmTickCapture? = null) { val cancelled = AtomicBoolean(false) }
 
     /** [mods] go into every checkpoint so the room keeps the fingerprint of whoever hosts it. */
-    fun begin(hostId: UUID, sessionId: UUID, owner: IntegratedServer, config: DmConfig? = null, mods: DmModFingerprint? = null, playerId: UUID = DmModFingerprints.playerId()) {
+    internal fun begin(
+        hostId: UUID, sessionId: UUID, owner: IntegratedServer, config: DmConfig, mods: DmModFingerprint,
+        playerId: UUID, ipc: DmBridge.Session,
+    ) {
         synchronized(monitor) {
             val previous = binding
             previous?.let { retire(it) }
-            val resolved = config ?: DmConfig.fromSystemProperty().getOrElse { error -> logger.error("世界checkpoint配置无效", error); return } ?: run { logger.warn("世界checkpoint未启动：DM服务器未配置"); return }
-            val created = Binding(++generation, owner, hostId, sessionId, resolved, mods, playerId)
+            val created = Binding(++generation, owner, hostId, sessionId, config, mods, playerId, ipc)
             if (previous?.owner === owner && previous.hostId == hostId) created.selected = previous.selected
             preloadCapture()
             created.players.load(created.root)
                 .onSuccess { count -> logger.info("Loaded {} saved DM player positions", count) }
                 .onFailure { error -> logger.error("Failed to load saved DM player positions", error) }
             check(created.root == created.cache.world) { "只能同步房间副本" }
-            val pending = created.cache.session.read().upload
+            val meta = created.cache.session.read()
+            DmIpc.confirmed(ipc, meta.confirmed)
+            val pending = meta.upload
             created.recovering = pending != null
             binding = created
             owner.execute { if (binding === created) refreshProtection(owner) }
@@ -95,9 +101,9 @@ object DmWorldCheckpointService {
                 created.worker = Thread.currentThread()
                 runCatching {
                     created.cache.access(cancelled = { binding !== created || created.paused }) { pool ->
-                        created.cache.session.submit(pool, DmHttpClient(resolved), sessionId, retry = true, clean = false)
+                        created.cache.session.submit(pool, DmHttpClient(config), sessionId, retry = true, clean = false)
                         if (created.cache.session.read().confirmed == pending.target) {
-                            confirmed(created, "版本${pending.target.sequence}")
+                            confirmed(created, pending.target, "版本${pending.target.sequence}")
                         }
                     }
                 }.onFailure { finishFailure(created, it) }
@@ -243,6 +249,7 @@ object DmWorldCheckpointService {
             if (current.running == null && !current.recovering) runCatching { current.cache.session.failed() }
                 .onFailure { logger.warn("Cannot mark failed DM save", it) }
             logger.error("The final DM checkpoint for {} failed", current.hostId, error)
+            DmIpc.failure(current.ipc, error.message ?: "最终存档同步失败")
             val client = Minecraft.getInstance()
             client.execute {
                 SystemToast.add(
@@ -397,7 +404,7 @@ object DmWorldCheckpointService {
                 if (pending != null) {
                     check(!current.paused) { "断线前的上传尚未确认，已保留上传包及本地世界" }
                     session.submit(pool, client, current.sessionId, retry = true, clean = false)
-                    if (session.read().confirmed == pending.target) confirmed(current, "版本${pending.target.sequence}")
+                    if (session.read().confirmed == pending.target) confirmed(current, pending.target, "版本${pending.target.sequence}")
                     current.confirmed = DmConfirmedColumns()
                     // Reused slots were chosen against the old base. Recapture before any further delta.
                     if (job.tick != null) {
@@ -426,7 +433,7 @@ object DmWorldCheckpointService {
                     }
                     check(session.read().confirmed == builder.target.version()) { "存档上传尚未确认" }
                     current.confirmed = DmConfirmedColumns(job.tick?.cutoff ?: 0L, builder.hashes, job.tick?.disk.orEmpty())
-                    confirmed(current, "版本${builder.target.sequence}，${bytes}字节")
+                    confirmed(current, builder.target.version(), "版本${builder.target.sequence}，${bytes}字节")
                     logger.info("DM world {} sequence {} uploaded {} bytes in {} ms", current.hostId,
                         builder.target.sequence, bytes, (System.nanoTime() - started) / 1_000_000L)
                 } finally {
@@ -447,11 +454,12 @@ object DmWorldCheckpointService {
         check(!job.cancelled.get() && binding === job.binding && !Thread.currentThread().isInterrupted) { "世界同步已取消" }
     }
 
-    private fun confirmed(current: Binding, details: String) {
+    private fun confirmed(current: Binding, version: Version, details: String) {
         synchronized(monitor) {
             if (binding !== current || current.paused) return
             current.confirmedAt = System.nanoTime()
             current.lastSuccess = details
+            DmIpc.confirmed(current.ipc, version)
             current.lastError = null
             current.status = "世界已同步"
         }
@@ -464,6 +472,7 @@ object DmWorldCheckpointService {
         synchronized(monitor) {
             if (binding !== current || current.paused) return
             current.lastError = reason
+            DmIpc.failure(current.ipc, reason)
             current.status = "世界同步失败"
         }
         onActiveServer(current) { current.alerts.failure(System.nanoTime(), reason.take(120)) }

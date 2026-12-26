@@ -129,6 +129,7 @@ class DmClientEvents {
                 else DmIpc.progress("finished", "not_applicable")
                 DmParticipantSession.stop()
                 DmTakeoverService.cancel()
+                DmIpc.leaveInactive()
                 leaveWorld()
             }
         }
@@ -146,7 +147,10 @@ class DmClientEvents {
         @SubscribeEvent
         @JvmStatic
         fun onScreenOpening(event: ScreenEvent.Opening) {
-            if (event.newScreen is TitleScreen) DmParticipantSession.recordStartup()
+            if (event.newScreen is TitleScreen) {
+                DmIpc.leaveInactive()
+                DmParticipantSession.recordStartup()
+            }
         }
 
         @SubscribeEvent
