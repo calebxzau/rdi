@@ -27,15 +27,19 @@ import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.bus.api.EventPriority;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 
 // Only loaded from the temporary test mod folder. No production account or world is used.
 @EventBusSubscriber(modid="rdi", value=Dist.CLIENT)
 public class WorldProbe {
     private static final boolean HOST = "host".equals(System.getProperty("probe.role"));
     private static final boolean TAKEOVER = "takeover".equals(System.getProperty("probe.role"));
+    private static final boolean LIVE_TAKEOVER = "rust-takeover".equals(System.getProperty("probe.case"));
     private static final Path RESTORED = TAKEOVER
         ? Path.of("rdi", "dm", "hosting", UUID.fromString(System.getProperty("rdi.probe.host")).toString())
         : null;
@@ -44,6 +48,8 @@ public class WorldProbe {
     private static volatile boolean saved;
     private static boolean creating;
     private static UUID markedGuest;
+    private static long guestJoinedAt;
+    private static boolean guestVerified;
 
     private static void report(String name, String message) {
         try {
@@ -84,6 +90,10 @@ public class WorldProbe {
             if (mc.player != null && mc.level != null && !mc.isLocalServer() && !Files.exists(Path.of("joined"))) {
                 report("joined", "connected as guest");
             }
+            if (LIVE_TAKEOVER && saved && mc.getSingleplayerServer() != null
+                && mc.getSingleplayerServer().isPublished() && !Files.exists(Path.of("takeover-published"))) {
+                report("takeover-published", "integrated server ready after takeover");
+            }
             return;
         }
         if (!opened && mc.screen instanceof TitleScreen && mc.getOverlay() == null) {
@@ -115,43 +125,83 @@ public class WorldProbe {
         }
     }
 
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void delayLocalSave(ServerStoppingEvent event) throws InterruptedException {
+        if (!HOST || !Boolean.getBoolean("probe.slowSave") || !event.getServer().isPublished()) return;
+        long started = System.nanoTime();
+        report("delaying-local-save", "entered local save");
+        Thread.sleep(Boolean.getBoolean("probe.stall") ? 40_000 : 16_000);
+        report("local-delay-ms", Long.toString((System.nanoTime() - started) / 1_000_000));
+    }
+
+    @SubscribeEvent
+    public static void onStopped(ServerStoppedEvent event) {
+        // A host can stop its tick loop before disconnecting the remaining
+        // players. Check their saved data after the final local save too.
+        if (HOST && LIVE_TAKEOVER && markedGuest != null) {
+            verifyGuestSave(event.getServer());
+        }
+    }
+
     @SubscribeEvent
     public static void onServer(ServerTickEvent.Post event) {
         var server = event.getServer();
         if (Files.exists(Path.of("check-alive")) && !Files.exists(Path.of("alive"))) {
             report("alive", Integer.toString(server.getTickCount()));
         }
-        if (HOST && saved && "takeover".equals(System.getProperty("probe.case"))
+        if (HOST && saved && (LIVE_TAKEOVER || "takeover".equals(System.getProperty("probe.case")))
             && !Files.exists(Path.of("guest-marker"))) {
             for (var player : server.getPlayerList().getPlayers()) {
                 if ("GuestProbe".equals(player.getGameProfile().getName())) {
                     markedGuest = player.getUUID();
+                    guestJoinedAt = System.nanoTime();
                     player.getInventory().setItem(4, new ItemStack(Items.GOLD_INGOT, 11));
                     player.containerMenu.broadcastChanges();
                     report("guest-marker", "11 gold ingots in slot 4");
                 }
             }
         }
-        if (markedGuest != null && server.getPlayerList().getPlayer(markedGuest) == null) {
-            var path = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT)
-                .resolve("playerdata").resolve(markedGuest + ".dat");
-            markedGuest = null;
-            try {
-                var tag = NbtIo.readCompressed(path, NbtAccounter.create(64L * 1024 * 1024));
-                boolean found = false;
-                for (var item : tag.getList("Inventory", Tag.TAG_COMPOUND)) {
-                    var stacked = (CompoundTag) item;
-                    if (stacked.getByte("Slot") == 4 && "minecraft:gold_ingot".equals(stacked.getString("id"))
-                        && stacked.getInt("count") == 11) found = true;
-                }
-                if (!found) throw new IllegalStateException("guest slot 4 was not saved");
-                report("guest-saved", "11 gold ingots saved in slot 4");
-            } catch (Exception error) {
-                report("failed", error.toString());
+        if (LIVE_TAKEOVER && markedGuest != null && !guestVerified
+            && server.getPlayerList().getPlayer(markedGuest) != null) {
+            long elapsedMs = (System.nanoTime() - guestJoinedAt) / 1_000_000;
+            if (elapsedMs >= 75_000) {
+                guestVerified = true;
+                report("guest-75s", Long.toString(elapsedMs));
             }
         }
+        if (markedGuest != null && server.getPlayerList().getPlayer(markedGuest) == null) {
+            verifyGuestSave(server);
+        }
+        verifyWorld(server);
+    }
+
+    private static void verifyGuestSave(net.minecraft.server.MinecraftServer server) {
+        if (LIVE_TAKEOVER && !guestVerified) {
+            report("failed", "visitor disconnected before 75 seconds");
+            markedGuest = null;
+            return;
+        }
+        var path = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT)
+            .resolve("playerdata").resolve(markedGuest + ".dat");
+        markedGuest = null;
+        try {
+            var tag = NbtIo.readCompressed(path, NbtAccounter.create(64L * 1024 * 1024));
+            boolean found = false;
+            for (var item : tag.getList("Inventory", Tag.TAG_COMPOUND)) {
+                var stacked = (CompoundTag) item;
+                if (stacked.getByte("Slot") == 4 && "minecraft:gold_ingot".equals(stacked.getString("id"))
+                    && stacked.getInt("count") == 11) found = true;
+            }
+            if (!found) throw new IllegalStateException("guest slot 4 was not saved");
+            report("guest-saved", "11 gold ingots saved in slot 4");
+        } catch (Exception error) {
+            report("failed", error.toString());
+        }
+    }
+
+    private static void verifyWorld(net.minecraft.server.MinecraftServer server) {
         if (saved || server.getPlayerList().getPlayers().isEmpty()) return;
-        if (TAKEOVER) {
+        if (TAKEOVER || (LIVE_TAKEOVER && !HOST)) {
             saved = true;
             try {
                 var player = server.getPlayerList().getPlayers().getFirst();
@@ -159,7 +209,8 @@ public class WorldProbe {
                 var dimensions = new java.util.TreeSet<String>();
                 for (var level : server.getAllLevels()) dimensions.add(level.dimension().location().toString());
                 int diamonds = 0;
-                try (var files = Files.list(RESTORED.resolve("world/playerdata"))) {
+                Path world = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+                try (var files = Files.list(world.resolve("playerdata"))) {
                     for (var path : files.filter(f -> f.getFileName().toString().endsWith(".dat")).toList()) {
                         if (path.getFileName().toString().equals(player.getUUID() + ".dat")) continue;
                         var nbt = NbtIo.readCompressed(path, NbtAccounter.create(64L * 1024 * 1024));
@@ -173,7 +224,7 @@ public class WorldProbe {
                 var details = "seed=" + server.overworld().getSeed() + " dimensions=" + dimensions
                     + " storedDiamonds=" + diamonds + " goldBlock=" + marker.is(Blocks.GOLD_BLOCK)
                     + " guestIngots=" + ingots.getCount() + " published=" + server.isPublished();
-                if (server.isPublished() || diamonds != 37 || !marker.is(Blocks.GOLD_BLOCK)
+                if ((TAKEOVER && server.isPublished()) || diamonds != 37 || !marker.is(Blocks.GOLD_BLOCK)
                     || !ingots.is(Items.GOLD_INGOT) || ingots.getCount() != 11
                     || server.overworld().getSeed() != 53531L || !dimensions.containsAll(java.util.List.of(
                         "minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"))

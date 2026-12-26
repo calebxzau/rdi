@@ -69,14 +69,22 @@ impl Instance {
         identity.origin.clone_from(&self.origin);
         let mut command = vec![self.program.clone()];
         games.ipc_args(&id, &mut command).await?;
+        let managed = env::var("RDI_DM_LIVE_CASE").is_ok_and(|case| case.starts_with("rust-"));
+        if managed {
+            identity.select_managed(&self.cwd, &self.cwd)?;
+            ensure!(identity.managed);
+            command.push("-Drdi.dm.writer=launcher".into());
+        }
         if let Some(host) = visitor {
-            identity.configure_visitor(host, &self.cwd)?;
-            ensure!(
-                identity.prefetch_host == Some(host),
-                "visitor trial missing"
-            );
+            if !managed {
+                identity.configure_visitor(host, &self.cwd)?;
+                ensure!(
+                    identity.prefetch_host == Some(host),
+                    "visitor trial missing"
+                );
+                command.push("-Drdi.dm.prefetch=rust".into());
+            }
             command.push(format!("-Drdi.dm.open={host}"));
-            command.push("-Drdi.dm.prefetch=rust".into());
         }
         command.extend_from_slice(&self.args);
         games.bind_dm(&id, identity)?;
@@ -225,6 +233,91 @@ async fn visit(
     Ok(())
 }
 
+async fn managed_visitor(
+    root: &Path,
+    host: &Instance,
+    games: &Sessions,
+    host_id: Uuid,
+) -> Result<(Instance, String, Value)> {
+    let guest = Instance::load(root, "guest")?;
+    ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
+    host.account()?
+        .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
+        .await?;
+    let id = guest.start(games, "guest", Some(host_id)).await?;
+    let link = guest
+        .wait(games, &id, "managed visitor", |s, dm| {
+            s["state"] == "multiplayer" && dm["state"] == "Guest" && !dm["confirmed"].is_null()
+        })
+        .await?;
+    let status = query(games, &id, &link).await?;
+    ensure!(status["writer"] == "launcher" && status["hostId"] == host_id.to_string());
+    ensure!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "takeover")
+    );
+    wait_for_marker(host, "guest-marker").await?;
+    guest
+        .wait(games, &id, "continuous visit", |s, dm| {
+            s["state"] == "multiplayer"
+                && dm["dmSessionId"] == status["dmSessionId"]
+                && host.cwd.join("guest-75s").is_file()
+        })
+        .await?;
+    Ok((guest, id, status["dmSessionId"].clone()))
+}
+
+async fn check_handoff(
+    games: &Sessions,
+    guest: Instance,
+    id: String,
+    session: Value,
+    host_id: Uuid,
+) -> Result<()> {
+    let link = guest
+        .wait(games, &id, "same instance takeover", |_, dm| {
+            dm["state"] == "Connected" && guest.cwd.join("takeover-published").is_file()
+        })
+        .await?;
+    let status = query(games, &id, &link).await?;
+    ensure!(
+        status["writer"] == "launcher"
+            && status["hostId"] == host_id.to_string()
+            && status["dmSessionId"] == session
+            && status["hosting"] == true
+    );
+    println!(
+        "takeover {}",
+        fs::read_to_string(guest.cwd.join("saved-marker"))?
+    );
+    games.begin_close();
+    exited(games, &id, "guest").await?;
+    let progress = link
+        .events()
+        .borrow()
+        .progress
+        .clone()
+        .context("missing takeover final event")?;
+    ensure!(progress["sync"] == "confirmed", "{progress}");
+    let paths = CachePaths::new(&guest.cwd, &guest.origin, guest.account_id, host_id)?;
+    let pool = WorldPool::open(paths, || false)?;
+    let version = pool
+        .current(true)?
+        .context("missing new host checkpoint")?
+        .version()?;
+    ensure!(
+        pool.read_session_meta()?
+            .context("missing metadata")?
+            .last_confirmed
+            == version
+    );
+    println!("new host committed {version:?}");
+    Ok(())
+}
+
 async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     let host = Instance::load(root, "host")?;
     let id = host.start(games, "host", None).await?;
@@ -239,17 +332,32 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
         })
         .await?;
     let status = query(games, &id, &link).await?;
-    ensure!(
-        status["hosting"] == true && status["capabilities"] == json!(["join", "host", "takeover"])
-    );
+    ensure!(status["hosting"] == true);
+    if case.starts_with("rust-") {
+        ensure!(
+            status["writer"] == "launcher"
+                && status["capabilities"]
+                    == json!(["join", "host", "takeover", "prefetch", "launcherWriter"])
+        );
+    } else {
+        ensure!(
+            status["writer"] == "game"
+                && status["capabilities"] == json!(["join", "host", "takeover"])
+        );
+    }
     let host_id = serde_json::from_value(status["hostId"].clone())?;
     if matches!(case, "guest" | "takeover") {
         visit(root, &host, games, host_id, case == "takeover").await?;
     }
+    let guest = if case == "rust-takeover" {
+        Some(managed_visitor(root, &host, games, host_id).await?)
+    } else {
+        None
+    };
     ensure!(games.reserve_pack_removal("host").is_err());
     match case {
         "game" => fs::write(host.cwd.join("do-stop"), [])?,
-        "title" => {
+        "title" | "rust-title" => {
             fs::write(host.cwd.join("do-leave"), [])?;
             let title = host
                 .wait(games, &id, "title", |s, dm| {
@@ -291,8 +399,25 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             fs::write(host.cwd.join("do-stop"), [])?;
         }
         "force" => games.stop(&id, true)?,
-        "takeover" => games.stop(&id, false)?,
-        "launcher" | "guest" => {
+        "rust-force" => {
+            games.begin_close();
+            timeout(Duration::from_secs(30), async {
+                loop {
+                    if games.prompt().is_some_and(|(key, _)| key == id)
+                        && host.cwd.join("delaying-local-save").is_file()
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("missing overdue local save")?;
+            ensure!(games.reserve_pack_removal("host").is_err());
+            games.force_stalled(&id);
+        }
+        "takeover" | "rust-takeover" => games.stop(&id, false)?,
+        "launcher" | "guest" | "rust-host" => {
             games.begin_close();
             games.begin_close();
             ensure!(games.awaiting_games());
@@ -304,13 +429,13 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     let message = view.exit_message.context("missing exit message")?;
     let progress = link.events().borrow().progress.clone();
     println!("{case} host exit {message} {progress:?}");
-    let received = !matches!(case, "disconnect" | "force");
+    let received = !matches!(case, "disconnect" | "force" | "rust-force");
     if received {
         ensure!(message.contains("已退出") && message.contains("同步完成"));
         let progress = progress.context("missing final event")?;
         // Returning to title already confirmed and detached the host above.
         // Closing the idle game is a separate shutdown with no active world.
-        let expected = if case == "title" {
+        let expected = if matches!(case, "title" | "rust-title") {
             "not_applicable"
         } else {
             "confirmed"
@@ -318,6 +443,28 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
         ensure!(progress["phase"] == "finished" && progress["sync"] == expected);
     } else {
         ensure!(message.contains("同步未确认"));
+    }
+    if case == "rust-force" {
+        use rdi_dm::client::{
+            cache::SessionState,
+            session::{self, Choice},
+        };
+        let paths = CachePaths::new(&host.cwd, &host.origin, host.account_id, host_id)?;
+        let pool = WorldPool::open(paths, || false)?;
+        let meta = pool
+            .read_session_meta()?
+            .context("missing interrupted host record")?;
+        ensure!(meta.state == SessionState::FinalSaveFailed && meta.pending_upload.is_none());
+        let recovery = session::inspect(&pool, meta.last_confirmed)?;
+        ensure!(
+            recovery.choice() == Choice::DamagedWorld,
+            "expected explicit local recovery choice"
+        );
+        println!(
+            "interrupted local save {:?} {:?}",
+            meta.last_confirmed,
+            recovery.choice()
+        );
     }
     ensure!(
         games.with(|inner| inner
@@ -329,6 +476,10 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             .restart_safe())
             == received
     );
+    if let Some((guest, guest_id, session)) = guest {
+        ensure!(games.awaiting_games());
+        check_handoff(games, guest, guest_id, session, host_id).await?;
+    }
     ensure!(!games.awaiting_games());
     if case == "takeover" {
         takeover::open(root, games, host_id).await?;
@@ -350,7 +501,18 @@ async fn managed_neoforge_dm() -> Result<()> {
     let case = env::var("RDI_DM_LIVE_CASE").unwrap_or_else(|_| "launcher".into());
     ensure!(matches!(
         case.as_str(),
-        "launcher" | "guest" | "title" | "game" | "force" | "disconnect" | "takeover" | "writer"
+        "launcher"
+            | "guest"
+            | "title"
+            | "game"
+            | "force"
+            | "disconnect"
+            | "takeover"
+            | "writer"
+            | "rust-host"
+            | "rust-title"
+            | "rust-force"
+            | "rust-takeover"
     ));
     ensure!(root.is_absolute() && !root.join("running_games.json").exists());
     let games = Sessions::default();

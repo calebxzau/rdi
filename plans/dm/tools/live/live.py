@@ -178,8 +178,14 @@ def game_config(root, role, account, origin, ticket_port, public_key):
         jvm.insert(-1, "-Dprobe.capture=true")
     if role == "host" and (root / "classes/ipcprobe/mixin/InspectProbe.class").is_file():
         jvm.insert(-1, "-Dprobe.inspect=true")
-    if role == "host" and os.environ.get("RDI_DM_LIVE_CASE") == "takeover":
-        jvm.insert(-1, "-Dprobe.case=takeover")
+    case = os.environ.get("RDI_DM_LIVE_CASE")
+    if case == "rust-host" and role == "host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1":
+        jvm.insert(-1, "-Dprobe.slowSave=true")
+    if case == "rust-force" and role == "host":
+        jvm.insert(-1, "-Dprobe.slowSave=true")
+        jvm.insert(-1, "-Dprobe.stall=true")
+    if case == "rust-takeover" or (role == "host" and case == "takeover"):
+        jvm.insert(-1, "-Dprobe.case=" + case)
     config = {"program": "java.exe", "args": jvm, "cwd": str(game), "accountId": account,
               "qq": qq, "origin": origin, "ticketUrl": ticket_base + "/player/dm-ticket"}
     (root / (role + ".json")).write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -234,13 +240,23 @@ def check_receipt(root, case, final, account, capture):
     require(str(uuid.UUID(host_id)) == host_id and str(uuid.UUID(cycle)) == cycle,
             "unexpected checkpoint identity")
     confirmed = {"sequence": int(sequence), "cycleId": cycle, "manifestSha1": manifest}
-    if case in ("writer", "force"):
-        hosting = root / "host/rdi/dm/hosting" / host_id
+    if case in ("writer", "force", "rust-host", "rust-takeover", "rust-title", "rust-force"):
+        role = "guest" if case == "rust-takeover" else "host"
+        hosting = root / role / "rdi/dm/hosting" / host_id
         meta = json.loads((hosting / "session-meta.json").read_text(encoding="utf-8"))
-        require(meta["accountId"] == account["host"] and meta["hostId"] == host_id and
+        require(meta["accountId"] == account[role] and meta["hostId"] == host_id and
                 meta["lastConfirmed"] == confirmed, "local host metadata and PostgreSQL disagree")
-        require(meta["state"] == ("Hosting" if case == "force" else "Clean"), "unexpected local state")
+        expected = {"force": "Hosting", "rust-force": "FinalSaveFailed"}.get(case, "Clean")
+        require(meta["state"] == expected, "unexpected local state")
         require((hosting / "world/level.dat").is_file(), "missing local host world")
+    if case == "rust-host" and os.environ.get("RDI_DM_LIVE_SLOW_SAVE") == "1":
+        require(int((root / "host/local-delay-ms").read_text()) >= 15_000, "save delay did not run")
+    if case == "rust-takeover":
+        require(all((root / "host" / marker).is_file()
+                    for marker in ("guest-marker", "guest-75s", "guest-saved")), "incomplete visitor session")
+        require(all((root / "guest" / marker).is_file()
+                    for marker in ("joined", "saved-marker", "takeover-published")), "missing takeover checks")
+        require(int(sequence) > meta["openedBase"]["sequence"], "missing checkpoint after takeover")
     if case in ("writer", "takeover"):
         path = root / "takeover/rdi/dm/hosting" / host_id
         meta = json.loads((path / "session-meta.json").read_text(encoding="utf-8"))
@@ -261,6 +277,8 @@ def run(options):
     root = options.workspace.resolve(strict=True)
     metadata = json.loads((root / "prepared.json").read_text())
     case = os.environ.get("RDI_DM_LIVE_CASE", "launcher")
+    if case.startswith("rust-"):
+        require(not metadata.get("capture") and not metadata.get("inspect"), "use the live writer without Kotlin probes")
     if metadata.get("capture"):
         require(case in ("launcher", "takeover"), "capture requires a managed final save")
     if metadata.get("inspect"):
@@ -359,7 +377,7 @@ ticket_public_keys=['{key}']
                 if failure.exists():
                     raise RuntimeError(f"{role} probe failed: " + failure.read_text(encoding="utf-8"))
             sequence, upload, manifest = receipt.split("|")
-            require(int(sequence) >= (2 if case == "force" else 3) and upload == manifest == "t",
+            require(int(sequence) >= (2 if case in ("force", "rust-force") else 3) and upload == manifest == "t",
                     "missing periodic or final server receipt")
             final = sql("SELECT id,checkpoint_sequence,checkpoint_cycle_id,manifest_sha1,upload_sha1 FROM host;")
             (root / "final.txt").write_text(final + "\n")

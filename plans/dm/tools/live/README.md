@@ -51,6 +51,32 @@ $services = Join-Path $capture "target/debug"
 
 房主在新平坦世界保存37颗钻石和金块，建房并等待周期保存。访客接受邀请后用Rust预下载，房主向其槽4放入11枚金锭，等访客退出后核对玩家文件。房主最终保存并退出。启动器用同一访客身份在新的游戏目录申请并续租，下载最新版本，核对权威版本并从`rdi/dm/hosting/<hostId>/world`开档。探针阻止自动托管，检查种子、三个维度、离线房主背包、接管玩家背包和金块，确认未发布后退出并释放租约。
 
+## 启动器写入与同实例换主
+
+使用上面的`$test`、`$core`、`$classpath`和回环服务目录`$services`。每例使用新的目录、账号和数据库，不加载Kotlin上传探针。
+
+```powershell
+foreach ($scenario in @('rust-host', 'rust-takeover', 'rust-title', 'rust-force')) {
+    $env:RDI_DM_LIVE_CASE = $scenario
+    $env:RDI_DM_LIVE_SLOW_SAVE = if ($scenario -eq 'rust-host') { '1' } else { '0' }
+    $workspace = Join-Path $base $scenario
+    python.exe -B $tool prepare --workspace $workspace --core $core --classpath $classpath --services $services
+    if ($LASTEXITCODE) { throw "Preparation failed" }
+    python.exe -B $tool run --workspace $workspace -- $test @caseArgs
+    if ($LASTEXITCODE) { throw "Managed DM failed" }
+}
+```
+
+这四例均使用正式启动器会话和IPC，由测试入口分别选中测试实例目录。普通debug启动器通过`RDI_DM_MANAGED_GAME_DIR`指定单个绝对路径，要求账号服务和DM服务均使用本机回环HTTP直连。不能在同一实例同时开启仅预下载试验。发布构建不读取此开关。
+
+- `rust-host`要求游戏上报`writer=launcher`，真实新建房间并确认周期存档。启动器请求退出，最后检查游戏回报、缓存和PG回执。`RDI_DM_LIVE_SLOW_SAVE=1`在已发布的集成服务器停止时额外等待16秒，记录`host/local-delay-ms`。这模拟本地保存延迟，不是磁盘写入性能数据。
+- `rust-takeover`让同一个访客持续在线至少75秒。原房主保存退出后，访客沿用同一游戏进程和`dmSessionId`竞选、恢复并发布集成服务器。核对原房主的37颗钻石、访客的11枚金锭、金块和三维度。新房主也须完成最终保存。比较`guest/rdi/dm/hosting/<hostId>/session-meta.json`、已验证的对象池和`final.txt`。
+
+- `rust-title`先保存并返回标题，等待房间解绑，检查同步成功。再关闭已空闲的游戏，要求收到`finished/not_applicable`，上一次同步结果仍然可见。
+- `rust-force`在测试房主本地保存阶段注入40秒等待。启动器发起关闭，等到实际出现超时提示且探针写入`host/delaying-local-save`后，只强制结束这个测试JVM。核对最后确认版本、本机世界、`FinalSaveFailed`、禁止自动重启及`DamagedWorld`恢复分支。此例不操作恢复界面。
+
+真实访客连接仍由Kotlin隧道转发。Rust隧道的回环测试单独执行。
+
 ## 冻结批次与Rust独立写入
 
 ```powershell
@@ -73,7 +99,7 @@ if ($LASTEXITCODE) { throw "Rust writer failed" }
 
 `--capture`用于`takeover`或`launcher`，保存冻结批次、封存描述、原始归档和周期基准。先从已关闭游戏的采集目录离线比较清单、槽位、时间戳、对象和元数据。`RDI_DM_COMPARE_BYTES`额外要求用原cycle重封时与Kotlin包逐字节相同。
 
-`writer`需要已通过的`takeover --capture`样本。沿用玩家UUID，新签票、新库、新房间。只有Rust提交，建房重放同一请求，周期丢弃成功响应后查回执，重新注册网关并验证旧会话失效，最后发送离开及最终上传。每次上传只允许一次POST。登记用模拟的游戏端口，拒绝接客。再用真实访客账号下载并启动NeoForge核验存档。该试验尚未接入运行中游戏的写入路径。
+`writer`需要已通过的`takeover --capture`样本。沿用玩家UUID，新签票、新库、新房间。只有Rust提交，建房重放同一请求，周期丢弃成功响应后查回执，重新注册网关并验证旧会话失效，最后发送离开及最终上传。每次上传只允许一次POST。登记用模拟的游戏端口，拒绝接客。再用真实访客账号下载并启动NeoForge核验存档。运行中游戏的写入路径由上面的`rust-*`用例覆盖。
 
 ## 其他退出场景
 
