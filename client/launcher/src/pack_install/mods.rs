@@ -262,6 +262,7 @@ fn distinct(urls: impl IntoIterator<Item = String>) -> Vec<String> {
 pub trait SourceHeaders {
     fn rdi_mod_url(&self, file_name: &str) -> String;
     fn rdi_headers(&self, url: &str) -> Result<HeaderMap>;
+    fn server(&self) -> Option<crate::api::server::ServerApi> { None }
     fn curse_forge_headers(&self, url: &str) -> Result<HeaderMap>;
 }
 
@@ -295,6 +296,7 @@ pub fn sources(
     urls.into_iter()
         .map(|url| {
             Ok(Source {
+                server: if url == rdi { headers.server() } else { None },
                 headers: if url == rdi {
                     headers.rdi_headers(&url)?
                 } else {

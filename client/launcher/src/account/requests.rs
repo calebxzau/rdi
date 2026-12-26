@@ -2,7 +2,6 @@
 use super::msa::MsaProfile;
 use crate::{
     api::{Client, server::ServerApi},
-    credentials::Credentials,
 };
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -43,20 +42,4 @@ pub async fn change_profile(api: &Client, name: Option<&str>, pwd: Option<&str>)
 pub async fn bind(api: &Client, msa: &MsaProfile) -> Result<()> {
     api.post::<Value>("/player/bind-ms", &msa.json()).await?;
     Ok(())
-}
-
-/// The saved password of the signed-in account (Kotlin keeps it in `loggedAccount.pwd`).
-pub fn saved_password(uid: &str) -> Result<String> {
-    Credentials::saved(&crate::credentials::file(), uid).map(|(_, pwd)| pwd)
-}
-
-/// Kotlin signs in again after a change, so the saved account holds the new name, password and
-/// Microsoft binding. Returns the account the server sent.
-pub async fn refresh_saved(base: &str, uid: &str, pwd: &str) -> Result<Value> {
-    let mut server = ServerApi::new(base.to_owned())?;
-    let session = server.login(uid, pwd, None).await?;
-    let account = session.account.clone();
-    let saved = account.clone();
-    tokio::task::spawn_blocking(move || Credentials::save_account(&crate::credentials::file(), &saved)).await??;
-    Ok(account)
 }

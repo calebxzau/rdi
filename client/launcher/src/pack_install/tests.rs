@@ -669,7 +669,7 @@ fn fetch_hit_mismatch_and_single_flight() {
         digests: vec![Digest::new(Algorithm::Sha1, sha).unwrap()],
         sources: vec![Source {
             url: format!("{}{path}", server.url),
-            headers: Default::default(),
+            ..Default::default()
         }],
     };
     let good = req("/pack", &sha1(&body));

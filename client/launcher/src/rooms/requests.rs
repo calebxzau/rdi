@@ -92,7 +92,7 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
             request
         });
-        (ServerApi::with_token(&base, "fake-token"), task)
+        (ServerApi::with_token(&base, "fake-token").with_dm_origin(&base), task)
     }
     fn body(request: &str) -> Value {
         serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(list[0].role, Role::Owner);
         assert!(task.await.unwrap().starts_with(&format!("GET /host/{H}/members ")));
 
-        let (api, task) = serve(r#"{"code":0,"data":{"id":"66a000000000000000000002","name":"好友","cloth":{}}}"#).await;
+        let (api, task) = serve(r#"{"code":0,"data":{"id":"66a000000000000000000002","uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f","name":"好友","cloth":{}}}"#).await;
         assert_eq!(friend_by_qq(&api, "12 3").await.unwrap().name, "好友");
         assert!(task.await.unwrap().starts_with("GET /player/by-qq/12%203 "));
 

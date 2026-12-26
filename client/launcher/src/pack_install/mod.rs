@@ -392,8 +392,11 @@ impl mods::SourceHeaders for Headers<'_> {
     fn rdi_mod_url(&self, file_name: &str) -> String {
         self.0.server.file_url(&format!("/mod/download/{}", encode_segment(file_name)))
     }
-    fn rdi_headers(&self, url: &str) -> Result<HeaderMap> {
-        self.0.server.auth_headers(url)
+    fn server(&self) -> Option<crate::api::server::ServerApi> {
+        Some(self.0.server.clone())
+    }
+    fn rdi_headers(&self, _: &str) -> Result<HeaderMap> {
+        Ok(Default::default())
     }
     fn curse_forge_headers(&self, url: &str) -> Result<HeaderMap> {
         self.0.catalog.download_headers_for(url)

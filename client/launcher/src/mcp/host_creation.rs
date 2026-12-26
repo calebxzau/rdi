@@ -83,7 +83,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     let api = &account.api;
     let uid = api.uid()?;
     let detail: Detail = api.get(&format!("/modpack/{pack_id}/detail")).await?;
-    let selected = published_version(&detail, version, &uid, api.is_dav)?;
+    let selected = published_version(&detail, version, &uid, api.is_dav())?;
     let brief = Brief {
         id: pack_id.clone(), name: detail.name.clone(), mc_ver: detail.mc_ver.clone(),
         modloader: detail.modloader.clone(), icon: None,
@@ -97,7 +97,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     match (minecraft, loader.as_str()) {
         _ if capabilities::for_game(minecraft, &loader, true).host => {
             let state = pack_install::state_in(&context.tasks, &context.versions, &pack_id, version);
-            let existing = owned_dm_host(&api.dm_hosts().await?, &uid, &pack_id)?;
+            let existing = owned_dm_host(&api.dm_hosts().await?, api.account_uuid()?, &pack_id)?;
             describe_dm(&mut result, state, existing, options);
         }
         ("1.20.1", "forge" | "fabric") => {
@@ -174,8 +174,7 @@ fn describe_dm(result: &mut Value, state: State, existing: Value, options: bool)
     }
 }
 
-fn owned_dm_host(hosts: &[dm::Host], uid: &str, pack_id: &str) -> Result<Value> {
-    let creator = Uuid::parse_str(&uuid_of(uid)?)?;
+fn owned_dm_host(hosts: &[dm::Host], creator: Uuid, pack_id: &str) -> Result<Value> {
     let pack = Uuid::parse_str(&uuid_of(pack_id)?)?;
     // DM limits each creator to one host per modpack across all versions.
     Ok(hosts.iter()
@@ -352,8 +351,8 @@ mod tests {
             (format!("/modpack/{PACK}/detail"), detail),
             ("/baseworld".into(), worlds),
             ("/host/my".into(), json!([])),
-            ("/player/by-qq/10001".into(), json!({"id":FRIEND, "name":"好友"})),
-            ("/player/by-qq/10002".into(), json!({"id":ME, "name":"自己"})),
+            ("/player/by-qq/10001".into(), json!({"id":FRIEND, "uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f", "name":"好友"})),
+            ("/player/by-qq/10002".into(), json!({"id":ME, "uuid":"66a00000-0000-0000-0000-000100000000", "name":"自己"})),
             ("/host/v2".into(), Value::Null),
         ]);
         let (context, ui) = context_with_ui();
@@ -459,15 +458,16 @@ mod tests {
 
     #[test]
     fn dm_lookup_matches_only_the_creators_own_host_across_versions() {
+        let me = Uuid::parse_str("01a2ce8b-d541-7345-8abc-5f23ac19105f").unwrap();
         let mut host = dm::Host {
             id: Uuid::now_v7(), name:"我的世界".into(), state:dm::State::Offline,
-            creator_id:Uuid::parse_str(&uuid_of(ME).unwrap()).unwrap(),
+            creator_id:me,
             role:dm::Role::Member, member_count: None, modpack_id:Uuid::parse_str(&uuid_of(PACK).unwrap()).unwrap(),
             pack_ver:"0.9".into(),
         };
-        assert!(owned_dm_host(std::slice::from_ref(&host), ME, PACK).unwrap().is_null());
+        assert!(owned_dm_host(std::slice::from_ref(&host), me, PACK).unwrap().is_null());
         host.role = dm::Role::Owner;
-        assert!(owned_dm_host(std::slice::from_ref(&host), FRIEND, PACK).unwrap().is_null());
-        assert_eq!(owned_dm_host(&[host], ME, PACK).unwrap()["version"], "0.9");
+        assert!(owned_dm_host(std::slice::from_ref(&host), Uuid::now_v7(), PACK).unwrap().is_null());
+        assert_eq!(owned_dm_host(&[host], me, PACK).unwrap()["version"], "0.9");
     }
 }

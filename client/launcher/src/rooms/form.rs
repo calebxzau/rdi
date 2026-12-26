@@ -593,7 +593,7 @@ mod tests {
         BaseWorld { id: id.into(), owner_id: String::new(), name: format!("模板{id}"), level_type: level.into(), size: 1 }
     }
     fn friend(id: &str) -> Friend {
-        Friend { id: id.into(), name: format!("好友{id}") }
+        Friend { id: id.into(), uuid: uuid::uuid!("01a2ce8b-d541-7345-8abc-5f23ac19105f"), name: format!("好友{id}") }
     }
     fn created() -> FormState {
         let mut state = FormState::create(ME, "玩家", PACK, "测试整合包", "2.0.0", "V201");

@@ -217,7 +217,7 @@ impl RoomPagesUi {
 
     fn me(&self) -> Option<(String, bool)> {
         let api = self.api.as_ref()?;
-        Some((api.uid().ok()?, api.is_dav))
+        Some((api.uid().ok()?, api.is_dav()))
     }
 
     fn alert(&self, ui: &AppWindow, title: &str, message: &str) {

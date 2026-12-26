@@ -133,6 +133,7 @@ pub struct BaseWorldBinding {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Friend {
     pub id: String,
+    pub uuid: uuid::Uuid,
     pub name: String,
 }
 

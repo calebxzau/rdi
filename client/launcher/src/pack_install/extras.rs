@@ -240,6 +240,7 @@ pub fn request(
             .into_iter()
             .map(|url| {
                 Ok(Source {
+                    server: None,
                     headers: if c.platform == Platform::CurseForge {
                         headers.curse_forge_headers(&url)?
                     } else {

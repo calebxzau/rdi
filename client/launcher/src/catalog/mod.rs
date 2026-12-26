@@ -420,6 +420,7 @@ impl Catalog {
             CatalogError::InvalidResponse(file.reference.platform)
         );
         Ok(crate::download::Source {
+            server: None,
             headers: self.http.download_headers(file.reference.platform, &url)?,
             url,
         })

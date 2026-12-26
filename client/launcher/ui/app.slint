@@ -65,6 +65,7 @@ export component AppWindow inherits Window {
     in property <[LoginAccount]> login-accounts;
     callback login-submit();
     callback login-select(string);
+    callback login-remove(string);
     in property <int> pack-screen;
     in property <[PlazaCard]> plaza-cards;
     in property <[string]> plaza-sorts;
@@ -347,6 +348,8 @@ export component AppWindow inherits Window {
     in property <image> player-head;
     in property <string> error;
     in property <string> page-error;
+    in property <string> host-notice;
+    in property <bool> session-expired;
     in property <bool> loading: true;
     in property <bool> loading-more;
     in property <int> selected: 0;
@@ -471,9 +474,16 @@ export component AppWindow inherits Window {
         width: parent.width; height: root.selected == 1 ? root.pack-grid-height : root.menu-grid-height;
         opacity: root.selected == 1 ? root.tab-position : 1 - root.tab-position;
         if root.loading || (root.selected == 1 && root.packs-loading): LoadingState { width: parent.width; height: parent.height; font-size: 18px; }
-        if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
+        if !root.loading && root.error == "" && (root.selected == 0 ? root.hosts.length == 0 && root.host-notice == "" : !root.packs-loading && root.packs-error == "" && root.modpacks.length == 0): Text {
             text: root.selected == 0 ? "暂无可游玩的房间" : root.installed-query != "" ? "没有匹配的整合包" : "还没有整合包，去整合广场看看吧";
             color: Theme.ink; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height;
+        }
+        if root.session-expired: GlassButton {
+            y: 8px; width: 220px; x: (parent.width - self.width) / 2;
+            label: "登录失效，重新登录"; clicked => {root.logout();}
+        }
+        if root.selected == 0 && root.host-notice != "" && !root.session-expired: Text {
+            y: 8px; width: parent.width; text: root.host-notice; horizontal-alignment: center; color: #902020;
         }
         if root.error != "": VerticalLayout { padding: 64px; alignment: center; spacing: 16px;
             Text { text: root.error; wrap: word-wrap; horizontal-alignment: center; color: #902020; }
@@ -582,7 +592,7 @@ export component AppWindow inherits Window {
         version: root.login-version;
         account <=> root.login-account; password <=> root.login-password; saved-id <=> root.login-saved-id;
         history <=> root.login-history; busy: root.login-busy; accounts: root.login-accounts;
-        submit => {root.login-submit();} select(id) => {root.login-select(id);}
+        submit => {root.login-submit();} select(id) => {root.login-select(id);} remove(id) => {root.login-remove(id);}
         register => {root.login-register = true;} forgot => {Account.action("open-reset", "");}
     }
     account-form := AccountForm { visible: root.login-visible && Account.page != 0; enabled: !root.modal-open;

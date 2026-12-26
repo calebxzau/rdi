@@ -455,7 +455,7 @@ impl BaseWorldUi {
         }
         let mut wanted = Vec::new();
         for world in &self.ready {
-            let owner = crate::rooms_ui::uuid_object_id(&world.owner_id);
+            let owner = uuid::Uuid::parse_str(&world.owner_id).ok().map(|id| id.to_string());
             let (owner_name, owner_head) = match owner.as_deref() {
                 None => ("未知玩家".to_owned(), self.steve.clone()),
                 Some(uid) => self.players.get(uid).cloned().unwrap_or_else(|| {
@@ -484,18 +484,24 @@ impl BaseWorldUi {
         }
         wanted.sort();
         wanted.dedup();
-        for uid in wanted {
-            self.request_player(uid);
-        }
-    }
-
-    fn request_player(&mut self, uid: String) {
+        if wanted.is_empty() { return; }
         let Some(api) = self.api.clone() else { return };
-        self.players.insert(uid.clone(), ("…".into(), self.steve.clone()));
+        for uid in &wanted {
+            self.players.insert(uid.clone(), ("…".into(), self.steve.clone()));
+        }
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
-            let result = crate::rooms_ui::player(&api, &uid).await;
-            let _ = tx.send(Reply::Player(uid, result));
+            let ids = api.player_ids(wanted.iter().filter_map(|id| id.parse().ok())).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "地图模板作者查询失败");
+                HashMap::new()
+            });
+            for uid in wanted {
+                let result = match uid.parse().ok().and_then(|id| ids.get(&id)) {
+                    Some(id) => crate::rooms_ui::player(&api, id).await,
+                    None => Err(anyhow::anyhow!("未知玩家")),
+                };
+                let _ = tx.send(Reply::Player(uid, result));
+            }
         });
     }
 
@@ -548,7 +554,7 @@ impl BaseWorldUi {
             "back-nav" => self.pending_nav.push("back"),
             "detail" => {
                 let Some(world) = self.world(value) else { return };
-                let account = self.api.as_ref().map(|a| a.account_name.clone()).unwrap_or_default();
+                let account = self.api.as_ref().map(|a| a.account_name()).unwrap_or_default();
                 let rows = [
                     ("地图大小", human_file_size(world.size)),
                     ("上传时间", base_world::upload_time(&world.id)),

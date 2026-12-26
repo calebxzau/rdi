@@ -34,7 +34,7 @@ mod tests {
         state.open_friend_dialog();
         state.update_friend_qq("10001");
         let (generation, _) = state.add_friend().unwrap();
-        state.friend_found(generation, Ok(Friend { id: id.into(), name: "好友".into() }));
+        state.friend_found(generation, Ok(Friend { id: id.into(), uuid: uuid::uuid!("01a2ce8b-d541-7345-8abc-5f23ac19105f"), name: "好友".into() }));
     }
 
     #[test]

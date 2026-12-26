@@ -81,7 +81,7 @@ async fn traditional_get_host(context: &Context, id: &str) -> Result<Value> {
     let account = tools::signed_in(context).await?;
     let detail = requests::detail(account.api.server(), id).await.context("获取房间信息失败")?;
     let uid = account.api.uid()?;
-    let me = Me { id: &uid, is_dav: account.api.is_dav };
+    let me = Me { id: &uid, is_dav: account.api.is_dav() };
     let role = if detail.owner_id == uid {
         Role::Owner
     } else {

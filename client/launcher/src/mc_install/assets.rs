@@ -214,7 +214,7 @@ async fn repair(deps: &Deps, broken: Vec<(String, Object)>, cancel: &Cancellatio
             let size = object.size;
             let expected = hash.clone();
             let result = async {
-                let sources: Vec<crate::download::Source> = plan.iter().map(|u| crate::download::Source { url: u.clone(), headers: Default::default() }).collect();
+                let sources: Vec<crate::download::Source> = plan.iter().map(|u| crate::download::Source { url: u.clone(), ..Default::default() }).collect();
                 let validate = move |p: &std::path::Path| -> Result<()> {
                     let len = std::fs::metadata(p)?.len();
                     anyhow::ensure!(len == size && sha1_file(p)?.eq_ignore_ascii_case(&expected), "资源校验失败: {path}");

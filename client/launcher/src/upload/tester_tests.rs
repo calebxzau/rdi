@@ -253,7 +253,7 @@ fn the_server_command_follows_launch_server() {
     let deps = crate::mc_install::Deps {
         downloader: crate::download::Downloader { http: reqwest::Client::new() },
         server_base: None,
-        auth_headers: Arc::new(|_| Default::default()),
+        auth_server: None,
         prefer_mirror: false,
         mc_dir: root.join("mc"),
         java: "java25".into(),
@@ -561,7 +561,7 @@ fn real_join_test() {
             install: crate::mc_install::Deps {
                 downloader,
                 server_base: None,
-                auth_headers: Arc::new(|_| Default::default()),
+                auth_server: None,
                 prefer_mirror,
                 mc_dir: data.join("mc"),
                 java: Default::default(),
@@ -576,7 +576,6 @@ fn real_join_test() {
         runtime_dir: crate::play::runtime::default_dir(),
         tools: data.join("tools"),
         account_name: "unused".into(),
-        uid: "000000000000000000000000".into(),
     };
     let started = Instant::now();
     let task = drafts.start_test(&id, Target::Join, super::tester::Needs { room, window: (1280, 720), reuse_server: false, record_exceptions: false, reviewed_revision: None }).unwrap();
