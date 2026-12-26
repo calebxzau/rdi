@@ -13,6 +13,7 @@ mod settings;
 mod settings_ui;
 mod rdipack2;
 mod rdipack2_ui;
+mod rdipack3;
 mod paths;
 mod data_db;
 mod startup;
