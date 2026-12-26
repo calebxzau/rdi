@@ -2,10 +2,15 @@
 use crate::wire::Key;
 use anyhow::Result;
 
+pub mod builder;
 pub mod cache;
+pub mod create;
 pub mod layout;
 pub mod remote;
 pub mod session;
+pub mod staging;
+pub mod submit;
+pub mod sync_chunks;
 pub mod takeover;
 pub mod transfer;
 

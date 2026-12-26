@@ -1,0 +1,399 @@
+//! Checkpoint journal and receipt reconciliation under the account and host locks.
+use super::{
+    builder::Sealed,
+    cache::{PendingUpload, SessionMeta, SessionState, WorldPool, fs},
+    remote::{Receipt, Session},
+    session::archive,
+};
+use crate::wire::{Digest20, Kind, Version};
+use anyhow::{Context, Result, ensure};
+use sha1::{Digest, Sha1};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
+
+fn metadata(pool: &WorldPool) -> Result<SessionMeta> {
+    pool.read_session_meta()?
+        .context("missing DM session metadata")
+}
+
+fn registration(pool: &WorldPool) -> Result<std::sync::MutexGuard<'_, Option<Session>>> {
+    pool.active()?;
+    let guard = pool
+        .registered
+        .lock()
+        .map_err(|_| anyhow::anyhow!("DM registration interrupted"))?;
+    pool.active()?;
+    Ok(guard)
+}
+
+fn body(pool: &WorldPool) -> PathBuf {
+    pool.paths().hosting().join("pending-upload/upload.dmup")
+}
+
+fn retry(pool: &WorldPool) -> PathBuf {
+    pool.paths().hosting().join("pending-upload/retry.dmup")
+}
+
+/// Record the initial base only once a verified candidate has been installed.
+pub fn open(pool: &WorldPool, base: Version) -> Result<()> {
+    let _registration = registration(pool)?;
+    let current = pool.current(true)?.context("missing verified DM base")?;
+    ensure!(current.version()? == base, "DM opening base changed");
+    ensure!(
+        pool.read_session_meta()?.is_none(),
+        "DM session already exists"
+    );
+    ensure!(
+        fs::checked_dir(&pool.paths().hosting().join("world"))?,
+        "missing local DM world"
+    );
+    ensure!(
+        !fs::checked_dir(&pool.paths().hosting().join("pending-upload"))?,
+        "orphaned DM upload"
+    );
+    pool.save_session_meta(&SessionMeta {
+        opened_base: base,
+        last_confirmed: base,
+        state: SessionState::Hosting,
+        pending_upload: None,
+    })
+}
+
+pub fn stage(pool: &WorldPool, sealed: &Sealed, final_upload: bool) -> Result<()> {
+    stage_file(
+        pool,
+        sealed.path(),
+        sealed.target().version()?,
+        sealed.digest(),
+        final_upload,
+    )
+}
+
+fn stage_file(
+    pool: &WorldPool,
+    path: &Path,
+    target: Version,
+    sha1: Digest20,
+    final_upload: bool,
+) -> Result<()> {
+    let registered = registration(pool)?;
+    let mut meta = metadata(pool)?;
+    ensure!(
+        meta.state == SessionState::Hosting && meta.pending_upload.is_none(),
+        "DM session cannot stage another upload"
+    );
+    let base = pool.current(true)?.context("missing confirmed DM cache")?;
+    ensure!(
+        base.version()? == meta.last_confirmed
+            && base.sequence.checked_add(1) == Some(target.sequence),
+        "invalid DM upload base"
+    );
+    let pending = PendingUpload {
+        target,
+        sha1,
+        final_upload,
+    };
+    let mut input = fs::open_file(path)?;
+    let destination = body(pool);
+    let directory = destination.parent().unwrap();
+    fs::create_dir(directory)?;
+    ensure!(
+        std::fs::read_dir(directory)?.next().is_none(),
+        "DM upload directory contains unconfirmed data"
+    );
+    fs::publish_stream(
+        &destination,
+        || pool.active(),
+        |output| fs::copy_stream(&mut input, output, || pool.active()),
+    )?;
+    let decoded = archive::verify(pool, &base, &pending)?.context("invalid staged DMUP")?;
+    ensure!(
+        registered.is_none_or(|session| session.session == decoded.session),
+        "upload belongs to a previous session"
+    );
+    meta.pending_upload = Some(pending);
+    if final_upload {
+        meta.state = SessionState::FinalUploadTimedOut;
+    }
+    pool.save_session_meta(&meta)
+}
+
+/// A failed save must retain a final packet that may already be committed remotely.
+pub fn save_failed(pool: &WorldPool) -> Result<()> {
+    let _registration = registration(pool)?;
+    let mut meta = metadata(pool)?;
+    if meta.state == SessionState::Hosting
+        && !meta
+            .pending_upload
+            .as_ref()
+            .is_some_and(|upload| upload.final_upload)
+    {
+        meta.state = SessionState::FinalSaveFailed;
+        pool.save_session_meta(&meta)?;
+    }
+    Ok(())
+}
+
+fn cleanup(pool: &WorldPool) -> Result<()> {
+    for path in [retry(pool), body(pool)] {
+        pool.active()?;
+        fs::remove_file(&path)?;
+    }
+    let pending = pool.paths().hosting().join("pending-upload");
+    if fs::checked_dir(&pending)? {
+        std::fs::remove_dir(&pending)?;
+        fs::sync_dir(pool.paths().hosting())?;
+    }
+    Ok(())
+}
+
+fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Version> {
+    let pending = meta
+        .pending_upload
+        .take()
+        .context("missing pending DM upload")?;
+    let current = pool.current(true)?.context("missing verified DM cache")?;
+    if current.version()? != pending.target {
+        ensure!(
+            current.version()? == meta.last_confirmed,
+            "DM cache moved to another version"
+        );
+        let overlay = archive::verify(pool, &current, &pending)?.context("invalid pending DMUP")?;
+        for key in overlay.keys.iter().copied() {
+            let frame = if key.0 == Kind::Raw {
+                None
+            } else {
+                Some(overlay.payload(key)?)
+            };
+            pool.put(key, &overlay.get(key)?, frame.as_deref())?;
+        }
+        pool.publish(&overlay.target)?;
+    }
+    meta.last_confirmed = pending.target;
+    if pending.final_upload {
+        meta.state = if clean {
+            SessionState::Clean
+        } else {
+            SessionState::Hosting
+        };
+    }
+    pool.save_session_meta(&meta)?;
+    cleanup(pool)?;
+    Ok(pending.target)
+}
+
+/// Before registering a tunnel the host query can settle a known target, but
+/// cannot authorize the caller to query session-scoped status or submit bytes.
+pub fn registration_base(pool: &WorldPool, authoritative: Version) -> Result<Version> {
+    let mut registered = registration(pool)?;
+    *registered = None;
+    let meta = metadata(pool)?;
+    if let Some(upload) = &meta.pending_upload
+        && upload.target == authoritative
+    {
+        return confirm(pool, meta, false);
+    }
+    ensure!(
+        meta.last_confirmed == authoritative,
+        "DM host has advanced to another version"
+    );
+    let current = pool.current(true)?.context("missing confirmed DM cache")?;
+    ensure!(
+        current.version()? == authoritative,
+        "local DM cache has advanced unexpectedly"
+    );
+    Ok(authoritative)
+}
+
+/// Only constructed following a gateway Ready for the selected registration base.
+pub struct Ready<'a> {
+    pool: &'a WorldPool,
+    session: Session,
+    base: Version,
+}
+
+pub enum Reconciled<'a> {
+    Confirmed(Version),
+    Recapture,
+    Upload(Request<'a>),
+}
+
+pub struct Request<'a> {
+    ready: Ready<'a>,
+    path: PathBuf,
+    sha1: Digest20,
+    target: Version,
+}
+
+pub fn ready(pool: &WorldPool, session: Session, registration_base: Version) -> Result<Ready<'_>> {
+    let mut registered = registration(pool)?;
+    session.validate()?;
+    ensure!(
+        session.host == pool.paths().host() && session.account == pool.paths().account(),
+        "wrong DM session identity"
+    );
+    ensure!(
+        metadata(pool)?.last_confirmed == registration_base,
+        "registration base changed"
+    );
+    *registered = Some(session);
+    Ok(Ready {
+        pool,
+        session,
+        base: registration_base,
+    })
+}
+
+impl<'a> Ready<'a> {
+    fn check(&self) -> Result<std::sync::MutexGuard<'a, Option<Session>>> {
+        let current = registration(self.pool)?;
+        ensure!(*current == Some(self.session), "stale DM gateway session");
+        Ok(current)
+    }
+
+    /// Reconcile the latest status from this exact session before replaying a packet.
+    pub fn reconcile(self, receipt: Receipt, clean: bool) -> Result<Reconciled<'a>> {
+        let _registered = self.check()?;
+        let latest = receipt.version;
+        let pool = self.pool;
+        let meta = metadata(pool)?;
+        ensure!(
+            meta.last_confirmed == self.base,
+            "DM registration base changed"
+        );
+        let Some(pending) = meta.pending_upload.as_ref() else {
+            ensure!(
+                latest == self.base,
+                "host version changed without pending upload"
+            );
+            return Ok(Reconciled::Confirmed(latest));
+        };
+        if latest == pending.target {
+            ensure!(
+                receipt.upload_sha1 == Some(pending.sha1) || pending.final_upload,
+                "DM upload receipt digest mismatch"
+            );
+            return Ok(Reconciled::Confirmed(confirm(pool, meta, clean)?));
+        }
+        ensure!(
+            latest == self.base,
+            "DM host advanced, preserving pending upload"
+        );
+        let base = pool.current(true)?.context("missing confirmed DM cache")?;
+        ensure!(
+            base.version()? == self.base,
+            "local DM cache no longer matches the registered version"
+        );
+        let overlay = archive::verify(pool, &base, pending)?.context("invalid pending DMUP")?;
+        if overlay.session != self.session.session && !pending.final_upload {
+            let mut next = meta;
+            next.pending_upload = None;
+            pool.save_session_meta(&next)?;
+            cleanup(pool)?;
+            return Ok(Reconciled::Recapture);
+        }
+        let (path, sha1) = if overlay.session == self.session.session {
+            (body(pool), pending.sha1)
+        } else {
+            (retry(pool), reseal(pool, self.session.session)?)
+        };
+        Ok(Reconciled::Upload(Request {
+            ready: self,
+            path,
+            sha1,
+            target: pending.target,
+        }))
+    }
+}
+
+fn reseal(pool: &WorldPool, session: Uuid) -> Result<Digest20> {
+    let mut input = fs::open_file(&body(pool))?;
+    let mut header = [0; 37];
+    input.read_exact(&mut header)?;
+    ensure!(&header[..5] == b"DMUP\x01", "invalid DMUP header");
+    header[21..37].copy_from_slice(session.as_bytes());
+    let mut digest = Sha1::new();
+    fs::publish_stream(
+        &retry(pool),
+        || pool.active(),
+        |output| {
+            output.write_all(&header)?;
+            digest.update(header);
+            let mut buffer = vec![0; 128 << 10];
+            loop {
+                pool.active()?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                output.write_all(&buffer[..count])?;
+                digest.update(&buffer[..count]);
+            }
+        },
+    )?;
+    Ok(digest.finalize().into())
+}
+
+impl Request<'_> {
+    pub fn session(&self) -> Session {
+        self.ready.session
+    }
+    pub fn sha1(&self) -> Digest20 {
+        self.sha1
+    }
+    pub fn target(&self) -> Version {
+        self.target
+    }
+
+    pub fn open_body(&self) -> Result<File> {
+        let _registered = self.ready.check()?;
+        let pool = self.ready.pool;
+        pool.active()?;
+        let meta = metadata(pool)?;
+        let pending = meta.pending_upload.context("DM upload already settled")?;
+        ensure!(
+            pending.target == self.target && meta.last_confirmed == self.ready.base,
+            "DM upload no longer current"
+        );
+        let mut file = fs::open_file(&self.path)?;
+        let mut digest = Sha1::new();
+        let mut buffer = vec![0; 128 << 10];
+        loop {
+            pool.active()?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        let actual: Digest20 = digest.finalize().into();
+        ensure!(actual == self.sha1, "DM upload bytes changed");
+        use std::io::Seek;
+        file.rewind()?;
+        Ok(file)
+    }
+
+    pub fn accept(self, receipt: Version, clean: bool) -> Result<Version> {
+        let _registered = self.ready.check()?;
+        let pool = self.ready.pool;
+        let meta = metadata(pool)?;
+        let pending = meta
+            .pending_upload
+            .as_ref()
+            .context("missing pending DM upload")?;
+        ensure!(
+            receipt == self.target
+                && pending.target == receipt
+                && meta.last_confirmed == self.ready.base,
+            "DM upload receipt mismatch"
+        );
+        confirm(pool, meta, clean)
+    }
+}
