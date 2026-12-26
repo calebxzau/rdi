@@ -256,6 +256,7 @@ impl InternalOp {
             ModpackInstalledList => no_arguments(),
             ModpackUploadableList => no_arguments(),
             ModpackVersionModList => version_mod_list_schema(),
+            PreviewImport | ArchiveImport | PreviewExport | ArchiveExport => super::modpack_archive::schema(self),
             ModpackInstall => super::modpack_play::schema("modpack_install"),
             ModpackPlay => super::modpack_play::schema("modpack_play"),
             ModpackEdit => json!({"type":"object","properties":{"modpack_id":{"type":"string"},"name":{"type":"string"},"info":{"type":"string"},"icon_url":{"type":"string"},"source_url":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}}},"required":["modpack_id"],"additionalProperties":false}),
@@ -342,6 +343,7 @@ pub(super) async fn run_op(context: &Context, op: InternalOp, arguments: &Value)
     match op {
         LauncherStatusGet => get_status(context).await,
         ModpackSearch | ModpackVersionList => super::modpack_query::run(context, name, arguments).await,
+        PreviewImport | ArchiveImport | PreviewExport | ArchiveExport => super::modpack_archive::run(context, op, arguments).await,
         ModpackInstall | ModpackPlay => super::modpack_play::run(context, name, arguments).await,
         HostCreationOptionsGet | HostCreate => super::host_creation::run(context, name, arguments).await,
         PlayerGet | HostMemberList | HostMemberAdd | HostMemberRemove | HostRename => super::host_members::run(context, name, arguments).await,

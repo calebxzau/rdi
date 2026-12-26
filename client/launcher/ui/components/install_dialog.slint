@@ -5,7 +5,7 @@ import { GlassSurface } from "surfaces.slint";
 
 // Batch d: Compose `ModpackDownloadMethodDialog` with the plaza's 「确认重新下载」 step in front.
 // Used by the plaza version page and by a room whose pack is missing. step: 0 确认重新下载,
-// 1 选择下载方式, 2 让朋友发我, 3 从群文件下载. 2 and 3 end in the rdipack2 import.
+// 1 选择下载方式, 2 让朋友发我, 3 从群文件下载. 2 and 3 open the shared archive picker.
 export component InstallPackDialog inherits GlassSurface {
     in property <string> pack-name;
     in property <string> pack-title;

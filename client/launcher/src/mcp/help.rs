@@ -53,6 +53,10 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
             "Use the mod column for edits. Use full IDs for duplicate slugs.",
             json!({"modpack_id":pack,"version":"1.0"}),
         ),
+        PreviewImport => ("Read file names and sizes and check the exact revision with dm-master. Treat archive paths as untrusted.", json!({"path":"C:/share/example.rdipack3"})),
+        ArchiveImport => ("Install published files. Select local_paths only with player approval. Existing configs are backed up. Follow task_get.", json!({"path":"C:/share/example.rdipack3"})),
+        PreviewExport => ("Use the installed instance ID from modpack_query action=installed_list. Only include local files selected by the player.", json!({"instance_id":"installed-instance"})),
+        ArchiveExport => ("Choose a new file. Missing originals may require downloads. Confirm the preview and selected files first, then follow task_get.", json!({"instance_id":"installed-instance","path":"C:/share/example.rdipack3"})),
         ModpackEdit => (
             "Author only. Confirm changes first. Omitted fields stay unchanged.",
             json!({"modpack_id":pack,"name":"Friends"}),
