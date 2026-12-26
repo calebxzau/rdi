@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    client::{
-        cache::{CachePaths, WorldPool},
-        transfer::Sample,
-    },
+    client::{cache::CachePaths, transfer::Sample},
     wire::{Manifest, Records},
 };
 use std::collections::VecDeque;
@@ -276,7 +273,8 @@ fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let host = Uuid::now_v7();
     let paths = CachePaths::new(dir.path(), "http://127.0.0.1:15566/", Uuid::now_v7(), host)?;
-    let pool = WorldPool::open(paths.clone(), || false)?;
+    // The game reports its candidacy before the first visitor prefetch.
+    assert!(!paths.dm().exists());
     let candidate = Candidate::new(host, true)?;
     let game = GameMetrics {
         startup_ms: Some(7400),
@@ -296,7 +294,11 @@ fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     );
     script.report(candidate, metrics.clone());
     let report = reporter.report(&mut script, &|| Ok(()))?;
-    assert!(report.warnings.is_empty());
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(
+        !paths.root().exists(),
+        "a probe should not open a world pool"
+    );
     assert_eq!(report.next_after, Duration::from_secs(300));
     let mut sample = Sample {
         manifest: Manifest {
@@ -317,7 +319,6 @@ fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     script.report(candidate, metrics);
     let next = reporter.report(&mut script, &|| Ok(()))?;
     assert_eq!(next.metrics["uploadBps"], report.metrics["uploadBps"]);
-    drop(pool);
     let other = Candidate::new(host, true)?;
     let mut reporter = Reporter::new(other, paths.clone(), game.clone())?;
     let mut metrics = serde_json::to_value(&game)?;

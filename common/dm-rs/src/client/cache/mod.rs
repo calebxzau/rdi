@@ -19,7 +19,7 @@ use super::ObjectSource;
 use crate::wire::{
     Key, MAX_PACKED, Manifest, ReadWire, Version, WriteWire, pack_manifest, unpack_manifest,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{collections::HashSet, path::PathBuf, sync::Mutex};
 
 #[derive(Debug)]
@@ -80,11 +80,7 @@ impl WorldPool {
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
         ensure!(!cancelled(), Cancelled);
-        let game = paths
-            .dm
-            .parent()
-            .and_then(|path| path.parent())
-            .context("DM game path missing")?;
+        let game = paths.game()?;
         fs::checked_chain(game, &paths.cache, true)?;
         let cache_lock = lock::Lock::acquire(&paths.cache)?;
         ensure!(!cancelled(), Cancelled);

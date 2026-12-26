@@ -178,9 +178,12 @@ fn upload_speed(
     warnings: &mut Vec<anyhow::Error>,
 ) -> Result<u64> {
     let environment = transport.environment().filter(|value| !value.is_empty());
-    let path = cache_path(paths);
-    if let Some(environment) = &environment {
-        match read_speed(&path, environment, now()?) {
+    let path = environment
+        .as_ref()
+        .map(|_| cache_path(paths))
+        .transpose()?;
+    if let (Some(environment), Some(path)) = (&environment, &path) {
+        match read_speed(path, environment, now()?) {
             Ok(Some(speed)) => return Ok(speed),
             Ok(None) => {}
             Err(error) => warnings.push(error),
@@ -203,7 +206,7 @@ fn upload_speed(
         "DM upload probe size mismatch"
     );
     let speed = bytes_per_second(UPLOAD_BYTES as u64, elapsed)?;
-    if let Some(environment) = environment
+    if let (Some(environment), Some(path)) = (environment, path)
         && Some(&environment) == transport.environment().as_ref()
     {
         let _guard = SPEED_CACHE
@@ -228,10 +231,13 @@ fn bytes_per_second(bytes: u64, elapsed: Duration) -> Result<u64> {
     Ok(u64::try_from(speed.max(1))?)
 }
 
-fn cache_path(paths: &CachePaths) -> PathBuf {
-    paths
+fn cache_path(paths: &CachePaths) -> Result<PathBuf> {
+    // The first candidate report precedes prefetch on a new game directory.
+    // Create only the checked DM parent, without acquiring the world locks.
+    fs::checked_chain(paths.game()?, paths.dm(), true)?;
+    Ok(paths
         .dm()
-        .join(format!("upload-speed-{}.json", paths.account()))
+        .join(format!("upload-speed-{}.json", paths.account())))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,7 +298,7 @@ pub fn record_upload(
     let _guard = SPEED_CACHE
         .lock()
         .map_err(|_| anyhow::anyhow!("DM speed cache lock failed"))?;
-    write_speed(&cache_path(paths), environment, speed, check)
+    write_speed(&cache_path(paths)?, environment, speed, check)
 }
 
 #[cfg(test)]

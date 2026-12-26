@@ -44,6 +44,13 @@ impl CachePaths {
         &self.dm
     }
 
+    pub(in crate::client) fn game(&self) -> Result<&Path> {
+        self.dm
+            .parent()
+            .and_then(Path::parent)
+            .context("DM game path missing")
+    }
+
     pub fn hosting(&self) -> &Path {
         &self.hosting
     }
