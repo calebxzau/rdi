@@ -168,10 +168,6 @@ impl Store {
             "SELECT environment, verified FROM local_account_import WHERE id=1", [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
-        if let Some((environment, true)) = &marker {
-            ensure!(*environment == self.environment, "历史账号属于另一服务环境");
-            return fs::remove_file(path).context("历史账号已导入，旧文件清理失败");
-        }
         let bytes = fs::read(path).context("读取历史账号失败")?;
         let mut data: Credentials = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("历史账号文件格式错误，请检查local_credentials.json"))?;
@@ -187,6 +183,8 @@ impl Store {
         ensure!(data.extra.is_empty() && data.login_infos.values().all(|info| info.extra.is_empty()),
             "历史账号包含未知字段，请检查local_credentials.json");
         data.current_uuid = data.sorted().first().map(|(_, info)| info.uuid.clone());
+        // Even after the first verification, the file may have been replaced by
+        // a different legacy launcher. Recheck before retrying cleanup.
         if let Some((environment, _)) = marker {
             ensure!(environment == self.environment, "历史账号属于另一服务环境");
         } else {
@@ -318,8 +316,23 @@ mod tests {
         assert_eq!(pwd, "旧密码\n ");
         store.remove(OLD)?;
         fs::write(&path, legacy())?;
-        store.import_legacy(&path)?;
+        assert!(store.import_legacy(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, legacy());
         assert!(!store.load()?.login_infos.contains_key(OLD));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_retry_never_deletes_a_replaced_file() -> Result<()> {
+        let (_dir, store, path) = setup()?;
+        fs::write(&path, legacy())?;
+        store.import_legacy(&path)?;
+        fs::write(&path, legacy())?;
+        store.import_legacy(&path)?;
+        assert!(!path.exists());
+        fs::write(&path, "replaced")?;
+        assert!(store.import_legacy(&path).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "replaced");
         Ok(())
     }
 

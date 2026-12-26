@@ -144,13 +144,27 @@ impl HttpImportApi {
     }
 
     async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
-        let request = self.server.authorize(request).await?.build()?;
+        let jwt = self.server.current_jwt().await?;
+        let request = request.bearer_auth(&jwt).build()?;
         let path = request.url().path().to_owned();
-        let response = self.server.http.execute(request).await.map_err(|error| {
+        let replayable = request.method() == reqwest::Method::GET || path == "/player/msid-match"
+            || (request.method() == reqwest::Method::PUT && path.contains("/parts/"));
+        let retry = if replayable { request.try_clone() } else { None };
+        let unreachable = |error: reqwest::Error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow!("无法连接服务器 请检查网络连接")
-        })?;
+        };
+        let mut response = self.server.http.execute(request).await.map_err(unreachable)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.server.renew_after_401(&jwt).await?;
+            let mut request = retry.context("登录已恢复，请重新执行操作")?;
+            let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.server.current_jwt().await?))?;
+            header.set_sensitive(true);
+            request.headers_mut().insert(reqwest::header::AUTHORIZATION, header);
+            response = self.server.http.execute(request).await.map_err(unreachable)?;
+        }
         let status = response.status();
+        anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
         tracing::info!(%path, status = status.as_u16(), "服务器请求");
         let bytes = response.bytes().await.map_err(|_| anyhow!("无法连接服务器 请检查网络连接"))?;
         if status.as_u16() >= 500 {

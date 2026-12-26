@@ -26,6 +26,37 @@ pub fn current_path() -> PathBuf {
     path(&crate::paths::data_dir())
 }
 
+/// Reject accidentally bundled launcher files, including copies inside overrides.
+/// Mods may have an unrelated data.db, so check the SQLite application ID without
+/// opening an untrusted file as a database or creating journal files beside it.
+pub(crate) fn check_pack_file(file: &Path) -> Result<()> {
+    use std::io::Read;
+    let Some(name) = file.file_name().and_then(|s| s.to_str()) else { return Ok(()) };
+    let name = name.to_ascii_lowercase();
+    ensure!(
+        !matches!(name.as_str(), "local_credentials.json" | "msa_sessions.json" | "msa_game_sessions.json"),
+        "整合包包含启动器账号文件，请移出后重试"
+    );
+    if matches!(name.as_str(), "data.db-wal" | "data.db-shm" | "data.db-journal") {
+        let main = file.with_file_name("data.db");
+        ensure!(main.is_file(), "整合包包含来源不明的数据库日志，请移出后重试");
+        return check_pack_file(&main);
+    }
+    if name == "data.db" || name.starts_with("data.db.") {
+        let mut header = [0u8; 72];
+        let mut input = std::fs::File::open(file)?;
+        match input.read_exact(&mut header) {
+            Ok(()) => ensure!(
+                !header.starts_with(b"SQLite format 3\0") || header[68..] != (APPLICATION_ID as u32).to_be_bytes(),
+                "整合包包含启动器账号数据库，请移出后重试"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn connect(file: &Path, flags: OpenFlags) -> Result<Connection> {
     let db = Connection::open_with_flags(file, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.busy_timeout(Duration::from_secs(5))?;

@@ -2,6 +2,26 @@ use super::*;
 use crate::test_dir::TestDir;
 
 #[test]
+fn pack_files_reject_credentials_and_database_journals_but_preserve_mod_data() -> Result<()> {
+    let dir = TestDir::new("pack-credentials");
+    let file = path(&dir);
+    initialize(&file)?;
+    for name in ["data.db", "data.db-shm", "data.db-wal", "data.db-journal", "local_credentials.json",
+                 "msa_sessions.json", "msa_game_sessions.json"] {
+        assert!(check_pack_file(&dir.join(name)).is_err(), "{name}");
+    }
+    let copy = dir.join("data.db.bak");
+    std::fs::copy(&file, &copy)?;
+    assert!(check_pack_file(&copy).is_err());
+    let other = dir.join("mod");
+    std::fs::create_dir(&other)?;
+    Connection::open(path(&other))?.execute("CREATE TABLE mod_settings(value TEXT)", [])?;
+    check_pack_file(&path(&other))?;
+    check_pack_file(&other.join("data.db-wal"))?;
+    Ok(())
+}
+
+#[test]
 fn first_start_and_reopen_use_the_same_schema() -> Result<()> {
     let dir = TestDir::new("launcher-db");
     let file = path(&dir);

@@ -429,6 +429,8 @@ pub fn export(ctx: &Context, pack: &Path, version_id: &str, output: &Path) -> Re
             }
             if meta.is_dir() {
                 stack.push(path.clone());
+            } else {
+                crate::data_db::check_pack_file(&path)?;
             }
             entries.push((relative, path, meta.is_dir(), if meta.is_dir() { 0 } else { meta.len() }, seconds(&meta)));
         }
