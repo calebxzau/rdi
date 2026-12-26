@@ -170,6 +170,74 @@ async fn dm_election_lease_and_download_use_the_same_account_and_authority() -> 
 }
 
 #[tokio::test]
+async fn dm_election_rechecks_ownership_before_re_registration() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let identity = identity(&format!("http://{}/", listener.local_addr()?));
+    let host = Uuid::now_v7();
+    let account = identity.account_id;
+    let token = ticket(account, "owner");
+    let mut election = Election::new(identity, host)?;
+    let version = Version {
+        sequence: 3,
+        cycle: Uuid::now_v7(),
+        digest: [3; 20],
+    };
+    let server = tokio::spawn(async move {
+        let (socket, _) = receive(&listener, "/player/dm-ticket", "login").await?;
+        reply(
+            socket,
+            "200 OK",
+            json!({"code":0,"data":token}).to_string().as_bytes(),
+        )
+        .await?;
+        for (owner, state) in [
+            (account, "Leaving"),
+            (Uuid::now_v7(), "Offline"),
+            (account, "Offline"),
+        ] {
+            let (mut socket, _) = listener.accept().await?;
+            assert!(
+                read_request(&mut socket)
+                    .await
+                    .starts_with(&format!("GET /hosts/{host} "))
+            );
+            let data = json!({
+                "id":host, "lastHostId":owner, "state":state,
+                "checkpointSequence":version.sequence, "checkpointCycleId":version.cycle,
+                "checkpointManifestSha1":json!(version)["manifestSha1"]
+            });
+            reply(
+                socket,
+                "200 OK",
+                json!({"code":0,"data":data}).to_string().as_bytes(),
+            )
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let check = || Ok(());
+        assert!(
+            election
+                .owner_version(&check)
+                .unwrap_err()
+                .is::<WaitingForOffline>()
+        );
+        assert!(
+            !election
+                .owner_version(&check)
+                .unwrap_err()
+                .is::<WaitingForOffline>()
+        );
+        assert_eq!(election.owner_version(&check)?, version);
+        Ok(())
+    });
+    timeout(Duration::from_secs(8), worker).await???;
+    timeout(Duration::from_secs(2), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn dm_election_rejects_wrong_host_online_and_incomplete_versions() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let identity = identity(&format!("http://{}/", listener.local_addr()?));

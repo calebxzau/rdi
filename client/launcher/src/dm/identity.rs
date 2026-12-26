@@ -23,6 +23,8 @@ pub(crate) struct Identity {
     pub(super) server: ServerApi,
     pub(crate) prefetch_host: Option<Uuid>,
     pub(crate) managed: bool,
+    pub(crate) launcher_tunnel: bool,
+    pub(super) tunnel_gateway: Option<String>,
     pub(super) managed_root: Option<PathBuf>,
     tickets: Arc<Tickets>,
 }
@@ -39,9 +41,21 @@ impl Identity {
             server: server.at(&server.base()),
             prefetch_host: None,
             managed: false,
+            launcher_tunnel: false,
+            tunnel_gateway: None,
             managed_root: None,
             tickets: Arc::default(),
         })
+    }
+
+    pub(crate) fn select_tunnel(&mut self) -> Result<()> {
+        ensure!(
+            cfg!(debug_assertions) && self.managed && self.managed_root.is_some(),
+            "启动器隧道仅支持本机托管试验"
+        );
+        self.launcher_tunnel = true;
+        self.tunnel_gateway = std::env::var("RDI_DM_TUNNEL_GATEWAY").ok();
+        Ok(())
     }
 
     pub async fn api_ticket(&self) -> Result<String> {

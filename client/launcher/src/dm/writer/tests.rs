@@ -47,7 +47,11 @@ fn stale_callbacks_and_cross_account_ready_do_not_change_the_active_binding() ->
     .version()?;
     let mut writer = Writer::default();
     let stop = Cancellation::default();
-    assert!(writer.ready(&identity, &root, session, &stop).is_err());
+    assert!(
+        writer
+            .ready_checked(&identity, &root, session, base, &stop)
+            .is_err()
+    );
     writer.registration = Some(Registration {
         paths: paths(&identity, &root, host)?,
         base,
@@ -55,7 +59,37 @@ fn stale_callbacks_and_cross_account_ready_do_not_change_the_active_binding() ->
     });
     let mut other = identity.clone();
     other.account_id = Uuid::now_v7();
-    assert!(writer.ready(&other, &root, session, &stop).is_err());
+    assert!(
+        writer
+            .ready_checked(&other, &root, session, base, &stop)
+            .is_err()
+    );
+    let wrong = Session {
+        account: other.account_id,
+        ..session
+    };
+    assert!(
+        writer
+            .ready_checked(&identity, &root, wrong, base, &stop)
+            .is_err()
+    );
+    for changed in [
+        Version {
+            cycle: Uuid::now_v7(),
+            ..base
+        },
+        Version {
+            digest: [7; 20],
+            ..base
+        },
+    ] {
+        assert!(
+            writer
+                .ready_checked(&identity, &root, session, changed, &stop)
+                .is_err()
+        );
+    }
+    assert!(writer.registration.as_ref().unwrap().session.is_none());
     let old = Session {
         session: Uuid::now_v7(),
         ..session

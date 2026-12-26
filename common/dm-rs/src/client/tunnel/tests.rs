@@ -145,6 +145,13 @@ async fn send_open(control: &mut TcpStream, connection: u64) {
     control.write_u64(connection).await.unwrap();
 }
 
+async fn assert_rejected(control: &mut TcpStream, connection: u64) {
+    send_open(control, connection).await;
+    let mut expected = vec![5];
+    expected.extend_from_slice(&connection.to_be_bytes());
+    assert_eq!(read_size(control, expected.len()).await, expected);
+}
+
 async fn accept_visitor(
     gateway: &TcpListener,
     game: &TcpListener,
@@ -492,6 +499,121 @@ async fn retries_transient_ticket_service_failure() {
     send_ready(&mut control, SESSION).await;
     wait_ready(&mut status, SESSION, 1).await;
     tunnel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn accepted_registration_survives_a_coalesced_ready_and_disconnect() {
+    struct Observed {
+        source: Source,
+        accepted: mpsc::UnboundedSender<Ready>,
+    }
+
+    impl RegistrationSource for Observed {
+        async fn ticket(&self, host: Uuid) -> Result<String, RegistrationError> {
+            self.source.ticket(host).await
+        }
+
+        async fn registration_base(&self, host: Uuid) -> Result<Version, RegistrationError> {
+            self.source.registration_base(host).await
+        }
+
+        fn registered(&self, ready: Ready) {
+            self.accepted.send(ready).unwrap();
+        }
+    }
+
+    let gateway = listener().await;
+    let (accepted, mut event) = mpsc::unbounded_channel();
+    let tunnel = spawn_gated(
+        config(&gateway, port(&gateway)),
+        Observed {
+            source: Source::default(),
+            accepted,
+        },
+    );
+    let mut status = tunnel.status();
+    let mut control = register_at(&gateway, false, 1).await;
+    send_ready(&mut control, SESSION).await;
+    drop(control);
+    wait_status(&mut status, |event| {
+        matches!(event, TunnelStatus::Retry { .. })
+    })
+    .await;
+    assert_eq!(
+        timeout(WAIT, event.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id,
+        SESSION
+    );
+    assert!(!tunnel.accept_visitors(SESSION));
+    tunnel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gated_tunnel_requires_a_new_acknowledgement_after_route_switch() {
+    let primary = listener().await;
+    let fallback = listener().await;
+    let game = listener().await;
+    let mut options = config(&primary, port(&game));
+    options.fallback = Some(config(&fallback, port(&game)).gateway);
+    let tunnel = spawn_gated(options, Source::default());
+    let mut status = tunnel.status();
+    assert!(!tunnel.accept_visitors(SESSION));
+    let mut control = register_at(&primary, false, 1).await;
+    send_ready(&mut control, SESSION).await;
+    wait_ready(&mut status, SESSION, 1).await;
+    assert_rejected(&mut control, 1).await;
+    assert!(tunnel.accept_visitors(SESSION));
+    send_open(&mut control, 2).await;
+    let (mut local, mut data) = accept_visitor(&primary, &game, SESSION, 2).await;
+    drop(control);
+    assert_eof(&mut local).await;
+    assert_eof(&mut data).await;
+    assert!(!tunnel.accept_visitors(SESSION));
+
+    let mut control = register_at(&fallback, false, 2).await;
+    send_ready(&mut control, NEW_SESSION).await;
+    wait_ready(&mut status, NEW_SESSION, 2).await;
+    assert!(!tunnel.accept_visitors(SESSION));
+    assert_rejected(&mut control, 3).await;
+    assert!(tunnel.accept_visitors(NEW_SESSION));
+    send_open(&mut control, 4).await;
+    let (mut local, mut data) = accept_visitor(&fallback, &game, NEW_SESSION, 4).await;
+    tunnel.stop_accepting_visitors();
+    assert!(!tunnel.accept_visitors(NEW_SESSION));
+    assert_rejected(&mut control, 5).await;
+    data.write_all(b"existing").await.unwrap();
+    assert_eq!(read_size(&mut local, 8).await, b"existing");
+
+    drop(control);
+    assert_eof(&mut local).await;
+    assert_eof(&mut data).await;
+    let mut control = register_at(&primary, false, 3).await;
+    let final_session = Uuid::now_v7();
+    send_ready(&mut control, final_session).await;
+    wait_ready(&mut status, final_session, 3).await;
+    assert!(!tunnel.accept_visitors(final_session));
+    assert_rejected(&mut control, 6).await;
+    tunnel.shutdown().await.unwrap();
+    assert_eof(&mut control).await;
+    assert!(matches!(*status.borrow(), TunnelStatus::Stopped));
+}
+
+#[tokio::test]
+async fn final_save_during_gated_registration_keeps_control_but_rejects_visitors() {
+    let gateway = listener().await;
+    let game = listener().await;
+    let tunnel = spawn_gated(config(&gateway, port(&game)), Source::default());
+    let mut control = register_at(&gateway, false, 1).await;
+    tunnel.stop_accepting_visitors();
+    send_ready(&mut control, SESSION).await;
+    wait_ready(&mut tunnel.status(), SESSION, 1).await;
+    assert!(!tunnel.accept_visitors(SESSION));
+    assert_rejected(&mut control, 1).await;
+    tunnel.shutdown().await.unwrap();
+    assert_eof(&mut control).await;
 }
 
 #[tokio::test]

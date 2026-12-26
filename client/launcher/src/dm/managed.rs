@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -31,7 +32,10 @@ struct Frozen {
 pub(super) struct Managed {
     host: Option<Uuid>,
     claim: Option<Uuid>,
-    attempt: Option<Uuid>,
+    attempt: Option<(Uuid, Version)>,
+    pub(super) tunnel: Option<super::tunnel::HostTunnel>,
+    pub(super) admission: Arc<OnceLock<(Uuid, super::tunnel::Admission)>>,
+    pub(super) final_result: Option<Version>,
     attempts: HashSet<Uuid>,
     ready: Option<Session>,
     may_host: bool,
@@ -82,6 +86,130 @@ impl Managed {
         Ok(self.writer.uncertain())
     }
 
+    pub(super) fn retire_gateway(&mut self, session: Session) {
+        if self.ready == Some(session) {
+            self.disconnect();
+        }
+    }
+
+    pub(super) fn start_tunnel(
+        &mut self,
+        identity: &Identity,
+        root: &Path,
+        worker: &std::sync::Arc<std::sync::Mutex<Self>>,
+        body: &Value,
+    ) -> Result<Value> {
+        let host = field(body, "hostId")?;
+        ensure!(
+            self.host == Some(host) && self.may_host && self.finalizing.is_none(),
+            "当前游戏不能托管房间"
+        );
+        ensure!(self.claim == field(body, "claimId")?, "接管凭据不匹配");
+        ensure!(
+            self.tunnel.is_none() && self.ready.is_none(),
+            "已有活动隧道"
+        );
+        let tunnel = super::hosting::start(
+            worker,
+            identity.clone(),
+            root.to_owned(),
+            field(body, "dmSessionId")?,
+            host,
+            self.claim,
+            field(body, "targetPort")?,
+        )?;
+        ensure!(
+            self.admission.set((host, tunnel.admission())).is_ok(),
+            "隧道已启动"
+        );
+        self.tunnel = Some(tunnel);
+        Ok(json!({}))
+    }
+
+    pub(super) fn tunnel_status(&self, id: Uuid, host: Uuid) -> Result<Value> {
+        ensure!(self.host == Some(host), "房间已切换");
+        if let Some(version) = self.final_result {
+            return Ok(json!({"state":"Final","confirmed":version}));
+        }
+        let tunnel = self.tunnel.as_ref().context("没有活动隧道")?;
+        super::hosting::status(tunnel, id, host, &self.writer)
+    }
+
+    pub(super) fn register(
+        &mut self,
+        identity: &Identity,
+        root: &Path,
+        host: Uuid,
+        attempt: Uuid,
+        stop: &Cancellation,
+    ) -> Result<Version> {
+        ensure!(
+            self.may_host && self.host == Some(host),
+            "当前游戏不能注册为房主"
+        );
+        super::session::check_id(attempt)?;
+        ensure!(self.attempts.insert(attempt), "注册尝试已过期");
+        self.disconnect();
+        let expected = self
+            .claim
+            .map(|id| self.takeover.verify(id, stop))
+            .transpose()?;
+        let base = self.writer.registration(identity, root, host, stop)?;
+        if self.writer.final_confirmed() {
+            self.complete_final(base);
+            bail!("最终存档已确认");
+        }
+        ensure!(
+            expected.is_none_or(|version| version == base),
+            "接管期间存档已变更"
+        );
+        self.attempt = Some((attempt, base));
+        Ok(base)
+    }
+
+    pub(super) fn bind_ready(
+        &mut self,
+        identity: &Identity,
+        root: &Path,
+        session: Session,
+        base: Version,
+        stop: &Cancellation,
+    ) -> Result<Version> {
+        ensure!(
+            self.may_host
+                && self.ready.is_none()
+                && self.host == Some(session.host)
+                && identity.account_id == session.account
+                && self.attempt.is_some_and(|(_, v)| v == base),
+            "网关注册已切换"
+        );
+        session.validate()?;
+        if self.claim.take().is_some() {
+            self.takeover.registered()?;
+        }
+        let confirmed = self
+            .writer
+            .ready_checked(identity, root, session, base, stop)?;
+        self.ready = Some(session);
+        if self.writer.final_confirmed() {
+            self.complete_final(confirmed);
+        } else if self.finalizing.is_some() {
+            self.writer.leaving(identity, session, stop)?;
+        }
+        Ok(confirmed)
+    }
+
+    fn complete_final(&mut self, version: Version) {
+        self.final_result = Some(version);
+        self.finalizing = None;
+        self.may_host = false;
+        self.disconnect();
+    }
+
+    pub(super) fn waiting_for_final(&self) -> bool {
+        self.tunnel.is_some() && self.writer.final_pending()
+    }
+
     fn disconnect(&mut self) {
         self.attempt = None;
         self.frozen = None;
@@ -97,6 +225,12 @@ impl Managed {
             body["sessionId"] == session.session.to_string(),
             "网关会话已切换"
         );
+        if let Some(tunnel) = &self.tunnel {
+            ensure!(
+                tunnel.is_current(field(body, "dmSessionId")?, session),
+                "网关连接已中断"
+            );
+        }
         Ok(session)
     }
 
@@ -227,9 +361,7 @@ impl Managed {
                     stop,
                 )?;
                 if !body["remainingMs"].is_null() {
-                    self.finalizing = None;
-                    self.may_host = false;
-                    self.disconnect();
+                    self.complete_final(confirmed);
                 }
                 return Ok(json!({"hostId":session.host,"confirmed":confirmed}));
             }
@@ -248,9 +380,26 @@ impl Managed {
                 self.may_host = true;
                 Ok(result)
             }
-            "dm.leaving" => {
+            "dm.tunnel.accept" => {
+                ensure!(
+                    identity.launcher_tunnel && self.finalizing.is_none(),
+                    "房间不能接收访客"
+                );
                 let session = self.gateway(body)?;
+                let tunnel = self.tunnel.as_ref().context("房间隧道未启动")?;
+                ensure!(
+                    tunnel.accept_visitors(field(body, "dmSessionId")?, session),
+                    "网关会话已切换"
+                );
+                Ok(json!({}))
+            }
+            "dm.leaving" => {
+                ensure!(self.may_host, "当前游戏没有托管此房间");
+                if let Some(tunnel) = &self.tunnel {
+                    tunnel.stop_accepting_visitors();
+                }
                 self.finalizing = Some((identity.clone(), root.to_owned(), host));
+                let session = self.gateway(body)?;
                 self.writer.leaving(identity, session, stop)?;
                 Ok(json!({}))
             }
@@ -261,35 +410,16 @@ impl Managed {
                 self.finalizing = None;
                 Ok(json!({}))
             }
-            "dm.registration" => {
-                ensure!(
-                    self.may_host && self.finalizing.is_none(),
-                    "当前游戏不能注册为房主"
-                );
-                let attempt = field(body, "attemptId")?;
-                super::session::check_id(attempt)?;
-                ensure!(self.attempts.insert(attempt), "注册尝试已过期");
-                ensure!(
-                    self.claim == field::<Option<Uuid>>(body, "claimId")?,
-                    "接管凭据不匹配"
-                );
-                self.disconnect();
-                let expected = self
-                    .claim
-                    .map(|id| self.takeover.verify(id, stop))
-                    .transpose()?;
-                let confirmed = self.writer.registration(identity, root, host, stop)?;
-                ensure!(
-                    expected.is_none_or(|version| version == confirmed),
-                    "接管期间存档已变更"
-                );
-                self.attempt = Some(attempt);
+            "dm.registration" if !identity.launcher_tunnel => {
+                ensure!(self.claim == field(body, "claimId")?, "接管凭据不匹配");
+                let confirmed =
+                    self.register(identity, root, host, field(body, "attemptId")?, stop)?;
                 Ok(json!({"confirmed":confirmed}))
             }
-            "dm.ready" => {
-                let attempt: Uuid = field(body, "attemptId")?;
+            "dm.ready" if !identity.launcher_tunnel => {
+                let (attempt, base) = self.attempt.context("缺少注册尝试")?;
                 ensure!(
-                    self.attempt == Some(attempt) && self.ready.is_none(),
+                    attempt == field::<Uuid>(body, "attemptId")?,
                     "网关注册已切换"
                 );
                 let session = Session {
@@ -297,17 +427,12 @@ impl Managed {
                     account: identity.account_id,
                     session: field(body, "sessionId")?,
                 };
-                session.validate()?;
-                if self.claim.take().is_some() {
-                    self.takeover.registered()?;
-                }
-                let confirmed = self.writer.ready(identity, root, session, stop)?;
-                self.ready = Some(session);
+                let confirmed = self.bind_ready(identity, root, session, base, stop)?;
                 Ok(json!({"confirmed":confirmed}))
             }
-            "dm.disconnected" => {
+            "dm.disconnected" if !identity.launcher_tunnel => {
                 let attempt: Uuid = field(body, "attemptId")?;
-                if self.attempt == Some(attempt) {
+                if self.attempt.is_some_and(|(id, _)| id == attempt) {
                     self.disconnect();
                 }
                 Ok(json!({}))
@@ -426,7 +551,7 @@ mod tests {
             account: Uuid::now_v7(),
             session: Uuid::now_v7(),
         };
-        managed.attempt = Some(Uuid::now_v7());
+
         managed.ready = Some(session);
         let body = json!({"sessionId":session.session});
         assert_eq!(managed.gateway(&body).unwrap(), session);

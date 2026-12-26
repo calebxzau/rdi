@@ -859,7 +859,11 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.retain(|a| !a.starts_with("-Drdi.dm.master=") && !a.starts_with("-Drdi.dm.gateway=") && !a.starts_with("-Drdi.dm.prefetch=") && !a.starts_with("-Drdi.dm.writer="));
+    jvm.retain(|a| {
+        !["master", "gateway", "prefetch", "writer", "tunnel"]
+            .iter()
+            .any(|key| a.starts_with(&format!("-Drdi.dm.{key}=")))
+    });
     jvm.push(dm_jvm_arg(&deps.install.server)?);
     let signed_in = deps.install.server.jwt().is_some_and(|jwt| !matches!(jwt.trim(), "" | "0"));
     let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
@@ -873,6 +877,10 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         }
         if identity.managed {
             jvm.push("-Drdi.dm.writer=launcher".into());
+            if cfg!(debug_assertions) && std::env::var("RDI_DM_TUNNEL").as_deref() == Ok("1") {
+                identity.select_tunnel()?;
+                jvm.push("-Drdi.dm.tunnel=launcher".into());
+            }
         } else if identity.prefetch_host.is_some() {
             jvm.push("-Drdi.dm.prefetch=rust".into());
         } else {

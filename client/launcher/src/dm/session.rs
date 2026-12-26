@@ -139,6 +139,7 @@ impl Operation {
 
 struct Queue {
     worker: Arc<Mutex<Managed>>,
+    admission: Arc<std::sync::OnceLock<(Uuid, super::tunnel::Admission)>>,
     runtime: tokio::runtime::Handle,
     tail: Option<watch::Receiver<Outcome>>,
     uncertain: Arc<AtomicBool>,
@@ -148,6 +149,9 @@ impl Queue {
     // close() may be called on the child watcher, outside any Tokio context.
     // Finish exactly once, even if a detach reply is cancelled by disconnect.
     fn finish(&mut self) {
+        if let Some((_, gate)) = self.admission.get() {
+            gate.stop_accepting_visitors();
+        }
         let worker = self.worker.clone();
         let uncertain = self.uncertain.clone();
         let previous = self.tail.take();
@@ -158,10 +162,22 @@ impl Queue {
                 let _ = pending.wait_for(Outcome::terminal).await;
             }
             let result = tokio::task::spawn_blocking(move || {
-                worker
+                // A disconnect callback also needs the writer lock. Never
+                // await the tunnel while holding it, even on game crashes.
+                let tunnel = worker
                     .lock()
                     .map_err(|_| anyhow::anyhow!("房间任务中断"))?
-                    .finish()
+                    .tunnel
+                    .take();
+                let shutdown = tunnel
+                    .map(|t| tokio::runtime::Handle::current().block_on(t.shutdown()))
+                    .transpose();
+                let pending = worker
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("房间任务中断"))?
+                    .finish()?;
+                shutdown?;
+                Ok::<_, anyhow::Error>(pending)
             })
             .await;
             if !matches!(result, Ok(Ok(false))) {
@@ -397,6 +413,10 @@ impl Session {
             offered("launcherWriter") == self.managed(),
             "启动器和游戏的存档写入方不一致"
         );
+        ensure!(
+            offered("launcherTunnel") == self.identity.launcher_tunnel,
+            "启动器和游戏的房间隧道设置不一致"
+        );
         let queue = if self.managed() {
             ensure!(
                 same_layout
@@ -406,8 +426,13 @@ impl Session {
                 "当前游戏无法托管房间"
             );
             ops.extend(["prefetch", "launcherWriter"]);
+            if self.identity.launcher_tunnel {
+                ops.push("launcherTunnel");
+            }
+            let managed = Managed::new(request.host_id);
             Some(Queue {
-                worker: Arc::new(Mutex::new(Managed::new(request.host_id))),
+                admission: managed.admission.clone(),
+                worker: Arc::new(Mutex::new(managed)),
                 runtime: tokio::runtime::Handle::current(),
                 tail: None,
                 uncertain: self.uncertain.clone(),
@@ -488,6 +513,29 @@ impl Session {
             "dm.detach" => {
                 self.detach(serde_json::from_slice::<Detach>(body)?.dm_session_id)
                     .await
+            }
+            "dm.tunnel.status" => {
+                ensure!(self.identity.launcher_tunnel, "启动器隧道未启用");
+                let args: Value = serde_json::from_slice(body)?;
+                let id = serde_json::from_value(args["dmSessionId"].clone())?;
+                let host = serde_json::from_value(args["hostId"].clone())?;
+                let worker = {
+                    let state = self.state.lock().unwrap();
+                    ensure!(!state.closed, "房间通信已关闭");
+                    let binding = state.binding(id)?;
+                    ensure!(!binding.leaving, "房间会话已切换");
+                    binding
+                        .queue
+                        .as_ref()
+                        .context("房间尚未托管")?
+                        .worker
+                        .clone()
+                };
+                match worker.try_lock() {
+                    Ok(managed) => managed.tunnel_status(id, host),
+                    Err(std::sync::TryLockError::WouldBlock) => Ok(json!({"state":"Busy"})),
+                    Err(_) => bail!("房间任务中断"),
+                }
             }
             "dm.operation" | "dm.cancel" => {
                 let key: OperationId = serde_json::from_slice(body)?;
@@ -576,7 +624,24 @@ impl Session {
             move |stop, worker| {
                 let worker = worker.context("托管任务已停止")?;
                 let mut managed = worker.lock().map_err(|_| anyhow::anyhow!("房间任务中断"))?;
-                let result = managed.run(&identity, &root, &method, &body, accepted, &stop);
+                let result = if method == "dm.tunnel.start" {
+                    managed.start_tunnel(&identity, &root, &worker, &body)
+                } else {
+                    managed.run(&identity, &root, &method, &body, accepted, &stop)
+                };
+                if result.is_err() && method == "dm.capture.seal" && !body["remainingMs"].is_null()
+                {
+                    // Re-registration can settle a durable final packet while
+                    // this operation is pending. Reuse its original deadline.
+                    while managed.waiting_for_final() {
+                        drop(managed);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        managed = worker.lock().map_err(|_| anyhow::anyhow!("房间任务中断"))?;
+                    }
+                    if let Some(version) = managed.final_result {
+                        return Ok(json!({"hostId":host,"confirmed":version}));
+                    }
+                }
                 if let Err(error) = &result {
                     tracing::warn!(%method, ?host, error = %format!("{error:#}"), "房间操作失败");
                 }
@@ -639,6 +704,13 @@ impl Session {
                 let stop = Cancellation::default();
                 let (outcome, rx) = watch::channel(Outcome::Running);
                 let (previous, worker) = if let Some(queue) = &mut active.queue {
+                    // Closing admission cannot wait behind a long-running upload.
+                    if request["method"] == "dm.leaving"
+                        && let Some((bound, gate)) = queue.admission.get()
+                        && host == Some(*bound)
+                    {
+                        gate.stop_accepting_visitors();
+                    }
                     (queue.tail.replace(rx.clone()), Some(queue.worker.clone()))
                 } else {
                     ensure!(
@@ -657,6 +729,7 @@ impl Session {
                             "dm.capture.seal"
                                 | "dm.create.resume"
                                 | "dm.create.install"
+                                | "dm.leaving"
                                 | "dm.saveFailed"
                         )
                     );

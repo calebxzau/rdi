@@ -2,8 +2,11 @@ use super::*;
 use crate::{
     api::server::{ServerApi, tests::read_request},
     dm::prefetch::tests::{account, receive, reply, ticket},
+    dm::{election::WaitingForOffline, writer::Writer},
+    tasks::Cancellation,
     test_dir::TestDir,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rdi_dm::{
     client::{
         cache::{CachePaths, WorldPool},
@@ -12,12 +15,103 @@ use rdi_dm::{
     wire::{Manifest, ReadWire, Records},
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
     time::timeout,
 };
+
+#[derive(Clone)]
+struct WriterRegistration {
+    identity: Identity,
+    root: PathBuf,
+    writer: Arc<Mutex<Writer>>,
+    worker: Arc<tokio::sync::Mutex<()>>,
+    stop: Cancellation,
+}
+
+impl WriterRegistration {
+    fn new(
+        identity: Identity,
+        root: PathBuf,
+        writer: Arc<Mutex<Writer>>,
+        stop: Cancellation,
+    ) -> Self {
+        Self {
+            identity,
+            root,
+            writer,
+            worker: Arc::default(),
+            stop,
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Writer, &Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let worker = self.worker.clone().lock_owned().await;
+        let binding = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            let mut writer = binding
+                .writer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("DM写入任务异常退出"))?;
+            operation(&mut writer, &binding)
+        })
+        .await?
+    }
+}
+
+impl Registration for WriterRegistration {
+    async fn registration_base(&self, host: Uuid) -> Result<Version, RegistrationError> {
+        self.run(move |writer, binding| {
+            binding.stop.check()?;
+            writer.registration(&binding.identity, &binding.root, host, &binding.stop)
+        })
+        .await
+        .map_err(|error| {
+            if error.is::<WaitingForOffline>() || error.is::<reqwest::Error>() {
+                RegistrationError::Retry(error)
+            } else if error.is::<LoginExpired>() {
+                RegistrationError::Terminal(TerminalFailure::LoginExpired)
+            } else {
+                tracing::warn!(%error, "DM注册基准查询失败");
+                RegistrationError::Terminal(TerminalFailure::InvalidRegistration)
+            }
+        })
+    }
+
+    async fn ready(&self, session: Session, base: Version) -> Result<Version> {
+        self.run(move |writer, binding| {
+            binding.stop.check()?;
+            writer.ready_checked(
+                &binding.identity,
+                &binding.root,
+                session,
+                base,
+                &binding.stop,
+            )
+        })
+        .await
+    }
+
+    async fn disconnected(&self, session: Session) -> Result<()> {
+        self.run(move |writer, _| {
+            writer.disconnected(session);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn drain(&self) -> Result<()> {
+        let _worker = self.worker.lock().await;
+        Ok(())
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(8);
 
@@ -256,6 +350,20 @@ async fn dm_tunnel_binds_writer_and_forwards_only_to_the_game_port() -> Result<(
             ..session
         }
     ));
+    assert!(!tunnel.accept_visitors(Uuid::now_v7(), session));
+    assert!(!tunnel.accept_visitors(
+        dm_id,
+        Session {
+            account: Uuid::now_v7(),
+            ..session
+        }
+    ));
+    control.write_u8(4).await?;
+    control.write_u64(6).await?;
+    assert_eq!(control.read_u8().await?, 5);
+    assert_eq!(control.read_u64().await?, 6);
+    assert!(tunnel.accept_visitors(dm_id, session));
+    assert!(tunnel.accept_visitors(dm_id, session));
     control.write_u8(4).await?;
     control.write_u64(7).await?;
     let (mut local, _) = timeout(WAIT, game.accept()).await??;
@@ -270,6 +378,7 @@ async fn dm_tunnel_binds_writer_and_forwards_only_to_the_game_port() -> Result<(
     local.read_exact(&mut payload).await?;
     assert_eq!(&payload, b"game");
     tunnel.stop_accepting_visitors();
+    assert!(!tunnel.accept_visitors(dm_id, session));
     control.write_u8(4).await?;
     control.write_u64(8).await?;
     assert_eq!(control.read_u8().await?, 5);
@@ -285,6 +394,8 @@ async fn dm_tunnel_binds_writer_and_forwards_only_to_the_game_port() -> Result<(
 #[tokio::test]
 async fn dm_tunnel_reconnect_uses_fresh_ticket_and_retires_old_session() -> Result<()> {
     let issuer = listener().await?;
+    let accelerated = listener().await?;
+    let address = accelerated.local_addr()?.to_string();
     let gateway = listener().await?;
     let game = listener().await?;
     let identity = identity(&issuer);
@@ -295,12 +406,13 @@ async fn dm_tunnel_reconnect_uses_fresh_ticket_and_retires_old_session() -> Resu
     let hooks = Hooks::new(host);
     let (setup, tunnel) = tokio::join!(
         info(&issuer, &gateway, Some("127.0.0.1")),
-        HostTunnel::start(
+        HostTunnel::start_routed(
             identity,
             dm_id,
             host,
             Some(claim),
             port(&game),
+            Some(&address),
             hooks.clone()
         ),
     );
@@ -308,7 +420,7 @@ async fn dm_tunnel_reconnect_uses_fresh_ticket_and_retires_old_session() -> Resu
     let tunnel = tunnel?;
     let mut status = tunnel.status();
     let first_ticket = issue(&issuer, account_id, host).await?;
-    let mut control = register(&gateway, host, Some(claim), &first_ticket, hooks.base).await?;
+    let mut control = register(&accelerated, host, Some(claim), &first_ticket, hooks.base).await?;
     let old = Session {
         session: Uuid::now_v7(),
         host,
@@ -317,6 +429,7 @@ async fn dm_tunnel_reconnect_uses_fresh_ticket_and_retires_old_session() -> Resu
     ready(&mut control, old.session).await?;
     assert!(matches!(event(&mut status).await?, Status::Ready { .. }));
     assert!(tunnel.is_current(dm_id, old));
+    assert!(tunnel.accept_visitors(dm_id, old));
     drop(control);
     assert!(
         matches!(event(&mut status).await?, Status::Retry { attempt: 1, reason, delay } if reason.contains("中断") && delay > Duration::ZERO)
@@ -335,10 +448,69 @@ async fn dm_tunnel_reconnect_uses_fresh_ticket_and_retires_old_session() -> Resu
     );
     assert!(!tunnel.is_current(dm_id, old));
     assert!(tunnel.is_current(dm_id, current));
+    assert!(!tunnel.accept_visitors(dm_id, old));
+    assert!(tunnel.accept_visitors(dm_id, current));
     assert_eq!(*hooks.sessions.lock().unwrap(), vec![current]);
+    tunnel.stop_accepting_visitors();
+    drop(control);
+    assert!(matches!(event(&mut status).await?, Status::Retry { .. }));
+    let final_ticket = timeout(WAIT, issue(&issuer, account_id, host)).await??;
+    let mut control = register(&accelerated, host, None, &final_ticket, hooks.base).await?;
+    let final_session = Session {
+        session: Uuid::now_v7(),
+        ..current
+    };
+    ready(&mut control, final_session.session).await?;
+    assert!(
+        matches!(event(&mut status).await?, Status::Ready { session, .. } if session == final_session)
+    );
+    assert!(tunnel.is_current(dm_id, final_session));
+    assert!(!tunnel.accept_visitors(dm_id, final_session));
+    control.write_u8(4).await?;
+    control.write_u64(1).await?;
+    assert_eq!(timeout(WAIT, control.read_u8()).await??, 5);
+    assert_eq!(control.read_u64().await?, 1);
     tunnel.shutdown().await?;
     assert!(hooks.sessions.lock().unwrap().is_empty());
     Ok(())
+}
+
+#[tokio::test]
+async fn dm_tunnel_reports_rejected_takeover_without_retry() -> Result<()> {
+    let issuer = listener().await?;
+    let gateway = listener().await?;
+    let game = listener().await?;
+    let identity = identity(&issuer);
+    let account_id = identity.account_id;
+    let host = Uuid::now_v7();
+    let claim = Uuid::now_v7();
+    let hooks = Hooks::new(host);
+    let (setup, tunnel) = tokio::join!(
+        info(&issuer, &gateway, None),
+        HostTunnel::start(
+            identity,
+            Uuid::now_v7(),
+            host,
+            Some(claim),
+            port(&game),
+            hooks.clone(),
+        ),
+    );
+    setup?;
+    let tunnel = tunnel?;
+    let mut status = tunnel.status();
+    let ticket = issue(&issuer, account_id, host).await?;
+    let mut control = register(&gateway, host, Some(claim), &ticket, hooks.base).await?;
+    control.write_u8(10).await?;
+    assert!(matches!(
+        event(&mut status).await?,
+        Status::Terminal {
+            claim_refused: true,
+            ..
+        }
+    ));
+    assert!(hooks.sessions.lock().unwrap().is_empty());
+    tunnel.shutdown().await
 }
 
 #[tokio::test]
@@ -367,8 +539,17 @@ async fn dm_tunnel_drops_a_late_writer_ready_after_disconnect() -> Result<()> {
     let mut status = tunnel.status();
     let ticket = issue(&issuer, account_id, host).await?;
     let mut control = register(&gateway, host, None, &ticket, hooks.base).await?;
-    ready(&mut control, Uuid::now_v7()).await?;
+    let session = Session {
+        account: account_id,
+        host,
+        session: Uuid::now_v7(),
+    };
+    ready(&mut control, session.session).await?;
     timeout(WAIT, hooks.entered.notified()).await?;
+    control.write_u8(4).await?;
+    control.write_u64(1).await?;
+    assert_eq!(timeout(WAIT, control.read_u8()).await??, 5);
+    assert_eq!(control.read_u64().await?, 1);
     let mut raw = tunnel.tunnel.lock().unwrap().as_ref().unwrap().status();
     drop(control);
     timeout(
@@ -376,9 +557,16 @@ async fn dm_tunnel_drops_a_late_writer_ready_after_disconnect() -> Result<()> {
         raw.wait_for(|s| matches!(s, TunnelStatus::Retry { .. })),
     )
     .await??;
+    let next = timeout(WAIT, issue(&issuer, account_id, host)).await??;
+    assert!(
+        timeout(Duration::from_millis(100), gateway.accept())
+            .await
+            .is_err()
+    );
     hooks.resume.notify_one();
     assert!(matches!(event(&mut status).await?, Status::Retry { .. }));
     assert!(hooks.sessions.lock().unwrap().is_empty());
+    let _next = register(&gateway, host, None, &next, hooks.base).await?;
     tunnel.shutdown().await
 }
 
@@ -412,7 +600,7 @@ async fn dm_tunnel_rejects_an_expired_login_or_wrong_ticket_before_registration(
             issue(&issuer, Uuid::now_v7(), host).await?;
         }
         assert!(
-            matches!(event(&mut status).await?, Status::Terminal { reason } if reason.contains(if expired {"登录已过期"} else {"账号验证失败"}))
+            matches!(event(&mut status).await?, Status::Terminal { reason, claim_refused: false } if reason.contains(if expired {"登录已过期"} else {"账号验证失败"}))
         );
         assert!(hooks.sessions.lock().unwrap().is_empty());
         assert!(
@@ -446,6 +634,9 @@ async fn dm_tunnel_rejects_nonlocal_gateway_and_unmanaged_game() -> Result<()> {
         .is_err()
     );
     identity.managed = true;
+    for address in ["example.invalid:1234", "192.0.2.1:1234", "127.0.0.1:0"] {
+        assert!(local_route(address).is_err());
+    }
     let (setup, tunnel) = tokio::join!(
         info(&issuer, &gateway, Some("example.invalid")),
         HostTunnel::start(

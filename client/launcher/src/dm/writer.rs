@@ -34,6 +34,7 @@ pub(crate) struct Writer {
     takeover: Option<Uuid>,
     unsettled: bool,
     leaving: Option<Session>,
+    final_upload: Option<(Version, FinalBudget)>,
 }
 
 fn pool(paths: CachePaths, stop: &Cancellation) -> Result<WorldPool> {
@@ -59,6 +60,24 @@ impl Writer {
 
     pub(crate) fn uncertain(&self) -> bool {
         self.creation.is_some() || self.unsettled
+    }
+
+    pub(super) fn confirmed(&self, session: Session) -> Option<Version> {
+        self.registration
+            .as_ref()
+            .filter(|registration| registration.session == Some(session))
+            .map(|registration| registration.base)
+    }
+
+    pub(crate) fn final_pending(&self) -> bool {
+        self.unsettled
+            && self
+                .final_upload
+                .is_some_and(|(_, budget)| !budget.remaining().is_zero())
+    }
+
+    pub(crate) fn final_confirmed(&self) -> bool {
+        self.final_upload.is_some() && !self.unsettled
     }
 
     pub(crate) fn create(
@@ -221,15 +240,22 @@ impl Writer {
         let paths = paths(identity, root, host)?;
         let pool = pool(paths.clone(), stop)?;
         let meta = pool.read_session_meta()?.context("缺少本机房间记录")?;
-        self.unsettled =
-            meta.pending_upload.is_some() || meta.state == SessionState::FinalSaveFailed;
+        self.unsettled = self.final_upload.is_some()
+            || meta.pending_upload.is_some()
+            || meta.state == SessionState::FinalSaveFailed;
         let mut election = Election::new(identity.clone(), host)?;
         let authority = if self.takeover == Some(host) {
             election.offline_version(&|| stop.check())?
         } else {
             election.owner_version(&|| stop.check())?
         };
-        let base = submit::registration_base(&pool, authority)?;
+        let base = if let Some((target, budget)) = self.final_upload {
+            let base = submit::final_registration_base(&pool, authority, target, budget)?;
+            self.unsettled = base != target;
+            base
+        } else {
+            submit::registration_base(&pool, authority)?
+        };
         self.registration = Some(Registration {
             paths,
             base,
@@ -238,29 +264,42 @@ impl Writer {
         Ok(base)
     }
 
-    pub(crate) fn ready(
+    pub(crate) fn ready_checked(
         &mut self,
         identity: &Identity,
         root: &Path,
         session: Session,
+        gateway_base: Version,
         stop: &Cancellation,
     ) -> Result<Version> {
+        session.validate()?;
         let registration = self.registration.as_mut().context("房间尚未登记")?;
         ensure!(
             registration.paths == paths(identity, root, session.host)?
+                && identity.account_id == session.account
+                && registration.base == gateway_base
                 && registration.session.is_none(),
-            "网关注册已切换"
+            "网关注册或存档基准已切换"
         );
         let mut transport = http(identity, Some(session))?;
         let pool = pool(registration.paths.clone(), stop)?;
         let ready = submit::ready(&pool, session, registration.base)?;
-        let version = ready.resume_pending(
-            &mut transport,
-            FinalBudget::from_remaining(Duration::from_secs(20)),
-        )?;
+        let version = if let Some((target, budget)) = self.final_upload {
+            ensure!(registration.base != target, "最终存档已确认");
+            let version = ready.finish_final(&mut transport, budget)?;
+            ensure!(version == target, "最终存档回执与采集目标不符");
+            version
+        } else {
+            ready.resume_pending(
+                &mut transport,
+                FinalBudget::from_remaining(Duration::from_secs(20)),
+            )?
+        };
         let meta = pool.read_session_meta()?.context("缺少本机房间记录")?;
         ensure!(
-            meta.last_confirmed == version && meta.pending_upload.is_none(),
+            meta.last_confirmed == version
+                && meta.pending_upload.is_none()
+                && (self.final_upload.is_none() || meta.state == SessionState::Clean),
             "挂起存档尚未结算"
         );
         registration.base = version;
@@ -292,6 +331,11 @@ impl Writer {
         self.unsettled = true;
         submit::stage(&pool, sealed, budget.is_some())?;
         let version = if let Some(budget) = budget {
+            self.final_upload = Some((sealed.target().version()?, budget));
+            #[cfg(test)]
+            if root.join("stall-final-upload").is_file() {
+                std::thread::sleep(budget.remaining());
+            }
             ensure!(!budget.remaining().is_zero(), "最终存档上传已超时");
             if self.leaving != Some(session) {
                 if let Err(error) = remote::leaving(&mut transport, session, &|| {

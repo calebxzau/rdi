@@ -1,18 +1,15 @@
 //! Loopback gateway adapter for an explicitly selected managed DM game.
 use super::{
-    election::WaitingForOffline,
+    election::{Election, InvalidTunnelTicket},
     identity::{Identity, LoginExpired},
     session::check_id,
-    writer::Writer,
 };
-use crate::tasks::Cancellation;
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rdi_dm::{
     client::{
         remote::Session,
         tunnel::{
-            self, GatewayEndpoint, RegistrationError, RegistrationSource, RetryReason,
+            self, GatewayEndpoint, Ready, RegistrationError, RegistrationSource, RetryReason,
             TerminalFailure, Tunnel, TunnelConfig, TunnelStatus,
         },
     },
@@ -21,14 +18,13 @@ use rdi_dm::{
 use serde::Deserialize;
 use std::{
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZeroU16,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -57,90 +53,6 @@ pub(crate) trait Registration: Send + Sync + 'static {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct WriterRegistration {
-    identity: Identity,
-    root: PathBuf,
-    writer: Arc<Mutex<Writer>>,
-    worker: Arc<tokio::sync::Mutex<()>>,
-    stop: Cancellation,
-}
-
-impl WriterRegistration {
-    pub(crate) fn new(
-        identity: Identity,
-        root: PathBuf,
-        writer: Arc<Mutex<Writer>>,
-        stop: Cancellation,
-    ) -> Self {
-        Self {
-            identity,
-            root,
-            writer,
-            worker: Arc::default(),
-            stop,
-        }
-    }
-
-    async fn run<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut Writer, &Self) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let worker = self.worker.clone().lock_owned().await;
-        let binding = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _worker = worker;
-            let mut writer = binding
-                .writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("DM写入任务异常退出"))?;
-            operation(&mut writer, &binding)
-        })
-        .await?
-    }
-}
-
-impl Registration for WriterRegistration {
-    async fn registration_base(&self, host: Uuid) -> Result<Version, RegistrationError> {
-        self.run(move |writer, binding| {
-            binding.stop.check()?;
-            writer.registration(&binding.identity, &binding.root, host, &binding.stop)
-        })
-        .await
-        .map_err(|error| {
-            if error.is::<WaitingForOffline>() || error.is::<reqwest::Error>() {
-                RegistrationError::Retry(error)
-            } else if error.is::<LoginExpired>() {
-                RegistrationError::Terminal(TerminalFailure::LoginExpired)
-            } else {
-                tracing::warn!(%error, "DM注册基准查询失败");
-                RegistrationError::Terminal(TerminalFailure::InvalidRegistration)
-            }
-        })
-    }
-
-    async fn ready(&self, session: Session, _base: Version) -> Result<Version> {
-        self.run(move |writer, binding| {
-            binding.stop.check()?;
-            writer.ready(&binding.identity, &binding.root, session, &binding.stop)
-        })
-        .await
-    }
-
-    async fn disconnected(&self, session: Session) -> Result<()> {
-        self.run(move |writer, _| {
-            writer.disconnected(session);
-            Ok(())
-        })
-        .await
-    }
-
-    async fn drain(&self) -> Result<()> {
-        let _worker = self.worker.lock().await;
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum Status {
     Starting,
@@ -157,47 +69,47 @@ pub(crate) enum Status {
     },
     Terminal {
         reason: String,
+        claim_refused: bool,
     },
     Stopped,
 }
 
 struct Source<R> {
-    identity: Identity,
+    election: Election,
     registration: Arc<R>,
+    accepted: mpsc::UnboundedSender<(Ready, oneshot::Sender<()>)>,
+    pending: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl<R: Registration> RegistrationSource for Source<R> {
-    async fn ticket(&self, host: Uuid) -> Result<String, RegistrationError> {
-        let ticket = self.identity.tunnel_ticket(host).await.map_err(|error| {
+    async fn ticket(&self, _host: Uuid) -> Result<String, RegistrationError> {
+        self.election.tunnel_ticket().await.map_err(|error| {
             if error.is::<LoginExpired>() {
                 RegistrationError::Terminal(TerminalFailure::LoginExpired)
+            } else if error.is::<InvalidTunnelTicket>() {
+                RegistrationError::Terminal(TerminalFailure::TicketRefused)
             } else {
                 RegistrationError::Retry(error)
             }
-        })?;
-        // The gateway verifies the signature. Check the binding locally before
-        // sending any ticket issued for another player or host.
-        let valid = ticket.split_once('.').is_some_and(|(claims, signature)| {
-            !signature.is_empty()
-                && !signature.contains('.')
-                && URL_SAFE_NO_PAD
-                    .decode(claims)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|payload| {
-                        payload["aud"] == "tunnel"
-                            && payload["sub"] == self.identity.account_id.to_string()
-                            && payload["room"] == host.to_string()
-                    })
-        });
-        if !valid {
-            return Err(RegistrationError::Terminal(TerminalFailure::TicketRefused));
-        }
-        Ok(ticket)
+        })
     }
 
     async fn registration_base(&self, host: Uuid) -> Result<Version, RegistrationError> {
+        // A gateway can consume a claim and close its socket in one poll.
+        // Finish that binding before looking up the next registration base.
+        let previous = self.pending.lock().unwrap().take();
+        if let Some(previous) = previous {
+            previous
+                .await
+                .map_err(|_| RegistrationError::Terminal(TerminalFailure::InvalidRegistration))?;
+        }
         self.registration.registration_base(host).await
+    }
+
+    fn registered(&self, ready: Ready) {
+        let (bound, pending) = oneshot::channel();
+        *self.pending.lock().unwrap() = Some(pending);
+        let _ = self.accepted.send((ready, bound));
     }
 }
 
@@ -254,6 +166,15 @@ async fn gateway(identity: &Identity) -> Result<GatewayEndpoint> {
     })
 }
 
+fn local_route(address: &str) -> Result<GatewayEndpoint> {
+    let address: SocketAddr = address.parse().context("DM加速网关地址无效")?;
+    ensure!(address.ip().is_loopback(), "DM网关试验仅限本机");
+    Ok(GatewayEndpoint {
+        host: address.ip().to_string(),
+        port: address.port().try_into().context("DM加速网关端口无效")?,
+    })
+}
+
 pub(crate) struct HostTunnel {
     tunnel: Arc<Mutex<Option<Tunnel>>>,
     status: watch::Receiver<Status>,
@@ -261,13 +182,46 @@ pub(crate) struct HostTunnel {
     task: JoinHandle<Result<()>>,
 }
 
+/// Closing the gate must not wait for an in-flight writer operation.
+#[derive(Clone)]
+pub(super) struct Admission(Arc<Mutex<Option<Tunnel>>>);
+
+impl Admission {
+    pub(super) fn stop_accepting_visitors(&self) {
+        if let Some(tunnel) = self.0.lock().unwrap().as_ref() {
+            tunnel.stop_accepting_visitors();
+        }
+    }
+}
+
 impl HostTunnel {
     pub(crate) async fn start(
+        identity: Identity,
+        dm_session_id: Uuid,
+        host_id: Uuid,
+        claim_id: Option<Uuid>,
+        target_port: NonZeroU16,
+        registration: impl Registration,
+    ) -> Result<Self> {
+        Self::start_routed(
+            identity,
+            dm_session_id,
+            host_id,
+            claim_id,
+            target_port,
+            None,
+            registration,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_routed(
         mut identity: Identity,
         dm_session_id: Uuid,
         host_id: Uuid,
         claim_id: Option<Uuid>,
         target_port: NonZeroU16,
+        accelerated: Option<&str>,
         registration: impl Registration,
     ) -> Result<Self> {
         ensure!(identity.managed, "当前游戏没有启用启动器托管");
@@ -276,21 +230,29 @@ impl HostTunnel {
         if let Some(claim_id) = claim_id {
             check_id(claim_id)?;
         }
+        let accelerated = accelerated.map(local_route).transpose()?;
         identity.configure_election(host_id)?;
-        let gateway = gateway(&identity).await?;
+        let direct = gateway(&identity).await?;
+        let (gateway, fallback) = match accelerated {
+            Some(route) if route != direct => (route, Some(direct)),
+            _ => (direct, None),
+        };
         let account = identity.account_id;
         let registration = Arc::new(registration);
+        let (accepted, registrations) = mpsc::unbounded_channel();
         let source = Source {
-            identity,
+            election: Election::new(identity, host_id)?,
             registration: registration.clone(),
+            accepted,
+            pending: Mutex::default(),
         };
-        let tunnel = tunnel::spawn(
+        let tunnel = tunnel::spawn_gated(
             TunnelConfig {
                 host_id,
                 claim_id,
                 target_port,
                 gateway,
-                fallback: None,
+                fallback,
             },
             source,
         );
@@ -301,6 +263,7 @@ impl HostTunnel {
         let task = tokio::spawn(supervise(
             tunnel.clone(),
             events,
+            registrations,
             state,
             cancelled,
             registration,
@@ -331,10 +294,23 @@ impl HostTunnel {
                 .is_some_and(|t| t.is_ready(session.session))
     }
 
+    /// Only the game acknowledgement for the currently bound writer may open the gate.
+    pub(crate) fn accept_visitors(&self, dm_session_id: Uuid, session: Session) -> bool {
+        self.is_current(dm_session_id, session)
+            && self
+                .tunnel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| t.accept_visitors(session.session))
+    }
+
+    pub(super) fn admission(&self) -> Admission {
+        Admission(self.tunnel.clone())
+    }
+
     pub(crate) fn stop_accepting_visitors(&self) {
-        if let Some(tunnel) = self.tunnel.lock().unwrap().as_ref() {
-            tunnel.stop_accepting_visitors();
-        }
+        self.admission().stop_accepting_visitors();
     }
 
     pub(crate) async fn shutdown(self) -> Result<()> {
@@ -346,6 +322,7 @@ impl HostTunnel {
 async fn supervise(
     tunnel: Arc<Mutex<Option<Tunnel>>>,
     mut events: watch::Receiver<TunnelStatus>,
+    mut registrations: mpsc::UnboundedReceiver<(Ready, oneshot::Sender<()>)>,
     state: watch::Sender<Status>,
     mut cancelled: oneshot::Receiver<()>,
     registration: Arc<impl Registration>,
@@ -355,18 +332,29 @@ async fn supervise(
 ) -> Result<()> {
     let mut active = None;
     let end = loop {
-        tokio::select! {
+        let (event, bound) = tokio::select! {
             biased;
             _ = &mut cancelled => break Status::Stopped,
-            changed = events.changed() => if changed.is_err() {
-                break Status::Terminal { reason: "DM网关任务意外退出".into() };
+            Some((ready, bound)) = registrations.recv() => (TunnelStatus::Ready(ready), Some(bound)),
+            changed = events.changed() => {
+                if changed.is_err() {
+                    break Status::Terminal {
+                        reason: "DM网关任务意外退出".into(),
+                        claim_refused: false,
+                    };
+                }
+                let event = events.borrow_and_update().clone();
+                if matches!(event, TunnelStatus::Ready(_)) {
+                    continue;
+                }
+                (event, None)
             }
-        }
-        let event = events.borrow_and_update().clone();
+        };
         if let Some(session) = active.take() {
             if let Err(error) = registration.disconnected(session).await {
                 break Status::Terminal {
                     reason: format!("DM网关会话清理失败，{error}"),
+                    claim_refused: false,
                 };
             }
         }
@@ -379,7 +367,14 @@ async fn supervise(
                     session: ready.session_id,
                 };
                 active = Some(session);
-                let result = registration.ready(session, ready.base).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break Status::Stopped,
+                    result = registration.ready(session, ready.base) => result,
+                };
+                if let Some(bound) = bound {
+                    let _ = bound.send(());
+                }
                 // Registration may have completed after the control connection
                 // ended. Never publish an obsolete session to the game.
                 if !tunnel
@@ -395,6 +390,7 @@ async fn supervise(
                     Err(error) => {
                         break Status::Terminal {
                             reason: format!("DM网关会话绑定失败，{error}"),
+                            claim_refused: false,
                         };
                     }
                 };
@@ -431,6 +427,7 @@ async fn supervise(
             TunnelStatus::Terminal(failure) => {
                 break Status::Terminal {
                     reason: terminal_message(failure).into(),
+                    claim_refused: failure == TerminalFailure::ClaimRefused,
                 };
             }
             TunnelStatus::Stopped => break Status::Stopped,
@@ -439,12 +436,14 @@ async fn supervise(
     state.send_replace(end);
     let tunnel = tunnel.lock().unwrap().take().context("DM隧道已关闭")?;
     let shutdown = tunnel.shutdown().await;
-    if let Some(session) = active {
-        registration.disconnected(session).await?;
-    }
-    registration.drain().await?;
+    let disconnect = match active {
+        Some(session) => registration.disconnected(session).await,
+        None => Ok(()),
+    };
+    let drain = registration.drain().await;
     shutdown?;
-    Ok(())
+    disconnect?;
+    drain
 }
 
 fn terminal_message(failure: TerminalFailure) -> &'static str {

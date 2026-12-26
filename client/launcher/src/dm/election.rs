@@ -4,6 +4,7 @@ use super::{identity::Identity, prefetch};
 use crate::tasks::Cancellation;
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rdi_dm::{
     client::takeover::{Body, Method, Request, Transport},
     wire::Version,
@@ -39,6 +40,17 @@ impl std::fmt::Display for WaitingForOffline {
 
 impl std::error::Error for WaitingForOffline {}
 
+#[derive(Debug)]
+pub(crate) struct InvalidTunnelTicket;
+
+impl std::fmt::Display for InvalidTunnelTicket {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("DM隧道票据与启动账号或房间不符")
+    }
+}
+
+impl std::error::Error for InvalidTunnelTicket {}
+
 impl Election {
     pub(crate) fn new(mut identity: Identity, host: Uuid) -> Result<Self> {
         identity.configure_election(host)?;
@@ -58,9 +70,26 @@ impl Election {
         self.read_version(check, true)
     }
 
-    #[cfg(test)]
     pub(crate) async fn tunnel_ticket(&self) -> Result<String> {
-        self.identity.tunnel_ticket(self.host).await
+        let ticket = self.identity.tunnel_ticket(self.host).await?;
+        // The gateway authenticates the signature. Reject a misbound ticket
+        // before sending it over the tunnel.
+        let (claims, signature) = ticket.split_once('.').ok_or(InvalidTunnelTicket)?;
+        ensure!(
+            !signature.is_empty() && !signature.contains('.'),
+            InvalidTunnelTicket
+        );
+        let bytes = URL_SAFE_NO_PAD
+            .decode(claims)
+            .map_err(|_| InvalidTunnelTicket)?;
+        let payload: Value = serde_json::from_slice(&bytes).map_err(|_| InvalidTunnelTicket)?;
+        ensure!(
+            payload["aud"] == "tunnel"
+                && payload["sub"] == self.identity.account_id.to_string()
+                && payload["room"] == self.host.to_string(),
+            InvalidTunnelTicket
+        );
+        Ok(ticket)
     }
 
     pub(super) fn host_info(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Value> {

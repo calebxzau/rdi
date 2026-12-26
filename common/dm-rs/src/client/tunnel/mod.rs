@@ -55,6 +55,10 @@ pub trait RegistrationSource: Send + Sync + 'static {
         &self,
         host_id: Uuid,
     ) -> impl Future<Output = Result<Version, RegistrationError>> + Send;
+
+    /// Called once per accepted registration, even if a subsequent disconnect
+    /// would coalesce the Ready event in the status watch.
+    fn registered(&self, _ready: Ready) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,10 +105,24 @@ pub enum TunnelStatus {
     Stopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Automatic,
+    Gated(Option<Uuid>),
+    Finalizing,
+    Stopping,
+}
+
+impl Admission {
+    fn allows(self, session_id: Uuid) -> bool {
+        self == Self::Automatic || self == Self::Gated(Some(session_id))
+    }
+}
+
 /// Owns the recovery loop. Dropping this handle requests cancellation.
 pub struct Tunnel {
     stop: oneshot::Sender<()>,
-    leaving: watch::Sender<bool>,
+    admission: watch::Sender<Admission>,
     task: JoinHandle<()>,
     status: watch::Receiver<TunnelStatus>,
 }
@@ -121,10 +139,32 @@ impl Tunnel {
             && matches!(*self.status.borrow(), TunnelStatus::Ready(ready) if ready.session_id == session_id)
     }
 
-    /// Begin final save. Keep the current gateway session and existing visitors,
-    /// reject new OPEN requests and stop retrying if the session is lost.
+    /// Open a gated tunnel for the current session after the game is ready.
+    /// A delayed acknowledgement cannot open a replacement session or undo departure.
+    pub fn accept_visitors(&self, session_id: Uuid) -> bool {
+        let current = self.status.borrow();
+        if !matches!(*current, TunnelStatus::Ready(ready) if ready.session_id == session_id) {
+            return false;
+        }
+        self.admission.send_if_modified(|mode| {
+            if matches!(mode, Admission::Gated(_)) {
+                *mode = Admission::Gated(Some(session_id));
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Keep existing visitors, reject new OPEN requests and retain the current
+    /// gateway session. Gated tunnels may reconnect for final settlement until shutdown.
     pub fn stop_accepting_visitors(&self) {
-        self.leaving.send_replace(true);
+        self.admission.send_modify(|mode| {
+            *mode = match *mode {
+                Admission::Automatic | Admission::Stopping => Admission::Stopping,
+                Admission::Gated(_) | Admission::Finalizing => Admission::Finalizing,
+            };
+        });
     }
 
     /// Stops registration and forwarding and waits for every visitor socket to close.
@@ -136,13 +176,27 @@ impl Tunnel {
 
 /// Starts a tunnel on the caller's Tokio runtime.
 pub fn spawn(config: TunnelConfig, source: impl RegistrationSource) -> Tunnel {
+    spawn_with_admission(config, source, Admission::Automatic)
+}
+
+/// Require an explicit game acknowledgement for every gateway session.
+/// The caller owns the final save deadline and shuts the tunnel down after settlement.
+pub fn spawn_gated(config: TunnelConfig, source: impl RegistrationSource) -> Tunnel {
+    spawn_with_admission(config, source, Admission::Gated(None))
+}
+
+fn spawn_with_admission(
+    config: TunnelConfig,
+    source: impl RegistrationSource,
+    initial: Admission,
+) -> Tunnel {
     let (stop, cancelled) = oneshot::channel();
-    let (leaving, departure) = watch::channel(false);
+    let (admission, gate) = watch::channel(initial);
     let (state, status) = watch::channel(TunnelStatus::Starting);
-    let task = tokio::spawn(supervise(config, source, cancelled, departure, state));
+    let task = tokio::spawn(supervise(config, source, cancelled, gate, state));
     Tunnel {
         stop,
-        leaving,
+        admission,
         task,
         status,
     }
@@ -178,7 +232,7 @@ async fn supervise(
     config: TunnelConfig,
     source: impl RegistrationSource,
     mut cancelled: oneshot::Receiver<()>,
-    mut leaving: watch::Receiver<bool>,
+    mut admission: watch::Receiver<Admission>,
     status: watch::Sender<TunnelStatus>,
 ) {
     let mut route = &config.gateway;
@@ -192,14 +246,14 @@ async fn supervise(
         let registration = tokio::select! {
             biased;
             _ = &mut cancelled => None,
-            _ = leaving.wait_for(|&value| value) => None,
+            _ = admission.wait_for(|&mode| mode == Admission::Stopping) => None,
             result = register(&config, &source, route, claim_id) => Some(result),
         };
         let failure = match registration {
             None => None,
             Some(Err(error)) => Some(Err(error)),
             Some(Ok((control, peer, ready))) => {
-                if *leaving.borrow() {
+                if *admission.borrow() == Admission::Stopping {
                     status.send_replace(TunnelStatus::Stopped);
                     return;
                 }
@@ -208,17 +262,18 @@ async fn supervise(
                 retry = 0;
                 ticket_refusals = 0;
                 status.send_replace(TunnelStatus::Ready(ready));
+                source.registered(ready);
                 tokio::select! {
                     biased;
                     _ = &mut cancelled => None,
-                    result = forward(control, peer, ready.session_id, config.target_port, &mut visitors, &leaving) => Some(result),
+                    result = forward(control, peer, ready.session_id, config.target_port, &mut visitors, &admission) => Some(result),
                 }
             }
         };
 
         let next_status = match failure {
             None => TunnelStatus::Stopped,
-            Some(_) if *leaving.borrow() => TunnelStatus::Stopped,
+            Some(_) if *admission.borrow() == Admission::Stopping => TunnelStatus::Stopped,
             Some(Ok(())) => TunnelStatus::Terminal(TerminalFailure::Internal),
             Some(Err(AttemptFailure::Terminal(reason))) => {
                 TunnelStatus::Terminal(after_refusal(reason, was_ready))
@@ -261,7 +316,7 @@ async fn supervise(
                 status.send_replace(TunnelStatus::Stopped);
                 return;
             }
-            _ = leaving.wait_for(|&value| value) => {
+            _ = admission.wait_for(|&mode| mode == Admission::Stopping) => {
                 status.send_replace(TunnelStatus::Stopped);
                 return;
             }
@@ -309,7 +364,7 @@ async fn forward(
     session_id: Uuid,
     target_port: NonZeroU16,
     visitors: &mut JoinSet<Option<u64>>,
-    leaving: &watch::Receiver<bool>,
+    admission: &watch::Receiver<Admission>,
 ) -> Result<(), AttemptFailure> {
     let (mut reader, mut writer) = control.split();
     let (out, mut queue) = mpsc::channel(MAX_VISITORS);
@@ -337,7 +392,7 @@ async fn forward(
             match message {
                 ControlMessage::Ping => enqueue(&out, ControlWrite::Pong)?,
                 ControlMessage::Open(connection)
-                    if *leaving.borrow() || visitors.len() >= MAX_VISITORS =>
+                    if !admission.borrow().allows(session_id) || visitors.len() >= MAX_VISITORS =>
                 {
                     enqueue(&out, ControlWrite::Failed(connection))?;
                 }
