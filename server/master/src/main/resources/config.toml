@@ -28,17 +28,5 @@ pwd = ""
 [download]
 useMirror = true
 
-[email.imap]
-enabled = false
-host = ""
-port = 993
-username = ""
-password = ""
-folder = "INBOX"
-ssl = true
-startTls = false
-connectionTimeoutMillis = 10000
-timeoutMillis = 10000
-pollIntervalSeconds = 30
-operationSubject = "rdi-opr"
-markAsSeenAfterHandle = true
+[jwt.publicKeys]
+# Set each trusted kid to the base64-encoded raw 32-byte Ed25519 public key.

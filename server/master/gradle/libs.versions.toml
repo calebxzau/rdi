@@ -18,7 +18,6 @@ knbt = "0.11.9"
 docker-java = "3.7.1"
 commons-compress = "1.28.0"
 bouncycastle = "1.86"
-jakarta-mail = "2.0.5"
 ip2region = "3.3.7"
 zstd = "1.5.7-23"
 koin = "4.2.2"
@@ -41,7 +40,6 @@ ktor-server-compression = { module = "io.ktor:ktor-server-compression", version.
 ktor-server-compression-zstd = { module = "io.ktor:ktor-server-compression-zstd", version.ref = "ktor" }
 ktor-server-status-pages = { module = "io.ktor:ktor-server-status-pages", version.ref = "ktor" }
 ktor-server-auth = { module = "io.ktor:ktor-server-auth", version.ref = "ktor" }
-ktor-server-auth-jwt = { module = "io.ktor:ktor-server-auth-jwt", version.ref = "ktor" }
 ktor-server-content-negotiation = { module = "io.ktor:ktor-server-content-negotiation", version.ref = "ktor" }
 ktor-server-sse = { module = "io.ktor:ktor-server-sse", version.ref = "ktor" }
 ktor-server-websockets = { module = "io.ktor:ktor-server-websockets", version.ref = "ktor" }
@@ -68,7 +66,6 @@ docker-java = { module = "com.github.docker-java:docker-java", version.ref = "do
 docker-java-transport-okhttp = { module = "com.github.docker-java:docker-java-transport-okhttp", version.ref = "docker-java" }
 commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commons-compress" }
 bouncycastle-bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
-jakarta-mail = { module = "org.eclipse.angus:jakarta.mail", version.ref = "jakarta-mail" }
 ip2region = { module = "org.lionsoul:ip2region", version.ref = "ip2region" }
 zstd-jni = { module = "com.github.luben:zstd-jni", version.ref = "zstd" }
 koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
@@ -94,7 +91,6 @@ ktor-server = [
     "ktor-server-compression-zstd",
     "ktor-server-status-pages",
     "ktor-server-auth",
-    "ktor-server-auth-jwt",
     "ktor-server-content-negotiation",
     "ktor-server-sse",
     "ktor-server-websockets"

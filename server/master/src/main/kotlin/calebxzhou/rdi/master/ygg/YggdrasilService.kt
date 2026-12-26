@@ -1,11 +1,8 @@
 package calebxzhou.rdi.master.ygg
 
 import calebxzhou.rdi.common.util.encodeBase64
-import calebxzhou.rdi.common.UNKNOWN_PLAYER_ID
 import calebxzhou.rdi.common.json
 import calebxzhou.rdi.common.model.RAccount
-import calebxzhou.rdi.common.util.objectId
-import calebxzhou.rdi.common.util.toUUID
 import calebxzhou.rdi.master.net.param
 import calebxzhou.rdi.master.net.paramNull
 import calebxzhou.rdi.master.service.PlayerService
@@ -39,7 +36,7 @@ object YggdrasilService {
         get() {
             val texturesPayload = MinecraftTexturesPayload(
                 timestamp = System.currentTimeMillis(),
-                profileId = _id.toUUID().undashedString,
+                profileId = requireNotNull(uuid).undashedString,
                 profileName = name,
                 true,
                 textures = mutableMapOf(
@@ -54,18 +51,18 @@ object YggdrasilService {
                 }
             )
             return GameProfile(
-                _id.toUUID().undashedString,
+                requireNotNull(uuid).undashedString,
                 this.name,
                 listOf(Property(name = "textures", value = texturesPayload.json.encodeBase64))
             )
         }
     private suspend fun ApplicationCall.getProfile(uuid: String){
         val uid = uuid.fromUndashedUuid
-        val account = runCatching {  PlayerService.getById(uid.objectId) }.getOrNull()
+        val account = PlayerService.getByUuid(uid)
         respond(account?.gameProfile?: GameProfile.getDefault(uuid))
     }
     private suspend fun ApplicationCall.getClothes(uuid: String, authlibVer: String?){
-        val account = PlayerService.getById(UUID.fromString(uuid).objectId)?: RAccount.DEFAULT
+        val account = PlayerService.getByUuid(uuid.fromUndashedUuid)?: RAccount.DEFAULT
         when(authlibVer){
             //authlib 4 for 1.20
             "4" -> {
@@ -92,9 +89,8 @@ object YggdrasilService {
         }
     }
     private suspend fun ApplicationCall.getProfiles(names: List<String>){
-        val profiles = names.map { name ->
-             PlayerService.getByName(name) ?: RAccount(UNKNOWN_PLAYER_ID, name,"","")
-        }.map { it.gameProfile }
+        val accounts = PlayerService.getByNames(names).associateBy { it.name }
+        val profiles = names.mapNotNull { accounts[it]?.gameProfile }
         respond(profiles)
     }
 

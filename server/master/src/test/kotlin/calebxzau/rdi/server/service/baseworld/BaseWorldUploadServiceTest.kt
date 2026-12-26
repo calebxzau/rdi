@@ -682,7 +682,8 @@ class BaseWorldUploadServiceTest {
             worlds[id]?.takeIf { it.ownerId == owner }
         }
         val accounts = mockk<calebxzau.rdi.server.account.PgAccountRepo>()
-        every { accounts.lock(any()) } returns true
+        every { accounts.lockForBaseWorldCreate(any()) } returns RAccount.DEFAULT
+        every { accounts.findById(any()) } returns RAccount.DEFAULT
         every { repository.countByOwner(any()) } answers {
             val owner = firstArg<UUID>()
             worlds.values.count { it.ownerId == owner }.toLong()

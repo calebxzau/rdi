@@ -44,19 +44,21 @@ object SaveIdentityMapping {
     }
 
     /**
+     * [confirmedAccounts] contains the verified account UUIDs among all save players and targets.
      * [assignments] maps save players (never RDI profiles) to the RDI accounts they belong to. [keep]
      * holds the owner's choice per [DualIdentity.other]; missing choices use the default.
      */
     fun build(
         scan: SaveScanResult,
         assignments: Map<UUID, UUID>,
+        confirmedAccounts: Set<UUID>,
         keep: Map<UUID, DualIdentityKeep> = emptyMap(),
     ): Result<Map<UUID, UUID>> = remapResult {
         val players = scan.players.associateBy { it.uuid }
         assignments.forEach { (source, target) ->
             val player = requireNotNull(players[source]) { "${source} is not a player of this save" }
-            require(player.kind != SavePlayerKind.Rdi) { "${source} is already an RDI profile" }
-            require(SavePlayerScanner.isRdiUuid(target)) { "${target} is not an RDI account UUID" }
+            require(source !in confirmedAccounts && player.kind != SavePlayerKind.Rdi) { "${source} is already an RDI profile" }
+            require(target in confirmedAccounts) { "${target} is not an RDI account UUID" }
         }
         require(assignments.values.toSet().size == assignments.size) { "Two save players are assigned to the same account" }
         require(keep.keys.all { it in assignments }) { "A dual identity choice names a player without an assignment" }

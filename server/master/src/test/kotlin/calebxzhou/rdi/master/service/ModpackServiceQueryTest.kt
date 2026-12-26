@@ -7,8 +7,6 @@ import calebxzhou.rdi.master.service.modpack.ModpackManifestService
 import calebxzhou.rdi.common.serdesJson
 import calebxzau.rdi.common.model.ModpackInstallSnapshot
 import com.mongodb.kotlin.client.coroutine.AggregateFlow
-import com.auth0.jwt.JWT
-import com.auth0.jwt.algorithms.Algorithm
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -26,9 +24,9 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
 import calebxzhou.rdi.master.service.PlayerService.getPlayerNames
 import io.ktor.server.auth.Authentication
+import calebxzau.rdi.server.account.accountJwt
+import calebxzau.rdi.server.account.TestAccountJwt
 import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.routing.routing
 import io.ktor.server.routing.post
@@ -109,20 +107,17 @@ class ModpackServiceQueryTest {
         stubFind(listOf(pack))
         coEvery { PlayerService.getById(player._id) } returns player
         coEvery { PlayerService.run { listOf(pack.authorId).getPlayerNames() } } returns mapOf(pack.authorId to "owner")
-        val algorithm = Algorithm.HMAC256("loopback-test-only")
-        val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+
+        val token = TestAccountJwt.issue(player._id)
         val same = ModpackServiceTestFixtures.version(pack, "same").copy(publicationId = "first")
         val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
             install(ContentNegotiation) { json(serdesJson) }
             install(StatusPages) { quotaErrors() }
             install(Authentication) {
-                jwt("test") {
-                    verifier(JWT.require(algorithm).build())
-                    validate { JWTPrincipal(it.payload) }
-                }
+                accountJwt(TestAccountJwt.verifier()) { true }
             }
             routing {
-                authenticate("test") {
+                authenticate("auth-jwt") {
                     modpackRoutes()
                     // Fixture-only switch between two published states of the same version.
                     post("/test/republish") {
@@ -209,17 +204,14 @@ class ModpackServiceQueryTest {
         pack.versions.add(version)
         stubFind(listOf(pack))
         coEvery { PlayerService.getById(player._id) } returns player
-        val algorithm = Algorithm.HMAC256("modpack-route-fixture")
-        val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+
+        val token = TestAccountJwt.issue(player._id)
         application {
             install(StatusPages) { quotaErrors() }
             install(Authentication) {
-                jwt("test") {
-                    verifier(JWT.require(algorithm).build())
-                    validate { JWTPrincipal(it.payload) }
-                }
+                accountJwt(TestAccountJwt.verifier()) { true }
             }
-            routing { authenticate("test") { modpackRoutes() } }
+            routing { authenticate("auth-jwt") { modpackRoutes() } }
         }
         mockkObject(DownloadQuotaService)
         try {

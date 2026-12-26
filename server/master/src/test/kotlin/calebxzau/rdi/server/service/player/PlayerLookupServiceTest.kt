@@ -12,7 +12,7 @@ import kotlin.test.assertFailsWith
 
 class PlayerLookupServiceTest {
     private val msid = UUID.randomUUID()
-    private val account = RAccount(ObjectId(), "Steve", "hash", "12345", msid = msid)
+    private val account = RAccount(ObjectId(), "Steve", "hash", "12345", msid = msid, uuid = UUID.randomUUID())
     private var now = 0L
     private val service = PlayerLookupService(
         findByQq = { qq -> account.takeIf { qq == it.qq } },
@@ -22,7 +22,7 @@ class PlayerLookupServiceTest {
 
     @Test
     fun byQqReturnsOnlyThePublicProfile() = runBlocking {
-        assertEquals(RAccount.Dto(account._id, "Steve", account.cloth), service.byQq(ObjectId(), "12345"))
+        assertEquals(RAccount.Dto(account._id, "Steve", account.cloth, account.uuid), service.byQq(ObjectId(), "12345"))
         assertFailsWith<RequestError> { service.byQq(ObjectId(), "99999") }
         assertFailsWith<ParamError> { service.byQq(ObjectId(), "abc") }
         Unit
@@ -41,7 +41,7 @@ class PlayerLookupServiceTest {
 
     @Test
     fun msidMatchIsBatchLimited() = runBlocking {
-        assertEquals(listOf(calebxzau.rdi.common.model.SavePlayerMsidMatchVo(msid, account._id, "Steve")), service.msidMatch(listOf(msid, UUID.randomUUID())))
+        assertEquals(listOf(calebxzau.rdi.common.model.SavePlayerMsidMatchVo(msid, account._id, "Steve", account.uuid)), service.msidMatch(listOf(msid, UUID.randomUUID())))
         assertEquals(emptyList(), service.msidMatch(emptyList()))
         assertFailsWith<ParamError> { service.msidMatch(List(65) { UUID.randomUUID() }) }
         Unit

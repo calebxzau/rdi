@@ -3,9 +3,7 @@ package calebxzau.rdi.server.service.baseworld
 import calebxzhou.rdi.common.serdesJson
 import calebxzau.rdi.common.model.BaseWorld
 import calebxzhou.rdi.common.model.RAccount
-import calebxzhou.rdi.common.util.toUUID
 import calebxzhou.rdi.master.exception.ParamError
-import calebxzhou.rdi.master.service.JwtService
 import calebxzhou.rdi.master.service.PlayerService
 import calebxzhou.rdi.master.net.response
 import calebxzhou.rdi.common.exception.RequestError
@@ -22,9 +20,9 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.auth.Authentication
+import calebxzau.rdi.server.account.accountJwt
+import calebxzau.rdi.server.account.TestAccountJwt
 import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.testing.testApplication
@@ -58,9 +56,9 @@ class BaseWorldRouteTest {
 
     @Test
     fun `create and list derive owner from authenticated jwt`() = testApplication {
-        val ownerId = ObjectId("00112233445566778899aabb")
-        val ownerUuid = ownerId.toUUID()
-        val account = RAccount(ownerId, "tester", "123456", "12345")
+        val ownerId = TestAccountJwt.oid
+        val ownerUuid = TestAccountJwt.uuid
+        val account = RAccount(ownerId, "tester", "", "", uuid = ownerUuid)
         mockkObject(PlayerService)
         coEvery { PlayerService.getById(ownerId) } returns account
         val world = BaseWorld(
@@ -80,7 +78,7 @@ class BaseWorldRouteTest {
         coEvery { service.listByOwner(ownerUuid) } returns Result.success(listOf(world))
         application { installBaseWorldTestApp(service) }
 
-        val token = JwtService.generateToken(ownerId)
+        val token = TestAccountJwt.token
         val createResponse = client.post("/baseworld") {
             bearerAuth(token)
             contentType(ContentType.Application.Json)
@@ -106,13 +104,13 @@ class BaseWorldRouteTest {
 
     @Test
     fun `get and delete are owner scoped and malformed id is a parameter error`() = testApplication {
-        val ownerId = ObjectId("00112233445566778899aabb")
-        val ownerUuid = ownerId.toUUID()
+        val ownerId = TestAccountJwt.oid
+        val ownerUuid = TestAccountJwt.uuid
         val worldId = UUID.fromString("018f0c44-2d1f-7abc-8def-1234567890ab")
         coEvery { service.findById(ownerUuid, worldId) } returns Result.success(null)
         coEvery { service.delete(ownerUuid, worldId) } returns Result.success(false)
         application { installBaseWorldTestApp(service) }
-        val token = JwtService.generateToken(ownerId)
+        val token = TestAccountJwt.token
 
         val missing = client.get("/baseworld/$worldId") { bearerAuth(token) }
         assertEquals(HttpStatusCode.OK, missing.status)
@@ -132,12 +130,12 @@ class BaseWorldRouteTest {
 
     @Test
     fun `service failures are not converted into successful responses`() = testApplication {
-        val ownerId = ObjectId("00112233445566778899aabb")
+        val ownerId = TestAccountJwt.oid
         coEvery { service.listReleased() } returns Result.failure(IllegalStateException("database unavailable"))
         application { installBaseWorldTestApp(service) }
 
         val response = client.get("/baseworld") {
-            bearerAuth(JwtService.generateToken(ownerId))
+            bearerAuth(TestAccountJwt.token)
         }
         assertEquals(HttpStatusCode.OK, response.status)
         assertTrue(response.bodyAsText().contains("\"code\":-500"))
@@ -145,7 +143,7 @@ class BaseWorldRouteTest {
 
     @Test
     fun `upload routes pass authenticated owner, session id, part headers and body`() = testApplication {
-        val ownerId = ObjectId("00112233445566778899aabb").toUUID()
+        val ownerId = TestAccountJwt.uuid
         val worldId = UUID.fromString("018f0c44-2d1f-7abc-8def-1234567890ab")
         val uploadId = UUID.fromString("018f0c44-2d1f-7abc-8def-1234567890ac")
         val sha1 = "0123456789012345678901234567890123456789"
@@ -156,7 +154,7 @@ class BaseWorldRouteTest {
         coEvery { service.uploadPart(ownerId, worldId, uploadId, 0, 3, sha1, any()) } returns Result.success(Unit)
         coEvery { service.completeUpload(ownerId, worldId, uploadId) } returns Result.success(vo)
         application { installBaseWorldTestApp(service) }
-        val token = JwtService.generateToken(ObjectId("00112233445566778899aabb"))
+        val token = TestAccountJwt.token
 
         assertEquals(HttpStatusCode.OK, client.post("/baseworld/$worldId/upload") {
             bearerAuth(token)
@@ -189,10 +187,7 @@ class BaseWorldRouteTest {
             }
         }
         install(Authentication) {
-            jwt("auth-jwt") {
-                verifier(JwtService.verifier)
-                validate { JWTPrincipal(it.payload) }
-            }
+            accountJwt(TestAccountJwt.verifier()) { true }
         }
         install(Koin) {
             modules(module {

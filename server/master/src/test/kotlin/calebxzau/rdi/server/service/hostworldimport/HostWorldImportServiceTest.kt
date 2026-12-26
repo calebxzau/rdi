@@ -171,6 +171,18 @@ class HostWorldImportServiceTest {
     }
 
     @Test
+    fun missingAccountDuringUploadFailsBeforeTheSwap() = runBlocking {
+        val host = access.addHost()
+        access.worldFile(host, "level.dat").writeText("old world")
+        upload(host, archive(level()), members = listOf(friend))
+        access.accounts.remove(friend)
+
+        assertFailsWith<RequestError> { runTasks() }
+        assertEquals("old world", access.worldFile(host, "level.dat").readText())
+        assertTrue(mails.single().second.contains("部分玩家账号不存在"))
+    }
+
+    @Test
     fun ownerChangeDuringUploadFailsBeforeTheSwap() = runBlocking {
         val host = access.addHost()
         access.worldFile(host, "level.dat").writeText("old world")

@@ -9,7 +9,6 @@ import calebxzhou.rdi.master.net.uid
 import calebxzau.rdi.common.logging.Loggers
 import calebxzhou.rdi.common.serdesJson
 import calebxzhou.rdi.common.model.ChatMsg
-import calebxzhou.rdi.common.util.objectId
 import calebxzhou.rdi.master.model.RChatMessage
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.Sorts
@@ -123,12 +122,17 @@ object ChatService {
     suspend fun recordGameChat(chatMessage: RChatMessage) {
         val normalized = chatMessage.content.trim()
         if (normalized.isEmpty()) return
-        val uid = runCatching { UUID.fromString(chatMessage.playerId).objectId }.getOrNull()
-            ?: runCatching { ObjectId(chatMessage.playerId) }.getOrNull()
-            ?: run {
-                lgr.warn { "游戏聊天玩家ID格式错误: ${chatMessage.playerId}" }
+        val id = chatMessage.playerId
+        val player = if (ObjectId.isValid(id)) {
+            PlayerService.getById(ObjectId(id))
+        } else {
+            val uuid = runCatching { UUID.fromString(id) }.getOrElse {
+                lgr.warn { "游戏聊天玩家ID格式错误: $id" }
                 return
             }
+            PlayerService.getByUuid(uuid)
+        }
+        val uid = player?._id ?: return
         val message = ChatMsg(uid = uid, content = normalized, global = chatMessage.global)
         dbcl.insertOne(message)
     }

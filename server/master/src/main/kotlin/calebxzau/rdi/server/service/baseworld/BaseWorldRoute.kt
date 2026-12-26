@@ -4,11 +4,10 @@ import calebxzau.rdi.common.model.BaseWorld
 import calebxzau.rdi.common.model.BaseWorldUploadSessionCreateDto
 import calebxzhou.rdi.common.model.isDav
 import calebxzhou.rdi.common.exception.RequestError
-import calebxzhou.rdi.common.util.toUUID
 import calebxzhou.rdi.master.exception.ParamError
 import calebxzhou.rdi.master.net.ok
 import calebxzhou.rdi.master.net.response
-import calebxzhou.rdi.master.net.uid
+import calebxzhou.rdi.master.net.accountUuid
 import calebxzhou.rdi.master.service.player
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
@@ -27,7 +26,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
     get {
         val myOnly = call.request.queryParameters["myOnly"]?.equals("true", ignoreCase = true) == true
         val worlds = if (myOnly) {
-            call.baseWorldService().listByOwner(call.uid.toUUID())
+            call.baseWorldService().listByOwner(call.accountUuid)
         } else {
             call.baseWorldService().listReleased()
         }
@@ -39,7 +38,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
         response(
             data = call.baseWorldService().create(
                 owner = account,
-                ownerId = account._id.toUUID(),
+                ownerId = call.accountUuid,
                 name = dto.name,
                 levelType = dto.levelType,
                 generatorSettings = dto.generatorSettings,
@@ -51,13 +50,13 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
     route("/{baseWorldId}") {
         get {
             val world = call.baseWorldService()
-                .findById(call.uid.toUUID(), call.baseWorldId())
+                .findById(call.accountUuid, call.baseWorldId())
                 .getOrThrow()
                 ?: throw RequestError("地图模板不存在")
             response(data = world)
         }
         delete {
-            if (!call.baseWorldService().delete(call.uid.toUUID(), call.baseWorldId()).getOrThrow()) {
+            if (!call.baseWorldService().delete(call.accountUuid, call.baseWorldId()).getOrThrow()) {
                 throw RequestError("地图模板不存在")
             }
             ok()
@@ -66,7 +65,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
             val player = call.player()
             response(
                 data = call.baseWorldService().rename(
-                    requesterId = player._id.toUUID(),
+                    requesterId = call.accountUuid,
                     id = call.baseWorldId(),
                     name = call.receive<BaseWorld.NameUpdateDto>().name,
                     isDav = player.isDav,
@@ -77,7 +76,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
             post {
                 response(
                     data = call.baseWorldService().createUpload(
-                        ownerId = call.uid.toUUID(),
+                        ownerId = call.accountUuid,
                         worldId = call.baseWorldId(),
                         dto = call.receive<BaseWorldUploadSessionCreateDto>(),
                     ).getOrThrow()
@@ -87,7 +86,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
                 get {
                     response(
                         data = call.baseWorldService().uploadStatus(
-                            call.uid.toUUID(),
+                            call.accountUuid,
                             call.baseWorldId(),
                             call.uploadId(),
                         ).getOrThrow()
@@ -95,7 +94,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
                 }
                 delete {
                     call.baseWorldService().cancelUpload(
-                        call.uid.toUUID(),
+                        call.accountUuid,
                         call.baseWorldId(),
                         call.uploadId(),
                     ).getOrThrow()
@@ -107,7 +106,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
                     val length = lengthHeader?.toLongOrNull()
                         ?: if (lengthHeader == null) null else throw ParamError("分片长度不正确")
                     call.baseWorldService().uploadPart(
-                        ownerId = call.uid.toUUID(),
+                        ownerId = call.accountUuid,
                         worldId = call.baseWorldId(),
                         uploadId = call.uploadId(),
                         index = call.partIndex(),
@@ -120,7 +119,7 @@ fun Route.baseWorldRoutes() = route("/baseworld") {
                 post("/complete") {
                     response(
                         data = call.baseWorldService().completeUpload(
-                            call.uid.toUUID(),
+                            call.accountUuid,
                             call.baseWorldId(),
                             call.uploadId(),
                         ).getOrThrow()

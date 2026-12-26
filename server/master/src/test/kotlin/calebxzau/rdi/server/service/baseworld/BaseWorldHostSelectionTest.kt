@@ -35,7 +35,7 @@ class BaseWorldHostSelectionTest {
             val account = mockk<PgAccountRepo>()
             val repository = mockk<PgBaseWorldRepo>()
             var created: BaseWorld? = null
-            every { account.lock(owner) } returns true
+            every { account.lockForBaseWorldCreate(owner) } returns RAccount.DEFAULT
             every { repository.countByOwner(owner) } returns 0L
             every { repository.create(any(), owner, any(), any(), any(), any()) } answers {
                 world(owner).copy(id = firstArg()).also { created = it }
@@ -105,7 +105,7 @@ class BaseWorldHostSelectionTest {
             val owner = UUID.randomUUID()
             val account = mockk<PgAccountRepo>()
             val repository = mockk<PgBaseWorldRepo>()
-            every { account.lock(owner) } returns true
+            every { account.lockForBaseWorldCreate(owner) } returns RAccount.DEFAULT
             every { repository.countByOwner(owner) } returns 0L
             every { repository.create(any(), owner, any(), any(), any(), any()) } throws IllegalStateException("insert failed")
             val database = mockk<DatabaseProvider>()
@@ -132,7 +132,7 @@ class BaseWorldHostSelectionTest {
         val repository = mockk<PgBaseWorldRepo>()
         val account = mockk<PgAccountRepo>()
         var count = 0L
-        every { account.lock(owner) } returns true
+        every { account.lockForBaseWorldCreate(owner) } returns RAccount.DEFAULT
         every { repository.countByOwner(owner) } answers { count }
         every { repository.create(owner, any(), any(), any(), any()) } answers {
             count++
