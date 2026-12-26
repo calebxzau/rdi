@@ -113,6 +113,10 @@ internal class DmJoinScreen(
                             return@runCatching null
                         }
                         val detail = checkMods(client, id, host).detail
+                        if (host.modpackSource == "v2" && detail != null) {
+                            update(token, "房间已锁定整合包修订，请先修复再接管。$detail")
+                            return@runCatching null
+                        }
                         update(token, if (detail == null) {
                             "房主当前离线，可以接管房间，由你来当房主"
                         } else {
@@ -189,6 +193,8 @@ internal class DmJoinScreen(
         val difference = mods.difference ?: return null
         return when {
             difference.missing.isNotEmpty() -> "你的整合包缺少房间需要的Mod，无法加入。${mods.detail}"
+            difference.changed.isNotEmpty() && host.modpackSource == "v2" ->
+                "房间已锁定整合包修订，请先修复再加入。${mods.detail}"
             difference.changed.isNotEmpty() && acceptedMods != host.modFingerprint -> {
                 acceptedMods = host.modFingerprint
                 "这些Mod和房间里的版本不同，可能无法进入，再点一次「${joinLabel}」继续。${mods.detail}"

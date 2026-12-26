@@ -10,6 +10,8 @@ use std::{
 pub struct Settings {
     pub database: Database,
     pub master: Master,
+    #[serde(default)]
+    pub modpack: Modpack,
     pub gateway: Gateway,
     pub auth: Auth,
     pub tls: Option<Tls>,
@@ -25,6 +27,32 @@ pub struct Database {
     pub name: String,
     pub username: String,
     pub password: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Modpack {
+    pub data_dir: PathBuf,
+    pub min_free_mib: u64,
+    pub admins: Vec<String>,
+}
+
+impl Default for Modpack {
+    fn default() -> Self {
+        Self {
+            data_dir: "./modpack".into(),
+            min_free_mib: 10240,
+            admins: Vec::new(),
+        }
+    }
+}
+
+impl Modpack {
+    pub fn min_free_bytes(&self) -> Result<u64> {
+        self.min_free_mib
+            .checked_mul(1024 * 1024)
+            .context("modpack.min_free_mib overflow")
+    }
 }
 
 #[derive(Deserialize)]
@@ -181,6 +209,21 @@ impl Settings {
                 "empty gateway node filter"
             );
         }
+        ensure!(
+            !s.modpack.data_dir.as_os_str().is_empty(),
+            "empty modpack.data_dir"
+        );
+        s.modpack.min_free_bytes()?;
+        ensure!(
+            s.modpack.admins.iter().all(|id| {
+                id.len() == 36
+                    && id.bytes().enumerate().all(|(i, b)| match i {
+                        8 | 13 | 18 | 23 => b == b'-',
+                        _ => b.is_ascii_hexdigit(),
+                    })
+            }),
+            "invalid modpack.admins UUID"
+        );
         let db = &s.database;
         ensure!(
             !db.host.trim().is_empty()
@@ -282,6 +325,50 @@ mod tests {
         assert!(Settings::parse(&config.replace("id = 1", "id = 0")).is_err());
         assert!(Settings::parse(&config.replace("22, 23", "22, 24")).is_err());
         assert!(Settings::parse(&config.replace("provinces = []", "provinces = ['']")).is_err());
+    }
+
+    #[test]
+    fn modpack_settings_default_independently() {
+        let config = example();
+        let base = config.replace(
+            "[modpack]\ndata_dir = './modpack'\nmin_free_mib = 10240\n",
+            "",
+        );
+        for suffix in [
+            "",
+            "[modpack]",
+            "[modpack]\ndata_dir='/srv/packs'",
+            "[modpack]\nmin_free_mib=0",
+        ] {
+            let settings = Settings::parse(&format!("{base}{suffix}")).unwrap();
+            assert_eq!(
+                settings.modpack.data_dir,
+                Path::new(if suffix.contains("data_dir") {
+                    "/srv/packs"
+                } else {
+                    "./modpack"
+                })
+            );
+            assert_eq!(
+                settings.modpack.min_free_bytes().unwrap(),
+                if suffix.contains("min_free") {
+                    0
+                } else {
+                    10 * 1024 * 1024 * 1024
+                }
+            );
+        }
+        let admin = "12345678-9abc-7def-8123-456789abcdef";
+        let settings = Settings::parse(&format!("{base}[modpack]\nadmins=['{admin}']")).unwrap();
+        assert_eq!(settings.modpack.admins, [admin]);
+        for field in [
+            "admins=['invalid']",
+            "data_dir=''",
+            "min_free_mib=9223372036854775807",
+            "unknown=0",
+        ] {
+            assert!(Settings::parse(&format!("{base}[modpack]\n{field}")).is_err());
+        }
     }
 
     #[test]
