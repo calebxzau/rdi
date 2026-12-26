@@ -5,7 +5,7 @@ fn deps(prefer_mirror: bool, root: &Path) -> Deps {
     Deps {
         downloader: Downloader { http: reqwest::Client::new() },
         server_base: Some("https://rdi.example:65331".into()),
-        auth_headers: std::sync::Arc::new(|_| Default::default()),
+        auth_server: None,
         prefer_mirror,
         mc_dir: root.to_path_buf(),
         java: "java".into(),

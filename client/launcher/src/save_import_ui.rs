@@ -168,7 +168,7 @@ impl SaveImportUi {
 
     fn me(&self) -> Option<Me> {
         let api = self.api.as_ref()?;
-        Some(Me { id: api.uid().ok()?, name: api.account_name.clone(), is_dav: api.is_dav })
+        Some(Me { id: api.uid().ok()?, uuid: api.account_uuid().ok()?, name: api.account_name(), is_dav: api.is_dav() })
     }
 
     fn flow(&mut self) -> Option<&mut Flow> {
@@ -402,7 +402,7 @@ impl SaveImportUi {
                     Some(record) => record,
                     None => {
                         let saves = service::host_saves_dir(&deps, &host).await?;
-                        let rdi_uuid = Uuid::parse_str(&crate::play::room::uuid_of(&me.id)?)?;
+                        let rdi_uuid = me.uuid;
                         let (progress_tx, progress_host) = (tx.clone(), host.clone());
                         let h = host.clone();
                         let record = tokio::task::spawn_blocking(move || {
@@ -570,7 +570,7 @@ impl SaveImportUi {
                         None
                     }
                 };
-                Ok((Target { account_id: found.id, name: found.name, source: TargetSource::Qq }, head))
+                Ok((Target { account_id: found.id, uuid: found.uuid, name: found.name, source: TargetSource::Qq }, head))
             }
             .await;
             let _ = tx.send(Reply::Qq(epoch, result));

@@ -151,7 +151,7 @@ pub async fn build_mod(http: &reqwest::Client, repo: &Repo, asset: &Asset, side:
         }
         Ok(())
     };
-    let source = Source { url: asset.url.clone(), headers: Default::default() };
+    let source = Source { url: asset.url.clone(), ..Default::default() };
     let known = (asset.size > 0).then_some(asset.size);
     Downloader { http: http.clone() }.download(&[source], &jar, known, cancel, &validate, &|_| {}).await?;
     let (mod_id, hash) = {

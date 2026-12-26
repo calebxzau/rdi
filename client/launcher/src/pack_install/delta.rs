@@ -73,7 +73,7 @@ pub(super) fn fetch(deps: &Deps, base: &str, batch: &[&FileEntry], tmp: &Path, c
             .http
             .post(&url)
             .timeout(std::time::Duration::from_secs(600))
-            .headers(deps.server.auth_headers(&url)?)
+            .headers(deps.server.current_auth_headers(&url).await?)
             .json(&serde_json::json!({"sha1s":hashes}))
             .send()
             .await?;

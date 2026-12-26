@@ -12,7 +12,7 @@ use crate::{
     images,
     member_figures::Figures,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rdi_renderer::scene::player::Appearance;
 use serde_json::Value;
 use slint::ComponentHandle;
@@ -42,7 +42,6 @@ enum Reply {
     /// The account the server sent after a profile change or a binding.
     Refreshed(u64, Purpose, Result<Value>),
     /// The saved QQ number of an account id.
-    Qq(String, String),
     /// The account's skin and cape for the 3D player.
     Appearance(u64, String, Result<Appearance>),
 }
@@ -129,21 +128,10 @@ impl AccountUi {
         if let Some(api) = &api {
             self.me = Me {
                 id: api.uid().unwrap_or_default(),
-                name: api.account_name.clone(),
-                qq: String::new(),
-                bound: api.has_msid,
+                name: api.account_name(),
+                qq: api.server().profile().qq,
+                bound: api.has_msid(),
             };
-            let (tx, id) = (self.tx.clone(), self.me.id.clone());
-            self.runtime.spawn(async move {
-                let key = id.clone();
-                let qq = tokio::task::spawn_blocking(move || {
-                    let credentials = crate::credentials::Credentials::load(&crate::credentials::file());
-                    credentials.login_infos.get(&id).map(|info| info.qq.clone()).unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default();
-                let _ = tx.send(Reply::Qq(key, qq));
-            });
         }
         self.api = api;
         self.figure_epoch += 1;
@@ -495,13 +483,11 @@ impl AccountUi {
         }
         g.set_busy(true);
         g.set_error("".into());
-        let (tx, epoch, base, uid) = (self.tx.clone(), self.epoch, self.base.clone(), self.me.id.clone());
+        let (tx, epoch) = (self.tx.clone(), self.epoch);
         self.runtime.spawn(async move {
             let result = async {
                 requests::bind(&api, &msa).await.map_err(|e| anyhow::anyhow!("绑定失败：{e:#}，请重试"))?;
-                let pwd = tokio::task::spawn_blocking(move || requests::saved_password(&uid)).await??;
-                let uid = api.uid()?;
-                requests::refresh_saved(&base, &uid, &pwd).await.map_err(|e| anyhow::anyhow!("重新登录失败：{e:#}"))
+                api.server().refresh_profile(None).await.context("绑定成功，资料刷新失败")
             }
             .await;
             let _ = tx.send(Reply::Refreshed(epoch, Purpose::Bind, result));
@@ -521,15 +507,14 @@ impl AccountUi {
         }
         g.set_profile_busy(true);
         g.set_profile_error("".into());
-        let (tx, epoch, base, uid, current) = (self.tx.clone(), self.epoch, self.base.clone(), self.me.id.clone(), self.me.name.clone());
+        let (tx, epoch, current) = (self.tx.clone(), self.epoch, self.me.name.clone());
         self.runtime.spawn(async move {
             let result = async {
-                let saved = tokio::task::spawn_blocking(move || requests::saved_password(&uid)).await??;
+                let saved = api.server().store().saved(&api.uid()?)?.pwd;
                 let name_change = (name != current).then_some(name.as_str());
                 let pwd_change = (!pwd.is_empty() && pwd != saved).then_some(pwd.as_str());
                 requests::change_profile(&api, name_change, pwd_change).await?;
-                let login_pwd = if pwd.is_empty() { saved } else { pwd.clone() };
-                requests::refresh_saved(&base, &api.uid()?, &login_pwd).await
+                api.server().refresh_profile(pwd_change).await
             }
             .await;
             let _ = tx.send(Reply::Refreshed(epoch, Purpose::Profile, result.map_err(|e| anyhow::anyhow!("修改失败:{e:#}"))));
@@ -640,12 +625,6 @@ impl AccountUi {
                     }
                     Err(error) if purpose == Purpose::Bind => g.set_error(text(&error).into()),
                     Err(error) => g.set_profile_error(text(&error).into()),
-                }
-            }
-            Reply::Qq(id, qq) if id == self.me.id => {
-                self.me.qq = qq;
-                if account(ui).get_screen() == 1 {
-                    self.show_me(ui);
                 }
             }
             Reply::Appearance(epoch, uid, result) if epoch == self.figure_epoch => match result {

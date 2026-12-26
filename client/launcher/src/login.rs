@@ -15,6 +15,7 @@ struct Account {
     id: String,
     account: String,
     name: String,
+    needs_password: bool,
 }
 #[derive(Default)]
 struct Accounts {
@@ -28,17 +29,21 @@ struct Accounts {
 impl Accounts {
     fn of(credentials: &Credentials, signed_out: bool) -> Self {
         let entries = credentials.sorted();
-        let last_id = entries.first().map(|(id, _)| (*id).clone());
+        let current = entries.iter().find(|(_, info)| credentials.current_uuid.as_ref() == Some(&info.uuid));
+        let last_id = current.or_else(|| entries.first()).map(|(id, _)| (*id).clone());
+        let needs_password = last_id.as_ref().and_then(|id| credentials.login_infos.get(id))
+            .is_some_and(|info| info.needs_password);
         Self {
             accounts: entries
                 .into_iter()
                 .map(|(id, info)| Account {
                     id: id.clone(),
                     account: info.qq.clone(),
+                    needs_password: info.needs_password,
                     name: info.name.clone().unwrap_or_else(|| "RDI玩家".into()),
                 })
                 .collect(),
-            auto_login_id: if credentials.auto_login_disabled || signed_out {
+            auto_login_id: if credentials.auto_login_disabled || signed_out || needs_password {
                 None
             } else {
                 last_id.clone()
@@ -98,6 +103,12 @@ impl LoginUi {
                 s.borrow().select(id.as_str());
             }
         });
+        let weak = Rc::downgrade(&state);
+        ui.on_login_remove(move |id| {
+            if let Some(s) = weak.upgrade() {
+                s.borrow_mut().remove(id.to_string());
+            }
+        });
         state
     }
     fn show(&mut self) {
@@ -114,51 +125,51 @@ impl LoginUi {
             return;
         }
         self.show();
+        let base = self.base.clone();
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
-            let result = tokio::task::spawn_blocking(|| {
-                Ok(Accounts::of(
-                    &Credentials::load(&crate::credentials::file()),
-                    false,
-                ))
+            let result = tokio::task::spawn_blocking(move || {
+                let server = ServerApi::new(base)?;
+                let notice = server.import_legacy().err().map(|error| format!("{error:#}"));
+                let mut accounts = Accounts::of(&server.store().load()?, false);
+                accounts.notice = notice;
+                Ok(accounts)
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));
             let _ = tx.send(Event::Ready(result));
         });
     }
+
+    fn remove(&mut self, id: String) {
+        if self.busy || !self.accounts.iter().any(|a| a.id == id) { return; }
+        self.show();
+        let tx = self.tx.clone();
+        let base = self.base.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let store = ServerApi::new(base)?.store();
+                clear_msa(&id)?;
+                store.remove(&id)?;
+                Ok(Accounts::of(&store.load()?, true))
+            }).await.unwrap_or_else(|error| Err(error.into()));
+            let _ = tx.send(Event::Ready(result));
+        });
+    }
+
     pub fn sign_out(&mut self, api: Client) {
         self.show();
+        api.server().logout();
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                // Compose's sessions and Rust's own (J5c C2) are both forgotten.
-                let clear_notice = api
-                    .uid()
-                    .and_then(|uid| {
-                        crate::msa_sessions::clear(
-                            &crate::paths::data_dir().join("msa_sessions.json"),
-                            &uid,
-                        )?;
-                        crate::msa_play::clear(&crate::msa_play::path(), &uid)
-                    })
-                    .err()
-                    .map(|error| {
-                        tracing::error!(error=%format!("{error:#}"), "清除正版会话失败");
-                        "清除正版登录状态失败，请稍后重试".to_owned()
-                    });
-                drop(api);
-                let file = crate::credentials::file();
-                let notice = Credentials::disable_auto_login(&file).err().map(|error| {
-                    tracing::error!(error=%format!("{error:#}"), "保存退出状态失败");
-                    "保存退出状态失败，下次启动可能会自动登录".to_owned()
-                });
-                let mut accounts = Accounts::of(&Credentials::load(&file), true);
-                accounts.notice = clear_notice.or(notice);
+                let store = api.server().store();
+                let disabled = store.disable_auto_login();
+                let cleared = clear_msa(&api.uid()?);
+                let mut accounts = Accounts::of(&store.load()?, true);
+                accounts.notice = disabled.and(cleared).err().map(|error| format!("保存退出状态失败：{error:#}"));
                 Ok(accounts)
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.into()));
+            }).await.unwrap_or_else(|error| Err(error.into()));
             let _ = tx.send(Event::Ready(result));
         });
     }
@@ -171,7 +182,11 @@ impl LoginUi {
         {
             ui.set_login_account(account.account.clone().into());
             ui.set_login_password("".into());
-            ui.set_login_saved_id(account.id.clone().into());
+            ui.set_login_saved_id(if account.needs_password { "".into() } else { account.id.clone().into() });
+            if account.needs_password {
+                ui.set_login_account(account.id.clone().into());
+                ui.set_action_error("请重新输入密码".into());
+            }
         }
     }
     fn submit(&mut self) {
@@ -190,28 +205,30 @@ impl LoginUi {
         }
         self.busy = true;
         ui.set_login_busy(true);
+        ui.set_login_password("".into());
         let tx = self.tx.clone();
         let base = self.base.clone();
         let monitors = hwspec::monitors(&ui);
         self.runtime.spawn(async move {
             let result = async {
-                let (account, password) = if saved.is_empty() {
-                    (account, password)
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        Credentials::saved(&crate::credentials::file(), &saved)
-                    })
-                    .await??
-                };
                 let mut server = ServerApi::new(base)?;
-                let session = server
-                    .login(&account, &password, hwspec::get(monitors).await)
-                    .await?;
-                let account = session.account.clone();
-                tokio::task::spawn_blocking(move || {
-                    Credentials::save_account(&crate::credentials::file(), &account)
-                })
-                .await??;
+                let spec = hwspec::get(monitors).await;
+                let (session, password) = if saved.is_empty() {
+                    (server.login(&account, &password, spec).await?, password)
+                } else {
+                    let info = server.store().saved(&saved)?;
+                    match server.login_saved(&saved, &info, spec).await {
+                        Ok(session) => (session, info.pwd),
+                        Err(error) => {
+                            if error.to_string() == crate::api::server::INVALID_PASSWORD {
+                                server.store().needs_password(info.uuid.parse()?)?;
+                            }
+                            return Err(error);
+                        }
+                    }
+                };
+                server.save_login(&session, &password)?;
+                server.start_renewal();
                 Client::connect(server, session).await
             }
             .await;
@@ -237,6 +254,7 @@ impl LoginUi {
                             .collect::<Vec<_>>(),
                     );
                     self.accounts = accounts.accounts;
+                    ui.set_login_account("".into());
                     if let Some(id) = accounts.last_id {
                         self.select(&id);
                     }
@@ -265,12 +283,24 @@ impl LoginUi {
                 }
                 Event::Ready(Err(error)) | Event::Authenticated(Err(error)) => {
                     ui.set_login_visible(true);
+                    ui.set_login_password("".into());
+                    if error.to_string() == crate::api::server::INVALID_PASSWORD {
+                        let id = ui.get_login_saved_id();
+                        if !id.is_empty() { ui.set_login_account(id); }
+                        ui.set_login_saved_id("".into());
+                    }
                     ui.set_action_error(format!("{error:#}").into());
                 }
             }
         }
         self.authenticated.take()
     }
+}
+
+fn clear_msa(id: &str) -> Result<()> {
+    let old = crate::msa_sessions::clear(&crate::paths::data_dir().join("msa_sessions.json"), id);
+    let game = crate::msa_play::clear(&crate::msa_play::path(), id);
+    old.and(game).map_err(|_| anyhow::anyhow!("清除正版会话失败，请稍后重试"))
 }
 
 #[cfg(test)]

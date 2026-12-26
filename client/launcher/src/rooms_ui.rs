@@ -163,8 +163,7 @@ async fn member(api: &Client, uid: &str) -> Result<(String, image::RgbaImage, Ap
 /// A player's name and head from the cache: 「…」 while the request runs, 「未知玩家」 for a
 /// missing id. A failed request is cached as 「未知玩家」 by `Reply::Player`.
 fn dm_member_key(member: &crate::api::dm::Member) -> String {
-    let uuid = member.id.to_string();
-    uuid_object_id(&uuid).unwrap_or(uuid)
+    member.id.to_string()
 }
 
 fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, fallback: &slint::Image) -> (String, slint::Image) {
@@ -174,8 +173,8 @@ fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, f
     players.get(uid).cloned().unwrap_or_else(|| ("…".into(), fallback.clone()))
 }
 
-/// Kotlin `UUID.toObjectId`: an ObjectId-derived UUID holds the 12 id bytes and four zero bytes.
-/// `None` for any other UUID, where Compose's `objectId` would throw.
+/// Legacy modpack IDs in DM use an ObjectId followed by four zero bytes.
+/// Account UUIDs must be resolved through /player/infos.
 pub(crate) fn uuid_object_id(uuid: &str) -> Option<String> {
     let hex: String = uuid.trim().chars().filter(|c| *c != '-').collect::<String>().to_lowercase();
     if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) || &hex[24..] != "00000000" {
@@ -184,11 +183,33 @@ pub(crate) fn uuid_object_id(uuid: &str) -> Option<String> {
     Some(hex[..24].to_owned())
 }
 
-/// `BaseWorldCard`: the template's name and its author (`HeadButton(ownerId.objectId)`).
+/// Template owners are keyed by UUID after a batch lookup.
 fn world_row(world: &BaseWorld, players: &HashMap<String, (String, slint::Image)>, fallback: &slint::Image) -> RoomWorld {
-    let owner = uuid_object_id(&world.owner_id).unwrap_or_default();
+    let owner = uuid::Uuid::parse_str(&world.owner_id).map(|id| id.to_string()).unwrap_or_default();
     let (owner_name, owner_head) = cached_player(players, &owner, fallback);
     RoomWorld { id: world.id.as_str().into(), name: world.name.as_str().into(), owner_name: owner_name.into(), owner_head }
+}
+
+fn request_owners(
+    api: Client,
+    runtime: &tokio::runtime::Handle,
+    owners: Vec<uuid::Uuid>,
+    tx: mpsc::Sender<Reply>,
+) {
+    if owners.is_empty() { return; }
+    runtime.spawn(async move {
+        let ids = api.player_ids(owners.iter().copied()).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "地图模板作者查询失败");
+            HashMap::new()
+        });
+        for uuid in owners {
+            let result = match ids.get(&uuid) {
+                Some(uid) => player(&api, uid).await,
+                None => Err(anyhow::anyhow!("未知玩家")),
+            };
+            let _ = tx.send(Reply::Player(uuid.to_string(), result));
+        }
+    });
 }
 
 impl RoomsUi {
@@ -338,7 +359,7 @@ impl RoomsUi {
 
     fn me(&self) -> Option<(String, bool)> {
         let api = self.api.as_ref()?;
-        Some((api.uid().ok()?, api.is_dav))
+        Some((api.uid().ok()?, api.is_dav()))
     }
 
     fn alert(&mut self, ui: &AppWindow, title: &str, text: &str, after: AfterAlert) {
@@ -605,12 +626,12 @@ impl RoomsUi {
     }
 
     fn dm_member_menu(&self, member: &crate::api::dm::Member, owner: bool) -> Vec<MenuEntry> {
-        let me = self.api.as_ref().and_then(|api| api.uid().ok()).and_then(|uid| crate::play::room::uuid_of(&uid).ok());
+        let me = self.api.as_ref().and_then(|api| api.account_uuid().ok());
         if member.role == crate::api::dm::Role::Owner {
             Vec::new()
         } else if owner {
             vec![MenuEntry::Kick]
-        } else if me.as_deref() == Some(member.id.to_string().as_str()) {
+        } else if me == Some(member.id) {
             vec![MenuEntry::Quit]
         } else {
             Vec::new()
@@ -949,7 +970,7 @@ impl RoomsUi {
         if self.detail.is_none() {
             return;
         }
-        let form = FormState::edit(&me, &api.account_name, &self.host);
+        let form = FormState::edit(&me, &api.account_name(), &self.host);
         self.start_form(ui, form);
         let (epoch, tx, host) = (self.form_epoch, self.tx.clone(), self.host.clone());
         self.runtime.spawn(async move {
@@ -1012,10 +1033,10 @@ impl RoomsUi {
         g.set_world_loading(form.worlds_loading);
         g.set_world_error(form.worlds_error.clone().unwrap_or_default().into());
         let worlds: Vec<RoomWorld> = form.worlds.iter().map(|w| world_row(w, &self.players, &fallback)).collect();
-        let owners: Vec<String> = form
+        let owners: Vec<uuid::Uuid> = form
             .worlds
             .iter()
-            .filter_map(|w| uuid_object_id(&w.owner_id))
+            .filter_map(|w| uuid::Uuid::parse_str(&w.owner_id).ok())
             .collect();
         let draft = g.get_world_draft();
         g.set_world_can_confirm(!form.submitting && form.worlds.iter().any(|w| w.id == draft.as_str()));
@@ -1029,8 +1050,12 @@ impl RoomsUi {
         };
         sync_rows(&self.friend_rows, friends);
         sync_rows(&self.world_rows, worlds);
-        for id in ids.into_iter().chain(owners) {
+        for id in ids {
             self.request_player(&id);
+        }
+        let wanted = owners.into_iter().filter(|id| self.requested.insert(id.to_string())).collect();
+        if let Some(api) = self.api.clone() {
+            request_owners(api, &self.runtime, wanted, self.tx.clone());
         }
         if let Some((text, after)) = alert {
             self.alert(ui, "错误", &text, after);
@@ -1464,14 +1489,14 @@ mod tests {
         let fallback = slint::Image::default();
         let mut players = HashMap::new();
         players.insert("u1".to_string(), ("作者甲".to_string(), fallback.clone()));
-        players.insert("66a000000000000000000001".to_string(), ("作者甲".to_string(), fallback.clone()));
+        players.insert("66a00000-0000-0000-0000-000100000000".to_string(), ("作者甲".to_string(), fallback.clone()));
         let row = world_row(&world("66a00000-0000-0000-0000-000100000000"), &players, &fallback);
         assert_eq!((row.id.as_str(), row.name.as_str(), row.owner_name.as_str()), ("w1", "空岛模板", "作者甲"));
         let pending = world("66a00000-0000-0000-0000-000200000000");
         assert_eq!(world_row(&pending, &players, &fallback).owner_name.as_str(), "…", "request still running");
         assert_eq!(world_row(&world(" "), &players, &fallback).owner_name.as_str(), "未知玩家", "no owner id");
         let random = world("0192f3a4-5b6c-7d8e-9f00-112233445566");
-        assert_eq!(world_row(&random, &players, &fallback).owner_name.as_str(), "未知玩家", "not an ObjectId UUID");
+        assert_eq!(world_row(&random, &players, &fallback).owner_name.as_str(), "…", "UUIDv7 author lookup pending");
     }
 
     #[test]

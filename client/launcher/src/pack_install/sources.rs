@@ -33,7 +33,8 @@ fn request(deps: &Deps, path: &str, hash: &str, size: u64) -> Result<Request> {
         size: Some(size),
         digests: vec![digest(hash)?],
         sources: vec![Source {
-            headers: deps.server.auth_headers(&url)?,
+            server: Some(deps.server.clone()),
+            headers: Default::default(),
             url,
         }],
     })

@@ -417,7 +417,7 @@ impl Plaza {
             self.update_manage(&ui);
             self.reset_tools(&ui);
             ui.set_plaza_base_world_manage(false);
-            ui.set_plaza_base_worlds(self.api.as_ref().is_some_and(|a| a.has_msid));
+            ui.set_plaza_base_worlds(self.api.as_ref().is_some_and(|a| a.has_msid()));
         }
     }
 
@@ -462,7 +462,7 @@ impl Plaza {
     fn open_upload_guide(&self, ui: &AppWindow, target: upload_guide::Target) {
         ui.set_upload_guide_title(upload_guide::title(&target).into());
         ui.set_upload_guide_request(upload_guide::request(&target).into());
-        ui.set_upload_guide_allowed(upload_guide::allowed(self.api.as_ref().is_some_and(|a| a.has_msid)));
+        ui.set_upload_guide_allowed(upload_guide::allowed(self.api.as_ref().is_some_and(|a| a.has_msid())));
         ui.set_upload_guide(true);
     }
 
@@ -648,11 +648,11 @@ impl Plaza {
         let Some(version) = detail
             .versions
             .iter()
-            .find(|version| version.name == name && visible(version, &uid, api.is_dav || detail.author_id == uid))
+            .find(|version| version.name == name && visible(version, &uid, api.is_dav() || detail.author_id == uid))
         else {
             return;
         };
-        let manager = can_manage(version, &uid, api.is_dav, &detail.author_id);
+        let manager = can_manage(version, &uid, api.is_dav(), &detail.author_id);
         if open {
             self.manage = Manage::default();
             let g = ui.global::<PlazaEdit>();
@@ -837,7 +837,7 @@ impl Plaza {
     fn show_pack(&mut self, ui: &AppWindow, detail: Detail) -> Result<()> {
         let api = self.api.clone().context("请先登录")?;
         let uid = api.uid()?;
-        let is_author = author::is_author(&detail, &uid, api.is_dav);
+        let is_author = author::is_author(&detail, &uid, api.is_dav());
         self.show_tools(ui, is_author);
         let versions: Vec<_> = visible_versions(&detail, &uid, is_author).into_iter().map(Version::summary).collect();
         let minecraft = local_packs::mc_version_name(&detail.mc_ver).unwrap_or(&detail.mc_ver);

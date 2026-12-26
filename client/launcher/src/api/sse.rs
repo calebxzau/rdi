@@ -2,7 +2,7 @@
 //! client reads them. The caller decides when a stream is done; a closed or silent connection ends
 //! `ServerApi::sse` so the caller can reconnect or report it.
 use super::server::ServerApi;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,11 +69,11 @@ impl ServerApi {
     /// Reads `path` as an event stream until `on_event` returns false (`Ok(true)`), the server
     /// closes it (`Ok(false)`), or nothing arrives for `idle` (an error).
     pub async fn sse(&self, path: &str, idle: Duration, mut on_event: impl FnMut(Event) -> bool) -> Result<bool> {
-        let jwt = self.jwt().context("请先登录")?.to_owned();
+        let jwt = self.current_jwt().await?;
         let response = self
             .http
             .get(self.api_url(path))
-            .bearer_auth(jwt)
+            .bearer_auth(&jwt)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             // The client's 60s limit covers whole requests; a stream lives as long as its page.
             .timeout(Duration::from_secs(7 * 24 * 3600))
@@ -84,6 +84,11 @@ impl ServerApi {
                 anyhow::anyhow!("无法连接服务器 请检查网络连接")
             })?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.renew_after_401(&jwt).await?;
+            return Ok(false);
+        }
+        anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
         tracing::info!(path, status = status.as_u16(), "服务器事件流");
         if !status.is_success() {
             let body = response.bytes().await.unwrap_or_default();

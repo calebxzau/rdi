@@ -15,6 +15,7 @@ export component LoginScreen inherits GlassSurface {
     in-out property <bool> history;
     callback submit();
     callback select(string);
+    callback remove(string);
     callback register();
     callback forgot();
     tint: #ffffffb0;
@@ -53,7 +54,11 @@ export component LoginScreen inherits GlassSurface {
             width: min(account-box.width, 280px); height: min(220px, max(44px, root.accounts.length * 44px)); background: #f0f5eaff; border-radius: 12px; border-width: 1px; border-color: #c4c8bc;
             if root.accounts.length == 0: GlassButton { height: 44px; width: parent.width; label: "暂无历史账号"; clicked => {root.history = false;} }
             ListView { visible: root.accounts.length > 0;
-                for account in root.accounts: GlassButton { height: 44px; label: account.label; clicked => {root.select(account.id); root.history = false;} }
+                for account in root.accounts: HorizontalLayout {
+                    height: 44px;
+                    GlassButton { horizontal-stretch: 1; label: account.label; clicked => {root.select(account.id); root.history = false;} }
+                    CircleIconButton { glyph: "\u{f1f8}"; hint: "移除本机账号"; accessible-label: "移除本机账号"; clicked => {root.history = false; root.remove(account.id);} }
+                }
             }
         }
     }

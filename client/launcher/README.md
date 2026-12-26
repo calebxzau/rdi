@@ -17,13 +17,14 @@ From WSL, wrap the same commands in `pwsh.exe -NoProfile -Command "..."`; don't 
 WSL toolchain.
 
 Without both account variables (always in the release layout), the launcher opens the login page and uses saved-account
-prefill/auto-login settings. Rust reads saved passwords from the Compose-compatible account file; they never reach Slint properties.
+prefill/auto-login settings. The launcher stores saved passwords as plain text in data.db. Saved passwords stay in Rust.
+Sign-out disables automatic login. Use 移除本机账号 on the login screen to remove a saved account.
 
 ### Launcher database
 
 The Rust launcher manages `<data>/data.db` through [data_db.rs](src/data_db.rs). Startup holds
 `launcher.lock` and initializes the database before installation recovery. New profiles start
-at schema v6. An upgrade from v1–v5 runs in one transaction and keeps existing installation,
+at schema v8. An upgrade from v1–v7 runs in one transaction and keeps existing installation,
 scan, player cache and launch option rows. The application ID stays `0x524449`. Initialization
 errors are logged and the launcher leaves unrecognized or newer databases in place.
 
@@ -31,7 +32,11 @@ Schema v6 adds `mod_side_test_run` and `mod_side_history`. Each successful join 
 tested Mod list in one transaction, independent of publication or draft expiry. A history write
 failure is reported separately from the test result.
 
-Older launchers that require schema v5 reject v6. Before testing a downgrade, use an isolated
+Schema v8 adds local_account, local_account_state and local_account_import. The launcher imports
+the old local_credentials.json once for the production environment and verifies the saved rows
+before removing the file. Keep data.db and its SQLite journals private.
+
+Older launchers that require schema v5 reject v8. Before testing a downgrade, use an isolated
 `RDI_DATA_DIR` with a pre-upgrade copy. The updater does not roll back player data.
 Keep `protocol/fixtures/data_v5.db` unchanged for migration tests. Add future migrations to
 `src/data_db/` and append them to `MIGRATIONS` in version order.
@@ -62,6 +67,7 @@ entries with their sources and votes. Reuse never grants a passed test to a new 
 |---|---|
 | `RDI_PROTO_USR`, `RDI_PROTO_PWD` | Dev builds only: sign in with this account at once, before saved accounts. The release layout (`release-layout` feature) never reads them. Never commit them |
 | `RDI_PROTO_SERVER` | API base URL override, for a local test master; it also turns off node switching and public nodes |
+| `RDI_DM_SERVER` | Direct dm-master origin for authentication, profile and DM requests. Defaults to `https://rdi.calebxzhou.cn:15566` in production. Local tests can use an HTTP loopback origin. |
 | `RDI_DATA_DIR` | Launcher data directory; defaults to the install folder in the release layout and to `client/launcher/run` in dev builds |
 | `WGPU_BACKEND` | Overrides the forced DX12 backend on Windows (`vulkan`, `gl`), for comparisons only |
 | `WGPU_DX12_COMPILER` | `fxc` or `dxc` overrides the default shader compiler (the `dxcompiler.dll` beside the exe, then FXC), for comparisons only |

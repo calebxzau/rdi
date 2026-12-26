@@ -293,7 +293,7 @@ pub fn run_download(
     let archive = archive_path(saves, &ready.build_id);
     let result = (|| {
         let url = api.file_url(&format!("/host/{}/world-download/{}/file", segment(host)?, segment(&ready.build_id)?));
-        let source = Source { headers: api.auth_headers(&url)?, url };
+        let source = Source { server: Some(api.clone()), url, ..Default::default() };
         let known = u64::try_from(ready.bytes).ok().filter(|b| *b > 0);
         let validate = |file: &Path| check_sha1(file, &ready.sha1, cancel);
         let progress = |p: crate::download::Progress| {

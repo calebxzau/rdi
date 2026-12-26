@@ -633,8 +633,7 @@ impl FakeServer {
     }
 
     pub(crate) fn client(&self) -> crate::api::Client {
-        let mut server = crate::api::server::ServerApi::with_token(&self.url, "jwt");
-        server.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let server = crate::api::server::ServerApi::with_token(&self.url, "jwt").with_dm_origin(&self.url);
         let mut client = crate::api::Client::for_test(server, "66a000000000000000000001", "acc");
         client.test_dm_base = Some(self.url.clone());
         client
@@ -1046,8 +1045,8 @@ fn the_assistant_starts_by_itself_until_the_player_turns_it_off() {
 #[test]
 fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
     use crate::play::room::uuid_of;
-    let owner = uuid_of("66a000000000000000000001").unwrap();
-    let friend = uuid_of("66a000000000000000000002").unwrap();
+    let owner = "66a00000-0000-0000-0000-000100000000".to_owned();
+    let friend = "01a2ce8b-d541-7345-8abc-5f23ac19105f".to_owned();
     let host = "0193d3a4-1111-7000-8000-000000000001";
     let other = "0193d3a4-1111-7000-8000-000000000002";
     let dm = json!({"id":host, "name":"玩家世界", "state":"Offline", "creatorId":owner,

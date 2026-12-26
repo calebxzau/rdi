@@ -17,33 +17,75 @@ pub struct Client {
     dm_tickets: std::sync::Arc<dm::Tickets>,
     #[cfg(test)]
     pub(crate) test_dm_base: Option<String>,
-    pub is_dav: bool,
     server: ServerApi,
-    /// J5a local play: the default offline name and whether a Microsoft profile is bound.
-    pub account_name: String,
-    pub has_msid: bool,
-    /// J5c online play: the bound Microsoft profile id, as the server stores it.
-    pub msid: Option<String>,
 }
 impl Client {
     pub async fn connect(server: ServerApi, session: Session) -> Result<Self> {
         let uid = session.uid()?.to_owned();
-        let is_dav = session.account["name"].as_str() == Some("davickk");
-        let account_name = session.account["name"].as_str().unwrap_or_default().to_owned();
-        let msid = session.account["msid"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
-        Ok(Self { #[cfg(test)] test_dm_base: None, http: server.http.clone(), server, uid, dm_tickets: Default::default(), is_dav, account_name, has_msid: msid.is_some(), msid })
+        ensure!(session.uuid()? == server.account_uuid()?, "登录账号不一致");
+        Ok(Self {
+            #[cfg(test)]
+            test_dm_base: None,
+            http: server.http.clone(),
+            server,
+            uid,
+            dm_tickets: Default::default(),
+        })
     }
+
     /// A signed-in client for tests against a local server.
     #[cfg(test)]
     pub fn for_test(server: ServerApi, uid: &str, name: &str) -> Self {
-        Self { test_dm_base: None, http: server.http.clone(), server, uid: uid.into(), dm_tickets: Default::default(), is_dav: false, account_name: name.into(), has_msid: false, msid: None }
+        server.set_test_name(name);
+        Self {
+            test_dm_base: None,
+            http: server.http.clone(),
+            server,
+            uid: uid.into(),
+            dm_tickets: Default::default(),
+        }
     }
+
+    pub fn account_name(&self) -> String {
+        self.server.profile().name
+    }
+
+    pub fn is_dav(&self) -> bool {
+        self.account_name() == "davickk"
+    }
+
+    pub fn msid(&self) -> Option<String> {
+        self.server.profile().msid
+    }
+
+    pub fn has_msid(&self) -> bool {
+        self.msid().is_some()
+    }
+
     pub fn server(&self) -> &ServerApi {
         &self.server
+    }
+    pub fn account_uuid(&self) -> Result<uuid::Uuid> {
+        self.server.account_uuid()
     }
     pub fn uid(&self) -> Result<String> {
         ensure!(!self.uid.is_empty(), "请先登录");
         Ok(self.uid.clone())
+    }
+    /// Resolve DM members and map template authors in batches. Missing rows stay unresolved.
+    pub async fn player_ids(&self, uuids: impl IntoIterator<Item = uuid::Uuid>) -> Result<std::collections::HashMap<uuid::Uuid, String>> {
+        let mut ids = std::collections::HashMap::new();
+        let requested: Vec<_> = uuids.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        for batch in requested.chunks(100) {
+            let query = batch.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            let players: Vec<crate::rooms::model::Friend> = self.get_query("/player/infos", &[("uuids", query)]).await?;
+            for player in players {
+                ensure!(batch.contains(&player.uuid) && player.id.len() == 24
+                    && player.id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && ids.insert(player.uuid, player.id).is_none(), "玩家资料映射错误");
+            }
+        }
+        Ok(ids)
     }
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.server.get(path).await

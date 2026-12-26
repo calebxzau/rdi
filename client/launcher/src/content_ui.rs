@@ -117,8 +117,11 @@ impl SourceHeaders for Headers<'_> {
     fn rdi_mod_url(&self, file_name: &str) -> String {
         self.server.file_url(&format!("/mod/download/{}", crate::pack_install::encode_segment(file_name)))
     }
-    fn rdi_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
-        self.server.auth_headers(url)
+    fn server(&self) -> Option<crate::api::server::ServerApi> {
+        Some(self.server.clone())
+    }
+    fn rdi_headers(&self, _: &str) -> Result<reqwest::header::HeaderMap> {
+        Ok(Default::default())
     }
     fn curse_forge_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
         self.catalog.download_headers_for(url)
@@ -1216,7 +1219,7 @@ impl ContentUi {
                 relative_path: file_name.clone(),
                 size: file.size,
                 digests: vec![Digest::new(Algorithm::Sha1, &sha1)?],
-                sources: vec![Source { url: file.url.clone(), headers: Default::default() }],
+                sources: vec![Source { url: file.url.clone(), ..Default::default() }],
             };
             let store = content_store::Store { root: crate::paths::data_dir().join("dlc"), downloader: Downloader { http } };
             let _lease = sessions.reserve_pack_mutation(&[&pack_version], crate::play::MutationKind::Content)?;
