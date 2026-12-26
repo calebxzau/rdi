@@ -16,12 +16,19 @@ and DM migrations, and loads two synthetic MongoDB accounts. One mirror record
 has stale fields and one is missing. A host and a base world reference the
 historical UUID.
 
-The rehearsal checks read-only audit, the explicit freeze flag, rollback after
-a forced constraint failure, migration, verification, repeat-write refusal,
+The rehearsal checks read-only audit, the explicit freeze flag, concurrent
+apply refusal, rollback after a late source edit or a forced constraint
+failure, migration, verification, repeat-write refusal,
 effective role permissions and restoration of a pre-cutover dump to a separate
 database. After MongoDB stops, dm-master serves login, renewal, tickets,
 existing host access, a legacy receipt and game textures over loopback HTTP.
 The harness checks that login retries and renewal leave one login record.
+It changes the password, tests renewal with both passwords and checks that
+an existing JWT can still request a ticket. Finally, it stops dm-master,
+backs up the new database, restores it into another empty database and starts
+dm-master against that copy. The latest password, both IDs, an issued ticket,
+the original host and the receipt must survive. Timings use a monotonic clock
+and apply only to this synthetic data set.
 
 Temporary databases, files and logs are removed during teardown. The smoke test
 accepts absolute binary paths in `RDI_MIGRATOR_BIN` and `RDI_DM_BIN` to reuse isolated build outputs. It uses no external mail or Microsoft

@@ -110,7 +110,61 @@ def seed(pg, mongo, port, password):
     """.encode())
 
 
-def migrate(pg, env):
+def race_migration(pg, mongo, env):
+    # Pause the real apply after its first source read using only this disposable
+    # database. Let the competing importer and a late source edit run in order.
+    sql(pg, """
+        CREATE FUNCTION pause_import() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(7301);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER pause_import BEFORE INSERT OR UPDATE ON account
+        FOR EACH ROW EXECUTE FUNCTION pause_import();
+    """)
+    def wait_lock(granted, process):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            check(process.poll() is None, "lock participant quit unexpectedly")
+            if sql(pg, f"""SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory'
+                           AND objid=7301 AND granted={granted})""") == "t":
+                return
+            time.sleep(0.1)
+        raise RuntimeError("migration lock timeout")
+
+    def update_source(name):
+        invoke([DOCKER, "exec", "-i", mongo, "mongosh", "--quiet", "rdi", "--file", "/dev/stdin"],
+               label="simulate source change", data=f"""
+            const result = db.account.updateOne({{_id:ObjectId('{OLD["id"]}')}}, {{$set:{{name:'{name}'}}}});
+            if (result.modifiedCount !== 1) quit(1);
+        """.encode())
+
+    args = [MIGRATOR, "migrate", "--apply"]
+    holder = subprocess.Popen([DOCKER, "exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                              "-U", "postgres", "-d", "rdi"], stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    worker = None
+    try:
+        holder.stdin.write(b"SELECT pg_advisory_lock(7301);\n")
+        holder.stdin.flush()
+        wait_lock(True, holder)
+        worker = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        wait_lock(False, worker)
+        other = subprocess.run(args, env=env, capture_output=True, timeout=30)
+        check(other.returncode != 0 and b"another migration is running" in other.stderr,
+              "competing migration was not rejected by the lock")
+        update_source("LateChange")
+    finally:
+        holder.communicate(timeout=10)
+        if worker is not None:
+            _, diagnostic = worker.communicate(timeout=60)
+    check(worker.returncode != 0 and b"MongoDB changed during migration" in diagnostic,
+          "late source mutation did not abort apply")
+    update_source(OLD["name"])
+    sql(pg, "DROP TRIGGER pause_import ON account; DROP FUNCTION pause_import();")
+
+
+def migrate(pg, mongo, env):
     def run(*args, reject=False, expected=b""):
         report = invoke([MIGRATOR, *args], env=env, label=" ".join(args), reject=reject)
         check(expected in report, "unexpected migration counts")
@@ -137,6 +191,9 @@ def migrate(pg, env):
     run("migrate", reject=True)
     run("migrate", "--apply", reject=True)
     env["ACCOUNT_WRITES_FROZEN"] = "yes"
+    race_migration(pg, mongo, env)
+    check(snapshot("rdi") == baseline, "source race leaked changes")
+    print("concurrent apply refused and source drift rolled back", flush=True)
     # Fail after DDL, crypto metadata initialization and an account update.
     sql(pg, "ALTER TABLE account ADD CONSTRAINT forced_rollback CHECK (name <> 'MissingMirror')")
     run("migrate", "--apply", reject=True, expected=b"source=2 target=1")
@@ -224,15 +281,18 @@ def exercise(pg, db_port, password, key, work):
     """)
     secret_path.chmod(0o600)
 
-    def call(path, body=None, token=None):
+    def call(path, body=None, token=None, *, method=None, status=200):
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
         client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            client.request("POST" if body else "GET", path, json.dumps(body) if body else None, headers)
+            client.request(method or ("POST" if body else "GET"), path, json.dumps(body) if body else None, headers)
             reply = client.getresponse()
-            check(reply.status == 200, f"HTTP {reply.status} at {path}")
+            check(reply.status == status, f"HTTP {reply.status} at {path}")
+            if status != 200:
+                check(not reply.getheader("jwt"), "failed login returned JWT")
+                return None, None
             result = json.loads(reply.read())
             if "code" in result:
                 check(result["code"] == 0, f"operation failed at {path}")
@@ -241,21 +301,34 @@ def exercise(pg, db_port, password, key, work):
         finally:
             client.close()
 
-    service = subprocess.Popen([DM, "--config", "config.toml", "--secrets", "secrets.toml"],
-                               cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               env={**os.environ, "DM_LOG_DIR": str(work / "logs"), "RUST_LOG": "info"})
-    tokens = []
-    try:
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            check(service.poll() is None, "dm-master startup failed")
+    @contextlib.contextmanager
+    def running():
+        service = subprocess.Popen([DM, "--config", "config.toml", "--secrets", "secrets.toml"],
+                                   cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env={**os.environ, "DM_LOG_DIR": str(work / "logs"), "RUST_LOG": "info"})
+        try:
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                check(service.poll() is None, "dm-master startup failed")
+                try:
+                    call("/info")
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.25)
+            else:
+                raise RuntimeError("dm-master startup timeout")
+            yield
+        finally:
+            service.terminate()
             try:
-                call("/info")
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.25)
-        else:
-            raise RuntimeError("dm-master startup timeout")
+                service.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait()
+
+    tokens = []
+    new_password = secrets.token_hex(8)
+    with running():
         login = {"usr": OLD["id"], "pwd": PWD, "loginId": json.loads(
             (VECTORS / "contract.json").read_text())["login"]["loginId"]}
         renew = {"uuid": OLD["uuid"], "pwd": PWD, "renew": True}
@@ -286,16 +359,36 @@ def exercise(pg, db_port, password, key, work):
             check(result.returncode == 0 and b"1 passed" in result.stdout, "launcher rehearsal failed")
             check(sql(pg, "SELECT count(*) FROM auth_log") == "2", "launcher renewal wrote a login record")
             print("launcher import, login, refresh, host list, UUID lookup and three game ticket audiences passed", flush=True)
-    finally:
-        service.terminate()
-        try:
-            service.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            service.kill()
-            service.wait()
+        call("/player/profile", {"pwd": new_password}, tokens[0], method="PUT")
+        call("/player/login", renew, status=401)
+        _, token = call("/player/login", {**renew, "pwd": new_password})
+        check(token, "changed password failed")
+        tokens.append(token)
+        # Changing a password does not revoke a signed, unexpired token.
+        still_valid, _ = call("/player/dm-ticket", {"aud": "api"}, tokens[0])
+        tokens.append(still_valid)
+
+    backup = invoke([DOCKER, "exec", pg, "pg_dump", "-U", "postgres", "rdi"], label="post-write backup")
+    started = time.monotonic()
+    sql(pg, "CREATE DATABASE recovered", db="postgres")
+    invoke([DOCKER, "exec", "-i", pg, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "recovered"],
+           label="post-write restore", data=backup)
+    config = work / "config.toml"
+    config.write_text(config.read_text().replace('name = "rdi"', 'name = "recovered"'))
+    with running():
+        call("/player/login", renew, status=401)
+        player, token = call("/player/login", {**renew, "pwd": new_password})
+        check(token and player["uuid"] == OLD["uuid"] and player["_id"] == OLD["id"], "recovered identity")
+        tokens.append(token)
+        receipt, _ = call("/receipt/" + RECEIPT)
+        check(receipt == "注册完成", "recovered receipt")
+        hosts, _ = call("/hosts", token=still_valid)
+        check(len(hosts) == 1 and hosts[0]["creatorId"] == OLD["uuid"], "recovered host")
+    print(f"post-write restore, restart, password, receipt and host check {time.monotonic() - started:.3f}s",
+          flush=True)
     for path in (work / "logs").glob("*.log"):
         contents = path.read_text()
-        check(not any(item in contents for item in [PWD, key, password, *tokens]), "credential disclosure")
+        check(not any(item in contents for item in [PWD, new_password, key, password, *tokens]), "credential disclosure")
     print("dm-master login, renewal, signed host access, receipt and textures passed", flush=True)
 
 
@@ -316,7 +409,7 @@ def main():
                     "ACCOUNT_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{pg_port}/rdi",
                     "ACCOUNT_DATABASE_NAME": "rdi",
                 }
-                migrate(pg, env)
+                migrate(pg, mongo, env)
             exercise(pg, pg_port, password, key, work)
     print("isolated rehearsal passed")
 
