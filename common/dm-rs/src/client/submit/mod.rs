@@ -15,6 +15,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod final_sync;
+pub use final_sync::FinalBudget;
+
 #[cfg(test)]
 mod tests;
 
@@ -277,7 +280,16 @@ impl<'a> Ready<'a> {
         };
         if latest == pending.target {
             ensure!(
-                receipt.upload_sha1 == Some(pending.sha1) || pending.final_upload,
+                receipt.upload_sha1 == Some(pending.sha1)
+                    || (pending.final_upload
+                        && receipt.upload_sha1.is_some()
+                        && receipt.upload_sha1
+                            == Some(write_resealed(
+                                pool,
+                                self.session.session,
+                                pending.sha1,
+                                &mut std::io::sink(),
+                            )?)),
                 "DM upload receipt digest mismatch"
             );
             return Ok(Reconciled::Confirmed(confirm(pool, meta, clean)?));
@@ -302,7 +314,22 @@ impl<'a> Ready<'a> {
         let (path, sha1) = if overlay.session == self.session.session {
             (body(pool), pending.sha1)
         } else {
-            (retry(pool), reseal(pool, self.session.session)?)
+            let path = retry(pool);
+            let mut digest = None;
+            fs::publish_stream(
+                &path,
+                || pool.active(),
+                |output| {
+                    digest = Some(write_resealed(
+                        pool,
+                        self.session.session,
+                        pending.sha1,
+                        output,
+                    )?);
+                    Ok(())
+                },
+            )?;
+            (path, digest.context("missing resealed DMUP")?)
         };
         Ok(Reconciled::Upload(Request {
             ready: self,
@@ -313,31 +340,39 @@ impl<'a> Ready<'a> {
     }
 }
 
-fn reseal(pool: &WorldPool, session: Uuid) -> Result<Digest20> {
+// A new gateway session changes exactly the session field of a final packet.
+// Reconstruct that digest from the immutable original when a retry reply is lost.
+fn write_resealed(
+    pool: &WorldPool,
+    session: Uuid,
+    expected: Digest20,
+    output: &mut impl Write,
+) -> Result<Digest20> {
     let mut input = fs::open_file(&body(pool))?;
     let mut header = [0; 37];
     input.read_exact(&mut header)?;
     ensure!(&header[..5] == b"DMUP\x01", "invalid DMUP header");
+    let mut original = Sha1::new();
+    original.update(header);
     header[21..37].copy_from_slice(session.as_bytes());
     let mut digest = Sha1::new();
-    fs::publish_stream(
-        &retry(pool),
-        || pool.active(),
-        |output| {
-            output.write_all(&header)?;
-            digest.update(header);
-            let mut buffer = vec![0; 128 << 10];
-            loop {
-                pool.active()?;
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    return Ok(());
-                }
-                output.write_all(&buffer[..count])?;
-                digest.update(&buffer[..count]);
-            }
-        },
-    )?;
+    output.write_all(&header)?;
+    digest.update(header);
+    let mut buffer = vec![0; 128 << 10];
+    loop {
+        pool.active()?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        original.update(&buffer[..count]);
+        digest.update(&buffer[..count]);
+    }
+    ensure!(
+        Digest20::from(original.finalize()) == expected,
+        "original DMUP changed"
+    );
     Ok(digest.finalize().into())
 }
 

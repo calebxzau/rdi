@@ -233,3 +233,139 @@ fn unconfirmed_bytes_and_corrupt_packets_are_never_replayed() -> Result<()> {
     assert_eq!(std::fs::read(body(&pool))?, data);
     Ok(())
 }
+
+#[test]
+fn final_receipt_must_match_the_original_or_exact_resealed_packet() -> Result<()> {
+    let game = tempdir()?;
+    let (pool, base, target, original) = fixture(game.path(), true)?;
+    let digest = request(&pool, base, session(8))?.sha1();
+    for wrong in [None, Some([17; 20])] {
+        assert!(
+            ready(&pool, session(8), base)?
+                .reconcile(status(target, wrong), true)
+                .is_err()
+        );
+        assert_eq!(metadata(&pool)?.last_confirmed, base);
+        assert_eq!(std::fs::read(body(&pool))?, original);
+    }
+    assert!(
+        matches!(ready(&pool, session(8), base)?.reconcile(status(target, Some(digest)), true)?,
+        Reconciled::Confirmed(version) if version == target)
+    );
+    assert_eq!(metadata(&pool)?.state, SessionState::Clean);
+    Ok(())
+}
+
+#[test]
+fn final_budget_is_shared_by_the_upload_and_lost_receipt_probe() -> Result<()> {
+    use crate::client::remote::{self, Failure, Method, Response, Transport};
+    use std::time::Duration;
+    struct LostReply {
+        base: Version,
+        target: Version,
+        sha: Option<String>,
+        attempts: Vec<(Method, Duration)>,
+    }
+    impl Transport for LostReply {
+        fn send(
+            &mut self,
+            req: remote::Request<'_>,
+            check: &dyn Fn() -> Result<()>,
+        ) -> Result<Response, Failure> {
+            check().map_err(Failure::Unknown)?;
+            self.attempts.push((req.method, req.timeout));
+            match req.method {
+                Method::Get => {
+                    let version = if self.sha.is_some() {
+                        self.target
+                    } else {
+                        self.base
+                    };
+                    Ok(Response {
+                        status: 200,
+                        retry_after: None,
+                        body: serde_json::json!({"code":0,"data":{"version":version,"uploadSha1":self.sha}}),
+                    })
+                }
+                Method::Post => {
+                    assert!(self.sha.is_none(), "must not replay a committed upload");
+                    self.sha = req.upload_sha1.map(hex::encode);
+                    Err(Failure::Unknown(anyhow::anyhow!("dropped reply")))
+                }
+                _ => panic!("unexpected final sync request"),
+            }
+        }
+    }
+    let game = tempdir()?;
+    let (pool, base, target, original) = fixture(game.path(), true)?;
+    let mut http = LostReply {
+        base,
+        target,
+        sha: None,
+        attempts: vec![],
+    };
+    let expired = FinalBudget::from_remaining(Duration::ZERO);
+    assert!(
+        ready(&pool, session(7), base)?
+            .finish_final(&mut http, expired)
+            .is_err()
+    );
+    assert!(http.attempts.is_empty());
+    assert_eq!(metadata(&pool)?.state, SessionState::FinalUploadTimedOut);
+    assert_eq!(std::fs::read(body(&pool))?, original);
+    let budget = FinalBudget::from_remaining(Duration::from_secs(5));
+    let before = budget.remaining();
+    assert_eq!(
+        ready(&pool, session(7), base)?.finish_final(&mut http, budget)?,
+        target
+    );
+    let [
+        (Method::Get, first),
+        (Method::Post, second),
+        (Method::Get, third),
+    ] = http.attempts[..]
+    else {
+        panic!("unexpected requests {:?}", http.attempts)
+    };
+    assert!(before >= first && first >= second && second > third);
+    assert_eq!(metadata(&pool)?.state, SessionState::Clean);
+    assert!(!body(&pool).exists());
+    Ok(())
+}
+
+#[test]
+fn final_budget_never_waits_past_retry_after_or_marks_periodic_as_clean() -> Result<()> {
+    use crate::client::remote::{self, Failure, Response, Transport};
+    use std::time::Duration;
+    struct Busy(usize);
+    impl Transport for Busy {
+        fn send(
+            &mut self,
+            _: remote::Request<'_>,
+            _: &dyn Fn() -> Result<()>,
+        ) -> Result<Response, Failure> {
+            self.0 += 1;
+            Err(Failure::Retryable {
+                message: "busy".into(),
+                retry_after: Some(Duration::from_secs(30)),
+            })
+        }
+    }
+    for final_upload in [false, true] {
+        let game = tempdir()?;
+        let (pool, base, _, original) = fixture(game.path(), final_upload)?;
+        let budget = FinalBudget::from_remaining(Duration::from_secs(60));
+        assert!(budget.remaining() <= Duration::from_secs(20));
+        let mut http = Busy(0);
+        assert!(
+            ready(&pool, session(7), base)?
+                .finish_final(&mut http, budget)
+                .is_err()
+        );
+        assert_eq!(http.0, usize::from(final_upload));
+        assert_eq!(metadata(&pool)?.last_confirmed, base);
+        assert_ne!(metadata(&pool)?.state, SessionState::Clean);
+        assert_eq!(std::fs::read(body(&pool))?, original);
+    }
+    Ok(())
+}
