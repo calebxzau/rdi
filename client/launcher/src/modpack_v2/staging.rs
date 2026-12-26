@@ -99,17 +99,7 @@ async fn download(
     .await?
 }
 
-pub(crate) async fn stage(
-    api: &Client,
-    m: &InstallManifest,
-    dest: &Path,
-    host: Option<Uuid>,
-    cancel: &Cancellation,
-) -> Result<()> {
-    stage_with_source(api, m, dest, host, cancel, None).await
-}
-
-async fn stage_with_source(
+pub(crate) async fn stage_with_source(
     api: &Client,
     m: &InstallManifest,
     dest: &Path,

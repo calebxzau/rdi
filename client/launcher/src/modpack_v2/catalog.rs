@@ -11,6 +11,9 @@ pub struct Summary {
     pub name: String,
     pub summary: String,
     pub icon_url: Option<String>,
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
     pub owner_id: Uuid,
     pub open_contributions: bool,
     pub status: String,

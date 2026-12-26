@@ -5,46 +5,8 @@ use anyhow::{Result, bail};
 /// `MODPACK_INFO_MIN_CHARACTERS` / `MODPACK_INFO_MAX_CHARACTERS`, counted in code points.
 pub const INFO_MIN: usize = 10;
 pub const INFO_MAX: usize = 100;
-/// `Modpack.MAX_CATEGORY_COUNT`.
-pub const MAX_CATEGORIES: usize = 4;
-
-/// `Modpack.Category`: the enum names the server takes, with the Chinese label (its Nerd Font
-/// glyph left out).
-pub const CATEGORIES: &[(&str, &str)] = &[
-    ("LARGE", "大型"),
-    ("MEDIUM", "中型"),
-    ("SMALL", "小型"),
-    ("MAGIC", "魔法"),
-    ("HARDCORE", "硬核"),
-    ("SKYBLOCK", "空岛"),
-    ("VANILLA", "纯净"),
-    ("TECH", "科技"),
-    ("STORY", "剧情"),
-    ("ADVENTURE", "探险"),
-    ("CASUAL", "休闲"),
-    ("MANAGE", "经营"),
-    ("APOCALYPSE", "末日"),
-    ("WAR", "战争"),
-    ("HEAVY_MOD", "魔改"),
-    ("RPG", "RPG"),
-    ("COMBAT", "战斗"),
-    ("LIGHT_MOD", "轻量"),
-    ("OPTIMIZE", "优化"),
-    ("OTHER", "其他"),
-];
-
-/// `MODPACK_ICON_ALLOWED_DOMAINS`.
-const ICON_DOMAINS: &[&str] = &[
-    "forgecdn.net",
-    "curseforge.com",
-    "modrinth.com",
-    "xyeidc.com",
-    "bbsmc.net",
-    "mcmod.cn",
-    "candycake.cloud",
-    "hdslb.com",
-    "bilibili.com",
-];
+pub use rdi_modpack::{CATEGORIES,MAX_CATEGORIES};
+use rdi_modpack::ICON_DOMAINS;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Draft {

@@ -43,7 +43,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
             json!({"host_id":host,"player_id":"66a000000000000000000001"}),
         ),
         ModpackSearch => (
-            "Name or description. Omit filters to browse. Repeat filters with next_offset as offset.",
+            "Name or description. Omit filters to browse. Use source=v2 scope=mine to find owned or maintained packs including hidden ones. Repeat filters with next_offset as offset.",
             json!({"query":"Create","minecraft":"1.20.1","loader":"forge"}),
         ),
         ModpackVersionList => ("List visible versions of a plaza pack.", json!({"modpack_id":pack})),
@@ -58,7 +58,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         PreviewExport => ("Use the installed instance ID from modpack_query action=installed_list. Only include local files selected by the player.", json!({"instance_id":"installed-instance"})),
         ArchiveExport => ("Choose a new file. Missing originals may require downloads. Confirm the preview and selected files first, then follow task_get.", json!({"instance_id":"installed-instance","path":"C:/share/example.rdipack3"})),
         ModpackEdit => (
-            "Confirm changes first. V1 edits metadata. V2 uses args.v2 with one operation: visibility(value=listed|unlisted), contributions(open), maintainer(account_id,enabled), or yank(version_id,rev_id?). Omitting rev_id withdraws all ready revisions of the version.",
+            "Confirm changes first. Use args.name, info, categories, icon_url or source_url for metadata in either system. For V2 management choose one args.v2 operation: visibility(value=listed|unlisted), contributions(open), maintainer(account_id,enabled), or yank(version_id,rev_id?). Omitting rev_id withdraws all ready revisions of the version.",
             json!({"modpack_id":pack,"name":"Friends"}),
         ),
         ModpackVersionModAdd => (
@@ -128,13 +128,13 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
                 json!({"draft_id":d,"mod_sides":[{"mod":"example","side":"client"}]}),
             ),
             _ => (
-                "Exactly one: form (including target), mod_changes, mod_sides, server_pack_path or undo=true inside args. Keep the same draft. Form and target edits preserve content test results. Help topics: edit.form, edit.mod_changes, edit.mod_sides. Refresh and retest after content or side changes.",
+                "Choose form, v2, mod_changes, mod_sides, server_pack_path or undo=true inside args. For a V2 revision get player approval then set args.v2.revision with version_id and expected_latest alongside start and maps. Recheck the target after switches. Help topics: edit.form, edit.mod_changes, edit.mod_sides. Refresh and retest after content or side changes.",
                 json!({"draft_id":d,"version":"1.0.1"}),
             ),
         },
         DraftTest => (
-            "Run a local join (default) or server-only check after reviewing modpack_upload_draft_query action=analyze. If result=preflight, wait for that task and call test again. If result=review, address confirmed risks or set reviewed_risks=true after checking evidence. Tell the player to leave the game window open. The join passes after 30 responsive seconds in the world. If the client appears stalled after the server is ready and has yet to connect, call modpack_upload_draft_query action=diagnose with target=client and thread_dump=true. A background image alone does not implicate a menu mod. Wait while loading progresses. Resolve a blocking dialog or investigate a confirmed JVM blockage before retrying. If those checks leave the stall unexplained and exception recording has not been tried, use task_cancel if active and wait for a terminal task_get result. Retry the unchanged join once with diagnostics=exceptions on this tool, then read modpack_upload_draft_query action=diagnose with target=client before editing. Retest fixes. After two ineffective fixes for the same symptom, stop guessing and report the blocker if there is no new evidence. Require evidence before removing mods or adding diagnostic scripts.",
-            json!({"draft_id":d,"target":"join"}),
+            "For V2 omit target or use singleplayer. Include only author-supplied maps and exclude player saves. Require 10 responsive seconds in the target world. For V1 run a local join (default) or server-only check after reviewing modpack_upload_draft_query action=analyze. If result=preflight, wait for that task and call test again. If result=review, address confirmed risks or set reviewed_risks=true after checking evidence. Tell the player to leave the game window open. The join passes after 30 responsive seconds in the world. If the client appears stalled after the server is ready and has yet to connect, call modpack_upload_draft_query action=diagnose with target=client and thread_dump=true. A background image alone does not implicate a menu mod. Wait while loading progresses. Resolve a blocking dialog or investigate a confirmed JVM blockage before retrying. If those checks leave the stall unexplained and exception recording has not been tried, use task_cancel if active and wait for a terminal task_get result. Retry the unchanged join once with diagnostics=exceptions on this tool, then read modpack_upload_draft_query action=diagnose with target=client before editing. Retest fixes. After two ineffective fixes for the same symptom, stop guessing and report the blocker if there is no new evidence. Require evidence before removing mods or adding diagnostic scripts.",
+            json!({"draft_id":d}),
         ),
         _ => bail!("No help topic for this tool"),
     };

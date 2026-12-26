@@ -156,3 +156,34 @@ fn bundled_author_world_validates_as_one_initial_copy() -> Result<()> {
     assert!(content.check(rdi_modpack::DEFAULT_BYTES, &[]).is_err());
     Ok(())
 }
+
+#[test]
+fn oversized_approval_binds_the_exact_publish_request() -> Result<()> {
+    let root = TestDir::new("mpv2-allowance");
+    let mut draft = rdi_modpack::Draft {
+        target: Target::NewPack {
+            name: "test".into(),
+            visibility: Visibility::Listed,
+        },
+        version_name: "1.0".into(),
+        start: Start::Create,
+        worlds: vec![],
+        content: serde_json::from_str::<rdi_modpack::InstallManifest>(include_str!(
+            "../../../../../common/modpack-rs/tests/fixtures/installed.json"
+        ))?
+        .content,
+    };
+    draft.content.files.truncate(1);
+    draft.content.files[0].raw_size = rdi_modpack::DEFAULT_BYTES;
+    let check = |draft: &rdi_modpack::Draft| stage::oversize_request(&root, draft, None, None);
+    assert!(check(&draft)?.is_none());
+    draft.content.files[0].raw_size += 1;
+    let request = check(&draft)?.unwrap();
+    assert_eq!(request, check(&draft)?.unwrap());
+    draft.version_name = "2.0".into();
+    assert_ne!(
+        request.publication_id,
+        check(&draft)?.unwrap().publication_id
+    );
+    Ok(())
+}

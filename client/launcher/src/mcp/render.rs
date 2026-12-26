@@ -617,6 +617,7 @@ fn draft_summary(out: &mut String, v: &Value) {
     if v["source"] == "v2" {
         let _ = write!(out, "\nModpack V2 {} {}\n{}", s(&v["form"]["name"]), s(&v["form"]["version"]),
             serde_norway::to_string(&v["v2"]).expect("V2 draft"));
+        let _ = write!(out, "\nForm: {}", form_line(&v["form"]));
         problems_and_check(out, v);
         if let Some(notice) = present(&v["notice"]) {
             let _ = write!(out, "\n{notice}");

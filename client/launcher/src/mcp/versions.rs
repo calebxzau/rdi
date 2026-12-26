@@ -295,6 +295,7 @@ pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
 enum V2Change {
+    Info { metadata: rdi_modpack::PackInfo },
     Visibility { value: rdi_modpack::Visibility },
     Contributions { open: bool },
     Maintainer { #[serde(rename(serialize="accountId"))] account_id: uuid::Uuid, enabled: bool },
@@ -306,8 +307,23 @@ enum V2Change {
 
 fn v2_change(pack: uuid::Uuid, arguments: &Value) -> Result<V2Change> {
     ensure!(pack.get_version_num() == 7, "V2整合包编号无效");
+    if arguments.get("v2").is_none() {
+        let metadata = rdi_modpack::PackInfo {
+            name: arguments.get("name").map(|_| string_arg(arguments,"name").map(str::to_owned)).transpose()?,
+            summary: arguments.get("info").map(|v|serde_json::from_value(v.clone())).transpose()?,
+            icon_url: arguments.get("icon_url").map(|v|serde_json::from_value(v.clone())).transpose()?,
+            source_url: arguments.get("source_url").map(|v|serde_json::from_value(v.clone())).transpose()?,
+            categories: arguments.get("categories").map(|v|serde_json::from_value(v.clone())).transpose()?,
+        };
+        metadata.check()?;
+        if let Some(icon) = &metadata.icon_url {
+            crate::upload::draft::icon_address(icon)?;
+        }
+        return Ok(V2Change::Info {metadata});
+    }
     ensure!(arguments.as_object().is_some_and(|a| a.len() == 2), "V2管理只接受单项操作");
     let change: V2Change = serde_json::from_value(arguments.get("v2").context("请提供args.v2管理操作")?.clone())?;
+    ensure!(!matches!(change,V2Change::Info {..}), "请通过args直接修改整合包信息");
     if let V2Change::Yank {version_id,rev_id} = &change {
         rdi_modpack::Revision { modpack_id: pack, version_id: *version_id, rev_id: rev_id.unwrap_or(1) }.validate()?;
     }
@@ -321,6 +337,13 @@ mod v2_tests {
     fn management_restricts_operations_and_translates_identifiers() {
         let pack = uuid::Uuid::now_v7();
         let version = uuid::Uuid::now_v7();
+        let edited = v2_change(pack,&json!({"modpack_id":pack,"name":"新名字","categories":["TECH"],"source_url":""})).unwrap();
+        let body = serde_json::to_value(edited).unwrap();
+        assert_eq!(body["action"],"info");
+        assert_eq!(body["metadata"]["sourceUrl"],"");
+        assert_eq!(body["metadata"]["name"],"新名字");
+        assert!(v2_change(pack,&json!({"modpack_id":pack})).is_err());
+        assert!(v2_change(pack,&json!({"modpack_id":pack,"icon_url":"http://example.org/fake"})).is_err());
         let convert = |args: Value| v2_change(pack,&json!({"modpack_id":pack,"v2":args})).map(|c|serde_json::to_value(c).unwrap());
         assert_eq!(convert(json!({"action":"visibility","value":"unlisted"})).unwrap()["value"],"unlisted");
         assert_eq!(convert(json!({"action":"contributions","open":false})).unwrap()["open"],false);

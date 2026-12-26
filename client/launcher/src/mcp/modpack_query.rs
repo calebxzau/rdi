@@ -22,6 +22,7 @@ pub(super) fn schema(name: &str) -> Value {
             "type": "object", "additionalProperties": false,
             "properties": {
                 "source": {"type":"string","enum":["all","v1","v2"],"default":"all"},
+                "scope":{"type":"string","enum":["listed","mine"],"description":"Use source=v2 scope=mine for owned or maintained packs, including unlisted ones."},
                 "before": {"type":"string","description":"V2 cursor. Continue with source=v2."},
                 "keyword": {"type": "string", "description": "Text in the modpack name or description."},
                 "mc_version": {"type": "string", "description": "Minecraft version, e.g. 1.20.1 or 1.21.1."},
@@ -43,6 +44,7 @@ pub(super) fn schema(name: &str) -> Value {
 #[serde(default, deny_unknown_fields)]
 struct Search {
     source: String,
+    scope: String,
     before: Option<Uuid>,
     keyword: String,
     mc_version: String,
@@ -53,6 +55,7 @@ struct Search {
 impl Search {
     fn query(&self) -> Result<Vec<(&'static str, String)>> {
         ensure!(matches!(self.source.as_str(), ""|"v1"|"v2"|"all"),"source must be v1, v2 or all.");
+        ensure!(matches!(self.scope.as_str(), ""|"listed") || self.scope=="mine" && self.source=="v2","Use scope=mine with source=v2.");
         ensure!(self.before.is_none() || self.source=="v2","Use before with source=v2.");
         ensure!(self.source!="v2" || self.offset==0,"V2 uses before instead of offset.");
         ensure!(self.offset >= 0, "offset must be a non-negative integer.");
@@ -101,7 +104,8 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
                 }
             }
             if v2 {
-                match catalog::list(&api, "listed", search.keyword.trim(), search.before, PAGE_SIZE as u32).await {
+                let scope = if search.scope == "mine" { "mine" } else { "listed" };
+                match catalog::list(&api, scope, search.keyword.trim(), search.before, PAGE_SIZE as u32).await {
                     Ok(page) => {
                         result["next_before"] = json!(page.next);
                         let rows = result["modpacks"].as_array_mut().unwrap();
@@ -111,7 +115,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
                                 _ => ("unavailable",None),
                             };
                             rows.push(json!({"source":"v2","modpack_id":card.modpack_id,"name":card.name,
-                                "author":card.owner_id,"mc_version":"1.21.1","loader":"neoforge",
+                                "author":card.owner_id, "visibility":card.status, "categories":card.categories, "source_url":card.source_url,"mc_version":"1.21.1","loader":"neoforge",
                                 "latest_version":card.version_name,"version_id":card.version_id,"rev_id":card.rev_id,
                                 "can_contribute":card.can_contribute,"can_manage":card.can_manage,
                                 "updated_at":card.published_at.and_then(|ms|uploaded_at(ms as u64)),
@@ -240,7 +244,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
             let count = value["modpacks"].as_array().map_or(0, Vec::len);
             let _ = write!(out, "RDI plaza, offset={}, matches on this page={count}", value["offset"]);
             super::render::table(&mut out, &value["modpacks"], &[
-                "source", "modpack_id", "name", "author", "mc_version", "loader", "latest_version", "version_id", "rev_id", "can_contribute", "can_manage", "install", "task_id", "updated_at", "plays",
+                "source", "modpack_id", "name", "visibility", "author", "mc_version", "loader", "latest_version", "version_id", "rev_id", "can_contribute", "can_manage", "install", "task_id", "updated_at", "plays",
             ]);
             if let Some(next) = value["next_offset"].as_u64() {
                 let _ = write!(out, "\nContinue with source=v1 offset={next} and the same filters.");
@@ -291,7 +295,8 @@ mod tests {
                 "revId":4,"revUploaderId":owner,"uploaderName":"A","revUploaderName":"B","loaderVersion":"21.1.265","note":"","canRevise":true,"publishedAt":1000,"size":4}]))
         ]);
         signed_in(&ui,&server);
-        let page=runtime.block_on(checked(&context,"modpack_search",json!({"source":"v2"})));
+        let page=runtime.block_on(checked(&context,"modpack_search",json!({"source":"v2","scope":"mine"})));
+        assert!(serde_json::from_value::<Search>(json!({"source":"all","scope":"mine"})).unwrap().query().is_err());
         assert_eq!(page.data["modpacks"][0]["source"],"v2");
         assert_eq!(page.data["next_before"],pack.to_string());
         let listed=runtime.block_on(checked(&context,"modpack_version_list",json!({"modpack_id":pack})));

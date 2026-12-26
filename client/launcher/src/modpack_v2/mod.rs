@@ -16,7 +16,7 @@ pub(crate) mod install;
 mod platforms;
 mod staging;
 pub(crate) use platforms::platform_files;
-pub(crate) use staging::{install_new_staged, install_online, stage};
+pub(crate) use staging::{install_new_staged, install_online, stage_with_source};
 
 async fn post<T: serde::de::DeserializeOwned>(
     api: &Client,
@@ -27,15 +27,18 @@ async fn post<T: serde::de::DeserializeOwned>(
         .await
 }
 
-pub(crate) async fn check_target(api: &Client, target: &Target, version_name: &str) -> Result<()> {
+pub(crate) async fn check_target(
+    api: &Client,
+    target: &Target,
+    version_name: &str,
+) -> Result<rdi_modpack::TargetCheck> {
     target.validate()?;
-    let _: bool = post(
+    post(
         api,
         "/modpacks/check",
         &json!({"target":target,"versionName":version_name}),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 pub(crate) fn selection(r: Revision, host: Option<Uuid>) -> String {
@@ -80,6 +83,15 @@ pub(crate) fn validate_manifest(m: &InstallManifest) -> Result<()> {
         loader.dir_name.strip_prefix("neoforge-") == Some(m.content.loader_version.as_str()),
         "当前启动器不支持此修订要求的NeoForge版本{}",
         m.content.loader_version
+    );
+    Ok(())
+}
+
+pub(crate) async fn check_allowance(api: &Client, request: &rdi_modpack::Preflight) -> Result<()> {
+    let response: PreflightResult = post(api, "/modpacks/preflight", request).await?;
+    ensure!(
+        matches!(response, PreflightResult::Upload { .. }),
+        "此发布已有回执，请先核对状态"
     );
     Ok(())
 }

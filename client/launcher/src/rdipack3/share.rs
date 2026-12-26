@@ -189,7 +189,7 @@ fn export(
         ctx.progress("正在获取缺少的原件", None);
         let path = scratch.0.join("base");
         deps.runtime
-            .block_on(modpack_v2::stage(api, &official, &path, None, &ctx.cancel))
+            .block_on(modpack_v2::stage_with_source(api, &official, &path, None, &ctx.cancel, Some(&root)))
             .with_context(|| format!("无法取得原件\n{}", prepared.missing.join("\n")))?;
         path
     };

@@ -487,3 +487,21 @@ fn jar_metadata_is_read_in_kotlin_order() {
     let both = jar("both.jar", &[("META-INF/mods.toml", b"[[mods]]\nmodId=\"forge_id\"\n"), ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId=\"neo_id\"\n")]);
     assert_eq!(super::jar_meta::read(&both).unwrap().mod_id.as_deref(), Some("neo_id"));
 }
+
+#[test]
+fn existing_v2_version_can_be_selected_before_explicit_revision_choice() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pack = uuid::Uuid::now_v7().to_string();
+    let server = FakeServer::new(vec![
+        ("/player/dm-ticket".into(), json!("ticket")),
+        ("/modpacks/check".into(), json!("revision_required")),
+    ]);
+    let summary = source::Summary { mc_version:"V211".into(), loader:"neoforge".into(), ..form_summary() };
+    let current = FormState { form:good(),update:None,new_form:None };
+    let result = runtime.block_on(prepare_form(&server.client(), &summary, &current, &FormChange::default(),
+        TargetChange::Update(pack.clone()))).unwrap();
+    assert_eq!(result.state.update.unwrap().id,pack);
+    assert_eq!(result.problems, [super::v2::CHOOSE_REVISION]);
+    assert!(result.preflight.is_none());
+    assert!(server.hits.lock().unwrap().iter().all(|h| !h.starts_with("/modpack/")));
+}

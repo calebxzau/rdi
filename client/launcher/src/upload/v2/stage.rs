@@ -18,6 +18,7 @@ pub struct Input {
     pub extras: Vec<extras::Content>,
     pub matched_extras: Vec<super::super::reader::EmbeddedExtra>,
     pub state: super::State,
+    pub metadata: Option<rdi_modpack::PackInfo>,
     pub version: String,
 }
 
@@ -25,6 +26,36 @@ impl Input {
     pub fn from_draft(draft: &super::super::drafts::Draft) -> Result<Self> {
         let pack = draft.pack.as_ref().context("缺少整合包")?;
         ensure!(pack.server.is_none(), "V2不接受独立服务端包");
+        let state = draft.v2.clone().context("缺少V2草稿")?;
+        let metadata = matches!(state.target, rdi_modpack::Target::NewPack { .. }).then(|| {
+            rdi_modpack::PackInfo {
+                name: None,
+                summary: Some(draft.form.info.trim().to_owned()),
+                icon_url: Some(draft.form.icon_url.trim().to_owned()),
+                source_url: Some(draft.form.source_url.trim().to_owned()),
+                categories: Some(draft.form.categories.clone()),
+            }
+        });
+        if let Some(info) = &metadata {
+            info.check()?;
+            if let Some(icon) = &info.icon_url {
+                super::super::draft::icon_address(icon)?;
+            }
+            for link in [&info.source_url, &info.icon_url]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+            {
+                let url = reqwest::Url::parse(link).context("整合包链接无效")?;
+                ensure!(
+                    matches!(url.scheme(), "http" | "https")
+                        && url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none(),
+                    "链接必须是无凭据的HTTP或HTTPS地址"
+                );
+            }
+        }
         Ok(Self {
             id: draft.id.clone(),
             root: pack.loaded.source_dir.clone(),
@@ -33,7 +64,8 @@ impl Input {
             mods: pack.mods.clone(),
             extras: pack.loaded.extras.clone(),
             matched_extras: pack.loaded.embedded_extras.clone(),
-            state: draft.v2.clone().context("缺少V2草稿")?,
+            state,
+            metadata,
             version: draft.form.version.clone(),
         })
     }
@@ -189,6 +221,43 @@ impl Input {
         stage.draft = Some(draft);
         Ok(stage)
     }
+}
+
+/// Keep approval separate from a submitted publication. Editing an oversized
+/// draft before approval must remain possible and bind a new request.
+pub(crate) fn oversize_request(
+    work: &Path,
+    draft: &rdi_modpack::Draft,
+    metadata: Option<&rdi_modpack::PackInfo>,
+    submitted: Option<uuid::Uuid>,
+) -> Result<Option<rdi_modpack::Preflight>> {
+    let size = draft
+        .content
+        .files
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(f.raw_size))
+        .context("覆盖文件总大小溢出")?;
+    if size <= rdi_modpack::DEFAULT_BYTES {
+        return Ok(None);
+    }
+    let path = work.join("v2-preflight.json");
+    let mut request = draft.preflight(
+        submitted.unwrap_or_else(uuid::Uuid::now_v7),
+        metadata,
+        "",
+        "",
+    )?;
+    if path.try_exists()? {
+        let existing: rdi_modpack::Preflight = serde_json::from_reader(File::open(&path)?)?;
+        if existing.fingerprint == request.fingerprint
+            && existing.publication_id.get_version_num() == 7
+            && submitted.is_none_or(|id| id == existing.publication_id)
+        {
+            request.publication_id = existing.publication_id;
+        }
+    }
+    crate::pack_install::tx::atomic(&path, &request)?;
+    Ok(Some(request))
 }
 
 fn platform(name: &str) -> Result<Platform> {

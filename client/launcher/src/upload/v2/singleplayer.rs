@@ -101,11 +101,33 @@ fn run_test(
     let stage = input.build(deps, cancel)?;
     let draft = stage.draft.as_ref().context("缺少安装清单")?;
     let test_key = draft.test_key()?;
-    deps.runtime.block_on(crate::modpack_v2::check_target(
+    let target_check = deps.runtime.block_on(crate::modpack_v2::check_target(
         api,
         &draft.target,
         &draft.version_name,
     ))?;
+    ensure!(
+        target_check == rdi_modpack::TargetCheck::Available,
+        "{}",
+        super::CHOOSE_REVISION
+    );
+    if let Some(pre) =
+        super::stage::oversize_request(&input.work, draft, input.metadata.as_ref(), None)?
+    {
+        let bytes: u64 = pre.files.iter().map(|(_, size)| *size).sum();
+        let path = input.work.join("v2-preflight.json");
+        ctx.event(format!(
+            "覆盖文件共{bytes}字节，超过默认1GiB，正在核对本次发布额度"
+        ));
+        deps.runtime
+            .block_on(crate::modpack_v2::check_allowance(api, &pre))
+            .with_context(|| {
+                format!(
+                    "未确认{bytes}字节的发布额度，暂不启动游戏。请核对{}，获批后重试单人测试",
+                    path.display()
+                )
+            })?;
+    }
     let game = tests.new_dir(SLOT, run, || {
         let path = input.work.join(format!("singleplayer-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&stage.game)?;

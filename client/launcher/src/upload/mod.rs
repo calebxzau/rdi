@@ -146,8 +146,11 @@ async fn v2_check(api: &crate::api::Client, form: &draft::Draft, target: &rdi_mo
     if !problems.is_empty() {
         return (problems, None);
     }
-    let checked = crate::modpack_v2::check_target(api, target, &form.version).await;
-    (problems, Some(checked.map_err(|error| format!("{error:#}"))))
+    match crate::modpack_v2::check_target(api, target, &form.version).await {
+        Ok(rdi_modpack::TargetCheck::Available) => (problems, Some(Ok(()))),
+        Ok(rdi_modpack::TargetCheck::RevisionRequired) => (vec![v2::CHOOSE_REVISION.into()], None),
+        Err(error) => (problems, Some(Err(format!("{error:#}")))),
+    }
 }
 
 /// Form fields an edit changes; `None` keeps a field.

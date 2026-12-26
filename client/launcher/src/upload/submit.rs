@@ -136,29 +136,29 @@ fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, ins
     let input = super::v2::stage::Input::from_draft(draft)?;
     ctx.progress("复核原始地图、文件和单人测试记录", None);
     let mut stage = input.build(&needs.deps, &ctx.cancel)?;
+    let publishing = stage.draft.take().context("缺少发布清单")?;
+    let metadata = input.metadata.clone();
     let mut request = Publish {
+        metadata,
         publication_id: uuid::Uuid::now_v7(),
-        draft: stage.draft.take().context("缺少发布清单")?,
+        draft: publishing,
         test: input.state.test.context("请先完成单人世界测试")?,
         changelog: String::new(),
         note: String::new(),
     };
     request.check(i64::MAX as u64)?;
     let fingerprint = request.fingerprint()?;
-    if let Some((id, previous)) = input.state.publication {
-        ensure!(previous == fingerprint, "草稿已变化，请先核对原发布回执");
-        request.publication_id = id;
+    if let Some((id, previous)) = &input.state.publication {
+        ensure!(previous == &fingerprint, "草稿已变化，请先核对原发布回执");
+        request.publication_id = *id;
+    }
+    if let Some(preflight) = super::v2::stage::oversize_request(&draft.work_dir, &request.draft, request.metadata.as_ref(), input.state.publication.as_ref().map(|p|p.0))? {
+        request.publication_id = preflight.publication_id;
     }
     let state = draft.v2.as_mut().context("草稿已切换目标")?;
     state.publication = Some((request.publication_id, fingerprint));
     draft.dirty = true;
     Drafts::save(draft)?;
-    let preflight = request.preflight()?;
-    if preflight.files.iter().map(|(_,size)| *size).sum::<u64>() > rdi_modpack::DEFAULT_BYTES {
-        let path = draft.work_dir.join("v2-preflight.json");
-        pack_install::tx::atomic(&path,&preflight)?;
-        ctx.event(format!("覆盖文件超过1GiB，需管理员为本次发布单独批准。核对清单位于{}",path.display()));
-    }
     ctx.progress("上传覆盖文件并提交修订", None);
     let receipt = needs.deps.runtime.block_on(crate::modpack_v2::publish(&needs.api, &request, &stage.files, &ctx.cancel))?;
     ensure!(receipt.publication_id == request.publication_id, "发布回执标识不符");

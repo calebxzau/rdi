@@ -1,4 +1,5 @@
 //! Modpack V2 drafts preserve the export and build a fresh, isolated installation for each test.
+pub(super) const CHOOSE_REVISION: &str = "版本已发布。请用modpack_query action=version_list核对修订权限，向玩家确认后通过args.v2.revision指定version_id和expected_latest，或另选版本号";
 pub(super) mod maps;
 pub(super) mod singleplayer;
 pub(super) mod stage;
@@ -138,10 +139,25 @@ pub fn edit(draft: &mut Draft, choices: Choices) -> Result<()> {
         ensure!(worlds.contains(directory), "请确认必需的作者预制地图");
     }
     let state = draft.v2.as_mut().unwrap();
+    let same_target = state.target == target
+        || matches!((&state.target,&target),
+        (Target::NewPack{name:old,..},Target::NewPack{name:new,..}) if old==new);
+    let unchanged = same_target && state.start == choices.start && state.maps == choices.maps;
+    if matches!(target, Target::Revision { .. }) {
+        draft.problems.retain(|p| p != CHOOSE_REVISION);
+        draft.preflight = None;
+    }
     state.target = target;
     state.start = choices.start;
     state.maps = choices.maps;
-    draft.invalidate();
+    if unchanged {
+        draft.dirty = true;
+        if let Some(analysis) = &mut draft.analysis {
+            analysis["target"] = json!(state.target);
+        }
+    } else {
+        draft.invalidate();
+    }
     Ok(())
 }
 

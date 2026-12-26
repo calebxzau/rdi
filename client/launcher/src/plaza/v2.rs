@@ -85,12 +85,18 @@ impl Plaza {
             if let Some(icon) = card.icon_url.as_ref().filter(|url| !url.is_empty()) {
                 icons.push((self.cards.row_count(), icon.clone()));
             }
+            let mut tags = vec![SharedString::from("NeoForge")];
+            for key in &card.categories {
+                if let Some((_, label)) = rdi_modpack::CATEGORIES.iter().find(|(k,_)| *k==key) {
+                    tags.push(SharedString::from(*label));
+                }
+            }
             self.cards.push(PlazaCard {
                 id: id.into(),
                 name: card.name.as_str().into(),
                 intro: card.summary.as_str().into(),
                 initial: name_placeholder(&card.name),
-                tags: VecModel::from_slice(&[SharedString::from("NeoForge")]),
+                tags: VecModel::from_slice(&tags),
                 updated: card
                     .published_at
                     .map(crate::human_time::relative_now)
