@@ -297,13 +297,28 @@ def run(root, args, stack):
             wait_for(lambda: game_marker("ready"))
         time.sleep(1)
         shot("03-running")
-        click("关闭")
-        time.sleep(0.5)
-        if not elements("matchElementAccessibleLabel", "关闭并退出"):
+        if args.close_game:
+            (game / "do-close-window").touch()
+            wait_for(lambda: (game / "closing-window").exists())
+            wait_for(lambda: exited() and not journal(), 80)
+            require(process.poll() is None, "launcher exited with the game")
+            services.check_world(root, game, ACCOUNT, sql)
+            shot("04-game-closed")
+            click("关闭")
+            # The first click can dismiss the activity panel.
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                shot("05-after-close")
+                click("关闭")
+        else:
             click("关闭")
             time.sleep(0.5)
-        shot("04-confirm")
-        click("关闭并退出")
+            if not elements("matchElementAccessibleLabel", "关闭并退出"):
+                click("关闭")
+                time.sleep(0.5)
+            shot("04-confirm")
+            click("关闭并退出")
         if case != "game":
             wait_for(lambda: (game / "shutdown").exists())
         if case == "stall":
@@ -328,8 +343,10 @@ def run(root, args, stack):
         require(exited() and not journal(), "game process or lease remained")
         text = (root / "preview.log").read_text(encoding="utf-8")
         result = "房间存档同步未确认" if case == "stall" else "房间存档同步完成"
-        require(result in text and "Launcher lock released" in text, "missing exit status")
-        if case == "game":
+        require("Launcher lock released" in text, "launcher did not release its lock")
+        if not args.close_game:
+            require(result in text, "missing exit status")
+        if case == "game" and not args.close_game:
             services.check_world(root, game, ACCOUNT, sql)
         print("EXIT_OK", flush=True)
     finally:
@@ -347,7 +364,9 @@ if __name__ == "__main__":
     parser.add_argument("--preview", type=Path, help="already built cargo preview-run binary")
     parser.add_argument("--services", type=Path, help="live.py prepare workspace with loopback service binaries")
     parser.add_argument("--classpath", type=Path, help="live.py classpath export")
+    parser.add_argument("--close-game", action="store_true", help="request GLFW window close in the real game")
     args = parser.parse_args()
+    require(not args.close_game or args.case == "game", "--close-game requires game")
     if args.case == "game":
         require(args.services and args.classpath, "game requires --services and --classpath")
     require(os.name == "nt" and (LAUNCHER / "tools/ci/ui_smoke.py").is_file(), "use Windows Python in client/launcher")

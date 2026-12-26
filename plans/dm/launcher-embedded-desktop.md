@@ -19,6 +19,8 @@ try {
     }
     python.exe -B $test game --services target/dm13 --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
     if ($LASTEXITCODE) { throw 'NeoForge desktop case failed' }
+    python.exe -B $test game --close-game --services target/dm13 --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
+    if ($LASTEXITCODE) { throw 'NeoForge game window close failed' }
 } finally {
     Pop-Location
 }
@@ -60,4 +62,10 @@ try {
 | 清单SHA1 | `0a693ee2339adfbe704268ff738d75fb90181173` |
 | PG18上传包SHA1 | `11f4cdde49773402ba28d714559f49981b71b77d` |
 
-真实桌面测试覆盖本机单房主。由游戏内的独立Mod创建世界和房间，启动和关闭操作使用Slint UI MCP。真实访客、接管、恢复与多玩家场景见[独立实机测试](tools/live/README.md)。
+### 游戏先关闭
+
+`game --close-game`沿用上述预览和21.1.265。游戏内探针在客户端线程设置GLFW窗口关闭标志，由Minecraft的`runTick`检查`window.shouldClose()`并调用`stop()`。这是游戏窗口关闭路径的测试，未模拟操作系统鼠标点击。退出游戏后先检查启动器仍在运行，再从Slint界面关闭启动器。
+
+首次已确认第2版，但脚本只点了一次「关闭」，等待启动器退出超时。脚本现支持先关闭活动面板再关闭主窗口。复测目录为`%TEMP%\rdi-dm-desktop-j32zpyjp`。游戏PID 33140退出，运行记录清空，PG18和本地`Clean`均确认第2版，周期`01a2b201-ae01-710a-9695-a715b80ee0e2`，清单SHA1为`206b934fa933425335a3294f7b0f69dd7e84d256`。启动器仍可通过MCP操作，最终释放锁并以退出码0结束。
+
+真实桌面测试覆盖本机单房主。由游戏内的独立Mod创建世界和房间，启动器界面操作使用Slint UI MCP。真实访客、接管、恢复与多玩家场景见[独立实机测试](launcher-embedded-validation.md)。

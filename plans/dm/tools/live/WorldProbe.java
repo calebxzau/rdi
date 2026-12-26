@@ -74,6 +74,11 @@ public class WorldProbe {
             if (!mc.screen.keyPressed(256, 0, 0)) throw new IllegalStateException("ESC was ignored");
             report("esc", title);
         }
+        if (Files.deleteIfExists(Path.of("do-close-window"))) {
+            org.lwjgl.glfw.GLFW.glfwSetWindowShouldClose(mc.getWindow().getWindow(), true);
+            report("closing-window", "requested GLFW window close");
+            return;
+        }
         if (Files.exists(Path.of("do-stop"))) {
             mc.stop();
             return;
