@@ -1,0 +1,9 @@
+{
+  "revision": {"modpackId":"01900000-0000-7000-8000-000000000001","versionId":"01900000-0000-7000-8000-000000000002","revId":1},
+  "name":"测试整合包","versionName":"1.0",
+  "content":{
+    "mcVersion":"1.21.1","loader":"neoforge","loaderVersion":"21.1.265",
+    "items":[{"platform":"curseforge","type":"mod","projectId":"12","fileId":"34","slug":"abc","hash":"4294967295","fileSize":15,"required":true,"targetPath":"mods/abc.jar"}],
+    "files":[{"path":"config/a.txt","sha1":"a9993e364706816aba3e25717850c26c9cd0d89d","rawSize":3,"policy":"managed"}]
+  }
+}
