@@ -26,6 +26,13 @@ url = 'https://rdidmbk.calebxzhou.cn'
 peak_hour_only = true
 excluded_carriers = ['电信']
 
+# Optional. Update both DM binaries before enabling this section.
+[modpack]
+data_dir = './modpack'
+min_free_mib = 10240
+# Account UUIDs allowed to approve larger publications. Defaults to an empty list.
+# admins = ['12345678-9abc-7def-8123-456789abcdef']
+
 [gateway]
 public_host = 'rdi.calebxzhou.cn'
 port = 15567
