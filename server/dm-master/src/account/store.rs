@@ -94,18 +94,8 @@ impl Cloth {
 }
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
-    let mut length = 0;
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            length += 1;
-        } else if matches!(c as u32, 0x4e00..=0x9fff | 0x3400..=0x4dbf | 0x20000..=0x2a6df |
-            0x2a700..=0x2b73f | 0x2b740..=0x2b81f | 0x2b820..=0x2ceaf | 0xf900..=0xfaff | 0x2f800..=0x2fa1f)
-        {
-            length += 2;
-        } else {
-            return Err(Error::Invalid("昵称只能包含字母数字汉字_"));
-        }
-    }
+    let length = rdi_account_store::name_units(name)
+        .ok_or(Error::Invalid("昵称只能包含字母数字汉字_"))?;
     if !(3..=24).contains(&length) {
         return Err(Error::Invalid("昵称长度应在3~24（一个汉字算两个）"));
     }
