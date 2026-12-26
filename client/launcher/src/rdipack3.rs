@@ -19,7 +19,10 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod share;
+
 const FORMAT_VERSION: u32 = 1;
+/// Match the launcher archive expansion budget even for individually approved larger publications.
 const MAX_PAYLOAD: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_LOCAL_CONFIG: u64 = 2 * 1024 * 1024;
 
@@ -317,6 +320,7 @@ fn verify(path: &Path, payload: &Payload, cancel: &Cancellation) -> Result<()> {
 }
 
 struct Prepared {
+    missing: Vec<String>,
     manifest: Manifest,
     files: BTreeMap<String, Payload>,
     preview: Preview,
@@ -351,11 +355,6 @@ fn prepare(
             missing.push(format!("{relative} {error:#}"));
         }
     }
-    ensure!(
-        missing.is_empty(),
-        "缺少可分享的原件\n{}",
-        missing.join("\n")
-    );
     let mut skipped = Vec::new();
     if let Some(selection) = selection {
         for relative in selection.paths {
@@ -388,6 +387,7 @@ fn prepare(
     let files = manifest.payloads()?;
     let preview = preview(revision, &files, skipped)?;
     Ok(Prepared {
+        missing,
         manifest,
         files,
         preview,
@@ -400,7 +400,20 @@ pub fn preview_export(
     selection: Option<LocalSelection<'_>>,
     cancel: &Cancellation,
 ) -> Result<Preview> {
-    Ok(prepare(official, originals, selection, cancel)?.preview)
+    let prepared = prepare(official, originals, selection, cancel)?;
+    prepared.check_originals()?;
+    Ok(prepared.preview)
+}
+
+impl Prepared {
+    fn check_originals(&self) -> Result<()> {
+        ensure!(
+            self.missing.is_empty(),
+            "缺少可分享的原件\n{}",
+            self.missing.join("\n")
+        );
+        Ok(())
+    }
 }
 
 fn check_extension(file: &Path) -> Result<()> {
@@ -461,6 +474,7 @@ pub fn export(
         );
     }
     let prepared = prepare(official, originals, selection, cancel)?;
+    prepared.check_originals()?;
     let parent = output_path.parent().context("导出位置无效")?;
     content_store::no_symlink_under(parent, &output_path)?;
     fs::create_dir_all(parent)?;
@@ -551,18 +565,7 @@ pub fn import(
     cancel: &Cancellation,
 ) -> Result<Preview> {
     let mut pack = open(file)?;
-    ensure!(
-        pack.manifest.revision() == official.revision,
-        "整合包修订与服务端不符"
-    );
-    let mut expected = official.content.clone();
-    for content in [&mut expected, &mut pack.manifest.base] {
-        content.files.sort_by(|a, b| a.path.cmp(&b.path));
-        content
-            .items
-            .sort_by(|a, b| a.target_path.cmp(&b.target_path));
-    }
-    ensure!(pack.manifest.base == expected, "整合包内容与服务端清单不符");
+    verify_official(&mut pack, official)?;
     cancel.check()?;
     let parent = staging.parent().context("暂存目录无效")?;
     content_store::no_symlink_under(parent, staging)?;
@@ -606,6 +609,22 @@ pub fn import(
     }
     result?;
     Ok(pack.preview)
+}
+
+fn verify_official(pack: &mut Opened, official: &InstallManifest) -> Result<()> {
+    ensure!(
+        pack.manifest.revision() == official.revision,
+        "整合包修订与服务端不符"
+    );
+    let mut expected = official.content.clone();
+    for content in [&mut expected, &mut pack.manifest.base] {
+        content.files.sort_by(|a, b| a.path.cmp(&b.path));
+        content
+            .items
+            .sort_by(|a, b| a.target_path.cmp(&b.target_path));
+    }
+    ensure!(pack.manifest.base == expected, "整合包内容与服务端清单不符");
+    Ok(())
 }
 
 #[cfg(test)]

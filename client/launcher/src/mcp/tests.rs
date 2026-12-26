@@ -261,7 +261,8 @@ fn initialize_list_unknown_tool_and_notifications() {
         assert!(!description.is_empty());
         assert!(tool["annotations"].is_object());
     }
-    assert_eq!(names.len(), 31);
+    assert!(names.contains(&"modpack_archive_manage"));
+    assert_eq!(names.len(), 32);
 
     let unknown = live.rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete_host","arguments":{}}}));
     assert_eq!(unknown["error"]["code"], protocol::INVALID_PARAMS);

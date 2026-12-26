@@ -427,7 +427,7 @@ impl App {
         let save_import = crate::save_import_ui::SaveImportUi::wire(ui, runtime.clone(), pack_ui.clone(), config.server.clone());
         let account_ui = crate::account_ui::AccountUi::wire(ui, runtime.clone(), config.server.clone(), config.renderer == "femtovg-wgpu");
         let mail_ui = crate::mail_ui::MailUi::wire(ui, runtime.clone());
-        let rdipack2_ui = crate::rdipack2_ui::Rdipack2Ui::wire(ui, runtime.clone(), pack_ui.borrow().tasks(), pack_ui.borrow().play.clone());
+        let rdipack2_ui = crate::rdipack2_ui::Rdipack2Ui::wire(ui, runtime.clone(), &pack_ui);
         let content_ui = crate::content_ui::ContentUi::wire(ui, runtime.clone(), pack_ui.clone());
         let base_world_ui = crate::base_world_ui::BaseWorldUi::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
         let closet_ui = crate::closet_ui::ClosetUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");

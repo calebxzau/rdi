@@ -13,6 +13,7 @@ mod help;
 mod host_creation;
 mod host_members;
 mod hosts;
+mod modpack_archive;
 mod modpack_play;
 mod modpack_query;
 mod catalog_cursor;

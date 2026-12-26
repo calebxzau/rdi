@@ -1,0 +1,66 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { GlassButton } from "glass_button.slint";
+import { GlassSurface } from "surfaces.slint";
+
+export struct ShareRow {
+    path: string,
+    size: string,
+    local: bool,
+    selected: bool,
+}
+
+export component ShareDialog inherits GlassSurface {
+    in property <bool> importing;
+    in property <string> summary;
+    in property <[ShareRow]> files;
+    callback action(string, string);
+    width: 580px;
+    height: 480px;
+    tint: #f3f4ecf2;
+    background: #f3f4ec;
+    border-radius: 24px;
+    FocusScope {
+        forward-focus: confirm;
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.action("share.cancel", ""); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 24px;
+            spacing: 12px;
+            Text { text: root.importing ? "导入整合包" : "导出整合包"; font-size: 22px; font-weight: 600; color: Theme.ink; }
+            Text { text: root.summary; color: Theme.ink; wrap: word-wrap; }
+            ListView {
+                for row[index] in root.files: HorizontalLayout {
+                    height: 38px;
+                    spacing: 8px;
+                    if row.local: GlassButton {
+                        label: row.selected ? "已选" : "选择";
+                        checked: row.selected;
+                        clicked => { root.action("share.toggle", "\{index}"); }
+                    }
+                    Text {
+                        text: row.path;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Text { text: row.size; color: #526050; vertical-alignment: center; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: end;
+                if !root.importing: GlassButton { label: "选择本地修改"; clicked => { root.action("share.pick", ""); } }
+                GlassButton { label: "取消"; clicked => { root.action("share.cancel", ""); } }
+                confirm := GlassButton {
+                    filled: true;
+                    label: root.importing ? "导入" : "导出";
+                    clicked => { root.action("share.confirm", ""); }
+                }
+            }
+        }
+    }
+}

@@ -13,6 +13,7 @@ import { ListView } from "std-widgets.slint";
 import { ComponentGallery } from "gallery.slint";
 import { RScrollbar, SharedDialog, Toast, ContentRow, LogRow, TaskRow, LoadingState } from "components/shared.slint";
 import { InstallPackDialog } from "components/install_dialog.slint";
+import { ShareDialog, ShareRow } from "components/share_dialog.slint";
 import { PackMenuDialog } from "components/pack_menu_dialog.slint";
 import { Hint, HintLayer } from "components/hint.slint";
 import { TaskCenter, TaskItem } from "components/task_center.slint";
@@ -44,7 +45,7 @@ import { Closet, SkinPreviewPage, ClosetDialogs } from "closet.slint";
 import { Worlds, WorldCard, WorldDetailRow, BaseWorldListPage, BaseWorldCreatePage, VersionBaseWorldPage, BaseWorldDialogs } from "base_world.slint";
 import { Content, ContentCard, ContentFile, ContentSource, ResourceCard, GalleryItem, ContentModsPage, ContentResourcesPage, ContentModDetailPage, ContentResourceDetailPage, ContentDialogs, ContentSnack } from "content.slint";
 export { Account, Inbox, MailRow, Settings, Rooms, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld, RoomPages, RollbackRow, RoomModRow, GithubAssetRow, SaveImport, SaveRoleRow, SaveMapRow, Closet, Worlds, WorldCard, WorldDetailRow, Content, ContentCard, ContentFile, ContentSource, ResourceCard, GalleryItem }
-export { TaskItem, LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit, PlazaChoice, PlazaUploader }
+export { ShareRow, TaskItem, LoginAccount, CandidateRow, OptionDraft, TileData, NameInitial, ProofRow, ContentRow, LogRow, TaskRow, WardrobeItem, HostListRow, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, ModTile, ModEditRow, PlazaEdit, PlazaChoice, PlazaUploader }
 
 component MenuTileGrid inherits TileGrid {
     row-major: true;
@@ -229,7 +230,7 @@ export component AppWindow inherits Window {
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
-    out property <bool> modal-open: root.host-guide != "" || root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
+    out property <bool> modal-open: root.host-guide != "" || root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.share-open || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
     in-out property <string> action-error;
     in-out property <string> duplicate-host;
     callback confirm-duplicate();
@@ -392,13 +393,16 @@ export component AppWindow inherits Window {
     callback retry();
     callback retry-page();
     callback stub(string);
-    // 导入rdipack2 and the installed pack menu's 导出 (src/rdipack2_ui.rs).
+    in property <bool> share-open;
+    in property <bool> share-importing;
+    in property <string> share-summary;
+    in property <[ShareRow]> share-files;
     callback rdipack2(string, string);
     // A hidden room screen may hold the focus; Escape must still reach shell-focus.
     private property <int> room-screen: Rooms.screen * 10 + RoomPages.screen;
     changed room-screen => { if !root.modal-open {shell-focus.focus();} }
     // Room dialogs focus their own fields; Escape then reaches shell-focus, which dismisses them.
-    changed modal-open => { Hint.clear(); if root.pack-menu || root.pack-delete {} else if root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
+    changed modal-open => { Hint.clear(); if root.pack-menu || root.pack-delete {} else if root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
     changed logical-width => {root.scroll-changed();}
     changed logical-height => {root.scroll-changed();}
     forward-focus: shell-focus;
@@ -413,6 +417,7 @@ export component AppWindow inherits Window {
             if e.text == Key.Escape && root.account-menu {root.account-menu = false; return accept;}
             if e.text == Key.Escape && root.mcp-menu {root.mcp-menu = false; return accept;}
             if e.text == Key.Escape && root.upload-guide {root.upload-guide = false; return accept;}
+            if e.text == Key.Escape && root.share-open {root.rdipack2("share.cancel", ""); return accept;}
             if e.text == Key.Escape && root.game-menu {root.game-menu = false; return accept;}
             if e.text == Key.Escape {root.navigate("back"); return accept;}
             if e.modifiers.alt && e.text == Key.LeftArrow {root.navigate("back"); return accept;}
@@ -496,7 +501,7 @@ export component AppWindow inherits Window {
             clicked => { root.navigate("plaza"); }
         }
         GlassButton {
-            height: 40px; label: "导入rdipack2"; glyph: "\u{f019}"; surface: true;
+            height: 40px; label: "导入整合包"; glyph: "\u{f019}"; surface: true;
             enabled: plaza-button.enabled;
             clicked => { root.rdipack2("import", ""); }
         }
@@ -846,7 +851,7 @@ export component AppWindow inherits Window {
         x: (parent.width - self.width) / 2;
         // Leave the upper-right setup steps visible even at the minimum window height.
         y: max((parent.height - self.height) / 2, root.host-guide != "" && root.mcp-menu ? (root.mcp-hint ? 300px : 256px) : 0px);
-        visible: root.modal-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
+        visible: root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
         title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
         message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
         confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? "关闭并退出" : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
@@ -893,6 +898,16 @@ export component AppWindow inherits Window {
             }
             GlassButton { label: "取消"; clicked => {root.login-register = false;} }
         }
+    }
+    if root.share-open: ShareDialog {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(580px, root.width - 48px);
+        height: min(480px, root.height - 48px);
+        importing: root.share-importing;
+        summary: root.share-summary;
+        files: root.share-files;
+        action(action, value) => { root.rdipack2(action, value); }
     }
     if root.pack-menu: PackMenuDialog { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(420px, root.width - 48px);
         pack: root.pack-tile; has-detail: root.pack-has-detail;
@@ -962,7 +977,6 @@ export component AppWindow inherits Window {
         init => {self.focus-dialog();}
         reestimate => {root.pack-action("install.estimate","");}
         confirmed => {root.pack-action("install.confirm", "");} dismissed => {root.pack-action("install.cancel", "");}
-        // 让朋友发我 / 从群文件下载 end in the 导入rdipack2 file picker.
         imported => {root.pack-action("install.cancel", ""); root.rdipack2("import", "");}
     }
     if root.picked-candidates.length > 0: Rectangle { x: (root.width - 560px) / 2; y: 80px; width: 560px; height: root.height - 160px; background: #f7faf0f5; border-radius: 24px;
