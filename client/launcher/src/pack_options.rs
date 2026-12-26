@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_JDWP_PARAM: &str = "transport=dt_socket,server=y,suspend=y,address=*:5005";
-const RESERVED_JVM_ARGUMENTS: [&str; 9] = ["-Xmx", "-agentlib:jdwp", "-Drdi.play=", "-Drdi.dm.server=", "-Drdi.dm.master=", "-Drdi.dm.gateway=", "-Drdi.dm.pack=", "-Drdi.dm.open=", "-Drdi.dm.prefetch="];
+const RESERVED_JVM_ARGUMENTS: [&str; 12] = ["-Xmx", "-agentlib:jdwp", "-Drdi.play=", "-Drdi.dm.server=", "-Drdi.dm.master=", "-Drdi.dm.gateway=", "-Drdi.dm.pack=", "-Drdi.dm.open=", "-Drdi.dm.prefetch=", "-Drdi.dm.writer=", "-Drdi.dm.tunnel=", "-Drdi.dm.managedNetwork="];
 
 /// Kotlin `ModpackOptionDraft`.
 #[derive(Clone, Debug, PartialEq)]

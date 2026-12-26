@@ -665,3 +665,71 @@ async fn dm_tunnel_rejects_nonlocal_gateway_and_unmanaged_game() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn gateway_selection_accepts_service_dns_and_ipv6_only_on_service_routes() -> Result<()> {
+    let port = NonZeroU16::new(15567).unwrap();
+    for host in ["gateway.example", "192.0.2.1", "2001:db8::1"] {
+        assert_eq!(endpoint(host, port, true)?.host, host);
+        assert!(endpoint(host, port, false).is_err());
+    }
+    assert_eq!(service_route("[2001:db8::1]:15567")?.host, "2001:db8::1");
+    assert_eq!(service_route("gateway.example:15567")?.port, port);
+    for addr in [
+        "host:0",
+        "host:+80",
+        "host:65536",
+        "host:90/path",
+        "user@host:80",
+        "https://gateway:443",
+        "bad..host:80",
+        "bad host:80",
+        "host\n:80",
+        "2001:db8::1:80",
+    ] {
+        assert!(service_route(addr).is_err(), "{addr}");
+    }
+    Ok(())
+}
+
+// Run via plans/dm/tools/live/https.py. Trust only the test's ephemeral CA,
+// including during discovery. Never touch the machine's certificate store.
+#[tokio::test]
+#[ignore = "requires isolated HTTPS endpoints and a packed Core"]
+async fn https_core_selection_and_failover() -> Result<()> {
+    use crate::dm::launch;
+    use std::{env, sync::atomic::Ordering};
+    let core = PathBuf::from(env::var("RDI_DM_TEST_CORE")?);
+    let ca = std::fs::read(env::var("RDI_DM_TEST_CA")?)?;
+    let api_port: NonZeroU16 = env::var("RDI_DM_TEST_PORT")?.parse()?;
+    let client = launch::loopback_tls_client(&ca)?;
+    let mut server = ServerApi::with_token("https://127.0.0.2", "test-login");
+    server.switch_base(&format!("https://127.0.0.2:{api_port}/api"));
+    server.http = client.clone();
+    let mut identity = account(&server);
+    let dir = TestDir::new("dm-https");
+    let mut args = vec![];
+    let mode = launch::configure(&mut identity, &dir, core, None, &mut args).await?;
+    assert!(args.contains(&format!("-Drdi.dm.master=https://127.0.0.2:{api_port}")));
+    assert!(args.contains(&"-Drdi.dm.gateway=gateway.example:3456".to_owned()));
+    if env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin") {
+        assert_eq!(mode, "Kotlin");
+        assert!(!identity.managed && !identity.launcher_tunnel);
+        assert_eq!(args.len(), 2);
+        return Ok(());
+    }
+    assert!(identity.production && identity.managed && identity.launcher_tunnel);
+    assert!(args.contains(&"-Drdi.dm.managedNetwork=service".to_owned()));
+    identity.server.http = client;
+    let host = Uuid::now_v7();
+    let mut election = Election::new(identity.clone(), host)?;
+    election.tunnel_ticket().await?;
+    tokio::task::spawn_blocking(move || election.host_info(&|| Ok(()))).await??;
+    assert!(!identity.master_failed.load(Ordering::Relaxed));
+    let direct = super::gateway(&identity).await?;
+    assert_eq!(direct.host, "direct.example");
+    assert_eq!(direct.port.get(), 15567);
+    assert!(identity.master_failed.load(Ordering::Relaxed));
+    assert_eq!(identity.origin, "https://127.0.0.2:15566/");
+    Ok(())
+}

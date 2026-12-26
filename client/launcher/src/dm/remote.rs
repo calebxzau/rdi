@@ -1,6 +1,9 @@
-//! Single-attempt DM transport for explicitly selected, isolated local services.
+//! Single-attempt DM writes and receipt queries on the game's Master route.
 //! Call only from a supervised blocking worker on the launcher's Tokio runtime.
-use super::{election::loopback_environment, identity::Identity};
+use super::{
+    identity::Identity,
+    transport::{self, Route},
+};
 use anyhow::{Context, Result, ensure};
 use hyper::body::{Body as HttpBody, Bytes, Frame};
 use rdi_dm::client::{
@@ -8,7 +11,7 @@ use rdi_dm::client::{
     remote::{Auth, Body, Failure, Method, Request, Response, Session, Transport},
     takeover::record_upload,
 };
-use reqwest::{Client, StatusCode, Url, header};
+use reqwest::{StatusCode, header};
 use std::{
     io::{self, Read},
     pin::Pin,
@@ -22,25 +25,9 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 
 pub(crate) struct Http {
     identity: Identity,
-    origin: Url,
+    route: Route,
     session: Option<Session>,
-    upload: Option<(u64, Duration)>,
-}
-
-fn local_origin(value: &str) -> Result<Url> {
-    let url = Url::parse(value)?;
-    ensure!(
-        url.scheme() == "http"
-            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.port() != Some(0),
-        "DM写入试验仅限本机测试服务"
-    );
-    Ok(url)
+    upload: Option<(u64, Duration, String)>,
 }
 
 impl Http {
@@ -49,31 +36,23 @@ impl Http {
         selected_origin: &str,
         session: Option<Session>,
     ) -> Result<Self> {
-        ensure!(identity.managed || cfg!(test), "本机托管试验未启用");
-        ensure!(identity.prefetch_host.is_none(), "访客实例不能提交存档");
-        let origin = local_origin(selected_origin)?;
         ensure!(
-            identity.origin == selected_origin,
-            "DM测试服务与启动账号不符"
+            identity.managed || (cfg!(test) && !identity.production),
+            "启动器托管未启用"
         );
-        local_origin(&identity.server.base())?;
+        ensure!(identity.prefetch_host.is_none(), "访客实例不能提交存档");
+        ensure!(identity.origin == selected_origin, "DM服务与启动账号不符");
+        let route = Route::new(&identity)?;
         if let Some(session) = session {
             session.validate()?;
             ensure!(session.account == identity.account_id, "DM会话账号不符");
         }
-        // Keep ticket issuance and DM calls on the same restricted HTTP policy.
-        identity.server.http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_gzip()
-            .no_deflate()
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(0)
-            .build()?;
+        if !identity.production {
+            transport::configure(&mut identity)?;
+        }
         Ok(Self {
             identity,
-            origin,
+            route,
             session,
             upload: None,
         })
@@ -126,37 +105,47 @@ impl Http {
             Method::Post => reqwest::Method::POST,
             Method::Delete => reqwest::Method::DELETE,
         };
-        let url = self
-            .origin
-            .join(&request.path)
-            .map_err(|error| invalid(error.into()))?;
-        let mut builder = self
-            .identity
-            .server
-            .http
-            .request(method, url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .timeout(request.timeout);
-        for (name, value) in request.headers() {
-            builder = builder.header(name, value);
-        }
+        let headers = request.headers();
         let ticket = if matches!(request.auth, Auth::Api(_)) {
-            let ticket = self
-                .identity
-                .api_ticket()
-                .await
-                .map_err(|error| Failure::rejected("TicketUnavailable", error.to_string()))?;
-            builder = builder.bearer_auth(&ticket);
-            Some(ticket)
+            Some(
+                self.identity
+                    .api_ticket()
+                    .await
+                    .map_err(|error| Failure::rejected("TicketUnavailable", error.to_string()))?,
+            )
         } else {
             None
         };
-        check().map_err(invalid)?;
-        let mut response = match request.body {
-            Body::Empty => builder.send().await.map_err(network_error)?,
-            Body::Json(value) => builder.json(value).send().await.map_err(network_error)?,
-            Body::Binary { stream, len } => send_stream(builder, stream, len, check).await?,
+        let build = |url| {
+            let mut builder = self
+                .identity
+                .server
+                .http
+                .request(method.clone(), url)
+                .header(header::ACCEPT_ENCODING, "identity")
+                .timeout(request.timeout);
+            for (name, value) in &headers {
+                builder = builder.header(*name, value);
+            }
+            if let Some(ticket) = &ticket {
+                builder = builder.bearer_auth(ticket);
+            }
+            builder
         };
+        let mut response = if request.method == Method::Get {
+            self.route.read(&request.path, check, build).await
+        } else {
+            let url = self.route.url(&request.path).map_err(invalid)?;
+            let builder = build(url.clone());
+            check().map_err(invalid)?;
+            let result = match request.body {
+                Body::Empty => builder.send().await.map_err(Into::into),
+                Body::Json(value) => builder.json(value).send().await.map_err(Into::into),
+                Body::Binary { stream, len } => send_stream(builder, stream, len, check).await,
+            };
+            self.route.finish_write(&url, result)
+        }
+        .map_err(network_error)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             if let Some(ticket) = ticket {
@@ -164,16 +153,18 @@ impl Http {
             }
             return Err(Failure::rejected("Unauthorized", "DM账号或会话验证失败"));
         }
-        if response.url() != &url || status.is_redirection() {
-            return Err(Failure::Unknown(anyhow::anyhow!("DM服务返回重定向")));
-        }
         let retry_after = response
             .headers()
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok()?.parse().ok())
             .map(Duration::from_secs);
-        let body = read_response(&mut response)
+        let bytes = self
+            .route
+            .bounded(&mut response, MAX_RESPONSE)
             .await
+            .map_err(Failure::Unknown)?;
+        let body = serde_json::from_slice(&bytes)
+            .context("DM响应格式无效")
             .map_err(Failure::Unknown)?;
         Ok(Response {
             status: status.as_u16(),
@@ -187,14 +178,17 @@ fn invalid(error: anyhow::Error) -> Failure {
     Failure::rejected("InvalidRequest", error.to_string())
 }
 
-fn network_error(error: reqwest::Error) -> Failure {
-    if error.is_connect() {
+fn network_error(error: anyhow::Error) -> Failure {
+    if error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_connect)
+    {
         return Failure::Retryable {
-            message: error.without_url().to_string(),
+            message: error.to_string(),
             retry_after: None,
         };
     }
-    Failure::Unknown(error.without_url().into())
+    Failure::Unknown(error)
 }
 
 impl Transport for Http {
@@ -208,7 +202,9 @@ impl Transport for Http {
         self.validate(&request).map_err(invalid)?;
         let measurement = match &request.body {
             Body::Binary { len, .. } if request.upload_sha1.is_some() && self.identity.managed => {
-                Some((*len, Instant::now()))
+                self.route
+                    .environment()
+                    .map(|environment| (*len, Instant::now(), environment))
             }
             _ => None,
         };
@@ -223,33 +219,29 @@ impl Transport for Http {
             }
         })?;
         if response.status == 200 && response.body["code"] == 0 {
-            self.upload = measurement.map(|(len, started)| (len, started.elapsed()));
+            self.upload = measurement
+                .map(|(len, started, environment)| (len, started.elapsed(), environment));
         }
         Ok(response)
     }
 
     fn upload_confirmed(&mut self, session: Session, bytes: u64, check: &dyn Fn() -> Result<()>) {
-        let Some((sent, elapsed)) = self.upload.take() else {
+        let Some((sent, elapsed, environment)) = self.upload.take() else {
             return;
         };
         let Some(root) = self.identity.managed_root.as_ref() else {
             return;
         };
-        if self.session != Some(session) || sent != bytes {
+        if self.session != Some(session)
+            || sent != bytes
+            || self.route.environment().as_ref() != Some(&environment)
+        {
             return;
         }
         let result = CachePaths::new(root, &self.identity.origin, session.account, session.host)
-            .and_then(|paths| {
-                record_upload(
-                    &paths,
-                    &loopback_environment(&self.origin),
-                    bytes,
-                    elapsed,
-                    check,
-                )
-            });
+            .and_then(|paths| record_upload(&paths, &environment, bytes, elapsed, check));
         if let Err(error) = result {
-            tracing::warn!(%error, "本机房间测速缓存更新失败");
+            tracing::warn!(%error, "房间测速缓存更新失败");
         }
     }
 }
@@ -277,46 +269,29 @@ async fn send_stream(
     stream: &mut dyn Read,
     mut remaining: u64,
     check: &dyn Fn() -> Result<()>,
-) -> Result<reqwest::Response, Failure> {
+) -> Result<reqwest::Response> {
     let (tx, rx) = mpsc::channel(2);
     let response = builder.body(reqwest::Body::wrap(Frames(rx))).send();
     tokio::pin!(response);
     while remaining > 0 {
         let slot = tokio::select! {
             result = &mut response => {
-                let early = result.map_err(network_error)?;
+                let early = result?;
                 if early.status().is_success() {
-                    return Err(Failure::Unknown(anyhow::anyhow!("DM服务提前确认上传")));
+                    anyhow::bail!("DM服务提前确认上传");
                 }
                 return Ok(early);
             }
-            permit = tx.reserve() => permit.map_err(|error| Failure::Unknown(error.into()))?,
+            permit = tx.reserve() => permit?,
         };
-        check().map_err(Failure::Unknown)?;
+        check()?;
         let mut bytes = vec![0; remaining.min(FRAME_BYTES as u64) as usize];
-        stream
-            .read_exact(&mut bytes)
-            .map_err(|error| Failure::Unknown(error.into()))?;
+        stream.read_exact(&mut bytes)?;
         remaining -= bytes.len() as u64;
         slot.send(Bytes::from(bytes));
     }
     drop(tx);
-    response.await.map_err(network_error)
-}
-
-async fn read_response(response: &mut reqwest::Response) -> Result<serde_json::Value> {
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_RESPONSE as u64),
-        "DM响应过大"
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(chunk.len() <= MAX_RESPONSE - bytes.len(), "DM响应过大");
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).context("DM响应格式无效")
+    Ok(response.await?)
 }
 
 #[cfg(test)]

@@ -24,6 +24,9 @@ pub(crate) struct Identity {
     pub(crate) prefetch_host: Option<Uuid>,
     pub(crate) managed: bool,
     pub(crate) launcher_tunnel: bool,
+    pub(super) master_route: Option<String>,
+    pub(super) production: bool,
+    pub(super) master_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) tunnel_gateway: Option<String>,
     pub(super) managed_root: Option<PathBuf>,
     tickets: Arc<Tickets>,
@@ -42,6 +45,9 @@ impl Identity {
             prefetch_host: None,
             managed: false,
             launcher_tunnel: false,
+            master_route: None,
+            production: false,
+            master_failed: Arc::default(),
             tunnel_gateway: None,
             managed_root: None,
             tickets: Arc::default(),
@@ -50,11 +56,13 @@ impl Identity {
 
     pub(crate) fn select_tunnel(&mut self) -> Result<()> {
         ensure!(
-            cfg!(debug_assertions) && self.managed && self.managed_root.is_some(),
-            "启动器隧道仅支持本机托管试验"
+            self.managed && self.managed_root.is_some(),
+            "启动器隧道需要启用启动器托管"
         );
         self.launcher_tunnel = true;
-        self.tunnel_gateway = std::env::var("RDI_DM_TUNNEL_GATEWAY").ok();
+        if cfg!(debug_assertions) && !self.production {
+            self.tunnel_gateway = std::env::var("RDI_DM_TUNNEL_GATEWAY").ok();
+        }
         Ok(())
     }
 

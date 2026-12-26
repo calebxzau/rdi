@@ -1,6 +1,6 @@
 //! Single-pass visitor download. The caller runs in a supervised blocking task.
-//! Only a deliberately selected local debug game can opt into this adapter.
 use super::identity::{Identity, LoginExpired};
+use super::transport::{self, Route};
 use crate::tasks::Cancellation;
 use anyhow::{Context, Result, ensure};
 use hyper::body::Bytes;
@@ -11,7 +11,7 @@ use rdi_dm::{
     },
     wire::Mode,
 };
-use reqwest::{Response, StatusCode, Url, header};
+use reqwest::{Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -31,22 +31,10 @@ pub(super) struct Request {
     pub candidate_id: Uuid,
 }
 
-fn loopback(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "http"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.port() != Some(0)
-            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-    })
-}
-
 impl Identity {
     pub(crate) fn configure_managed(&mut self, game: &Path) -> Result<()> {
-        if cfg!(debug_assertions)
+        if !self.production
+            && cfg!(debug_assertions)
             && let Some(path) = std::env::var_os("RDI_DM_MANAGED_GAME_DIR")
         {
             self.select_managed(game, Path::new(&path))?;
@@ -55,7 +43,6 @@ impl Identity {
     }
 
     pub(crate) fn select_managed(&mut self, game: &Path, selected: &Path) -> Result<()> {
-        ensure!(cfg!(debug_assertions), "启动器托管仅限本机调试实例");
         if !selected.is_absolute() || selected.canonicalize()? != game.canonicalize()? {
             return Ok(());
         }
@@ -63,14 +50,16 @@ impl Identity {
             self.prefetch_host.is_none(),
             "访客预下载与启动器托管不能同时启用"
         );
-        self.configure_local_http()?;
+        ensure!(!self.production, "DM本机实例不能使用正式线路");
+        transport::configure(self)?;
         self.managed_root = Some(game.canonicalize()?);
         self.managed = true;
         Ok(())
     }
 
     pub(crate) fn configure_visitor(&mut self, host: Uuid, game: &Path) -> Result<()> {
-        if cfg!(debug_assertions)
+        if !self.production
+            && cfg!(debug_assertions)
             && let Some(path) = std::env::var_os("RDI_DM_PREFETCH_GAME_DIR")
         {
             self.select_visitor(host, game, Path::new(&path))?;
@@ -83,32 +72,25 @@ impl Identity {
             return Ok(());
         }
         ensure!(!self.managed, "启动器托管与访客预下载不能同时启用");
-        self.configure_local_http()?;
+        ensure!(!self.production, "DM本机实例不能使用正式线路");
+        transport::configure(self)?;
         self.prefetch_host = Some(host);
-        Ok(())
-    }
-
-    fn configure_local_http(&mut self) -> Result<()> {
-        ensure!(
-            loopback(&self.origin) && loopback(&self.server.base()),
-            "DM试验仅限本机测试服务"
-        );
-        self.server.http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .read_timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(5))
-            .build()?;
         Ok(())
     }
 
     pub(super) fn configure_election(&mut self, host: Uuid) -> Result<()> {
         ensure!(
-            self.prefetch_host.is_none() && !host.is_nil() && (self.managed || cfg!(test)),
-            "接管试验需要独立的本机测试实例"
+            self.prefetch_host.is_none()
+                && !host.is_nil()
+                && (self.managed || (cfg!(test) && !self.production)),
+            "当前实例未启用启动器接管"
         );
-        self.configure_local_http()
+        if self.production {
+            transport::origin(self)?;
+            Ok(())
+        } else {
+            transport::configure(self)
+        }
     }
 }
 
@@ -122,6 +104,7 @@ pub(super) fn download(
         identity.prefetch_host == Some(req.host_id) || identity.managed,
         "未启用此房间的访客预下载"
     );
+    Route::new(&identity)?;
     let paths = CachePaths::new(root, &identity.origin, identity.account_id, req.host_id)?;
     let cancel = stop.clone();
     let pool = WorldPool::open(paths, move || cancel.cancelled())?;
@@ -220,8 +203,13 @@ impl Transport for Download {
     ) -> Result<Body> {
         check()?;
         ensure!(self.host == host, "房间已切换");
-        let url = Url::parse(&self.identity.origin)?.join(&endpoint.path(host))?;
-        let response = wait(&|| active(&self.stop, &self.lost), async {
+        let route = Route::new(&self.identity)?;
+        let path = endpoint.path(host);
+        let current = || {
+            active(&self.stop, &self.lost)?;
+            check()
+        };
+        let response = wait(&current, async {
             // Both v3 endpoints read state. A 401 can be retried once with a fresh ticket.
             for attempt in 0..=1 {
                 let ticket = self.identity.bound_api_ticket().await.map_err(|error| {
@@ -231,20 +219,26 @@ impl Transport for Download {
                         error
                     }
                 })?;
-                let mut response = self
-                    .identity
-                    .server
-                    .http
-                    .post(url.clone())
-                    .bearer_auth(&ticket)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(header::ACCEPT_ENCODING, "identity")
-                    .timeout(Duration::from_secs(600))
-                    .body(data.to_vec())
-                    .send()
+                let mut response = route
+                    .read(&path, &current, |url| {
+                        self.identity
+                            .server
+                            .http
+                            .post(url)
+                            .bearer_auth(&ticket)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::ACCEPT_ENCODING, "identity")
+                            .timeout(Duration::from_secs(600))
+                            .body(data.to_vec())
+                    })
                     .await
-                    .context(Failure::Interrupted)?;
-                ensure!(response.url() == &url, "DM下载地址被重定向");
+                    .map_err(|error| {
+                        if error.is::<reqwest::Error>() {
+                            error.context(Failure::Interrupted)
+                        } else {
+                            error
+                        }
+                    })?;
                 let status = response.status();
                 if status == StatusCode::OK {
                     return Ok(response);
@@ -262,7 +256,11 @@ impl Transport for Download {
                     .and_then(|v| v.to_str().ok()?.parse().ok())
                     .map(Duration::from_secs);
                 let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.context(Failure::Interrupted)? {
+                while let Some(chunk) = route
+                    .chunk(&mut response)
+                    .await
+                    .context(Failure::Interrupted)?
+                {
                     if body.len() + chunk.len() > 8192 {
                         body.clear();
                         break;
@@ -285,6 +283,7 @@ impl Transport for Download {
             unreachable!()
         })?;
         Ok(Body {
+            route,
             response,
             stop: self.stop.clone(),
             lost: self.lost.clone(),
@@ -302,6 +301,7 @@ fn unauthorized(reason: &str) -> Failure {
 }
 
 pub(super) struct Body {
+    route: Route,
     response: Response,
     stop: Cancellation,
     lost: Option<Cancellation>,
@@ -323,9 +323,10 @@ impl Read for Body {
             return Ok(0);
         }
         while self.pending.is_empty() {
-            let chunk = wait(&|| active(&self.stop, &self.lost), async {
-                Ok(tokio::time::timeout(Duration::from_secs(30), self.response.chunk()).await??)
-            })
+            let chunk = wait(
+                &|| active(&self.stop, &self.lost),
+                self.route.chunk(&mut self.response),
+            )
             .map_err(io::Error::other)?;
             let Some(chunk) = chunk else {
                 return Ok(0);

@@ -859,11 +859,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.retain(|a| {
-        !["master", "gateway", "prefetch", "writer", "tunnel"]
-            .iter()
-            .any(|key| a.starts_with(&format!("-Drdi.dm.{key}=")))
-    });
+    crate::dm::launch::clear_overrides(&mut jvm, &deps.install.server)?;
     jvm.push(dm_jvm_arg(&deps.install.server)?);
     let signed_in = deps.install.server.jwt().is_some_and(|jwt| !matches!(jwt.trim(), "" | "0"));
     let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
@@ -871,21 +867,11 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let mut dm_identity = None;
     if dm {
         let mut identity = Identity::new(&deps.install.server, &deps.uid)?;
-        identity.configure_managed(&p.version_dir)?;
-        if let Some((host, _)) = &p.dm_host {
-            identity.configure_visitor(*host, &p.version_dir)?;
-        }
-        if identity.managed {
-            jvm.push("-Drdi.dm.writer=launcher".into());
-            if cfg!(debug_assertions) && std::env::var("RDI_DM_TUNNEL").as_deref() == Ok("1") {
-                identity.select_tunnel()?;
-                jvm.push("-Drdi.dm.tunnel=launcher".into());
-            }
-        } else if identity.prefetch_host.is_some() {
-            jvm.push("-Drdi.dm.prefetch=rust".into());
-        } else {
-            jvm.extend(deps.install.server.dm_route().await?.jvm_args());
-        }
+        let backend = crate::dm::launch::configure(
+            &mut identity, &p.version_dir, mods_dir.join(rdi_update_format::core::FILE),
+            p.dm_host.as_ref().map(|(host, _)| *host), &mut jvm,
+        ).await?;
+        sessions.append(session, format!("[RDI] DM联机模式为{backend}"));
         dm_identity = Some(identity);
         let context = serde_json::json!({
             "modpackId": uuid_of(&p.pack.id)?,

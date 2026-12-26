@@ -87,20 +87,33 @@ impl Gateway {
         if self.id == 0 {
             return Ok(None);
         }
-        let (host, port) = self.addr.rsplit_once(':').context("缺少DM网关端口")?;
-        let url = Url::parse(&format!("tcp://{}", self.addr))?;
-        ensure!(
-            url.host_str() == Some(host)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path().is_empty()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && port.parse::<u16>()? > 0,
-            "DM网关地址无效"
-        );
+        gateway_address(&self.addr)?;
         Ok(Some(self.addr))
     }
+}
+
+pub(crate) fn gateway_host(host: &str) -> Result<String> {
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return Ok(ip.parse::<std::net::Ipv6Addr>()?.to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    ensure!(
+        host.len() <= 253 && host.split('.').all(|label|
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            && host.bytes().any(|c| c.is_ascii_alphabetic()),
+        "DM网关主机名无效"
+    );
+    Ok(host.to_owned())
+}
+
+pub(crate) fn gateway_address(addr: &str) -> Result<(String, std::num::NonZeroU16)> {
+    let (host, port) = addr.rsplit_once(':').context("缺少DM网关端口")?;
+    ensure!((!host.contains(':') || host.starts_with('[')) && port.bytes().all(|c| c.is_ascii_digit()), "DM网关地址无效");
+    Ok((gateway_host(host)?, port.parse()?))
 }
 
 async fn discover(http: &Client, origin: &str) -> Result<Route> {

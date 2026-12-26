@@ -1,4 +1,4 @@
-//! Loopback gateway adapter for an explicitly selected managed DM game.
+//! Gateway adapter for launcher-managed DM games.
 use super::{
     election::{Election, InvalidTunnelTicket},
     identity::{Identity, LoginExpired},
@@ -126,25 +126,8 @@ async fn gateway(identity: &Identity) -> Result<GatewayEndpoint> {
         code: i32,
         data: Option<Info>,
     }
-    let origin = reqwest::Url::parse(&identity.origin)?;
-    let url = origin.join("/info")?;
-    let mut response = identity
-        .server
-        .http
-        .get(url.clone())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?
-        .error_for_status()?;
-    ensure!(
-        response.url() == &url && !response.status().is_redirection(),
-        "DM网关地址查询被重定向"
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(chunk.len() <= 64 * 1024 - bytes.len(), "DM网关地址响应过大");
-        bytes.extend_from_slice(&chunk);
-    }
+    let origin = super::transport::origin(identity)?;
+    let bytes = super::transport::info(identity).await?;
     let reply: Reply = serde_json::from_slice(&bytes)?;
     ensure!(reply.code == 0, "无法获取DM网关地址");
     let info = reply.data.context("DM网关地址为空")?;
@@ -154,16 +137,20 @@ async fn gateway(identity: &Identity) -> Result<GatewayEndpoint> {
         .as_deref()
         .or_else(|| origin.host_str())
         .context("DM网关主机为空")?;
-    let address = address
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(address);
-    let ip: IpAddr = address.parse().context("DM网关必须使用本机地址")?;
-    ensure!(ip.is_loopback(), "DM网关试验仅限本机");
-    Ok(GatewayEndpoint {
-        host: ip.to_string(),
-        port: info.tunnel_port,
-    })
+    endpoint(address, info.tunnel_port, identity.production)
+}
+
+fn endpoint(address: &str, port: NonZeroU16, production: bool) -> Result<GatewayEndpoint> {
+    let host = crate::api::dm_route::gateway_host(address)?;
+    if !production {
+        ensure!(host.parse::<IpAddr>()?.is_loopback(), "DM网关试验仅限本机");
+    }
+    Ok(GatewayEndpoint { host, port })
+}
+
+fn service_route(address: &str) -> Result<GatewayEndpoint> {
+    let (host, port) = crate::api::dm_route::gateway_address(address)?;
+    Ok(GatewayEndpoint { host, port })
 }
 
 fn local_route(address: &str) -> Result<GatewayEndpoint> {
@@ -230,7 +217,13 @@ impl HostTunnel {
         if let Some(claim_id) = claim_id {
             check_id(claim_id)?;
         }
-        let accelerated = accelerated.map(local_route).transpose()?;
+        let accelerated = accelerated
+            .map(if identity.production {
+                service_route
+            } else {
+                local_route
+            })
+            .transpose()?;
         identity.configure_election(host_id)?;
         let direct = gateway(&identity).await?;
         let (gateway, fallback) = match accelerated {

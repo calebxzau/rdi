@@ -1,5 +1,5 @@
-//! Isolated loopback adapter for local Rust takeover trials.
-use super::{identity::Identity, prefetch};
+//! Candidate reporting, takeover and lease operations on the game's DM route.
+use super::{identity::Identity, prefetch, transport::Route};
 #[cfg(test)]
 use crate::tasks::Cancellation;
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
@@ -9,9 +9,8 @@ use rdi_dm::{
     client::takeover::{Body, Method, Request, Transport},
     wire::Version,
 };
-use reqwest::{StatusCode, Url, header};
+use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::path::Path;
 use std::time::Duration;
@@ -19,14 +18,10 @@ use uuid::Uuid;
 
 const MAX_REPLY: usize = 64 * 1024;
 
-pub(super) fn loopback_environment(origin: &Url) -> String {
-    format!("{:x}", Sha256::digest(format!("{origin}\nloopback")))
-}
-
 pub(crate) struct Election {
     identity: Identity,
     host: Uuid,
-    origin: Url,
+    route: Route,
 }
 
 #[derive(Debug)]
@@ -54,11 +49,11 @@ impl std::error::Error for InvalidTunnelTicket {}
 impl Election {
     pub(crate) fn new(mut identity: Identity, host: Uuid) -> Result<Self> {
         identity.configure_election(host)?;
-        let origin = Url::parse(&identity.origin)?;
+        let route = Route::new(&identity)?;
         Ok(Self {
             identity,
             host,
-            origin,
+            route,
         })
     }
 
@@ -174,40 +169,46 @@ impl Election {
             Method::Put => reqwest::Method::PUT,
             Method::Delete => reqwest::Method::DELETE,
         };
-        let url = self.origin.join(&request.path)?;
-        let mut builder = self
-            .identity
-            .server
-            .http
-            .request(method, url.clone())
-            .timeout(request.timeout)
-            .header(header::ACCEPT_ENCODING, "identity");
         let ticket = if request.authenticated {
-            let ticket = self.identity.bound_api_ticket().await?;
-            builder = builder.bearer_auth(&ticket);
-            Some(ticket)
+            Some(self.identity.bound_api_ticket().await?)
         } else {
             None
         };
-        check()?;
-        builder = match request.body {
-            Body::Empty => builder,
-            Body::Json(body) => builder.json(body),
-            Body::Probe(size) => {
-                let mut bytes = vec![0; size];
-                OsRng
-                    .try_fill_bytes(&mut bytes)
-                    .map_err(|error| anyhow::anyhow!("DM测速数据生成失败，{error}"))?;
-                builder
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(bytes)
+        let build = |url| {
+            let builder = self
+                .identity
+                .server
+                .http
+                .request(method.clone(), url)
+                .timeout(request.timeout)
+                .header(header::ACCEPT_ENCODING, "identity");
+            match &ticket {
+                Some(ticket) => builder.bearer_auth(ticket),
+                None => builder,
             }
         };
-        let mut response = builder.send().await?;
-        ensure!(
-            response.url() == &url && !response.status().is_redirection(),
-            "DM接管地址被重定向"
-        );
+        let mut response = if request.method == Method::Get {
+            self.route.read(&request.path, check, build).await?
+        } else {
+            let url = self.route.url(&request.path)?;
+            let builder = build(url.clone());
+            let builder = match request.body {
+                Body::Empty => builder,
+                Body::Json(body) => builder.json(body),
+                Body::Probe(size) => {
+                    let mut bytes = vec![0; size];
+                    OsRng
+                        .try_fill_bytes(&mut bytes)
+                        .map_err(|error| anyhow::anyhow!("DM测速数据生成失败，{error}"))?;
+                    builder
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(bytes)
+                }
+            };
+            check()?;
+            self.route
+                .finish_write(&url, builder.send().await.map_err(Into::into))?
+        };
         if response.status() == StatusCode::UNAUTHORIZED {
             if let Some(ticket) = ticket {
                 self.identity.invalidate_api_ticket(&ticket).await;
@@ -215,11 +216,7 @@ impl Election {
             anyhow::bail!("DM接管账号验证失败");
         }
         let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(chunk.len() <= MAX_REPLY - bytes.len(), "DM接管响应过大");
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = self.route.bounded(&mut response, MAX_REPLY).await?;
         let envelope: Value = serde_json::from_slice(&bytes).context("DM接管响应无效")?;
         ensure!(
             envelope["code"].is_i64() && (status == StatusCode::OK || envelope["code"] != 0),
@@ -238,10 +235,10 @@ impl Transport for Election {
     }
 
     fn environment(&self) -> Option<String> {
-        // Keep local trial measurements separate from real network samples.
         self.identity
             .managed
-            .then(|| loopback_environment(&self.origin))
+            .then(|| self.route.environment())
+            .flatten()
     }
 }
 
