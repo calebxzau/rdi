@@ -13,6 +13,7 @@ pub mod submit;
 pub mod sync_chunks;
 pub mod takeover;
 pub mod transfer;
+pub mod tunnel;
 
 /// Read from verified cache objects or an isolated staging overlay.
 pub trait ObjectSource {
