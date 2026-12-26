@@ -4,6 +4,7 @@ use super::*;
 mod checkpoint;
 mod faults;
 mod group;
+mod modpack;
 mod registration;
 mod takeover;
 mod writer;
@@ -328,11 +329,14 @@ async fn managed_visitor(
     games: &Sessions,
     host_id: Uuid,
 ) -> Result<(Instance, String, Value)> {
-    let guest = Instance::load(root, "guest")?;
+    let mut guest = Instance::load(root, "guest")?;
     ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
     host.account()?
         .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
         .await?;
+    if modpack::enabled() {
+        modpack::visitor(host, &mut guest, host_id).await?;
+    }
     let id = guest.start(games, "guest", Some(host_id)).await?;
     let link = guest
         .wait(games, &id, "managed visitor", |s, dm| {
@@ -408,7 +412,11 @@ async fn check_handoff(
 }
 
 async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
-    let host = Instance::load(root, "host")?;
+    let mut host = Instance::load(root, "host")?;
+    if modpack::enabled() {
+        ensure!(case == "rust-takeover");
+        modpack::owner(&mut host).await?;
+    }
     let id = host.start(games, "host", None).await?;
     host.wait(games, &id, "singleplayer", |s, _| {
         s["state"] == "singleplayer" && host.cwd.join("saved-marker").exists()

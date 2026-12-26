@@ -107,6 +107,31 @@ foreach ($scenario in @('rust-host', 'rust-takeover', 'rust-title', 'rust-force'
 
 默认由Kotlin隧道转发。给`rust-*`用例设置`RDI_DM_LIVE_TUNNEL=1`可启用启动器隧道。
 
+## Modpack V2锁定修订与接管
+
+使用当前分支的Core和测试程序。在前文的`rust-takeover`上增加`RDI_DM_LIVE_MODPACK_V2=1`。此开关仅支持该用例。下例用新目录编译仅监听回环的服务，如已完成本轮构建，可把`--build-services`替换为`--services $services`。
+
+```powershell
+$work = Join-Path $base 'modpack-takeover'
+$env:RDI_DM_LIVE_DEFAULT = '1'
+$env:RDI_DM_LIVE_TUNNEL = '1'
+$env:RDI_DM_LIVE_CASE = 'rust-takeover'
+$env:RDI_DM_LIVE_MODPACK_V2 = '1'
+try {
+    python.exe -B $tool prepare --workspace $work --core $core --classpath $classpath --build-services
+    if ($LASTEXITCODE) { throw 'Preparation failed' }
+    python.exe -B $tool run --workspace $work -- $test @caseArgs
+    if ($LASTEXITCODE) { throw 'Modpack V2 takeover failed' }
+    Get-Content (Join-Path $work 'modpack-pin.txt')
+} finally {
+    Remove-Item Env:RDI_DM_LIVE_MODPACK_V2,Env:RDI_DM_LIVE_CASE,Env:RDI_DM_LIVE_TUNNEL,Env:RDI_DM_LIVE_DEFAULT
+}
+```
+
+临时账号在隔离库取得传包资格。用例提交测试专用的单人健康记录，上传仅含`config/live-revision.txt`的隐藏包。两个客户端分别安装整合包，再将安装的文件和修订信息交给各自的NeoForge测试实例。Core和开发Mod来自测试环境。单人测试和外部平台下载需另行验收。
+
+房主用Rev1建房并发出邀请，随后发布Rev2。访客查询房间并安装Rev1后进房，接管并完成最后保存。`host`和`guest`中的配置内容均应为`first`，`upload`中的内容为`second`。脚本从PG读取绑定并写出`modpack-pin.txt`，每列依次为包ID、版本ID、房间Rev、最新可用Rev和最后托管账号。后三列必须为`1|2|访客账号ID`。
+
 ## 冻结批次与Rust独立写入
 
 ```powershell

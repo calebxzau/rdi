@@ -815,7 +815,7 @@ async fn sync_room_mods(deps: &RoomDeps, session: &str, p: &Prepared, room: &Det
     Ok(())
 }
 
-fn dm_context(pack: &Brief, version: &str, pinned: Option<Revision>) -> Result<serde_json::Value> {
+pub(super) fn dm_context(pack: &Brief, version: &str, pinned: Option<Revision>) -> Result<serde_json::Value> {
     Ok(match pinned {
         Some(r) => {
             r.validate()?;

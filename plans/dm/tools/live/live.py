@@ -66,6 +66,7 @@ def build_services(root):
     modules = (
         "server/dm-master", "server/dm-gateway", "server/dm-config", "server/proxy-rs",
         "common/dm-rs", "common/anvilrw-rs", "common/session-resume-rs",
+        "common/modpack-rs", "common/modpack-archive-rs",
     )
     for module in modules:
         directory = source / module
@@ -556,6 +557,13 @@ def run(options):
         for role, (player, qq) in roles.items():
             statement += ("\nINSERT INTO account(id,name,pwd,qq,skin) VALUES "
                           f"('{account[role]}','{player}','isolated','{qq}','http://127.0.0.1:1/skin');")
+        modpack_v2 = os.environ.get("RDI_DM_LIVE_MODPACK_V2") == "1"
+        if modpack_v2:
+            require(case == "rust-takeover", "Modpack V2 requires the two-client takeover scenario")
+            statement += """
+                UPDATE account SET msid=uuidv7();
+                CREATE VIEW modpack_upload_eligibility AS SELECT id, msid IS NOT NULL AS has_msid FROM account;
+            """
         sql(statement)
         processes.append(start(root, "signer", ["java.exe", "-cp", "classes", "LocalTickets", *account.values()]))
         wait_until(ready.exists, processes)
@@ -675,6 +683,15 @@ ticket_public_keys=['{key}']
                     "missing periodic or final server receipt")
             final = sql("SELECT id,checkpoint_sequence,checkpoint_cycle_id,manifest_sha1,upload_sha1 FROM host;")
             (root / "final.txt").write_text(final + "\n")
+            if modpack_v2:
+                pinned = sql("""SELECT h.modpack_id,h.modpack_version_id,h.modpack_rev_id,
+                                    (SELECT max(id) FROM modpack_rev WHERE version_id=h.modpack_version_id
+                                     AND status='ready'),h.last_host_id FROM host h""")
+                pack, version, current, latest, owner = pinned.split("|")
+                require(uuid.UUID(pack).version == uuid.UUID(version).version == 7 and
+                        (current, latest, owner) == ("1", "2", account["guest"]), "V2 host binding changed")
+                (root / "modpack-pin.txt").write_text(pinned + "\n")
+                print("verified V2 binding after takeover", pinned, flush=True)
             if case == "payload":
                 evidence = json.loads((root / "payload-result.json").read_text())
                 id_, sequence, cycle, manifest, sha = final.split("|")
