@@ -37,6 +37,9 @@ data class DmHostInfo(
     val packVer: String? = null,
     val checkpointSequence: Long = 0,
     val checkpointManifestSha1: String? = null,
+    val modpackSource: String = "v1",
+    val modpackVersionId: UUID? = null,
+    val modpackRevId: Int? = null,
 )
 data class DmCandidateMetrics(
     val startupMs: Long?,
@@ -108,7 +111,9 @@ class DmHttpClient(
     fun getHost(id: UUID): Result<DmHostInfo> = runCatching {
         val host = hostInfo(getJson(playerRequest("hosts/$id")).getOrThrow())
         require(host.id == id) { "房间编号不符" }
-        if (DmIpc.network == DmNetwork.Service) {
+        if (DmIpc.network == DmNetwork.Service || host.modpackSource != "v1" ||
+            host.modpackVersionId != null || host.modpackRevId != null
+        ) {
             DmPackContext.fromSystemProperty().getOrThrow().validateHost(host)
         }
         host
@@ -531,6 +536,9 @@ class DmHttpClient(
             json.stringOrNull("packVer"),
             json.get("checkpointSequence")?.asLong ?: 0,
             json.stringOrNull("checkpointManifestSha1"),
+            json.stringOrNull("modpackSource") ?: "v1",
+            json.stringOrNull("modpackVersionId")?.let(UUID::fromString),
+            json.intOrNull("modpackRevId"),
         )
     }
 

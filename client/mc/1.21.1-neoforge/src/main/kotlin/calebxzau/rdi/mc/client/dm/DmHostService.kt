@@ -116,10 +116,12 @@ object DmHostService {
                 check(room.id == hostId && room.state == "Offline") { "房间当前不可托管，请稍后重试" }
                 check(room.version() == expected) { "房间已由其他玩家接管，这个世界已过期。请通过「加入房间」进入" }
                 val recorded = client.getHostMods(hostId).getOrThrow()
+                check(room.modpackSource != "v2" || recorded != null) { "房间缺少Mod指纹，无法接管" }
                 val difference = recorded?.let { DmModFingerprint.diff(it.fingerprint, mods) }
                 if (recorded != null && difference != null && !difference.isEmpty) {
                     val detail = DmModFingerprint.describe(difference, recorded.fingerprint, mods)
                     logger.warn("Mods differ from DM host {}: {}", hostId, detail)
+                    check(room.modpackSource != "v2") { "房间已锁定整合包修订，请先修复再接管。$detail" }
                     onClient(minecraft, hosting) {
                         check(!DmTakeoverService.isAutomatic(hostId)) { "你的Mod和房间不一致，已停止托管。$detail" }
                         minecraft.setScreen(DmModUpdateScreen(
