@@ -6,8 +6,8 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const ORIGIN: &str = "https://rdi.calebxzhou.cn:15566/";
-const FIRST: &[u8] = b"first revision";
-const NEXT: &[u8] = b"second revision";
+const FIRST: &[u8] = b"\x0a\0\0\x0a\0\x04Data\x01\0\x01N\x01\0\0";
+const NEXT: &[u8] = b"\x0a\0\0\x0a\0\x04Data\x01\0\x01N\x02\0\0";
 
 fn id(suffix: u128) -> Uuid {
     Uuid::from_u128(0x01900000_0000_7000_8000_000000000000 + suffix)
@@ -19,7 +19,7 @@ fn paths(game: &Path) -> Result<CachePaths> {
 
 fn cache(paths: &CachePaths) -> Result<(WorldPool, Manifest)> {
     let pool = WorldPool::open(paths.clone(), || false)?;
-    let record = File::Raw(Object::of(FIRST)?);
+    let record = File::Nbt(Object::of(FIRST)?);
     let base = Manifest {
         host: paths.host(),
         sequence: 127,
@@ -29,7 +29,7 @@ fn cache(paths: &CachePaths) -> Result<(WorldPool, Manifest)> {
             files: [("level.dat".into(), record)].into(),
         },
     };
-    pool.put(Key(Kind::Raw, Object::of(FIRST)?), FIRST, None)?;
+    pool.put(Key(Kind::Nbt, Object::of(FIRST)?), FIRST, None)?;
     pool.publish(&base)?;
     pool.finish_publication(&base)?;
     Ok((pool, base))
@@ -44,7 +44,7 @@ fn pending(pool: &WorldPool, base: &Manifest, player: Uuid) -> Result<Manifest> 
         cycle: id(4),
         records: Records {
             groups: Default::default(),
-            files: [("level.dat".into(), File::Raw(Object::of(NEXT)?))].into(),
+            files: [("level.dat".into(), File::Nbt(Object::of(NEXT)?))].into(),
         },
     };
     let envelope = Envelope::Upload(
@@ -105,7 +105,7 @@ fn complete_upload_is_verified_in_a_private_overlay() -> Result<()> {
     let pool = WorldPool::open(paths, || false)?;
     let plan = prompt.confirm(&pool, version, Decision::RestoreUpload)?;
     assert_eq!(plan.manifest(), &target);
-    let key = Key(Kind::Raw, Object::of(NEXT)?);
+    let key = Key(Kind::Nbt, Object::of(NEXT)?);
     assert_eq!(plan.get(key)?, NEXT);
     assert!(pool.get(key).is_err());
     assert_eq!(pool.current(true)?, Some(base));
@@ -227,5 +227,249 @@ fn damaged_local_level_and_unrecorded_upload_require_preservation() -> Result<()
             .confirm(&pool, version, Decision::RescueLocal)
             .is_err()
     );
+    Ok(())
+}
+
+fn rescue_directory(pool: &WorldPool) -> Result<std::path::PathBuf> {
+    let prefix = format!("{}-", pool.paths().host());
+    let mut matching = stdfs::read_dir(pool.paths().dm().join("rescue"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        });
+    let path = matching.next().unwrap();
+    assert!(matching.next().is_none());
+    Ok(path)
+}
+
+#[test]
+fn session_lock_creation_and_contents_are_not_world_changes() -> Result<()> {
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    local_world(&pool, &base)?;
+    let previous = Evidence::read(&pool)?;
+    let world = pool.paths().hosting().join("world");
+    let lock = SaveSourceLock::acquire(&world)?;
+    assert!(world.join("session.lock").exists());
+    assert!(Evidence::read(&pool)? == previous);
+    drop(lock);
+    stdfs::write(world.join("session.lock"), b"new lock bytes")?;
+    assert!(Evidence::read(&pool)? == previous);
+    Ok(())
+}
+
+#[test]
+fn changed_published_world_is_not_handed_over_or_overwritten() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    local_world(&pool, &base)?;
+    let version = base.version()?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+    let world = pool.paths().hosting().join("world");
+    let mut calls = 0;
+    let result = plan.install(WorldLayout::Anvil1211, || {
+        calls += 1;
+        if calls == 4 {
+            stdfs::write(world.join("late.bin"), b"foreign")?;
+        }
+        Ok(version)
+    });
+    assert!(result.is_err());
+    assert!(resume_install(&pool, || Ok(version)).is_err());
+    assert_eq!(stdfs::read(world.join("late.bin"))?, b"foreign");
+    assert_eq!(
+        stdfs::read(rescue_directory(&pool)?.join("world/data.bin"))?,
+        b"original"
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_install_rejects_an_active_world_and_another_account() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    let game = tempdir()?;
+    let paths = paths(game.path())?;
+    let (pool, base) = cache(&paths)?;
+    local_world(&pool, &base)?;
+    let version = base.version()?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+    let mut calls = 0;
+    assert!(
+        plan.install(WorldLayout::Anvil1211, || {
+            calls += 1;
+            if calls == 2 {
+                anyhow::bail!("interrupted before backup");
+            }
+            Ok(version)
+        })
+        .is_err()
+    );
+    drop(pool);
+    let other = WorldPool::open(CachePaths::new(game.path(), ORIGIN, id(8), id(2))?, || {
+        false
+    })?;
+    assert!(resume_install(&other, || Ok(version)).is_err());
+    drop(other);
+    let pool = WorldPool::open(paths, || false)?;
+    let world = pool.paths().hosting().join("world");
+    let active = SaveSourceLock::acquire(&world)?;
+    assert!(resume_install(&pool, || Ok(version)).is_err());
+    assert_eq!(stdfs::read(world.join("data.bin"))?, b"original");
+    drop(active);
+    assert_eq!(resume_install(&pool, || Ok(version))?, Some(world));
+    Ok(())
+}
+
+#[test]
+fn installs_only_a_revalidated_candidate_and_preserves_pending_and_older_rescues() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    let target = pending(&pool, &base, id(1))?;
+    let version = base.version()?;
+    let old = pool.paths().hosting();
+    let upload = stdfs::read(old.join("pending-upload/upload.dmup"))?;
+    let older = pool.paths().dm().join("rescue").join(id(2).to_string());
+    stdfs::create_dir_all(&older)?;
+    stdfs::write(older.join("keep"), b"previous rescue")?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::RestoreUpload)?;
+    let world = plan.install(WorldLayout::Anvil1211, || Ok(version))?;
+    assert_eq!(world, old.join("world"));
+    assert_eq!(
+        NbtDocument::open_gzip_file(&world.join("level.dat"))?.bytes(),
+        NEXT
+    );
+    assert_eq!(stdfs::read(old.join("pending-upload/upload.dmup"))?, upload);
+    assert_eq!(
+        stdfs::read(rescue_directory(&pool)?.join("pending-upload/upload.dmup"))?,
+        upload
+    );
+    assert_eq!(stdfs::read(older.join("keep"))?, b"previous rescue");
+    let meta = pool.read_session_meta()?.unwrap();
+    assert_eq!(meta.pending_upload.unwrap().target, target.version()?);
+    assert_eq!(meta.last_confirmed, version);
+    assert_eq!(pool.current(true)?, Some(base));
+    assert_eq!(resume_install(&pool, || Ok(version))?, None);
+    Ok(())
+}
+
+#[test]
+fn resumes_at_each_directory_boundary_without_replacing_the_only_rescue() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    for stop_at in [2, 3, 4] {
+        let game = tempdir()?;
+        let paths = paths(game.path())?;
+        let (pool, base) = cache(&paths)?;
+        local_world(&pool, &base)?;
+        let version = base.version()?;
+        let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+        let mut calls = 0;
+        assert!(
+            plan.install(WorldLayout::Anvil1211, || {
+                calls += 1;
+                if calls == stop_at {
+                    anyhow::bail!("simulated interruption");
+                }
+                Ok(version)
+            })
+            .is_err()
+        );
+        drop(pool);
+        let pool = WorldPool::open(paths, || false)?;
+        assert!(inspect(&pool, version).is_err());
+        let other_version = Version {
+            cycle: id(9),
+            ..version
+        };
+        assert!(resume_install(&pool, || Ok(other_version)).is_err());
+        let world = resume_install(&pool, || Ok(version))?.unwrap();
+        let old = rescue_directory(&pool)?;
+        assert_eq!(stdfs::read(old.join("world/data.bin"))?, b"original");
+        assert_eq!(
+            NbtDocument::open_gzip_file(&world.join("level.dat"))?.bytes(),
+            FIRST
+        );
+        assert_eq!(pool.read_session_meta()?.unwrap().last_confirmed, version);
+        assert_eq!(resume_install(&pool, || Ok(version))?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_to_overwrite_changed_original_or_corrupted_staged_world() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    local_world(&pool, &base)?;
+    let version = base.version()?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+    let world = pool.paths().hosting().join("world");
+    stdfs::write(world.join("data.bin"), b"modified")?;
+    assert!(
+        plan.install(WorldLayout::Anvil1211, || Ok(version))
+            .is_err()
+    );
+    assert_eq!(stdfs::read(world.join("data.bin"))?, b"modified");
+    assert!(resume_install(&pool, || Ok(version))?.is_none());
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+    let mut calls = 0;
+    assert!(
+        plan.install(WorldLayout::Anvil1211, || {
+            calls += 1;
+            if calls == 3 {
+                anyhow::bail!("interrupted after backup");
+            }
+            Ok(version)
+        })
+        .is_err()
+    );
+    let dir = pool.paths().dm().join("locks").join(id(2).to_string());
+    let staged = stdfs::read_dir(dir)?
+        .map(|e| e.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("opening-")
+        })
+        .unwrap();
+    stdfs::write(staged.join("world/level.dat"), b"corrupt")?;
+    assert!(resume_install(&pool, || Ok(version)).is_err());
+    assert!(!world.exists());
+    assert_eq!(
+        stdfs::read(rescue_directory(&pool)?.join("world/data.bin"))?,
+        b"modified"
+    );
+    Ok(())
+}
+
+#[test]
+fn rescue_local_copies_world_and_removes_singleplayer_identity_in_private_copy() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    local_world(&pool, &base)?;
+    let version = base.version()?;
+    let world = pool.paths().hosting().join("world");
+    let mut encoded = GzEncoder::new(Vec::new(), Compression::fast());
+    encoded.write_all(b"\x0a\0\0\x0a\0\x04Data\x0a\0\x06Player\0\0\0")?;
+    let original = encoded.finish()?;
+    stdfs::write(world.join("level.dat"), &original)?;
+    stdfs::write(world.join("level.dat_old"), &original)?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::RescueLocal)?;
+    let world = plan.install(WorldLayout::Anvil1211, || Ok(version))?;
+    assert_eq!(stdfs::read(world.join("data.bin"))?, b"original");
+    for name in ["level.dat", "level.dat_old"] {
+        let doc = NbtDocument::open_gzip_file(&world.join(name))?;
+        assert!(doc.root().child("Data").unwrap().child("Player").is_none());
+        assert_eq!(
+            stdfs::read(rescue_directory(&pool)?.join("world").join(name))?,
+            original
+        );
+    }
     Ok(())
 }

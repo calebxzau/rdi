@@ -214,10 +214,14 @@ pub(in crate::client) fn copy_stream(
 
 #[cfg(windows)]
 fn replace(source: &Path, destination: &Path) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
+    move_windows(source, destination, MOVEFILE_REPLACE_EXISTING)
+}
+
+#[cfg(windows)]
+fn move_windows(source: &Path, destination: &Path, flags: u32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
     let source = wide(source);
     let destination = wide(destination);
@@ -226,11 +230,11 @@ fn replace(source: &Path, destination: &Path) -> Result<()> {
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            flags | MOVEFILE_WRITE_THROUGH,
         )
     } == 0
     {
-        return Err(std::io::Error::last_os_error()).context("publish DM file");
+        return Err(std::io::Error::last_os_error()).context("move DM path");
     }
     Ok(())
 }
@@ -238,6 +242,57 @@ fn replace(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(not(windows))]
 fn replace(source: &Path, destination: &Path) -> Result<()> {
     fs::rename(source, destination).with_context(|| format!("publish {}", destination.display()))
+}
+
+/// Move an entire session without ever replacing another directory, even an empty one.
+pub(in crate::client) fn move_directory(source: &Path, destination: &Path) -> Result<()> {
+    ensure!(checked_dir(source)?, "missing session directory");
+    ensure!(
+        !checked_dir(destination)?,
+        "session destination already exists"
+    );
+    #[cfg(windows)]
+    move_windows(source, destination, 0)?;
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(destination.as_os_str().as_bytes())?;
+        // Both path strings are null-terminated and remain live for the call.
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = -1;
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "move DM session {} to {}",
+                    source.display(),
+                    destination.display()
+                )
+            });
+        }
+    }
+    sync_dir(
+        destination
+            .parent()
+            .context("missing DM session destination parent")?,
+    )?;
+    sync_dir(
+        source
+            .parent()
+            .context("missing DM session source parent")?,
+    )
 }
 
 pub(in crate::client) fn sync_dir(_path: &Path) -> Result<()> {

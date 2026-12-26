@@ -35,6 +35,16 @@ impl WorldPool {
     /// Publish metadata only while the host and account cache locks are held.
     pub(in crate::client) fn save_session_meta(&self, meta: &SessionMeta) -> Result<()> {
         let paths = self.paths();
+        fs::checked_chain(&paths.dm, &paths.hosting, true)?;
+        self.write_session_meta(&paths.hosting, meta)
+    }
+
+    pub(in crate::client) fn write_session_meta(
+        &self,
+        directory: &std::path::Path,
+        meta: &SessionMeta,
+    ) -> Result<()> {
+        let paths = self.paths();
         let mut record = serde_json::json!({
             "hostId": paths.host,
             "accountId": paths.account,
@@ -52,8 +62,7 @@ impl WorldPool {
             });
         }
         let bytes = serde_json::to_vec(&record)?;
-        fs::checked_chain(&paths.dm, &paths.hosting, true)?;
-        fs::publish(&paths.hosting.join("session-meta.json"), &bytes, || {
+        fs::publish(&directory.join("session-meta.json"), &bytes, || {
             self.active()
         })
     }

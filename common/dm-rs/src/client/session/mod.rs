@@ -2,6 +2,8 @@
 
 pub(super) mod archive;
 mod evidence;
+mod install;
+pub use install::resume_install;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +59,7 @@ struct Checked {
 /// may prepare a private candidate from this source before handing it to the game.
 pub struct RecoveryPlan<'a> {
     pool: &'a WorldPool,
+    recovery: Recovery,
     decision: Decision,
     manifest: Manifest,
     overlay: Option<Overlay>,
@@ -115,6 +118,7 @@ impl Recovery {
         pool.active()?;
         Ok(RecoveryPlan {
             pool,
+            recovery: self,
             decision,
             manifest,
             overlay,
@@ -161,6 +165,7 @@ impl ObjectSource for RecoveryPlan<'_> {
 
 fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
     pool.active()?;
+    install::ensure_idle(pool)?;
     let paths = pool.paths();
     let manifest = pool.current(true)?.context("missing verified DM cache")?;
     ensure!(
@@ -178,8 +183,8 @@ fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
     let hosting = paths.hosting();
     let exists = fs::checked_chain(paths.dm(), hosting, false)?;
     let world = hosting.join("world");
-    let world_lock = if exists && fs::checked_dir(&world)? {
-        Some(SaveSourceLock::acquire(&world)?)
+    let world_lock = if exists {
+        install::world_lock(hosting)?
     } else {
         None
     };
