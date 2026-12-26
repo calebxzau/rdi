@@ -84,7 +84,7 @@ impl Instance {
             .admit_room(label, label, false)?
             .context("duplicate game")?;
         let account = self.account()?;
-        let mut identity = Identity::new(account.server(), &account.uid()?)?;
+        let mut identity = Identity::new(account.server())?;
         // The isolated dm-master uses an ephemeral port instead of port 15566.
         identity.origin.clone_from(&self.origin);
         let mut command = vec![self.program.clone()];

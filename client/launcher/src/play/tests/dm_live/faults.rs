@@ -8,7 +8,7 @@ use rdi_dm::client::{
 pub(super) async fn rollback(root: &Path, mut game: Instance, host: Uuid) -> Result<()> {
     let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;
     let account = game.account()?;
-    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    let mut identity = Identity::new(account.server())?;
     identity.origin.clone_from(&game.origin);
     let base = {
         let pool = WorldPool::open(paths.clone(), || false)?;
@@ -207,7 +207,7 @@ pub(super) async fn recover(
         "upload" | "cloud" | "local" | "preserve"
     ));
     let account = game.account()?;
-    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    let mut identity = Identity::new(account.server())?;
     identity.origin.clone_from(&game.origin);
     registration::offline(identity.clone(), host, base).await?;
     let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;

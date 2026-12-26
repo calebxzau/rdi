@@ -14,10 +14,7 @@ use tokio::{
 use uuid::Uuid;
 
 fn identity(origin: &str) -> Identity {
-    let mut identity = Identity::new(
-        &ServerApi::with_token(origin, "login"),
-        "66a000000000000000000001",
-    )
+    let mut identity = Identity::new(&ServerApi::with_token(origin, "login"))
     .unwrap();
     identity.origin = origin.to_owned();
     identity
@@ -25,7 +22,9 @@ fn identity(origin: &str) -> Identity {
 
 async fn setup() -> Result<(TcpListener, Identity, Session)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let identity = identity(&format!("http://{}/", listener.local_addr()?));
+    let origin = format!("http://{}/", listener.local_addr()?);
+    let mut identity = identity(&origin);
+    identity.server = identity.server.with_dm_origin(&origin);
     let session = Session {
         account: identity.account_id,
         host: Uuid::now_v7(),

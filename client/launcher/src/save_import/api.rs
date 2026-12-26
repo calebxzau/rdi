@@ -4,7 +4,7 @@
 use crate::api::server::ServerApi;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -85,6 +85,7 @@ pub struct SessionVo {
 /// A save player UUID that is the Microsoft profile bound to an RDI account.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct MsidMatchVo {
+    pub uuid: Uuid,
     pub msid: String,
     /// The account's ObjectId.
     pub id: String,
@@ -94,6 +95,7 @@ pub struct MsidMatchVo {
 /// `RAccount.Dto`, the fields the import uses.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct AccountDto {
+    pub uuid: Uuid,
     pub id: String,
     pub name: String,
 }
@@ -123,8 +125,8 @@ pub trait ImportApi: Send + Sync + 'static {
     fn find_by_qq(&self, qq: &str) -> impl Future<Output = Result<AccountDto>> + Send;
     /// Accounts whose bound Microsoft profile is one of `uuids`.
     fn msid_match(&self, uuids: &[Uuid]) -> impl Future<Output = Result<Vec<MsidMatchVo>>> + Send;
-    /// Which of the ObjectIds `ids` are existing accounts.
-    fn existing_accounts(&self, ids: &[String]) -> impl Future<Output = Result<HashSet<String>>> + Send;
+    /// Verified RDI UUIDs in this save and their permanent legacy IDs.
+    fn existing_accounts(&self, ids: &[Uuid]) -> impl Future<Output = Result<HashMap<Uuid,String>>> + Send;
     /// The current Mojang name of an online player (Kotlin `MojangApi.getProfile`).
     fn mojang_name(&self, uuid: Uuid) -> impl Future<Output = Result<String>> + Send;
 }
@@ -142,8 +144,7 @@ impl HttpImportApi {
     }
 
     async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
-        let jwt = self.server.jwt().filter(|j| !j.trim().is_empty()).context("必须登录后才能导入存档")?;
-        let request = request.bearer_auth(jwt.trim()).build()?;
+        let request = self.server.authorize(request).await?.build()?;
         let path = request.url().path().to_owned();
         let response = self.server.http.execute(request).await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
@@ -230,17 +231,18 @@ impl ImportApi for HttpImportApi {
         let body: Vec<String> = uuids.iter().map(Uuid::to_string).collect();
         self.data(reqwest::Method::POST, "/player/msid-match", Some(serde_json::to_string(&body)?)).await
     }
-    async fn existing_accounts(&self, ids: &[String]) -> Result<HashSet<String>> {
-        if ids.is_empty() {
-            return Ok(HashSet::new());
+    async fn existing_accounts(&self, ids: &[Uuid]) -> Result<HashMap<Uuid,String>> {
+        let mut verified = HashMap::new();
+        for batch in ids.chunks(64) {
+            let joined = batch.iter().map(Uuid::to_string).collect::<Vec<_>>().join("\n");
+            let infos: Vec<AccountDto> = self.server.get_query("/player/infos", &[("uuids", joined)]).await?;
+            for account in infos {
+                anyhow::ensure!(batch.contains(&account.uuid) && account.id.len() == 24 &&
+                    account.id.bytes().all(|c| c.is_ascii_hexdigit()), "服务器返回了不匹配的玩家身份");
+                anyhow::ensure!(verified.insert(account.uuid, account.id).is_none(), "服务器返回了重复的玩家身份");
+            }
         }
-        let joined = ids.join("\n");
-        let infos: Vec<AccountDto> = self
-            .call(self.server.api_request(reqwest::Method::GET, "/player/infos", None).query(&[("ids", joined)]))
-            .await?
-            .context("服务器响应缺少数据")?;
-        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        Ok(infos.into_iter().map(|a| a.id).filter(|id| wanted.contains(id.as_str())).collect())
+        Ok(verified)
     }
     async fn mojang_name(&self, uuid: Uuid) -> Result<String> {
         #[derive(Deserialize)]

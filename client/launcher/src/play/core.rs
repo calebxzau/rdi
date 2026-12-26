@@ -150,7 +150,6 @@ pub async fn prepare(
     let manifest: Manifest = server
         .http
         .get(&url)
-        .headers(server.auth_headers(&url)?)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await?
@@ -174,7 +173,8 @@ pub async fn prepare(
             size: Some(manifest.compressed_size),
             digests: vec![Digest::new(Algorithm::Sha1, &manifest.compressed_sha1)?],
             sources: vec![Source {
-                headers: server.auth_headers(&url)?,
+                headers: Default::default(),
+                server: None,
                 url,
             }],
         };

@@ -31,7 +31,7 @@ fn dm_takeover_requires_an_explicit_local_instance_and_excludes_visitor_mode() -
 async fn dm_takeover_recovery_prompt_releases_locks_and_cancel_releases_claim() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}/", listener.local_addr()?);
-    let mut identity = account(&ServerApi::with_token(&origin, "login"));
+    let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
     identity.origin = origin;
     let root = TestDir::new("dm-takeover");
     identity.select_managed(&root, &root)?;

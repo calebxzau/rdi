@@ -457,7 +457,7 @@ async fn dm_exit_retains_the_version_until_the_blocking_worker_releases_its_lock
     let id = games.admit("访客", "dm-test", false)?.unwrap();
     let api = ServerApi::with_token("http://127.0.0.1:65331", "test-token");
     let dm = Arc::new(DmSession::new(
-        Identity::new(&api, "66a000000000000000000001")?,
+        Identity::new(&api)?,
         capabilities::for_game("1.21.1", "neoforge", true),
     ));
     games.with(|inner| inner.list[0].lifecycle.dm = Some(dm.clone()));

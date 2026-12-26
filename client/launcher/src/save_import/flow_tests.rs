@@ -1,5 +1,6 @@
 //! The rules of Kotlin `HostSaveImportViewModelTest`, on the I/O-free flow.
 use super::*;
+use crate::play::room::uuid_of;
 use rdi_anvilrw::{SaveLoaderDetection, SaveScanResult, SaveSyncChunk, classify, offline_uuid};
 
 const ME: &str = "6a0000000000000000000001";
@@ -15,7 +16,7 @@ fn online() -> Uuid {
     Uuid::parse_str("1512ef02-2b79-4494-a4e9-e35cd8e03923").unwrap()
 }
 fn me() -> Me {
-    Me { id: ME.into(), name: "我".into(), is_dav: false }
+    Me { uuid: uuid(ME), id: ME.into(), name: "我".into(), is_dav: false }
 }
 fn host(owner_id: &str) -> HostInfo {
     HostInfo { id: "6a00000000000000000000ff".into(), name: "房间".into(), owner_id: owner_id.into(), version: 2, modloader: "forge".into() }
@@ -82,9 +83,9 @@ impl Save {
             msid_matches: self
                 .msid
                 .iter()
-                .map(|(u, id)| (*u, MsidMatchVo { msid: u.to_string(), id: (*id).into(), name: "正版玩家".into() }))
+                .map(|(u, id)| (*u, MsidMatchVo { uuid: uuid(id), msid: u.to_string(), id: (*id).into(), name: "正版玩家".into() }))
                 .collect(),
-            existing_rdi_players: self.existing_rdi.clone(),
+            existing_rdi_players: self.existing_rdi.iter().map(|id| (*id, id.simple().to_string()[..24].to_owned())).collect(),
         }
     }
     fn marking_players(&self) -> Vec<SaveMarkingPlayer> {
@@ -144,11 +145,11 @@ fn targets_are_unique_and_rdi_players_are_read_only() {
     let rdi = uuid("6a00000000000000000000aa");
     let mut flow = mapped(&Save::new(vec![player(owner(), true, None), player(online(), false, None), player(rdi, false, None)]));
 
-    flow.set_target(online(), Some(Target { account_id: ME.into(), name: "我".into(), source: TargetSource::Qq }));
+    flow.set_target(online(), Some(Target { uuid: uuid(ME), account_id: ME.into(), name: "我".into(), source: TargetSource::Qq }));
     assert!(flow.error.is_some(), "two players cannot share one account");
     assert!(row(&flow, online()).target.is_none());
 
-    flow.set_target(rdi, Some(Target { account_id: FRIEND.into(), name: "朋友".into(), source: TargetSource::Qq }));
+    flow.set_target(rdi, Some(Target { uuid: uuid(FRIEND), account_id: FRIEND.into(), name: "朋友".into(), source: TargetSource::Qq }));
     let rdi_row = row(&flow, rdi);
     assert!(rdi_row.read_only && rdi_row.account_missing);
     assert!(rdi_row.target.is_none());
@@ -317,4 +318,22 @@ fn a_warning_about_an_rdi_player_of_the_save_uses_their_name() {
     let warning = MemberWarning { player_id: "6a00000000000000000000aa".into(), reason: "该玩家加入的房间已达上限".into() };
     flow.reviewed(review, precheck(vec![warning], 0)).unwrap();
     assert!(flow.confirmation.unwrap().messages.iter().any(|m| m == "dev1无法加入房间：该玩家加入的房间已达上限"));
+}
+
+#[test]
+fn uuid_v7_roles_keep_their_server_mapping() {
+    let account = uuid::uuid!("01a2ce8b-d541-7345-8abc-5f23ac19105f");
+    let oid = "6b36ec80c0804a2bd5000001";
+    let save = Save::new(vec![player(owner(),true,None),player(account,false,None)]);
+    let mut preparation = save.preparation();
+    preparation.existing_rdi_players.insert(account,oid.to_owned());
+    let mut flow = marked(&save,None,vec![chunk()]);
+    flow.mapped(preparation,&me());
+    assert!(row(&flow,account).read_only);
+    assert_eq!(flow.review().unwrap().dto.member_player_ids, [ME,oid]);
+    flow.set_target(owner(),Some(Target { uuid: account, account_id:oid.into(),name:"新玩家".into(),source:TargetSource::Qq }));
+    flow.set_dual_keep(owner(),DualIdentityKeep::Other);
+    let review = flow.review().unwrap();
+    assert_eq!(review.mapping[&owner()],account);
+    assert_eq!(review.dto.member_player_ids,[oid]);
 }

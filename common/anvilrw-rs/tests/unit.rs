@@ -464,7 +464,7 @@ fn offline_uuids_match_java() {
         "5627dd98-e6be-3c21-b8a8-e92344183641"
     );
     assert_eq!(classify(offline_uuid("Steve")), SavePlayerKind::Offline);
-    assert_eq!(classify(pcl_target()), SavePlayerKind::Rdi);
+    assert_eq!(classify(pcl_target()), SavePlayerKind::Unknown);
     assert_eq!(
         classify(uuid("1512ef02-2b79-4494-a4e9-e35cd8e03923")),
         SavePlayerKind::Online

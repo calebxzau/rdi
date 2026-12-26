@@ -105,20 +105,12 @@ fn unescape(value: &str) -> String {
     ESCAPE.replace_all(value, "$1").into_owned()
 }
 
-/// RDI identities are ObjectId-derived: 12 id bytes followed by 4 zero bytes.
-pub fn is_rdi_uuid(uuid: Uuid) -> bool {
-    uuid.as_u64_pair().1 & 0xffff_ffff == 0
-}
-
+/// Offline hints only. A matching account must be confirmed by the account service.
 pub fn classify(uuid: Uuid) -> SavePlayerKind {
-    if is_rdi_uuid(uuid) {
-        SavePlayerKind::Rdi
-    } else {
-        match uuid.get_version_num() {
-            4 => SavePlayerKind::Online,
-            3 => SavePlayerKind::Offline,
-            _ => SavePlayerKind::Unknown,
-        }
+    match uuid.get_version_num() {
+        4 => SavePlayerKind::Online,
+        3 => SavePlayerKind::Offline,
+        _ => SavePlayerKind::Unknown,
     }
 }
 
@@ -406,18 +398,19 @@ pub fn build_identity_mapping(
     scan: &SaveScanResult,
     assignments: &BTreeMap<Uuid, Uuid>,
     keep: &HashMap<Uuid, DualIdentityKeep>,
+    confirmed_accounts: &HashSet<Uuid>,
 ) -> Result<HashMap<Uuid, Uuid>> {
     let players: HashMap<Uuid, &SavePlayer> = scan.players.iter().map(|p| (p.uuid, p)).collect();
     for (source, target) in assignments {
         let player = players
             .get(source)
             .ok_or_else(|| RemapError::Invalid(format!("{source} is not a player of this save")))?;
-        if player.kind == SavePlayerKind::Rdi {
+        if player.kind == SavePlayerKind::Rdi || confirmed_accounts.contains(source) {
             return Err(RemapError::Invalid(format!(
                 "{source} is already an RDI profile"
             )));
         }
-        if !is_rdi_uuid(*target) {
+        if !confirmed_accounts.contains(target) {
             return Err(RemapError::Invalid(format!(
                 "{target} is not an RDI account UUID"
             )));

@@ -391,20 +391,18 @@ fn marking_launch_arguments() {
         assert_eq!(marking_overrides(&r, "RDI玩家").account.unwrap().name, "RDI玩家", "{name:?}");
     }
     // `-Drdi.play` must carry the marking identity too, or the RDI core plays as the RDI account.
-    let (uuid, name) = crate::play::room::marking_play_identity("00112233445566778899aabb", "RDI玩家", &o).unwrap();
+    let (uuid, name) = crate::play::room::marking_play_identity(RDI, "RDI玩家", &o).unwrap();
     assert_eq!((uuid.as_str(), name.as_str()), (FRIEND.to_string().as_str(), "Steve_1"));
-    let plain = crate::play::room::marking_play_identity("00112233445566778899aabb", "RDI玩家", &Default::default()).unwrap();
+    let plain = crate::play::room::marking_play_identity(RDI, "RDI玩家", &Default::default()).unwrap();
     assert_eq!(plain, ("00112233-4455-6677-8899-aabb00000000".to_owned(), "RDI玩家".to_owned()));
 }
 
 #[test]
-fn loaders_and_object_ids_follow_kotlin() {
+fn loaders_follow_kotlin() {
     use rdi_anvilrw::SaveLoaderDetection as D;
     assert_eq!(loader_name(D::FabricHistory).unwrap(), "fabric");
     assert_eq!(loader_name(D::Vanilla).unwrap_err().to_string(), "暂不支持导入原版存档");
-    assert_eq!(object_id_of(RDI).unwrap(), "00112233445566778899aabb");
-    assert!(object_id_of(FRIEND).is_err());
-    assert_eq!(crate::play::room::uuid_of("00112233445566778899aabb").unwrap(), RDI.to_string());
+
 }
 
 #[test]
@@ -501,8 +499,8 @@ impl ImportApi for FakeApi {
     async fn msid_match(&self, _uuids: &[Uuid]) -> anyhow::Result<Vec<MsidMatchVo>> {
         Ok(vec![])
     }
-    async fn existing_accounts(&self, ids: &[String]) -> anyhow::Result<HashSet<String>> {
-        Ok(ids.iter().cloned().collect())
+    async fn existing_accounts(&self, ids: &[Uuid]) -> anyhow::Result<HashMap<Uuid,String>> {
+        Ok(ids.iter().filter(|&&id|id==RDI).map(|id| (*id, "00112233445566778899aabb".into())).collect())
     }
     async fn mojang_name(&self, _uuid: Uuid) -> anyhow::Result<String> {
         anyhow::bail!("offline")
@@ -532,7 +530,7 @@ fn setup(name: &str) -> Setup {
         host_name: "测试房间".into(),
         record,
         mapping: HashMap::from([(OWNER, RDI)]),
-        member_player_ids: vec![object_id_of(RDI).unwrap()],
+        member_player_ids: vec!["00112233445566778899aabb".to_owned()],
         mc_version_name: "1.20.1".into(),
         loader: "forge".into(),
         confirmed_warnings: vec![],
@@ -628,7 +626,7 @@ fn a_rejected_part_cancels_the_server_session_and_keeps_the_copy() {
 #[test]
 fn new_member_warnings_stop_before_upload() {
     let s = setup("import-warning");
-    let warning = MemberWarning { player_id: object_id_of(RDI).unwrap(), reason: "已是其他房间的成员".into() };
+    let warning = MemberWarning { player_id: "00112233445566778899aabb".to_owned(), reason: "已是其他房间的成员".into() };
     let (result, fake) = run(&s, Fake { part_size: 64, precheck_warnings: vec![warning], statuses: vec![ImportStatus::Ready], ..Default::default() });
     assert_eq!(result.unwrap_err().to_string(), "房间成员情况有变化（已是其他房间的成员），请重新确认后导入");
     assert!(fake.created.is_none() && fake.cancelled.is_empty());
@@ -682,7 +680,7 @@ fn live_import_into_a_running_master() {
     let mut server = crate::api::server::ServerApi::from_dir(var("RDI_A3_SERVER"), &work).unwrap();
     let session = runtime.block_on(server.login(&var("RDI_A3_USR"), &var("RDI_A3_PWD"), None)).unwrap();
     let uid = session.account["_id"].as_str().unwrap().to_owned();
-    let rdi = Uuid::parse_str(&crate::play::room::uuid_of(&uid).unwrap()).unwrap();
+    let rdi = server.account_uuid().unwrap();
     println!("signed in as {} ({uid})", session.account["name"]);
 
     let marking = MarkingService::with_file(work.join("save-import-marking.json"), || 0);

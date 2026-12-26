@@ -487,7 +487,7 @@ mod tests {
     fn guest_cannot_register_and_abort_only_discards_the_matching_capture() -> Result<()> {
         let server =
             crate::api::server::ServerApi::with_token("http://127.0.0.1:65331", "test-token");
-        let mut identity = Identity::new(&server, "66a000000000000000000001")?;
+        let mut identity = Identity::new(&server)?;
         identity.managed = true;
         let root = crate::test_dir::TestDir::new("managed-dm-abort");
         let run = |managed: &mut Managed, method: &str, body: Value| {

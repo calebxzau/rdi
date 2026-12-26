@@ -8,7 +8,7 @@ use uuid::Uuid;
 use zip::{ZipArchive, result::ZipError};
 
 const MARKER: &str = "META-INF/rdi-dm-launcher-v1";
-const CAPABILITIES: &str = "launcherWriter+launcherTunnel+service";
+const CAPABILITIES: &str = "launcherWriter+launcherTunnel+service+ticket";
 
 fn compatible(core: &Path) -> Result<bool> {
     let mut jar = ZipArchive::new(File::open(core)?)?;
@@ -21,7 +21,7 @@ fn compatible(core: &Path) -> Result<bool> {
     marker.take(64).read_to_string(&mut value)?;
     ensure!(
         value.strip_suffix('\n').unwrap_or(&value) == CAPABILITIES,
-        "RDI核心DM能力标记无效"
+        "当前RDI核心不支持启动器取票，请更新游戏核心"
     );
     Ok(true)
 }
@@ -40,7 +40,8 @@ pub(crate) fn clear_overrides(jvm: &mut Vec<String>, server: &ServerApi) -> Resu
         match value.split('=').next().unwrap() {
             "server" | "master" | "gateway" | "pack" | "open" | "writer" | "tunnel"
             | "prefetch" | "managedNetwork" => false,
-            "ticketPublicKey" | "devJwt" => local,
+            "devJwt" => false,
+            "ticketPublicKey" => local,
             _ => true,
         }
     });
@@ -54,6 +55,9 @@ pub(crate) async fn configure(
     host: Option<Uuid>,
     jvm: &mut Vec<String>,
 ) -> Result<&'static str> {
+    ensure!(tokio::task::spawn_blocking(move || compatible(&core))
+        .await?.context("无法读取RDI核心DM能力")?,
+        "当前RDI核心不支持启动器取票，请更新游戏核心");
     let rollback = std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin");
     if !rollback {
         identity.configure_managed(game)?;
@@ -71,10 +75,6 @@ pub(crate) async fn configure(
             return Ok("Rust访客预下载");
         }
     }
-    let managed = !rollback
-        && tokio::task::spawn_blocking(move || compatible(&core))
-            .await?
-            .context("无法读取RDI核心DM能力")?;
     let service = identity.origin.starts_with("https://");
     // Never import an external accelerated route into a loopback trial.
     let route = if service {
@@ -83,7 +83,7 @@ pub(crate) async fn configure(
         Route::default()
     };
     jvm.extend(route.jvm_args());
-    if !managed {
+    if rollback {
         return Ok("Kotlin");
     }
     enable(identity, game, route)?;
@@ -149,7 +149,7 @@ mod tests {
     fn only_a_declared_core_supports_the_combined_backend() -> Result<()> {
         let dir = TestDir::new("core-capabilities");
         let path = dir.join("core.jar");
-        for value in [None, Some("launcherWriter"), Some(CAPABILITIES)] {
+        for value in [None, Some("launcherWriter+launcherTunnel+service"), Some(CAPABILITIES)] {
             let mut jar = ZipWriter::new(File::create(&path)?);
             if let Some(value) = value {
                 jar.start_file(MARKER, SimpleFileOptions::default())?;
@@ -221,7 +221,7 @@ mod tests {
             .map(|s| format!("-Drdi.dm.{s}"))
             .to_vec();
             clear_overrides(&mut args, &api)?;
-            assert_eq!(args.len(), if valid { 3 } else { 1 });
+            assert_eq!(args.len(), if valid { 2 } else { 1 });
             assert_eq!(args.last().unwrap(), "-Drdi.dm.syncSeconds=60");
             assert_eq!(
                 enable(&mut identity, &game, Route::default()).is_ok(),

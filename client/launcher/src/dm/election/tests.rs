@@ -14,7 +14,11 @@ use rdi_dm::{
 use tokio::{net::TcpListener, time::timeout};
 
 fn identity(origin: &str) -> Identity {
-    let mut identity = account(&ServerApi::with_token(origin, "login"));
+    let mut server = ServerApi::with_token(origin, "login");
+    if origin.starts_with("http://127.0.0.1:") && origin.ends_with('/') {
+        server = server.with_dm_origin(origin);
+    }
+    let mut identity = account(&server);
     identity.origin = origin.to_owned();
     identity
 }

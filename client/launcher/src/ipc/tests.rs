@@ -590,7 +590,7 @@ async fn dm_business_calls_and_status_require_negotiation_and_an_instance_handle
     for (enabled, offered) in [(false, true), (true, false), (true, true)] {
         let server = IpcServer::bind().await?;
         let dm = std::sync::Arc::new(DmSession::new(
-            Identity::new(&api, "66a000000000000000000001")?,
+            Identity::new(&api)?,
             capabilities::for_game("1.21.1", "neoforge", true),
         ));
         let handler = dm.clone();
@@ -609,7 +609,7 @@ async fn dm_business_calls_and_status_require_negotiation_and_an_instance_handle
         };
         server.set_pid("dm", 42);
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).await?;
-        let mut features = vec!["lifecycle.v1", "dm.v1"];
+        let mut features = vec!["lifecycle.v1", "dm.v1", "dm.ticket.v1"];
         if offered {
             features.push("dm.session.v1");
         }
@@ -628,6 +628,7 @@ async fn dm_business_calls_and_status_require_negotiation_and_an_instance_handle
         assert!(matches!(receive(&mut stream).await, Packet::Hello { .. }));
         let link = timeout(LIMIT, receiver).await??;
         assert_eq!(link.supports("dm.session.v1"), enabled && offered);
+        assert_eq!(link.supports("dm.ticket.v1"), enabled && offered);
         write_packet(
             &mut stream,
             &Packet::RpcReq {

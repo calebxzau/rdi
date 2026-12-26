@@ -534,10 +534,27 @@ fn identity_mapping_examples() {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
 
+    let confirmed = std::collections::HashSet::from([r, steve_rdi]);
+    let new_account = uuid("01a2ce8b-d541-7345-8abc-5f23ac19105f");
+    let one = scan(vec![player(m, None)]);
+    let assignment = assign(&[(m, new_account)]);
+    assert!(build_identity_mapping(&one, &assignment, &none, &confirmed).is_err());
+    let verified = std::collections::HashSet::from([new_account]);
+    assert_eq!(
+        build_identity_mapping(&one, &assignment, &none, &verified).unwrap()[&m],
+        new_account
+    );
+    assert!(build_identity_mapping(&one, &assign(&[(m, r)]), &none, &verified).is_err());
+    assert_eq!(
+        classify(uuid("6b36ec80-c080-4a2b-d500-000100000000")),
+        SavePlayerKind::Online
+    );
+
     let plain = build_identity_mapping(
         &scan(vec![player(m, Some(10)), player(steve, None)]),
         &assign(&[(m, r), (steve, steve_rdi)]),
         &none,
+        &confirmed,
     )
     .unwrap();
     assert_eq!(plain, HashMap::from([(m, r), (steve, steve_rdi)]));
@@ -558,11 +575,11 @@ fn identity_mapping_examples() {
         DualIdentityKeep::Rdi
     );
     assert_eq!(
-        build_identity_mapping(&longer_other, &assign(&[(m, r)]), &none).unwrap(),
+        build_identity_mapping(&longer_other, &assign(&[(m, r)]), &none, &confirmed).unwrap(),
         HashMap::from([(m, r), (r, m)])
     );
     assert!(
-        build_identity_mapping(&longer_rdi, &assign(&[(m, r)]), &none)
+        build_identity_mapping(&longer_rdi, &assign(&[(m, r)]), &none, &confirmed)
             .unwrap()
             .is_empty()
     );
@@ -576,7 +593,8 @@ fn identity_mapping_examples() {
         build_identity_mapping(
             &save,
             &assign(&[(m, r), (steve, steve_rdi)]),
-            &HashMap::from([(m, DualIdentityKeep::Rdi)])
+            &HashMap::from([(m, DualIdentityKeep::Rdi)]),
+            &confirmed
         )
         .unwrap(),
         HashMap::from([(steve, steve_rdi)])
@@ -585,7 +603,8 @@ fn identity_mapping_examples() {
         build_identity_mapping(
             &save,
             &assign(&[(m, r)]),
-            &HashMap::from([(m, DualIdentityKeep::Other)])
+            &HashMap::from([(m, DualIdentityKeep::Other)]),
+            &confirmed
         )
         .unwrap(),
         HashMap::from([(m, r), (r, m)])
@@ -604,7 +623,7 @@ fn identity_mapping_examples() {
     ] {
         assert!(
             matches!(
-                build_identity_mapping(&save, &assignments, &none),
+                build_identity_mapping(&save, &assignments, &none, &confirmed),
                 Err(RemapError::Invalid(_))
             ),
             "{assignments:?}"
@@ -614,7 +633,8 @@ fn identity_mapping_examples() {
         build_identity_mapping(
             &save,
             &assign(&[(m, r)]),
-            &HashMap::from([(steve, DualIdentityKeep::Other)])
+            &HashMap::from([(steve, DualIdentityKeep::Other)]),
+            &confirmed
         ),
         Err(RemapError::Invalid(_))
     ));

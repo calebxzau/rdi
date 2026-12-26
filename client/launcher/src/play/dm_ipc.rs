@@ -44,7 +44,7 @@ pub(super) async fn handle(
     if dm.managed()
         && !matches!(
             method.as_str(),
-            "dm.attach" | "dm.detach" | "dm.operation" | "dm.cancel" | "dm.tunnel.status"
+            "dm.ticket" | "dm.attach" | "dm.detach" | "dm.operation" | "dm.cancel" | "dm.tunnel.status"
         )
     {
         ensure!(method != "dm.inspect", "启动器托管时不能核验游戏端上传");

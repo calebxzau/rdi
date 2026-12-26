@@ -78,8 +78,6 @@ pub struct RoomDeps {
     /// `<data>/tools`: thinning cache and media natives, shared with Compose.
     pub tools: PathBuf,
     pub account_name: String,
-    /// The account's ObjectId.
-    pub uid: String,
 }
 
 pub struct ExpectedPack {
@@ -117,10 +115,10 @@ pub enum RoomOutcome {
     Admitted(Admitted),
 }
 
-/// `ObjectId.toUUID`: the twelve id bytes, then four zero bytes.
+/// Legacy modpack IDs only. Player UUIDs are supplied by the account service.
 pub fn uuid_of(uid: &str) -> Result<String> {
     let uid = uid.trim().to_lowercase();
-    ensure!(uid.len() == 24 && uid.chars().all(|c| c.is_ascii_hexdigit()), "账号信息无效");
+    ensure!(uid.len() == 24 && uid.chars().all(|c| c.is_ascii_hexdigit()), "整合包ID无效");
     let hex = format!("{uid}00000000");
     Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
 }
@@ -240,10 +238,10 @@ pub struct MarkingStart {
 /// game's user with them, so they must be the marking identity: with the RDI account's, the game
 /// saves the copy's `Data.Player` under that account and `check_identity` refuses the copy.
 /// (Kotlin `markingLaunch` passes the RDI account here and has this bug.)
-pub(crate) fn marking_play_identity(uid: &str, account_name: &str, overrides: &LaunchOverrides) -> Result<(String, String)> {
+pub(crate) fn marking_play_identity(uid: uuid::Uuid, account_name: &str, overrides: &LaunchOverrides) -> Result<(String, String)> {
     match &overrides.account {
         Some(account) => Ok((account.uuid.clone(), account.name.clone())),
-        None => Ok((uuid_of(uid)?, account_name.to_owned())),
+        None => Ok((uid.to_string(), account_name.to_owned())),
     }
 }
 
@@ -252,7 +250,7 @@ pub(crate) fn marking_play_identity(uid: &str, account_name: &str, overrides: &L
 pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Admitted> {
     let pack = host_pack(deps, &request.host_id).await?;
     ensure_installed(&pack.state)?;
-    let (uuid, name) = marking_play_identity(&deps.uid, &deps.account_name, &request.overrides)?;
+    let (uuid, name) = marking_play_identity(deps.install.server.account_uuid()?, &deps.account_name, &request.overrides)?;
     let server = deps.install.server.base();
     let play_arg = play_arg(&server, "127.0.0.1:55667", &pack.detail.name, pack.detail.port, &uuid, &name);
     let title = format!("标记要保留的区块 {}", pack.detail.name);
@@ -335,7 +333,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
         crate::pack_install::State::Missing => bail!("请先安装整合包"),
     }
     let pack_id = detail.modpack.id.clone();
-    let uuid = uuid_of(&deps.uid)?;
+    let uuid = deps.install.server.account_uuid()?.to_string();
     if let Some(expected) = &request.expected {
         ensure!(
             detail.id.eq_ignore_ascii_case(host) && detail.pack_ver == version_name,
@@ -611,7 +609,7 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     let Some((mc_version, loader)) = supported(&pack) else {
         bail!("暂不支持这个整合包的游戏版本: {} {}", pack.mc_ver, pack.modloader);
     };
-    let uuid = uuid_of(&deps.uid)?;
+    let uuid = deps.install.server.account_uuid()?.to_string();
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
     let active = if kotlin_migration::supported(mc_version, loader) {
         let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
@@ -861,12 +859,12 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     }
     crate::dm::launch::clear_overrides(&mut jvm, &deps.install.server)?;
     jvm.push(dm_jvm_arg(&deps.install.server)?);
-    let signed_in = deps.install.server.jwt().is_some_and(|jwt| !matches!(jwt.trim(), "" | "0"));
+    let signed_in = deps.install.server.account_uuid().is_ok();
     let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
     ensure!(p.dm_host.is_none() || dm, "加入房间需要已登录的账号和支持DM的游戏");
     let mut dm_identity = None;
     if dm {
-        let mut identity = Identity::new(&deps.install.server, &deps.uid)?;
+        let mut identity = Identity::new(&deps.install.server)?;
         let backend = crate::dm::launch::configure(
             &mut identity, &p.version_dir, mods_dir.join(rdi_update_format::core::FILE),
             p.dm_host.as_ref().map(|(host, _)| *host), &mut jvm,
@@ -904,8 +902,8 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         Some(account) => account.clone(),
         None => Account {
             name: deps.account_name.clone(),
-            uuid: uuid_of(&deps.uid)?,
-            access_token: deps.install.server.jwt().unwrap_or_default().to_owned(),
+            uuid: deps.install.server.account_uuid()?.to_string(),
+            access_token: "0".into(),
             user_type: "msa".into(),
         },
     };

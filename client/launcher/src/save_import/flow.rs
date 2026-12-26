@@ -3,8 +3,7 @@
 //! these methods, so the rules can be tested without Slint, a server or a game.
 use super::api::{MemberWarning, MsidMatchVo, PrecheckDto, PrecheckVo};
 use super::marking::{MarkingRecord, MarkingSummary};
-use super::service::{ImportPlan, Preparation, loader_name, object_id_of};
-use crate::play::room::uuid_of;
+use super::service::{ImportPlan, Preparation, loader_name};
 use anyhow::{Result, anyhow};
 use rdi_anvilrw::{DualIdentity, DualIdentityKeep, LevelMetadata, SaveMarkingPlayer, SavePlayer, SavePlayerKind, build_identity_mapping, find_dual_identities};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,16 +32,11 @@ pub enum TargetSource {
 /// The RDI account a save player is assigned to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
+    pub uuid: Uuid,
     /// The account's ObjectId.
     pub account_id: String,
     pub name: String,
     pub source: TargetSource,
-}
-
-impl Target {
-    pub fn uuid(&self) -> Result<Uuid> {
-        Ok(Uuid::parse_str(&uuid_of(&self.account_id)?)?)
-    }
 }
 
 /// One player of the save and the account they become.
@@ -85,6 +79,7 @@ impl HostInfo {
 /// The signed-in player.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Me {
+    pub uuid: Uuid,
     pub id: String,
     pub name: String,
     pub is_dav: bool,
@@ -92,7 +87,7 @@ pub struct Me {
 
 impl Me {
     pub fn target(&self) -> Target {
-        Target { account_id: self.id.clone(), name: self.name.clone(), source: TargetSource::Me }
+        Target { uuid: self.uuid, account_id: self.id.clone(), name: self.name.clone(), source: TargetSource::Me }
     }
 }
 
@@ -257,13 +252,13 @@ impl Flow {
         }
     }
 
-    fn assignments(&self) -> Result<BTreeMap<Uuid, Uuid>> {
-        self.rows.iter().filter_map(|r| r.target.as_ref().map(|t| Ok((r.player.uuid, t.uuid()?)))).collect()
+    fn assignments(&self) -> BTreeMap<Uuid, Uuid> {
+        self.rows.iter().filter_map(|r| r.target.as_ref().map(|t| (r.player.uuid, t.uuid))).collect()
     }
 
     fn refresh_duals(&mut self) {
         let Some(preparation) = &self.preparation else { return };
-        let Ok(assignments) = self.assignments() else { return };
+        let assignments = self.assignments();
         self.duals = find_dual_identities(&preparation.scan, &assignments);
         let old = std::mem::take(&mut self.dual_choices);
         self.dual_choices = self.duals.iter().map(|d| (d.other, old.get(&d.other).copied().unwrap_or(d.default_keep))).collect();
@@ -273,15 +268,18 @@ impl Flow {
     pub fn review(&self) -> Result<Review> {
         let preparation = self.preparation.as_ref().ok_or_else(|| anyhow!("请先识别存档中的玩家"))?;
         let record = self.record.clone().ok_or_else(|| anyhow!("请先选择存档"))?;
-        let mapping = build_identity_mapping(&preparation.scan, &self.assignments()?, &self.dual_choices).map_err(|error| {
+        let assignments = self.assignments();
+        // Targets come only from the signed-in account, QQ lookup or Microsoft binding.
+        let confirmed = preparation.existing_rdi_players.keys().chain(assignments.values()).copied().collect();
+        let mapping = build_identity_mapping(&preparation.scan, &assignments, &self.dual_choices, &confirmed).map_err(|error| {
             tracing::warn!(%error, "玩家对应关系无效");
             anyhow!("玩家对应关系无效")
         })?;
         let mut members: Vec<String> = vec![];
-        let mut existing: Vec<&Uuid> = preparation.existing_rdi_players.iter().collect();
+        let mut existing: Vec<&Uuid> = preparation.existing_rdi_players.keys().collect();
         existing.sort();
         let ids = self.rows.iter().filter_map(|r| r.target.as_ref().map(|t| t.account_id.clone()));
-        for id in ids.chain(existing.into_iter().map(|u| object_id_of(*u)).collect::<Result<Vec<_>>>()?) {
+        for id in ids.chain(existing.into_iter().map(|u| preparation.existing_rdi_players[u].clone())) {
             if !members.contains(&id) {
                 members.push(id);
             }
@@ -367,7 +365,7 @@ impl Flow {
         let in_save = || {
             self.rows
                 .iter()
-                .find(|r| r.read_only && object_id_of(r.player.uuid).is_ok_and(|id| id == warning.player_id))
+                .find(|r| r.read_only && self.preparation.as_ref().and_then(|p| p.existing_rdi_players.get(&r.player.uuid)) == Some(&warning.player_id))
                 .map(|r| r.display_name.clone())
         };
         assigned.or_else(in_save).unwrap_or_else(|| warning.player_id.clone())
@@ -388,8 +386,7 @@ pub fn display_name(player: &SavePlayer, mojang: &HashMap<Uuid, String>) -> Stri
 /// the save's owner for an old copy) goes to me unless my account is already used.
 fn suggest_rows(preparation: &Preparation, record: Option<&MarkingRecord>, me: &Me) -> Vec<Row> {
     let msid: HashMap<Uuid, Target> = preparation.msid_matches.iter().map(|(uuid, m)| (*uuid, msid_target(m))).collect();
-    let my_uuid = uuid_of(&me.id).ok().and_then(|u| Uuid::parse_str(&u).ok());
-    let me_used = msid.values().any(|t| t.account_id == me.id) || my_uuid.is_some_and(|u| preparation.existing_rdi_players.contains(&u));
+    let me_used = msid.values().any(|t| t.account_id == me.id) || preparation.existing_rdi_players.contains_key(&me.uuid);
     let suggested_me = match record {
         Some(r) if r.identity_version == 1 => r.selected_player_uuid.as_deref().and_then(|u| Uuid::parse_str(u).ok()),
         _ => preparation.scan.players.iter().find(|p| p.is_singleplayer_host).map(|p| p.uuid),
@@ -400,14 +397,16 @@ fn suggest_rows(preparation: &Preparation, record: Option<&MarkingRecord>, me: &
         .into_iter()
         .map(|player| {
             let display_name = display_name(player, &preparation.mojang_names);
-            if player.kind == SavePlayerKind::Rdi {
+            let known = preparation.existing_rdi_players.contains_key(&player.uuid);
+            // Preserve a possibly orphaned legacy role without granting it membership.
+            if known || player.uuid.as_bytes()[12..] == [0; 4] {
                 return Row {
                     player: player.clone(),
                     display_name,
-                    badge: "已是RDI玩家",
+                    badge: if known { "已是RDI玩家" } else { "账号未确认" },
                     target: None,
                     read_only: true,
-                    account_missing: !preparation.existing_rdi_players.contains(&player.uuid),
+                    account_missing: !known,
                 };
             }
             let target = msid.get(&player.uuid).cloned().or_else(|| (Some(player.uuid) == suggested_me && !me_used).then(|| me.target()));
@@ -423,7 +422,7 @@ fn suggest_rows(preparation: &Preparation, record: Option<&MarkingRecord>, me: &
 }
 
 fn msid_target(found: &MsidMatchVo) -> Target {
-    Target { account_id: found.id.clone(), name: found.name.clone(), source: TargetSource::MsidMatch }
+    Target { uuid: found.uuid, account_id: found.id.clone(), name: found.name.clone(), source: TargetSource::MsidMatch }
 }
 
 /// Every account id the mapping step shows a head for.

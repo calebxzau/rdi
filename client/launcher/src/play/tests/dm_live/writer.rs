@@ -156,7 +156,7 @@ pub(super) async fn replay(root: &Path, games: &Sessions) -> Result<()> {
     let guest = Instance::load(root, "guest")?;
     ensure!(host.account_id != guest.account_id && host.origin == guest.origin);
     let owner = host.account()?;
-    let mut identity = Identity::new(owner.server(), &owner.uid()?)?;
+    let mut identity = Identity::new(owner.server())?;
     identity.origin.clone_from(&host.origin);
     let id = tokio::task::spawn_blocking(move || write(&host.cwd, identity)).await??;
     owner
