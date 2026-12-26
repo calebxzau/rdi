@@ -6,7 +6,7 @@ mod space;
 mod tests;
 mod upload;
 
-pub use gc::{Collection, Damage};
+pub use gc::{Collection, Damage, coordinate_backup};
 
 use anyhow::{Context, Result, ensure};
 use space::Space;

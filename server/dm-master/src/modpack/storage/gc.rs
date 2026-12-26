@@ -15,25 +15,33 @@ pub struct Damage {
     pub reason: String,
 }
 
+/// Hold the V2 write barrier only while the operator takes both snapshots.
+/// Dropping the transaction on timeout, cancellation or error releases the barrier.
+pub async fn coordinate_backup<T>(
+    pool: &PgPool,
+    timeout: Duration,
+    snapshot: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(192673, 1)")
+            .execute(&mut *tx)
+            .await?;
+        let result = snapshot.await;
+        tx.rollback().await?;
+        result
+    })
+    .await
+    .context("modpack backup timed out")?
+}
+
 impl BlobStore {
-    /// Hold the V2 write barrier only while the operator takes both snapshots.
-    /// Dropping the transaction on timeout, cancellation or error releases the barrier.
     pub async fn with_backup<T>(
         &self,
         timeout: Duration,
         snapshot: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        tokio::time::timeout(timeout, async {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(192673, 1)")
-                .execute(&mut *tx)
-                .await?;
-            let result = snapshot.await;
-            tx.rollback().await?;
-            result
-        })
-        .await
-        .context("modpack backup timed out")?
+        coordinate_backup(&self.pool, timeout, snapshot).await
     }
 
     pub(super) async fn verify_or_quarantine(

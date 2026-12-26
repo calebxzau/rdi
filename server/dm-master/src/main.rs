@@ -32,9 +32,10 @@ async fn run() -> Result<()> {
             .context("set DM_MIGRATION_URL for this command only")?;
         return dm_master::db::PgHostRepo::migrate(&url).await;
     }
+    let maintenance = args.next_if(|a| matches!(a.as_str(), "modpack-backup" | "modpack-verify"));
     let Some(path) = dm_config::config_path(args)? else {
         println!(
-            "dm-master [--config PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL)"
+            "dm-master [modpack-backup|modpack-verify] [--config PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL)"
         );
         return Ok(());
     };
@@ -42,6 +43,9 @@ async fn run() -> Result<()> {
         Config::from_settings(dm_config::Settings::load(&path)?)
     })
     .await??;
+    if let Some(command) = maintenance {
+        return modpack_maintenance(config, &command).await;
+    }
     let listen = config.http_listen;
     let tls = match config.tls.take() {
         None => None,
@@ -138,4 +142,53 @@ fn init_logging() -> Result<WorkerGuard> {
         .with(fmt::layer().with_ansi(false).with_writer(file))
         .init();
     Ok(guard)
+}
+
+/// Local operator commands deliberately bypass the player API and never start GC.
+async fn modpack_maintenance(config: Config, command: &str) -> Result<()> {
+    use dm_master::modpack::storage::{BlobStore, coordinate_backup};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let db = config.database.context("missing database configuration")?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(db)
+        .await?;
+    let root = &config.modpack.data_dir;
+    anyhow::ensure!(
+        root.join("blobs").is_dir() && root.join("trash").is_dir(),
+        "missing Modpack V2 snapshot directories"
+    );
+    sqlx::query("SELECT 1 FROM modpack_blob LIMIT 1")
+        .execute(&pool)
+        .await?;
+    if command == "modpack-backup" {
+        // A running server owns the directory lock. Synchronize by database, so a
+        // disconnected backup process cannot leave the server permanently paused.
+        coordinate_backup(&pool, Duration::from_secs(120), async {
+            let mut out = tokio::io::stdout();
+            out.write_all(b"MODPACK_SNAPSHOT_READY\n").await?;
+            out.flush().await?;
+            let reply = tokio::io::BufReader::new(tokio::io::stdin())
+                .lines()
+                .next_line()
+                .await?;
+            anyhow::ensure!(reply.as_deref() == Some("DONE"), "modpack backup aborted");
+            Ok(())
+        })
+        .await?;
+    } else {
+        let store = BlobStore::open(pool, &config.modpack)?;
+        let damage = store.verify_recovery().await?;
+        for entry in &damage {
+            eprintln!(
+                "{} {:?} {}",
+                hex::encode(entry.sha1),
+                entry.revisions,
+                entry.reason
+            );
+        }
+        anyhow::ensure!(damage.is_empty(), "{} damaged modpack blobs", damage.len());
+        println!("MODPACK_RECOVERY_OK");
+    }
+    Ok(())
 }
