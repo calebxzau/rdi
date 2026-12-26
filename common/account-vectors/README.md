@@ -1,0 +1,7 @@
+# Account protocol v1
+
+The two identities in [contract.json](contract.json) exercise the old and new mappings. Only the migration importer may append four zero bytes to a historical ObjectId. Never calculate an account ID from the other ID on a live request.
+
+* Send JSON to the configured direct dm-master origin. Follow no redirects. Keep the existing code/msg/data envelope and the jwt and X-RDI-DM-List-Enabled login response headers. Times are Unix seconds. A new login has usr (or uuid), pwd, a UUIDv7 loginId reused across retries and optional spec (JSON string). Renewals use uuid, pwd and renew=true without loginId or spec. Login returns _id, public profile queries use id. Both include uuid. Passwords never appear in responses.
+* GET /player/infos accepts one of ids, names or uuids, separated by newlines. For uuids, omit unknowns. Public profiles contain id, uuid, name and cloth. POST /player/msid-match takes the existing JSON array of Microsoft IDs and returns rows with msid, id, uuid and name. POST /player/dm-ticket accepts the existing JSON aud and optional room. Game clients use launcher IPC.
+* The JWT fixture shows header fields alg, typ and kid followed by payload claims. Use unpadded base64url and an Ed25519 signature. Check the service's own audience, issuer, algorithm, type, trusted kid, IDs and 3600 second lifetime. Configure verification keys as standard base64 of raw 32-byte public keys keyed by kid. DM tickets retain their separate format and keys.

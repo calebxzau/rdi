@@ -72,4 +72,6 @@ data class SavePlayerMsidMatchVo(
     @Contextual
     val id: ObjectId,
     val name: String,
+    @Contextual
+    val uuid: UUID? = null,
 )
