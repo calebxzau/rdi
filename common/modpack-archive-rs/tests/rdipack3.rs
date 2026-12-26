@@ -144,3 +144,58 @@ fn zip64_end_record_for_more_than_65535_entries() {
     assert_eq!(reader.files().len(), 65_535);
     reader.extract("base/65534", Vec::new()).unwrap();
 }
+
+#[test]
+#[ignore = "writes a physical 4 GiB archive in the system temporary directory"]
+fn zip64_large_file_and_late_entry() -> std::io::Result<()> {
+    use std::fs::{File, remove_file};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::Instant;
+
+    // Repeat a deterministic block larger than the level 7 window. Both the
+    // compressed size and the offset of the second file must require ZIP64.
+    struct Pattern(Vec<u8>, usize);
+    impl Read for Pattern {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = (&self.0[self.1..]).read(buf)?;
+            self.1 = (self.1 + n) % self.0.len();
+            Ok(n)
+        }
+    }
+    let mut block = vec![0; 16 << 20];
+    let mut x = 1u64;
+    for word in block.chunks_exact_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        word.copy_from_slice(&x.to_le_bytes());
+    }
+    let path = std::env::temp_dir().join(format!("zip64-{}.rdipack3", std::process::id()));
+    let file = File::create_new(&path)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            remove_file(&self.0).unwrap();
+        }
+    }
+    let _cleanup = Cleanup(path);
+    let mut file = file;
+    let size = (1_u64 << 32) + 1;
+    let limits = Limits::new(size + 3);
+    let start = Instant::now();
+    let mut writer = Writer::new(&mut file, b"{}", limits)?;
+    writer.write_file("base/large", size, Pattern(block, 0).take(size))?;
+    writer.write_file("base/tail", 3, &b"end"[..])?;
+    let bytes = writer.finish()?.seek(SeekFrom::End(0))?;
+    eprintln!("archive {bytes} bytes, write {:?}", start.elapsed());
+    assert!(bytes > size);
+    let start = Instant::now();
+    let mut reader = Reader::open(file, limits)?;
+    reader.check_files([("base/large", size), ("base/tail", 3)])?;
+    let mut tail = Vec::new();
+    reader.extract("base/tail", &mut tail)?;
+    assert_eq!(tail, b"end");
+    assert_eq!(reader.extract("base/large", std::io::sink())?, size);
+    eprintln!("read and verify {:?}", start.elapsed());
+    Ok(())
+}
