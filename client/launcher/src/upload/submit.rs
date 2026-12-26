@@ -57,6 +57,9 @@ pub enum Started {
 
 /// `submitUpload` from the draft checks on, then `queueUpload`.
 pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
+    if drafts.peek(id, |draft| Ok(draft.v2.is_some()))? {
+        return start_v2(drafts, id, needs, false);
+    }
     let waived = tests_waived();
     let (snapshot, summary, published) = drafts.with(id, |draft| {
         let update = draft.update.is_some();
@@ -95,6 +98,104 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     }
     let draft = drafts.take(id, &snapshot, None, waived)?;
     Ok(Started::Task(queue(drafts.clone(), draft, needs, Some(encoders), key)))
+}
+
+pub fn start_v2(drafts: &Drafts, id: &str, needs: Needs, install: bool) -> Result<Started> {
+    let form = drafts.with(id, |draft| Ok(draft.form_state()))?;
+    let key = format!("modpack-v2-publish:{id}");
+    if let Some(task) = needs.deps.tasks.active(&key) {
+        return Ok(Started::Running(task));
+    }
+    let draft = drafts.take(id, &form, None, false)?;
+    let mut checkout = Checkout { drafts: drafts.clone(), draft: Some(draft) };
+    let tasks = needs.deps.tasks.clone();
+    let runtime = needs.deps.runtime.clone();
+    let task = tasks.submit(&runtime, format!("发布整合包 {} {}", form.form.name, form.form.version), key, move |ctx| {
+        let draft = checkout.draft.as_mut().unwrap();
+        let result = publish_v2(&needs, &ctx, draft, install);
+        if let Err(error) = &result {
+            draft.notice = Some(format!("已保留草稿和发布标识。{error:#}"));
+            draft.dirty = true;
+        } else {
+            let done = checkout.draft.take().unwrap();
+            super::reader::remove_tree(&done.work_dir);
+        }
+        drop(checkout);
+        result
+    });
+    Ok(Started::Task(task))
+}
+
+fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, install: bool) -> Result<()> {
+    use rdi_modpack::{Publish, Status};
+    use anyhow::ensure;
+    if let Some(receipt) = draft.v2.as_ref().and_then(|state| state.receipt.as_ref())
+        && receipt.status == Status::Ready {
+        return finish_v2(needs, ctx, receipt, install);
+    }
+    let input = super::v2::stage::Input::from_draft(draft)?;
+    ctx.progress("复核原始地图、文件和单人测试记录", None);
+    let mut stage = input.build(&needs.deps, &ctx.cancel)?;
+    let mut request = Publish {
+        publication_id: uuid::Uuid::now_v7(),
+        draft: stage.draft.take().context("缺少发布清单")?,
+        test: input.state.test.context("请先完成单人世界测试")?,
+        changelog: String::new(),
+        note: String::new(),
+    };
+    request.check(rdi_modpack::DEFAULT_BYTES)?;
+    let fingerprint = request.fingerprint()?;
+    if let Some((id, previous)) = input.state.publication {
+        ensure!(previous == fingerprint, "草稿已变化，请先核对原发布回执");
+        request.publication_id = id;
+    }
+    let state = draft.v2.as_mut().context("草稿已切换目标")?;
+    state.publication = Some((request.publication_id, fingerprint));
+    draft.dirty = true;
+    Drafts::save(draft)?;
+    ctx.progress("上传覆盖文件并提交修订", None);
+    let receipt = needs.deps.runtime.block_on(crate::modpack_v2::publish(&needs.api, &request, &stage.files, &ctx.cancel))?;
+    ensure!(receipt.publication_id == request.publication_id, "发布回执标识不符");
+    draft.v2.as_mut().unwrap().receipt = Some(receipt.clone());
+    draft.dirty = true;
+    Drafts::save(draft)?;
+    let status = match receipt.status {
+        Status::Ready => "published",
+        Status::Building => "pending",
+        _ => "failed",
+    };
+    ctx.publication(serde_json::json!({"source":"v2", "status":status, "publication_id":receipt.publication_id,
+        "revision":receipt.revision, "local_status":"not_installed", "fail_reason":receipt.fail_reason}));
+    match receipt.status {
+        Status::Ready => finish_v2(needs, ctx, &receipt, install),
+        Status::Building => bail!("平台校验仍在进行，请重试提交查询原回执"),
+        _ => bail!("发布未成功：{}", receipt.fail_reason.as_deref().unwrap_or("请核对修订状态")),
+    }
+}
+
+fn finish_v2(needs: &Needs, ctx: &crate::tasks::Context, receipt: &rdi_modpack::Receipt, install: bool) -> Result<()> {
+    let report = |local: &str| ctx.publication(serde_json::json!({
+        "source":"v2", "status":"published", "publication_id":receipt.publication_id,
+        "revision":receipt.revision, "local_status":local, "next":"retry_local"
+    }));
+    if !install {
+        report("not_installed");
+        ctx.finish(format!("修订{}已发布，本地尚未安装", receipt.revision.rev_id));
+        return Ok(());
+    }
+    report("pending");
+    ctx.progress("已发布，正在安装本地整合包", None);
+    let result = needs.deps.runtime.block_on(async {
+        let manifest = crate::modpack_v2::manifest(&needs.api, receipt.revision, None).await?;
+        crate::modpack_v2::install_online(&needs.api, &needs.deps, &manifest, None, &ctx.cancel).await
+    });
+    if let Err(error) = result {
+        report("failed");
+        return Err(error.context("发布已成功，本地安装未完成。再次提交只会重试安装"));
+    }
+    report("installed");
+    ctx.finish(format!("修订{}已发布并安装", receipt.revision.rev_id));
+    Ok(())
 }
 
 fn load_encoders(runtime_dir: &Path, tools: &Path) -> Result<media::Encoders> {

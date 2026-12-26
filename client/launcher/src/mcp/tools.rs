@@ -182,7 +182,7 @@ fn upload_test_schema() -> Value {
         "reviewed_risks":{"type":"boolean","description":"Set true after reviewing this draft's current high-risk evidence to proceed despite advisory findings. No extra player confirmation is needed for review."},
         "diagnostics":{"type":"string","enum":["exceptions"],"description":"Join only. Record JFR exception stacks from client startup. Omit for a normal test."},
         "reuse_server":{"type":"boolean","default":false,"description":"Opt in on both runs. Keep a ready local test server for up to 3 minutes after a client startup failure. Only unchanged server mods and draft files may reuse it."},
-        "target": {"type": "string", "enum": ["join", "server"], "description": "Which test to start; join without it."}},
+        "target": {"type": "string", "enum": ["join", "server", "singleplayer"], "description": "V2 uses singleplayer only. V1 defaults to join."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
 
@@ -203,6 +203,12 @@ fn upload_edit_schema() -> Value {
         "info": {"type": "string", "description": "Short introduction (简介) of a new pack, 10 to 100 characters."},
         "icon_url": {"type": "string", "description": "Icon image address of a new pack."},
         "source_url": {"type": "string", "description": "Optional address of the pack's publishing page."},
+        "v2":{"type":"object","description":"V2 only. Choose start mode and confirm original maps from analyze. Use alone.",
+            "properties":{"start":{"type":"object","properties":{"mode":{"type":"string","enum":["create","bundled"]},"directory":{"type":"string"}},"required":["mode"]},
+                "maps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"evidence":{"type":"string"}},"required":["id","evidence"]}},
+                "visibility":{"type":"string","enum":["listed","unlisted"]},
+                "revision":{"type":"object","properties":{"version_id":{"type":"string"},"expected_latest":{"type":["integer","null"]},"base_rev":{"type":["integer","null"]}},"required":["version_id"]}},
+            "required":["start"]},
         "undo":{"type":"boolean","description":"Undo the previous Mod list or side edit in this session. Use alone."},
         "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. Use embed alone with mod to move a recognized client or both-side mod into a private draft copy only when required. Never embed for loading screen changes. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
             "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
@@ -282,7 +288,10 @@ impl InternalOp {
             "command":{"type":"string","description":"Bashkit script. Each call starts a fresh shell in /pack."},
             "read_only":{"type":"boolean","description":"Mount the draft read-only and preserve test results. Default true."}
         },"required":["draft_id","command"],"additionalProperties":false}),
-            DraftSubmit => draft_id_schema(),
+            DraftSubmit => json!({"type":"object","properties":{
+                "draft_id":{"type":"string"},
+                "install":{"type":"boolean","description":"Optional V2 local installation after publication. Retry resumes installation only."}
+            },"required":["draft_id"],"additionalProperties":false}),
             DraftDiscard => draft_id_schema(),
             PixelProjectManage => super::pixel::project_schema(),
             PixelCanvasEdit => super::pixel::edit_schema(),
@@ -818,6 +827,13 @@ async fn diagnose(context: &Context, arguments: &Value) -> Result<Value> {
     let tasks = context.tasks.clone();
     tokio::task::spawn_blocking(move || {
         let tests = drafts.peek(&id, |draft| Ok(draft.tests.clone()))?;
+        if drafts.peek(&id, |draft| Ok(draft.v2.is_some()))? {
+            anyhow::ensure!(!server && !dump, "V2单人测试仅支持客户端日志");
+            let mut view = tests.singleplayer_view();
+            view["target"] = json!("singleplayer");
+            view["draft_id"] = json!(id);
+            return Ok(view);
+        }
         tests.diagnose(&id, target, server, tail as usize, dump, &tasks)
     }).await.context("Could not run test diagnostics.")?
 }
@@ -905,10 +921,18 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
     let changes = edit_list(arguments, "mod_changes")?;
     let server_pack = optional_string(arguments, "server_pack_path")?.map(std::path::PathBuf::from);
     let edit_form = !change.is_empty() || !matches!(&target, TargetChange::Keep);
-    let operation_count = [edit_form, !sides.is_empty(), !changes.is_empty(), server_pack.is_some(), undo]
+    let v2 = arguments.get("v2").filter(|value| !value.is_null());
+    let operation_count = [edit_form, !sides.is_empty(), !changes.is_empty(), server_pack.is_some(), undo, v2.is_some()]
         .into_iter().filter(|present| *present).count();
     if operation_count != 1 {
         bail!("Choose exactly one operation per call: form fields, mod_changes, mod_sides, server_pack_path, or undo=true.");
+    }
+    if let Some(value) = v2 {
+        let choices = serde_json::from_value(value.clone())?;
+        let drafts = context.drafts.clone();
+        let key = id.clone();
+        tokio::task::spawn_blocking(move || drafts.with(&key, |draft| crate::upload::v2::edit(draft, choices))).await??;
+        return draft_view(context, &id).await;
     }
     if undo {
         context.drafts.with(&id, |d| d.undo())?;
@@ -985,7 +1009,12 @@ async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
         runtime_dir: crate::play::runtime::default_dir(),
         tools: crate::paths::data_dir().join("tools"),
     };
-    Ok(match crate::upload::submit::start(&context.drafts, &id, needs).await? {
+    let started = if context.drafts.peek(&id, |draft| Ok(draft.v2.is_some()))? {
+        crate::upload::submit::start_v2(&context.drafts, &id, needs, bool_arg(arguments, "install")?)?
+    } else {
+        crate::upload::submit::start(&context.drafts, &id, needs).await?
+    };
+    Ok(match started {
         crate::upload::submit::Started::Task(task) => json!({"result": "started", "task_id": task}),
         crate::upload::submit::Started::Running(task) => json!({"result": "already_running", "task_id": task}),
     })
@@ -993,6 +1022,21 @@ async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
 
 async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Value> {
     let id = draft_id(arguments)?.to_owned();
+    if context.drafts.peek(&id, |d| Ok(d.v2.is_some()))? {
+        anyhow::ensure!(optional_string(arguments, "target")?.is_none_or(|t| t == "singleplayer")
+            && !bool_arg(arguments, "reuse_server")? && arguments.get("diagnostics").is_none(), "V2仅支持单人世界测试");
+        if context.drafts.peek(&id, |d| Ok(d.analysis.is_none()))? {
+            let task = context.drafts.start_analysis(install_deps(context).await?, &id)?;
+            return Ok(json!({"result":"preflight","draft_id":id,"task_id":task}));
+        }
+        let account = signed_in(context).await?;
+        let kit = context.bridge.room().await?.context(NOT_SIGNED_IN)?;
+        let window = kit.window;
+        let room = tokio::task::spawn_blocking(kit.deps).await.context("准备单人世界测试失败")?;
+        let needs = crate::upload::tester::Needs { room, window, reuse_server:false, record_exceptions:false, reviewed_revision:None };
+        let task = context.drafts.start_singleplayer(&id, needs, account.api)?;
+        return Ok(json!({"result":"started","task_id":task,"target":"singleplayer"}));
+    }
     let target = match arguments.get("target").filter(|v| !v.is_null()) {
         None => crate::upload::testrun::Target::Join,
         Some(_) => crate::upload::testrun::Target::parse(string_arg(arguments, "target")?)?,

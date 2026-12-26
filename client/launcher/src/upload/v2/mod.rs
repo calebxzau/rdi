@@ -1,0 +1,167 @@
+//! Modpack V2 drafts preserve the export and build a fresh, isolated installation for each test.
+pub(super) mod maps;
+pub(super) mod singleplayer;
+pub(super) mod stage;
+use super::drafts::Draft;
+use anyhow::{Context, Result, ensure};
+use rdi_modpack::{Start, Target, TestResult, Visibility};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct State {
+    pub target: Target,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    pub start: Start,
+    pub maps: Vec<maps::Selection>,
+    pub test: Option<TestResult>,
+    pub publication: Option<(Uuid, String)>,
+    pub receipt: Option<rdi_modpack::Receipt>,
+}
+
+pub(super) fn target(
+    summary: &super::source::Summary,
+    name: &str,
+    id: Option<&str>,
+) -> Result<Option<Target>> {
+    let source = match id {
+        Some(id) if id.len() == 24 => Some(rdi_modpack::Source::V1),
+        Some(_) => Some(rdi_modpack::Source::V2),
+        None => None,
+    };
+    if rdi_modpack::Source::resolve(source, &summary.mc_version, &summary.loader)?
+        == rdi_modpack::Source::V1
+    {
+        return Ok(None);
+    }
+    let target = match id {
+        Some(id) => Target::NewVersion {
+            modpack_id: id.parse()?,
+        },
+        None => Target::NewPack {
+            name: name.to_owned(),
+            visibility: Visibility::Listed,
+        },
+    };
+    if !name.trim().is_empty() || id.is_some() {
+        target.validate()?;
+    }
+    Ok(Some(target))
+}
+
+impl State {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            source_hash: None,
+            start: Start::Create,
+            maps: Vec::new(),
+            test: None,
+            publication: None,
+            receipt: None,
+        }
+    }
+
+    pub fn view(&self) -> Value {
+        json!({"source":"v2", "target":self.target, "start":self.start, "maps":self.maps,
+            "test":self.test, "publication":self.publication.as_ref().map(|(id,_)| id), "receipt":self.receipt})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choices {
+    #[serde(default)]
+    maps: Vec<maps::Selection>,
+    start: Start,
+    #[serde(default)]
+    visibility: Option<Visibility>,
+    #[serde(default)]
+    revision: Option<Revision>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    version_id: Uuid,
+    expected_latest: Option<i32>,
+    base_rev: Option<i32>,
+}
+
+pub fn edit(draft: &mut Draft, choices: Choices) -> Result<()> {
+    ensure!(
+        draft.phase == super::drafts::Phase::Ready,
+        "请先完成读取和预检"
+    );
+    let state = draft
+        .v2
+        .as_ref()
+        .context("仅V2草稿支持单人世界和地图选择")?;
+    ensure!(
+        !draft.tests.busy() && state.publication.is_none(),
+        "测试或发布进行中"
+    );
+    let mut target = state.target.clone();
+    if let Some(visibility) = choices.visibility {
+        let Target::NewPack {
+            visibility: current,
+            ..
+        } = &mut target
+        else {
+            anyhow::bail!("仅新建整合包可设置首次展示状态");
+        };
+        *current = visibility;
+    }
+    if let Some(rev) = choices.revision {
+        let modpack_id = match target {
+            Target::NewVersion { modpack_id } | Target::Revision { modpack_id, .. } => modpack_id,
+            _ => anyhow::bail!("请先选择已有V2整合包"),
+        };
+        target = Target::Revision {
+            modpack_id,
+            version_id: rev.version_id,
+            expected_latest: rev.expected_latest,
+            base_rev: rev.base_rev,
+        };
+    }
+    target.validate()?;
+    let pack = draft.pack.as_ref().context("草稿尚未读取")?;
+    let scan = maps::Scan::run(
+        &draft.id,
+        &pack.loaded.source_dir,
+        &crate::tasks::Cancellation::default(),
+    )?;
+    let (worlds, _) = scan.select(&choices.maps)?;
+    if let Start::Bundled { directory } = &choices.start {
+        ensure!(worlds.contains(directory), "请确认必需的作者预制地图");
+    }
+    let state = draft.v2.as_mut().unwrap();
+    state.target = target;
+    state.start = choices.start;
+    state.maps = choices.maps;
+    draft.invalidate();
+    Ok(())
+}
+
+pub(super) fn analyze(
+    id: &str,
+    root: &std::path::Path,
+    state: &State,
+    cancel: &crate::tasks::Cancellation,
+) -> Result<Value> {
+    let scan = maps::Scan::run(id, root, cancel)?;
+    let selection = scan.select(&state.maps);
+    let error = selection.as_ref().err().map(|e| e.to_string());
+    let count = selection.as_ref().map_or(0, |(_, files)| files.len());
+    Ok(json!({
+        "source":"v2", "testing":"singleplayer", "target":state.target, "start":state.start,
+        "maps":scan.candidates, "selection_error":error,
+        "summary":{"high":0, "files":count}, "issues":[], "files":[],
+        "guidance":"只选作者发布的原始预制地图。核对发行说明、任务及开局脚本，排除个人游玩、备份、DM和测试存档。来源不明默认排除，必需地图缺失时先索取原件。"
+    }))
+}
+
+#[cfg(test)]
+mod tests;

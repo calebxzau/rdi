@@ -79,6 +79,16 @@ pub async fn analyze(context: &Context, a: &Value) -> Result<Value> {
             return Ok(json!({"draft_id":id,"task_id":task}));
         }
         if let Some(report) = &d.analysis {
+            if report["source"] == "v2" {
+                let (offset, limit) = page(a)?;
+                let mut v = report.clone();
+                let maps = report["maps"].as_array().context("缺少地图分析")?;
+                v["total"] = json!(maps.len());
+                v["offset"] = json!(offset);
+                v["maps"] = json!(maps.iter().skip(offset).take(limit).collect::<Vec<_>>());
+                v["draft_id"] = json!(id);
+                return Ok(v);
+            }
             return select(a,report);
         }
         let next = super::dispatch::public_call(super::dispatch::InternalOp::DraftRefresh,json!({"draft_id":id}));
@@ -191,6 +201,9 @@ pub fn describe(v: &Value) -> String {
     if let Some(task) = v["task_id"].as_str() {
         return format!("started draft_id={} task_id={task}\nNext: task_get id={task}, then modpack_upload_draft_query action=analyze.",
             v["draft_id"].as_str().unwrap_or_default());
+    }
+    if v["source"] == "v2" {
+        return serde_norway::to_string(v).expect("JSON report");
     }
     let s = &v["summary"];
     let mut out = String::from("Preflight");

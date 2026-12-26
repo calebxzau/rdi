@@ -10,6 +10,7 @@
 //! A6: the client and server test runs (`testrun` for folders and line rules, `tester` for the
 //! processes), with the test server of `mc_install::server`.
 pub mod analyze;
+pub mod v2;
 mod bytecode;
 pub mod api;
 pub mod draft;
@@ -100,6 +101,13 @@ pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> 
     draft.name = draft.name.trim().to_owned();
     fill(&mut draft.version, &summary.version);
     draft.version = draft::version_name(draft.version.trim());
+    if let Some(target) = v2::target(&summary, &draft.name, request.update_modpack_id.as_deref())? {
+        let update = request.update_modpack_id.map(|id| api::Target {
+            id, name: draft.name.clone(), categories: Vec::new(), icon: String::new(), info: String::new(),
+        });
+        let (problems, preflight) = v2_check(api, &draft, &target).await;
+        return Ok(Check { summary, draft, update, problems, preflight });
+    }
     let id = match request.update_modpack_id {
         Some(id) => Some(id),
         None => api::match_plaza(api, &draft.name, request.confirmed_new).await?,
@@ -131,6 +139,15 @@ pub async fn validate(api: &crate::api::Client, draft: &draft::Draft, summary: &
             .map_err(|error| format!("上传检查失败：{error:#}"))
     };
     (problems, Some(checked.await))
+}
+
+async fn v2_check(api: &crate::api::Client, form: &draft::Draft, target: &rdi_modpack::Target) -> (Vec<String>, Option<Result<(), String>>) {
+    let problems = draft::problems(form, true);
+    if !problems.is_empty() {
+        return (problems, None);
+    }
+    let checked = crate::modpack_v2::check_target(api, target, &form.version).await;
+    (problems, Some(checked.map_err(|error| format!("{error:#}"))))
 }
 
 /// Form fields an edit changes; `None` keeps a field.
@@ -232,6 +249,26 @@ pub async fn prepare_form(
     if switching {
         state.form.version = draft::version_name(state.form.version.trim());
         anyhow::ensure!(!state.form.version.is_empty(), "版本号不能为空");
+    }
+    let id = match &target {
+        TargetChange::Keep => state.update.as_ref().map(|t| t.id.as_str()),
+        TargetChange::New => None,
+        TargetChange::Update(id) => Some(id.as_str()),
+    };
+    if let Some(v2) = v2::target(summary, &state.form.name, id)? {
+        if let TargetChange::Update(id) = target {
+            if state.update.is_none() {
+                state.new_form = Some(current.form.clone());
+            }
+            state.update = Some(api::Target {
+                id, name: state.form.name.clone(), categories: Vec::new(), icon: String::new(), info: String::new(),
+            });
+        }
+        let (problems, preflight) = v2_check(api, &state.form, &v2).await;
+        if let Some(Err(error)) = &preflight {
+            anyhow::bail!("{error}");
+        }
+        return Ok(PreparedForm { state, problems, preflight });
     }
     match target {
         TargetChange::Keep => {}
