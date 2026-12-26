@@ -166,6 +166,16 @@ pub trait Transport {
         request: Request<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Response, Failure>;
+
+    /// Optional telemetry for a fully acknowledged upload. A status lookup
+    /// cannot recover a transfer duration and never invokes this hook.
+    fn upload_confirmed(
+        &mut self,
+        _session: Session,
+        _bytes: u64,
+        _check: &dyn Fn() -> Result<()>,
+    ) {
+    }
 }
 
 pub(crate) fn send(
@@ -339,6 +349,7 @@ pub fn upload(
             "DM upload receipt does not match the target"
         )));
     }
+    transport.upload_confirmed(session, len, check);
     Ok(receipt)
 }
 

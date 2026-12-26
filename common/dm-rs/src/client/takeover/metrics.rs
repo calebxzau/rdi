@@ -89,10 +89,16 @@ impl Reporter {
             sample.manifest.host == self.candidate.host,
             "DM sample belongs to another host"
         );
-        if let Some(bps) = sample.download_bps.filter(|&speed| speed > 0) {
-            self.download_bps = Some(bps);
+        if let Some(bps) = sample.download_bps {
+            self.observe_download(bps);
         }
         Ok(())
+    }
+
+    pub fn observe_download(&mut self, bps: u64) {
+        if bps > 0 {
+            self.download_bps = Some(bps);
+        }
     }
 
     pub fn report(

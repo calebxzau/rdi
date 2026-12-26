@@ -106,11 +106,17 @@ pub struct Candidate {
 impl Candidate {
     pub fn new(host: Uuid, can_take_over: bool) -> Result<Self> {
         ensure!(can_take_over, "this game cannot take over a DM host");
+        Self::from_id(host, Uuid::now_v7())
+    }
+
+    /// The game chooses this identifier once, before prefetch and reporting.
+    pub fn from_id(host: Uuid, id: Uuid) -> Result<Self> {
         ensure!(!host.is_nil(), "missing DM host");
-        Ok(Self {
-            host,
-            id: Uuid::now_v7(),
-        })
+        ensure!(
+            id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122,
+            "invalid DM candidate id"
+        );
+        Ok(Self { host, id })
     }
 
     pub fn id(&self) -> Uuid {

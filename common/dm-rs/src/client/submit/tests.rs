@@ -270,6 +270,77 @@ fn final_receipt_must_match_the_original_or_exact_resealed_packet() -> Result<()
 }
 
 #[test]
+fn periodic_and_reopened_final_reconcile_lost_receipts_without_replay() -> Result<()> {
+    use crate::client::remote::{self, Failure, Method, Response, Transport};
+    use std::time::Duration;
+    struct Lost {
+        base: Version,
+        target: Version,
+        digest: Option<Digest20>,
+        count: usize,
+    }
+    impl Transport for Lost {
+        fn send(
+            &mut self,
+            req: remote::Request<'_>,
+            check: &dyn Fn() -> Result<()>,
+        ) -> Result<Response, Failure> {
+            check().map_err(Failure::Unknown)?;
+            match req.method {
+                Method::Get => {
+                    let version = if self.digest.is_some() {
+                        self.target
+                    } else {
+                        self.base
+                    };
+                    Ok(Response {
+                        status: 200,
+                        retry_after: None,
+                        body: serde_json::json!({
+                            "code":0, "data": {"version": version, "uploadSha1": self.digest.map(hex::encode)}
+                        }),
+                    })
+                }
+                Method::Post => {
+                    self.count += 1;
+                    self.digest = req.upload_sha1;
+                    Err(Failure::Unknown(anyhow::anyhow!("lost reply")))
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }
+    for final_upload in [false, true] {
+        let game = tempdir()?;
+        let (pool, base, target, original) = fixture(game.path(), final_upload)?;
+        let mut http = Lost {
+            base,
+            target,
+            digest: None,
+            count: 0,
+        };
+        let version = if final_upload {
+            ready(&pool, session(8), base)?.resume_pending(
+                &mut http,
+                FinalBudget::from_remaining(Duration::from_secs(5)),
+            )?
+        } else {
+            ready(&pool, session(7), base)?.submit_periodic(&mut http)?
+        };
+        assert_eq!(version, target);
+        assert_eq!(http.count, 1);
+        let mut expected = original;
+        if final_upload {
+            expected[21..37].copy_from_slice(id(8).as_bytes());
+        }
+        assert_eq!(http.digest, Some(Sha1::digest(expected).into()));
+        assert_eq!(metadata(&pool)?.state, SessionState::Hosting);
+        assert!(metadata(&pool)?.pending_upload.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn final_budget_is_shared_by_the_upload_and_lost_receipt_probe() -> Result<()> {
     use crate::client::remote::{self, Failure, Method, Response, Transport};
     use std::time::Duration;

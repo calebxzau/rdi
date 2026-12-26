@@ -44,6 +44,15 @@ impl<T: Transport> Transport for Limited<'_, T> {
         }
         self.0.send(request, check)
     }
+
+    fn upload_confirmed(
+        &mut self,
+        session: remote::Session,
+        bytes: u64,
+        check: &dyn Fn() -> Result<()>,
+    ) {
+        self.0.upload_confirmed(session, bytes, check);
+    }
 }
 
 fn wait(
@@ -73,6 +82,50 @@ fn wait(
 }
 
 impl Ready<'_> {
+    /// Periodic checkpoints can be large. Keep the transport's ordinary
+    /// timeouts and probe status after an ambiguous response before retrying.
+    pub fn submit_periodic(self, transport: &mut impl Transport) -> Result<Version> {
+        let check = || {
+            drop(self.check()?);
+            Ok(())
+        };
+        check()?;
+        let meta = metadata(self.pool)?;
+        ensure!(
+            meta.pending_upload
+                .as_ref()
+                .is_some_and(|p| !p.final_upload),
+            "missing periodic DM upload"
+        );
+        for attempt in 0..=2 {
+            let receipt = remote::status(transport, self.session, &check)?;
+            let request = match (Ready { ..self }).reconcile(receipt, false)? {
+                Reconciled::Confirmed(version) => return Ok(version),
+                Reconciled::Recapture => bail!("DM session changed before periodic upload"),
+                Reconciled::Upload(request) => request,
+            };
+            ensure!(attempt < 2, "periodic DM upload remains unconfirmed");
+            let mut body = request.open_body()?;
+            let len = body.metadata()?.len();
+            let result = remote::upload(
+                transport,
+                self.session,
+                &mut body,
+                len,
+                request.sha1(),
+                request.target(),
+                &check,
+            );
+            drop(body);
+            match result {
+                Ok(version) => return request.accept(version, false),
+                Err(Failure::Unknown(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!()
+    }
+
     /// Settle only a durable final packet. Every attempt checks /status first,
     /// including after a lost response. An error retains the recovery evidence.
     /// Run on a blocking worker, keeping the pool and gateway alive until return.
@@ -80,6 +133,25 @@ impl Ready<'_> {
         self,
         transport: &mut impl Transport,
         budget: FinalBudget,
+    ) -> Result<Version> {
+        self.finish_pending(transport, budget, true)
+    }
+
+    /// Reconcile an earlier packet after a fresh gateway Ready. The game has
+    /// reopened a world, so even an older final archive must settle as Hosting.
+    pub fn resume_pending(
+        self,
+        transport: &mut impl Transport,
+        budget: FinalBudget,
+    ) -> Result<Version> {
+        self.finish_pending(transport, budget, false)
+    }
+
+    fn finish_pending(
+        self,
+        transport: &mut impl Transport,
+        budget: FinalBudget,
+        clean: bool,
     ) -> Result<Version> {
         let check = || {
             budget.check()?;
@@ -89,8 +161,9 @@ impl Ready<'_> {
         check()?;
         let meta = metadata(self.pool)?;
         ensure!(
-            meta.state == SessionState::FinalUploadTimedOut
-                && meta.pending_upload.as_ref().is_some_and(|p| p.final_upload),
+            !clean
+                || (meta.state == SessionState::FinalUploadTimedOut
+                    && meta.pending_upload.as_ref().is_some_and(|p| p.final_upload)),
             "no sealed final DM upload"
         );
         let mut http = Limited(transport, budget);
@@ -105,10 +178,13 @@ impl Ready<'_> {
             };
             check()?;
             let ready = Ready { ..self };
-            let request = match ready.reconcile(receipt, true)? {
+            let request = match ready.reconcile(receipt, clean)? {
                 Reconciled::Confirmed(version) => return Ok(version),
                 Reconciled::Upload(request) => request,
-                Reconciled::Recapture => bail!("a final DM upload cannot be recaptured"),
+                Reconciled::Recapture => {
+                    ensure!(!clean, "a final DM upload cannot be recaptured");
+                    return Ok(self.base);
+                }
             };
             let mut body = request.open_body()?;
             let len = body.metadata()?.len();
@@ -124,7 +200,7 @@ impl Ready<'_> {
             );
             drop(body);
             match result {
-                Ok(version) => return request.accept(version, true),
+                Ok(version) => return request.accept(version, clean),
                 Err(error) => wait(error, attempt, budget, &check)?,
             }
         }

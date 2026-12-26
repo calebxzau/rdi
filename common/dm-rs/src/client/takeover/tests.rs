@@ -76,6 +76,10 @@ impl Transport for Script {
 fn candidate_claim_and_lease_are_bound_to_one_host() -> Result<()> {
     let host = Uuid::now_v7();
     assert!(Candidate::new(host, false).is_err());
+    let id = Uuid::now_v7();
+    assert_eq!(Candidate::from_id(host, id)?.id(), id);
+    assert!(Candidate::from_id(host, Uuid::nil()).is_err());
+    assert!(Candidate::from_id(Uuid::nil(), id).is_err());
     let candidate = Candidate::new(host, true)?;
     let claim = Uuid::now_v7();
     let version = Version {

@@ -1,4 +1,5 @@
 //! Durable DMIN requests. An unknown result is retried using the original bytes.
+use super::cache::{SessionMeta, SessionState};
 use super::{
     builder::Sealed,
     cache::{CachePaths, Cancelled, WorldPool, fs, lock::Lock},
@@ -6,6 +7,7 @@ use super::{
 };
 use crate::wire::{Digest20, Envelope, Manifest, StreamType, Version, check_id};
 use anyhow::{Context, Result, bail, ensure};
+use rdi_anvilrw::{NbtDocument, SaveSnapshot, SaveSourceLock};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -312,5 +314,120 @@ impl Creation {
             "wrong game installation"
         );
         Ok(paths)
+    }
+
+    /// Install the complete single-player copy only after the game has finished
+    /// preparing it in create-<request>/copy/world. The initial network snapshot
+    /// is deliberately smaller than this copy.
+    pub fn install_copy(
+        &self,
+        pool: &WorldPool,
+        mut refresh: impl FnMut() -> Result<Version>,
+    ) -> Result<Version> {
+        let paths = pool.paths();
+        let receipt = self.receipt().context("missing DM creation receipt")?;
+        ensure!(
+            receipt.host == paths.host()
+                && self.record.account == paths.account()
+                && self.record.origin == paths.origin()
+                && self.directory.parent() == Some(paths.dm()),
+            "DM creation identity mismatch"
+        );
+        let registered = pool
+            .registered
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DM registration interrupted"))?;
+        ensure!(registered.is_none(), "cannot replace an active DM world");
+        let base = pool.current(true)?.context("missing DM creation cache")?;
+        ensure!(
+            base.version()? == receipt.version,
+            "DM creation cache changed"
+        );
+        let copy = self.directory.join("copy");
+        let hosting = paths.hosting();
+        let installed = fs::checked_chain(paths.dm(), hosting, false)?;
+        let source = if installed { hosting } else { &copy };
+        ensure!(
+            installed != fs::checked_dir(&copy)?,
+            "missing or conflicting DM creation copy"
+        );
+        let world = source.join("world");
+        ensure!(
+            fs::checked_dir(&world)?,
+            "missing complete single-player copy"
+        );
+        fs::plain_file(&world.join("session.lock"))?;
+        let _lock = SaveSourceLock::acquire(&world)?;
+        let snapshot = SaveSnapshot::take(&world)?;
+        for name in ["level.dat", "level.dat_old"] {
+            let path = world.join(name);
+            if name == "level.dat_old" && fs::plain_file(&path)?.is_none() {
+                continue;
+            }
+            let doc = NbtDocument::open_gzip_file(&path)?;
+            let data = doc
+                .root()
+                .unique_child("Data")?
+                .context("missing level Data")?;
+            ensure!(
+                data.kind == rdi_anvilrw::tag::COMPOUND && data.unique_child("Player")?.is_none(),
+                "invalid single-player data in DM copy"
+            );
+        }
+        let meta = SessionMeta {
+            opened_base: receipt.version,
+            last_confirmed: receipt.version,
+            state: SessionState::Hosting,
+            pending_upload: None,
+        };
+        if installed {
+            ensure!(
+                pool.read_session_meta()?.as_ref() == Some(&meta),
+                "DM installation no longer matches the original receipt"
+            );
+        } else {
+            for entry in std::fs::read_dir(&copy)? {
+                let name = entry?.file_name();
+                ensure!(
+                    name == "world" || name == "session-meta.json",
+                    "unexpected file in DM creation copy"
+                );
+            }
+            for relative in snapshot.files().keys() {
+                self.active()?;
+                let path = world.join(relative);
+                let file = fs::no_follow(std::fs::OpenOptions::new().write(true)).open(&path)?;
+                fs::check_file_handle(&file, &path)?;
+                file.sync_all()?;
+            }
+            for relative in snapshot.directories().iter().rev() {
+                self.active()?;
+                fs::sync_dir(&world.join(relative))?;
+            }
+            fs::sync_dir(&world)?;
+            pool.write_session_meta(&copy, &meta)?;
+        }
+        ensure!(
+            refresh()? == receipt.version,
+            "DM host advanced before installing the full copy"
+        );
+        snapshot.verify()?;
+        self.active()?;
+        pool.active()?;
+        if !installed {
+            fs::checked_chain(paths.dm(), hosting.parent().unwrap(), true)?;
+            #[cfg(windows)]
+            drop(_lock);
+            fs::move_directory(&copy, hosting)?;
+            #[cfg(windows)]
+            let _lock = SaveSourceLock::acquire(&hosting.join("world"))?;
+            ensure!(
+                pool.read_session_meta()?.as_ref() == Some(&meta),
+                "DM installation record changed"
+            );
+            #[cfg(windows)]
+            drop(_lock);
+        }
+        Ok(receipt.version)
     }
 }

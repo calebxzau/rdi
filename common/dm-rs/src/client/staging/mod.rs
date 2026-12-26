@@ -139,6 +139,47 @@ impl Capture {
         self.incoming.path()
     }
 
+    // Keep the large inventories off the control connection. No path or
+    // allocation size comes from the caller. Reuse the payload handle checks.
+    fn marker(
+        &self,
+        name: &str,
+        limit: usize,
+        active: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        active()?;
+        ensure!(
+            fs::checked_dir(self.incoming())?,
+            "missing incoming directory"
+        );
+        let length = fs::plain_file(&self.incoming().join(name))?
+            .context("missing frozen inventory")?
+            .len();
+        ensure!(length <= limit as u64, "oversized frozen inventory");
+        read_exact_file(self.incoming(), name, length as usize, active)
+    }
+
+    pub fn accept_ready(
+        &mut self,
+        sequence: u32,
+        mut active: impl FnMut() -> Result<()>,
+    ) -> Result<u32> {
+        ensure!(!self.failed, "failed DM capture");
+        let bytes = self.marker(&format!("{sequence}.ready"), MAX_DESCRIPTOR, &mut active)?;
+        let result = self.accept_inner(&bytes, Some(sequence), &mut active);
+        self.failed = result.is_err();
+        result
+    }
+
+    /// The game publishes both files before requesting a seal. The owner
+    /// supplies the trusted session and account outside these two documents.
+    pub fn seal_files(&self, mut active: impl FnMut() -> Result<()>) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            self.marker("seal.json", MAX_SEAL, &mut active)?,
+            self.marker("meta.json", wire::MAX_PACKED, &mut active)?,
+        ))
+    }
+
     /// The game can release this batch's files after success. An identical
     /// retry returns the prior acknowledgement even after those files are gone.
     pub fn accept(
@@ -147,7 +188,7 @@ impl Capture {
         mut active: impl FnMut() -> Result<()>,
     ) -> Result<u32> {
         ensure!(!self.failed, "failed DM capture");
-        let result = self.accept_inner(batch_json, &mut active);
+        let result = self.accept_inner(batch_json, None, &mut active);
         self.failed = result.is_err();
         result
     }
@@ -155,11 +196,16 @@ impl Capture {
     fn accept_inner(
         &mut self,
         json: &[u8],
+        sequence: Option<u32>,
         active: &mut impl FnMut() -> Result<()>,
     ) -> Result<u32> {
         active()?;
         ensure!(json.len() <= MAX_DESCRIPTOR, "oversized batch descriptor");
         let batch: Batch = serde_json::from_slice(json)?;
+        ensure!(
+            sequence.is_none_or(|value| batch.sequence == value),
+            "wrong DM marker sequence"
+        );
         ensure!(
             batch.operation_id == self.operation_id,
             "wrong DM capture operation"

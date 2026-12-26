@@ -54,6 +54,57 @@ fn retry_uses_original_dmin_after_restart_and_persists_first_receipt() -> Result
 }
 
 #[test]
+fn complete_copy_and_metadata_are_published_together_after_authority_check() -> Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let game = tempdir()?;
+    let (mut creation, _, receipt) = fixture(game.path())?;
+    creation.accept(receipt)?;
+    let pool = WorldPool::open(creation.paths(game.path())?, || false)?;
+    creation.publish(&pool, receipt.version, true)?;
+    let copy = creation.directory.join("copy/world");
+    stdfs::create_dir_all(&copy)?;
+    let mut level = GzEncoder::new(Vec::new(), Compression::fast());
+    level.write_all(b"\x0a\0\0\x0a\0\x04Data\0\0")?;
+    stdfs::write(copy.join("level.dat"), level.finish()?)?;
+    stdfs::write(copy.join("local-only.bin"), b"outside the shared save")?;
+    let advanced = Version {
+        sequence: 2,
+        cycle: id(9),
+        ..receipt.version
+    };
+    assert!(creation.install_copy(&pool, || Ok(advanced)).is_err());
+    assert!(!pool.paths().hosting().exists());
+    assert!(copy.is_dir());
+    let lock = SaveSourceLock::acquire(&copy)?;
+    assert!(
+        creation
+            .install_copy(&pool, || Ok(receipt.version))
+            .is_err()
+    );
+    drop(lock);
+    assert_eq!(
+        creation.install_copy(&pool, || Ok(receipt.version))?,
+        receipt.version
+    );
+    let world = pool.paths().hosting().join("world");
+    assert_eq!(
+        stdfs::read(world.join("local-only.bin"))?,
+        b"outside the shared save"
+    );
+    assert_eq!(
+        pool.read_session_meta()?.unwrap().last_confirmed,
+        receipt.version
+    );
+    assert!(!copy.exists());
+    assert_eq!(
+        creation.install_copy(&pool, || Ok(receipt.version))?,
+        receipt.version
+    );
+    Ok(())
+}
+
+#[test]
 fn a_first_receipt_does_not_authorize_opening_an_advanced_or_ineligible_host() -> Result<()> {
     let game = tempdir()?;
     let (mut creation, _, receipt) = fixture(game.path())?;

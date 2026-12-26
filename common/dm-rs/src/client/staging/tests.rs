@@ -438,3 +438,27 @@ fn cancellation_after_batch_or_during_seal_leaves_no_bundle() -> Result<()> {
     assert_eq!(fs::read_dir(parent.path())?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn ipc_inventory_files_are_bounded_and_read_only_from_the_private_capture() -> Result<()> {
+    let root = parent()?;
+    let mut capture = Capture::new(root.path(), OPERATION, None)?;
+    batch(&capture, 0, vec![json!({"type":"dir","path":"data"})])?;
+    assert_eq!(capture.accept_ready(0, || Ok(()))?, 0);
+    assert!(capture.accept_ready(1, || Ok(())).is_err());
+    let dir = capture.incoming();
+    let inventory = seal(None, 1, &["data"], &[])?;
+    fs::write(dir.join("seal.json"), &inventory)?;
+    assert!(capture.seal_files(|| Ok(())).is_err());
+    fs::write(dir.join("meta.json"), b"{}")?;
+    assert_eq!(capture.seal_files(|| Ok(()))?, (inventory, b"{}".to_vec()));
+    fs::File::create(dir.join("seal.json"))?.set_len(MAX_SEAL as u64 + 1)?;
+    assert!(capture.seal_files(|| Ok(())).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(dir.join("seal.json"))?;
+        std::os::unix::fs::symlink(dir.join("meta.json"), dir.join("seal.json"))?;
+        assert!(capture.seal_files(|| Ok(())).is_err());
+    }
+    Ok(())
+}
