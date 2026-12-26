@@ -463,7 +463,7 @@ mod tests {
             id: Uuid::now_v7(), name:"我的世界".into(), state:dm::State::Offline,
             creator_id:Uuid::parse_str(&uuid_of(ME).unwrap()).unwrap(),
             role:dm::Role::Member, member_count: None, modpack_id:Uuid::parse_str(&uuid_of(PACK).unwrap()).unwrap(),
-            pack_ver:"0.9".into(),
+            pack_ver:"0.9".into(), modpack_source:Default::default(), modpack_version_id:None, modpack_rev_id:None,
         };
         assert!(owned_dm_host(std::slice::from_ref(&host), ME, PACK).unwrap().is_null());
         host.role = dm::Role::Owner;

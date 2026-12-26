@@ -21,7 +21,7 @@ release-layout = []
 [dependencies]
 filetime = "0.2"
 bashkit = { version = "=0.24.0", default-features = false, features = ["realfs", "jq"] }
-zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+zip = { version = "=2.4.2", default-features = false, features = ["deflate", "zstd"] }
 sha1 = "=0.10.7"
 # J5a: offline player UUIDs are MD5 name UUIDs, as Java UUID.nameUUIDFromBytes.
 md-5 = "=0.10.6"
@@ -43,6 +43,8 @@ rdi-local-proxy = { path = "../local-proxy-rs" }
 rdi-session-resume = { path = "../../common/session-resume-rs" }
 # A3: save import (导入存档): strict save reading and player UUID remapping.
 rdi-anvilrw = { path = "../../common/anvilrw-rs" }
+rdi-modpack = { path = "../../common/modpack-rs" }
+rdi-modpack-archive = { path = "../../common/modpack-archive-rs" }
 rdi-dm = { path = "../../common/dm-rs", features = ["client"] }
 rdi-pixel-art = { path = "../../common/pixel-art-rs" }
 glam = "=0.34.3"

@@ -53,9 +53,19 @@ pub struct Host {
     pub role: Role,
     pub modpack_id: Uuid,
     pub pack_ver: String,
+    #[serde(default)]
+    pub modpack_source: rdi_modpack::Source,
+    pub modpack_version_id: Option<Uuid>,
+    pub modpack_rev_id: Option<i32>,
     /// Only the list endpoint includes the membership count.
     #[serde(default)]
     pub member_count: Option<i64>,
+}
+
+impl Host {
+    pub fn revision(&self) -> Result<Option<rdi_modpack::Revision>> {
+        rdi_modpack::Revision::from_host(self.modpack_source, self.modpack_id, self.modpack_version_id, self.modpack_rev_id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +120,48 @@ impl Client {
             bail!("{}", response.msg);
         }
         Ok(response.data)
+    }
+
+    /// All pack URLs are relative to the selected DM master. Only replay on an
+    /// explicit authentication or rate rejection, never on a write with unknown status.
+    pub(crate) async fn pack_transfer(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<Response> {
+        anyhow::ensure!(path.starts_with("/modpacks/") || path == "/modpacks" || path.starts_with("/modpacks?"), "整合包接口无效");
+        let (direct, selected) = self.dm_endpoints().await?;
+        let mut base = selected.as_deref().unwrap_or(&direct);
+        let mut refreshed = false;
+        let mut retries = 0;
+        loop {
+            let ticket = self.dm_tickets.api(self.server()).await?;
+            let (used, response) = send(self.server(), &method, base, &direct, |base| {
+                let request = self.http.request(method.clone(), format!("{base}{path}"))
+                    .timeout(Duration::from_secs(180)).bearer_auth(&ticket);
+                match data {
+                    None => request,
+                    Some(bytes) => request.header(reqwest::header::CONTENT_TYPE,
+                        if method == Method::PUT { "application/octet-stream" } else { "application/json" })
+                        .body(bytes.to_vec()),
+                }
+            }).await?;
+            if response.status() == StatusCode::TOO_MANY_REQUESTS && retries < 3 {
+                retries += 1;
+                let seconds = response.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(1).clamp(1, 10);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                base = used;
+                continue;
+            }
+            if response.status() != StatusCode::UNAUTHORIZED { return Ok(response.error_for_status()?); }
+            self.dm_tickets.invalidate(&ticket).await;
+            if refreshed { bail!("登录已失效，请重新登录"); }
+            refreshed = true;
+            base = used;
+        }
+    }
+
+    pub(crate) async fn pack_request<T: DeserializeOwned>(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<T> {
+        let response = self.pack_transfer(method, path, data).await?.json::<Envelope<T>>().await?;
+        if response.code != 0 { bail!("{}", response.msg); }
+        response.data.context("整合包响应缺少数据")
     }
 
     pub async fn dm_hosts(&self) -> Result<Vec<Host>> {

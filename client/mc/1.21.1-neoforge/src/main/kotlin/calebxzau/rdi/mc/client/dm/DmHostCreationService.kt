@@ -198,6 +198,11 @@ object DmHostCreationService {
                 addProperty("hostPlayerId", account.toString())
                 addProperty("modpackId", current.pack.modpackId.toString())
                 addProperty("packVer", current.pack.packVer)
+                if (current.pack.source == "v2") {
+                    addProperty("modpackSource", current.pack.source)
+                    addProperty("modpackVersionId", requireNotNull(current.pack.modpackVersionId).toString())
+                    addProperty("modpackRevId", requireNotNull(current.pack.modpackRevId))
+                }
                 addProperty("createRequestId", current.requestId.toString())
                 addProperty("capturedAtMs", capturedAt)
                 add("modFingerprint", current.mods.toJson())
