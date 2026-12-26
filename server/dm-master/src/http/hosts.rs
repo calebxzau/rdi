@@ -24,6 +24,13 @@ pub(super) async fn list_my_hosts(
             role,
             modpack_id: record.modpack_id,
             pack_ver: record.pack_ver,
+            modpack_source: if record.modpack_version_id.is_some() {
+                rdi_modpack::Source::V2
+            } else {
+                rdi_modpack::Source::V1
+            },
+            modpack_version_id: record.modpack_version_id,
+            modpack_rev_id: record.modpack_rev_id,
             member_count,
         });
     }
@@ -122,6 +129,13 @@ pub(super) async fn get_host(
         role,
         modpack_id: host.modpack_id,
         pack_ver: host.pack_ver,
+        modpack_source: if host.modpack_version_id.is_some() {
+            rdi_modpack::Source::V2
+        } else {
+            rdi_modpack::Source::V1
+        },
+        modpack_version_id: host.modpack_version_id,
+        modpack_rev_id: host.modpack_rev_id,
         checkpoint_sequence: host.checkpoint_sequence,
         checkpoint_cycle_id: host.checkpoint_cycle_id,
         checkpoint_manifest_sha1: host.manifest_sha1,

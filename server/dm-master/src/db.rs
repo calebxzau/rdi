@@ -127,6 +127,10 @@ impl PgHostRepo {
     ) -> Result<()> {
         let mut tx = self.0.begin().await?;
         Self::lock_creator(&mut tx, record.creator_id).await?;
+        anyhow::ensure!(
+            record.modpack_version_id.is_none() && record.modpack_rev_id.is_none(),
+            "a pinned host requires an initial world"
+        );
         Self::check_create_on(&mut tx, record.creator_id, record.modpack_id, limit).await?;
         sqlx::query("INSERT INTO host (id,name,creator_id,last_host_id,modpack_id,pack_ver) VALUES ($1,$2,$3,$3,$4,$5)")
             .bind(record.id).bind(&record.name).bind(record.creator_id).bind(record.modpack_id).bind(&record.pack_ver)
@@ -498,11 +502,45 @@ impl PgHostRepo {
         let host = revision.manifest.host;
         Self::lock_creator(&mut tx, creator).await?;
         Self::check_create_on(&mut tx, creator, meta.modpack_id, limit).await?;
+        use crate::modpack::repository::{Revision as PackRevision, lock_host_revision};
+        let pinned = rdi_modpack::Revision::from_host(
+            meta.modpack_source,
+            meta.modpack_id,
+            meta.modpack_version_id,
+            meta.modpack_rev_id,
+        )?;
+        if let Some(r) = pinned {
+            let installation = lock_host_revision(
+                &mut tx,
+                PackRevision {
+                    modpack_id: r.modpack_id,
+                    version_id: r.version_id,
+                    rev_id: r.rev_id,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                crate::modpack::repository::Error::Database(err) => err.into(),
+                _ => anyhow::anyhow!("整合包修订不可用，无法创建房间"),
+            })?;
+            anyhow::ensure!(
+                installation.version_name == meta.pack_ver,
+                "整合包版本名称与修订不符"
+            );
+        } else {
+            // An old client has no revision fields. It may never omit the binding for a V2 pack.
+            let is_v2: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM modpack WHERE id = $1)")
+                    .bind(meta.modpack_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            anyhow::ensure!(!is_v2, "V2整合包必须指定版本和修订，请升级启动器");
+        }
         sqlx::query(
             "INSERT INTO host (id,name,creator_id,last_host_id,modpack_id,pack_ver,
              create_request_id,creation_sha1,first_cycle_id,first_manifest_sha1,manifest_sha1,
-             checkpoint_sequence,checkpoint_cycle_id,world_bytes,baseline_complete)
-             VALUES ($1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$9,1,$8,$10,true)",
+             checkpoint_sequence,checkpoint_cycle_id,world_bytes,baseline_complete,modpack_version_id,modpack_rev_id)
+             VALUES ($1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$9,1,$8,$10,true,$11,$12)",
         )
         .bind(host)
         .bind(meta.name.trim())
@@ -514,6 +552,8 @@ impl PgHostRepo {
         .bind(revision.id.cycle)
         .bind(hex::encode(revision.id.digest))
         .bind(revision.bytes() as i64)
+        .bind(meta.modpack_version_id)
+        .bind(meta.modpack_rev_id)
         .execute(&mut *tx)
         .await?;
         sqlx::query("INSERT INTO host_member(host_id,account_id,role) VALUES ($1,$2,'OWNER')")
@@ -543,7 +583,24 @@ impl PgHostRepo {
             .bind(info.player).bind(i64::from(base.sequence)).bind(base.cycle).bind(hex::encode(base.digest)).execute(&mut *tx).await?;
         anyhow::ensure!(changed.rows_affected() == 1, "checkpoint base changed");
         if let Some(fp) = mods {
-            Self::write_mods(&mut tx, host, fp, info.player).await?;
+            let pinned: bool =
+                sqlx::query_scalar("SELECT modpack_rev_id IS NOT NULL FROM host WHERE id=$1")
+                    .bind(host)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if pinned {
+                let Json(recorded): Json<ModFingerprint> =
+                    sqlx::query_scalar("SELECT fingerprint FROM host_mods WHERE host_id=$1")
+                        .bind(host)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                anyhow::ensure!(
+                    recorded.same_contents(fp),
+                    "房间已锁定整合包修订，不能更改Mod"
+                );
+            } else {
+                Self::write_mods(&mut tx, host, fp, info.player).await?;
+            }
         }
         tx.commit().await?;
         Ok(())

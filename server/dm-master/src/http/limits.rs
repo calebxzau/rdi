@@ -7,6 +7,7 @@ use tokio::sync::OwnedSemaphorePermit;
 pub(super) enum Key {
     Anonymous(IpAddr),
     Player(Uuid),
+    Modpack(Uuid),
     Create(Uuid),
     Speed(Uuid),
     Download(Uuid),
@@ -20,6 +21,7 @@ impl Key {
             Self::Anonymous(_) => (30., 60.),
             Self::Player(_) | Self::Session(_) | Self::Control(_) => (20., 40.),
             Self::Download(_) => (30., 60.),
+            Self::Modpack(_) => (80., 160.),
             Self::Create(_) => (5. / 60., 5.),
             Self::Speed(_) => (3. / 60., 3.),
         }
@@ -28,6 +30,7 @@ impl Key {
     pub(super) fn player(id: Uuid, req: &Request) -> Self {
         match req.uri().path() {
             "/hosts" if req.method() == axum::http::Method::POST => Self::Create(id),
+            path if path.starts_with("/modpacks/") || path == "/modpacks" => Self::Modpack(id),
             "/speedtest/upload" => Self::Speed(id),
             path if path.ends_with("/world-checkpoint/sync")
                 || path.ends_with("/world-checkpoint/entries") =>

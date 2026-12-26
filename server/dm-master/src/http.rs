@@ -32,6 +32,7 @@ use uuid::Uuid;
 mod gateway;
 mod hosts;
 mod limits;
+mod modpacks;
 mod sync_chunks;
 mod takeover;
 mod worlds;
@@ -47,6 +48,7 @@ use worlds::*;
 
 #[derive(Clone)]
 pub struct AppState {
+    modpacks: Option<Arc<modpacks::Service>>,
     limits: Arc<limits::Limits>,
     pub config: Config,
     pub store: HostDiskStore,
@@ -90,18 +92,24 @@ impl AppState {
     }
 
     pub async fn new(mut config: Config) -> anyhow::Result<Self> {
-        let repo = PgHostRepo::connect(
-            config
-                .database
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("missing database configuration"))?,
-        )
-        .await?;
+        let database = config
+            .database
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing database configuration"))?;
+        let repo = PgHostRepo::connect(database.clone()).await?;
+        // Never spend a world checkpoint connection or transfer permit on pack files.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(database)
+            .await?;
+        let modpacks = modpacks::Service::open(pool, &config.modpack)?;
         let data_dir = config.data_dir.clone();
         let store = tokio::task::spawn_blocking(move || HostDiskStore::open(data_dir)).await??;
-        let state = Self::with_storage(config, repo, store);
+        let mut state = Self::with_storage(config, repo, store);
+        state.modpacks = Some(modpacks.clone());
         state.recover_creations().await?;
         state.recover_checkpoints().await?;
+        modpacks.start_workers();
         let worker = state.clone();
         tokio::spawn(async move {
             loop {
@@ -154,6 +162,7 @@ impl AppState {
 
     fn with_storage(config: Config, repo: PgHostRepo, store: HostDiskStore) -> Self {
         Self {
+            modpacks: None,
             store,
             repo,
             config,
@@ -267,6 +276,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/speedtest/upload", post(speed_test_upload))
         .layer(DefaultBodyLimit::max(64 << 10))
+        .merge(modpacks::routes(&state))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_player,

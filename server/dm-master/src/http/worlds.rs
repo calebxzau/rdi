@@ -210,6 +210,12 @@ async fn create_received(
             !meta.pack_ver.trim().is_empty() && meta.pack_ver.len() <= 256,
             "pack version"
         );
+        rdi_modpack::Revision::from_host(
+            meta.modpack_source,
+            meta.modpack_id,
+            meta.modpack_version_id,
+            meta.modpack_rev_id,
+        )?;
         meta.mod_fingerprint.validate()?;
         // The decoder has verified the DMIN trailer, which hashes the body excluding itself.
         use std::io::{Read, Seek, SeekFrom};
@@ -228,7 +234,9 @@ async fn create_received(
     let response = |id: Uuid, v: Version| {
         json(Response::ok(json!({
             "id": id, "name": meta.name.trim(), "modpackId": meta.modpack_id,
-            "packVer": meta.pack_ver, "version": VersionData::from(v)
+            "packVer": meta.pack_ver, "version": VersionData::from(v),
+            "modpackSource": meta.modpack_source, "modpackVersionId":meta.modpack_version_id,
+            "modpackRevId":meta.modpack_rev_id
         })))
     };
     let sha = hex::encode(sha);
@@ -575,11 +583,11 @@ pub(super) async fn upload_world_checkpoint(
             }
             let p = Prepared::decode(&dir, host, file.path(), ty, Some(&old))?;
             validate_size(&p, limit)?;
-            upload_meta(&p)?;
-            Ok(Some((file, p, info.player)))
+            let (_, mods) = upload_meta(&p)?;
+            Ok(Some((file, p, info.player, mods)))
         })
         .await;
-        let (file, p, player) = match task {
+        let (file, p, player, mods) = match task {
             Ok(Ok(Some(v))) => v,
             Ok(Ok(None)) => return fail(StatusCode::CONFLICT, "VersionOutdated"),
             Ok(Err(e)) => return invalid(e),
@@ -588,10 +596,23 @@ pub(super) async fn upload_world_checkpoint(
         let path = root.join("journal").join(format!("{}.bin", p.id.sequence));
         {
             let _gate = state.host_gate(host).await;
-            if !state.presence.has_active_session(host, session).await
-                || !matches!(state.repo.get(host).await,Ok(Some(r)) if r.last_host_id==player)
-            {
+            if !state.presence.has_active_session(host, session).await {
                 return unavailable();
+            }
+            let record = match state.repo.get(host).await {
+                Ok(Some(r)) if r.last_host_id == player => r,
+                Ok(_) => return unavailable(),
+                Err(e) => return recovering(e),
+            };
+            // Reject before publishing a journal that recovery could never commit.
+            if record.modpack_rev_id.is_some()
+                && let Some(fp) = mods
+            {
+                match state.repo.mods(host).await {
+                    Ok(Some(stored)) if stored.fingerprint.same_contents(&fp) => {}
+                    Ok(_) => return fail(StatusCode::CONFLICT, "ModpackRevisionLocked"),
+                    Err(e) => return recovering(e),
+                }
             }
             let dest = path.clone();
             let checksum = sha.clone();

@@ -60,13 +60,22 @@ fn authed_router(state: AppState) -> Router {
 }
 
 fn initial(name: &str, creator: Uuid) -> Vec<u8> {
+    initial_pack(name, creator, test_pack_id(), None)
+}
+
+fn initial_pack(name: &str, creator: Uuid, pack_id: Uuid, pin: Option<(Uuid, i32)>) -> Vec<u8> {
     use crate::v3::*;
-    let meta = serde_json::to_vec(&serde_json::json!({
+    let mut data = serde_json::json!({
         "name":name, "hostPlayerId":creator, "createRequestId":Uuid::now_v7(),
-        "modpackId":test_pack_id(), "packVer":"1.0", "capturedAtMs":123,
+        "modpackId":pack_id, "packVer":"1.0", "capturedAtMs":123,
         "modFingerprint":crate::mods::tests::fingerprint(&[("minecraft","a")])
-    }))
-    .unwrap();
+    });
+    if let Some((version, rev)) = pin {
+        data["modpackSource"] = "v2".into();
+        data["modpackVersionId"] = version.to_string().into();
+        data["modpackRevId"] = rev.into();
+    }
+    let meta = serde_json::to_vec(&data).unwrap();
     let mut records = Records::default();
     records
         .files
@@ -366,6 +375,8 @@ fn test_host(creator: Uuid) -> HostRecord {
         last_host_id: creator,
         modpack_id: test_pack_id(),
         pack_ver: "1.0".into(),
+        modpack_version_id: None,
+        modpack_rev_id: None,
         checkpoint_sequence: 0,
         checkpoint_cycle_id: None,
         world_bytes: 0,
@@ -2428,3 +2439,5 @@ async fn gateway_restart_clears_orphaned_registering_and_fences_stale_instance(p
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+mod modpacks_v2;

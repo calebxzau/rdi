@@ -49,6 +49,8 @@ pub struct HostRecord {
     pub last_host_id: Uuid,
     pub modpack_id: Uuid,
     pub pack_ver: String,
+    pub modpack_version_id: Option<Uuid>,
+    pub modpack_rev_id: Option<i32>,
     pub checkpoint_sequence: i64,
     pub checkpoint_cycle_id: Option<Uuid>,
     pub world_bytes: i64,
@@ -113,6 +115,11 @@ pub struct HostBriefData {
     pub role: HostRole,
     pub modpack_id: Uuid,
     pub pack_ver: String,
+    pub modpack_source: rdi_modpack::Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modpack_version_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modpack_rev_id: Option<i32>,
     pub member_count: i64,
     pub state: PresenceState,
 }
@@ -127,6 +134,11 @@ pub struct HostData {
     pub role: HostRole,
     pub modpack_id: Uuid,
     pub pack_ver: String,
+    pub modpack_source: rdi_modpack::Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modpack_version_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modpack_rev_id: Option<i32>,
     pub state: PresenceState,
     #[serde(rename = "gamePort", skip_serializing_if = "Option::is_none")]
     pub game_port: Option<u16>,
