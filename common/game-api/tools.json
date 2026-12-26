@@ -1,0 +1,1159 @@
+[
+  {
+    "name": "player",
+    "title": "Player",
+    "description": "Read the local player's current state.\nResponse includes player name, uuid, dimension, position, health, food, and game mode.\nUse the returned position when planning nearby block, container, or movement actions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Player",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screenshot",
+    "title": "Screenshot",
+    "description": "Read the current visual game frame as a PNG image.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screenshot",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_read",
+    "title": "Screen Read",
+    "description": "Read the open game screen (menus, settings, container and mod GUIs): screen class, title, and every clickable widget\nwith its id, type, text, GUI-scaled bounds, and state. List rows are included as ListEntry widgets.\nWidget ids are only valid for the returned version; read again after the screen changes.\nText drawn directly on the screen is not listed; use screenshot to see it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Read",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_click",
+    "title": "Screen Click",
+    "description": "Click a widget from screen_read at its center, exactly like the player's mouse would.\nFails if the screen changed since that read. Returns the screen after the click.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "description": "Screen version from the latest screen_read."
+        },
+        "widget": {
+          "type": "integer",
+          "description": "Widget id from the latest screen_read.",
+          "minimum": 0
+        },
+        "button": {
+          "type": "integer",
+          "description": "Mouse button: 0 left, 1 right, 2 middle.",
+          "minimum": 0,
+          "maximum": 2
+        }
+      },
+      "required": [
+        "version",
+        "widget"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Click",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_click_at",
+    "title": "Screen Click At",
+    "description": "Click the open screen at GUI-scaled coordinates, for custom mod GUIs whose parts are not listed by screen_read.\nConvert screenshot pixels by dividing by guiScale from screen_read. Returns the screen after the click.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "description": "GUI-scaled x coordinate (screenshot pixel x divided by guiScale)."
+        },
+        "y": {
+          "type": "number",
+          "description": "GUI-scaled y coordinate (screenshot pixel y divided by guiScale)."
+        },
+        "button": {
+          "type": "integer",
+          "description": "Mouse button: 0 left, 1 right, 2 middle.",
+          "minimum": 0,
+          "maximum": 2
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Click At",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_type",
+    "title": "Screen Type",
+    "description": "Type text into an EditBox widget from screen_read, optionally clearing it first.\nFails if the screen changed since that read. Returns the screen after typing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "description": "Screen version from the latest screen_read."
+        },
+        "widget": {
+          "type": "integer",
+          "description": "Edit box widget id from the latest screen_read.",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to type."
+        },
+        "replace": {
+          "type": "boolean",
+          "description": "Clear the edit box before typing."
+        }
+      },
+      "required": [
+        "version",
+        "widget",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Type",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_key",
+    "title": "Screen Key",
+    "description": "Press a key on the open screen, e.g. Escape to close it or Enter to confirm.\nWith no screen open, only Escape is accepted and opens the pause menu. Returns the screen afterwards.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Key to press and release on the open screen.",
+          "enum": [
+            "Escape",
+            "Enter",
+            "Tab",
+            "Backspace",
+            "Delete",
+            "Right",
+            "Left",
+            "Down",
+            "Up",
+            "PageUp",
+            "PageDown",
+            "Home",
+            "End"
+          ]
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Key",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "screen_scroll",
+    "title": "Screen Scroll",
+    "description": "Scroll the mouse wheel at GUI-scaled coordinates, e.g. over a list to reveal rows marked hidden.\nReturns the screen after scrolling.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number",
+          "description": "GUI-scaled x coordinate to scroll at, e.g. the center of a list."
+        },
+        "y": {
+          "type": "number",
+          "description": "GUI-scaled y coordinate to scroll at."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Scroll amount: positive scrolls up, negative scrolls down."
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "amount"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Screen Scroll",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "command",
+    "title": "Command",
+    "description": "Run a command as the local player, exactly like typing it in chat: client-side mod commands run locally,\nall others are sent to the server with the player's permissions.\nReturns the chat messages shown during waitMs, which hold the command's output but may also include unrelated chat.\nOutput shown outside chat (action bar, screens) is not returned; use screenshot or screen_read for that.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "Command to run, with or without the leading slash, e.g. \"/time query day\"."
+        },
+        "waitMs": {
+          "type": "integer",
+          "description": "Milliseconds to keep collecting chat messages after running the command.",
+          "minimum": 0,
+          "maximum": 5000
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Command",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_place_box",
+    "title": "Block Place Box",
+    "description": "Place one block type across a box or rectangular border in the world.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "blockId": {
+          "type": "string",
+          "description": "Exact block id, such as minecraft:dirt."
+        },
+        "state": {
+          "type": "object",
+          "description": "Block state properties. Use {} when no state is needed.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "startPos": {
+          "type": "string",
+          "description": "Start block position in \"x y z\" format."
+        },
+        "deltaPos": {
+          "type": "string",
+          "description": "Offset from startPos to the opposite corner in \"dx dy dz\" format."
+        },
+        "form": {
+          "type": "string",
+          "description": "BOX fills the whole area, RING places only the border.",
+          "enum": [
+            "BOX",
+            "RING"
+          ]
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews result without changing the world."
+        }
+      },
+      "required": [
+        "blockId",
+        "state",
+        "startPos",
+        "deltaPos",
+        "form"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Place Box",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_place_discrete",
+    "title": "Block Place Discrete",
+    "description": "Place one block type at explicit world positions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "blockId": {
+          "type": "string",
+          "description": "Exact block id, such as minecraft:dirt."
+        },
+        "targets": {
+          "type": "array",
+          "description": "Target entries. Each target has pos and optional state.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pos": {
+                "type": "string",
+                "description": "Block position in \"x y z\" format."
+              },
+              "state": {
+                "type": "object",
+                "description": "Block state properties. Use {} or omit when no state is needed.",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "pos"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews result without changing the world."
+        }
+      },
+      "required": [
+        "blockId",
+        "targets"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Place Discrete",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_break_box",
+    "title": "Block Break Box",
+    "description": "Break blocks across a box or rectangular border in the world.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "startPos": {
+          "type": "string",
+          "description": "Start block position in \"x y z\" format."
+        },
+        "deltaPos": {
+          "type": "string",
+          "description": "Offset from startPos to the opposite corner in \"dx dy dz\" format."
+        },
+        "form": {
+          "type": "string",
+          "description": "BOX breaks the whole area, RING breaks only the border.",
+          "enum": [
+            "BOX",
+            "RING"
+          ]
+        },
+        "toolInvSlot": {
+          "type": "integer",
+          "description": "Player inventory slot id used as tool. Omit to use server/default behavior.",
+          "minimum": 0
+        },
+        "noPickup": {
+          "type": "boolean",
+          "description": "true means do not pick up drops."
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews result without changing the world."
+        }
+      },
+      "required": [
+        "startPos",
+        "deltaPos",
+        "form"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Break Box",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_break_discrete",
+    "title": "Block Break Discrete",
+    "description": "Break blocks at explicit world positions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "poses": {
+          "type": "array",
+          "description": "Block positions. Each position uses \"x y z\" format.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "toolInvSlot": {
+          "type": "integer",
+          "description": "Player inventory slot id used as tool. Omit to use server/default behavior.",
+          "minimum": 0
+        },
+        "noPickup": {
+          "type": "boolean",
+          "description": "true means do not pick up drops."
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews result without changing the world."
+        }
+      },
+      "required": [
+        "poses"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Break Discrete",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_find",
+    "title": "Block Find",
+    "description": "Find nearby blocks by exact block ids.\nUse res_id_resolve first when the user gives fuzzy names or localized names.\nSearch is player-centered and returns grouped positions/ranges for matching blocks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ids": {
+          "type": "array",
+          "description": "Exact block ids, such as minecraft:oak_log and minecraft:chest.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "ids"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Find",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_fetch_box",
+    "title": "Block Fetch Box",
+    "description": "Fetch block ids in an AABB range as palette layers.\nResponse uses palette indexes. Layer order is y, row is z, column is x.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "First corner block position in \"x y z\" format."
+        },
+        "to": {
+          "type": "string",
+          "description": "Opposite corner block position in \"x y z\" format."
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Fetch Box",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_harvest_result",
+    "title": "Block Harvest Result",
+    "description": "Preview what items a block would drop if harvested with a tool from a player inventory slot.\nThis does not break the block. It returns harvestability and expected drops for the given slot.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pos": {
+          "type": "string",
+          "description": "Block position in \"x y z\" format."
+        },
+        "invSlot": {
+          "type": "integer",
+          "description": "Player inventory slot id used as the harvesting tool.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pos",
+        "invSlot"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Harvest Result",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "block_use_item",
+    "title": "Block Use Item",
+    "description": "Use an item from the player's inventory on a block through normal Minecraft interaction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pos": {
+          "type": "string",
+          "description": "Target block position in \"x y z\" format."
+        },
+        "invSlot": {
+          "type": "integer",
+          "description": "Player inventory slot id containing the item to use.",
+          "minimum": 0
+        },
+        "face": {
+          "type": "string",
+          "description": "Clicked face. Default is up.",
+          "enum": [
+            "up",
+            "down",
+            "north",
+            "south",
+            "east",
+            "west"
+          ]
+        },
+        "hitX": {
+          "type": "number",
+          "description": "Hit location X inside the block from 0.0 to 1.0. Default is 0.5."
+        },
+        "hitY": {
+          "type": "number",
+          "description": "Hit location Y inside the block from 0.0 to 1.0. Default is 0.5."
+        },
+        "hitZ": {
+          "type": "number",
+          "description": "Hit location Z inside the block from 0.0 to 1.0. Default is 0.5."
+        }
+      },
+      "required": [
+        "pos",
+        "invSlot"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Block Use Item",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "inventory",
+    "title": "Inventory",
+    "description": "Read the local player's inventory slots.\nResponse includes inventory, armor, and offhand sections. Empty slots are shown so free slots are visible.\nUse slot ids from this response when another API asks for invSlot, toolInvSlot, slotId, or source slot.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Inventory",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "inventory_slot",
+    "title": "Inventory Slot",
+    "description": "Read detailed data for one player inventory slot.\nUse this when a stack needs exact details beyond item id and count.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "compart": {
+          "type": "string",
+          "description": "Inventory section. Defaults to INV.",
+          "enum": [
+            "INV",
+            "ARMOR",
+            "OFFHAND"
+          ]
+        },
+        "slotId": {
+          "type": "integer",
+          "description": "Slot id inside the selected inventory section.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "slotId"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Inventory Slot",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "container_slot_list",
+    "title": "Container Slot List",
+    "description": "Read slots from block containers at given positions.\nResponse groups slots by container position and reports failures for positions that are not readable containers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "poses": {
+          "type": "array",
+          "description": "Block container positions. Each position uses \"x y z\" format.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "poses"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Container Slot List",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "container_slot_move",
+    "title": "Container Slot Move",
+    "description": "Move items between player inventory and block containers.\nSupports dry-run previews before changing inventory or container contents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "description": "Move groups. Each group has from, to, and moves.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "object",
+                "description": "Source container. Omit pos for player inventory.",
+                "properties": {
+                  "pos": {
+                    "type": "string",
+                    "description": "Container block position in \"x y z\" format. Omit for player inventory."
+                  }
+                },
+                "additionalProperties": false
+              },
+              "to": {
+                "type": "object",
+                "description": "Target container. Omit pos for player inventory.",
+                "properties": {
+                  "pos": {
+                    "type": "string",
+                    "description": "Container block position in \"x y z\" format. Omit for player inventory."
+                  }
+                },
+                "additionalProperties": false
+              },
+              "moves": {
+                "type": "array",
+                "description": "Moves inside this group.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "fromSlotId": {
+                      "type": "integer",
+                      "description": "Source slot id.",
+                      "minimum": 0
+                    },
+                    "toSlotId": {
+                      "type": "integer",
+                      "description": "Target slot id. Omit to auto-find a target slot.",
+                      "minimum": 0
+                    },
+                    "count": {
+                      "type": "integer",
+                      "description": "Amount to move. Omit to move the whole source stack.",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "fromSlotId"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "moves"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews result without changing inventory/container contents."
+        }
+      },
+      "required": [
+        "groups"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Container Slot Move",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "container_drop_item",
+    "title": "Container Drop Item",
+    "description": "Take items from a player inventory or block container slot and spawn them into the world.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "object",
+          "description": "Source container slot. Omit source.pos for player inventory.",
+          "properties": {
+            "pos": {
+              "type": "string",
+              "description": "Container block position in \"x y z\" format. Omit for player inventory."
+            },
+            "slotId": {
+              "type": "integer",
+              "description": "Source slot id.",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "slotId"
+          ],
+          "additionalProperties": false
+        },
+        "count": {
+          "type": "integer",
+          "description": "Positive item amount to take from the source slot.",
+          "minimum": 1
+        },
+        "x": {
+          "type": "number",
+          "description": "World X coordinate where the item entity should spawn."
+        },
+        "y": {
+          "type": "number",
+          "description": "World Y coordinate where the item entity should spawn."
+        },
+        "z": {
+          "type": "number",
+          "description": "World Z coordinate where the item entity should spawn."
+        }
+      },
+      "required": [
+        "source",
+        "count",
+        "x",
+        "y",
+        "z"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Container Drop Item",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "craft",
+    "title": "Craft",
+    "description": "Craft an item using an explicit crafting pattern and player inventory slots.\nNo need crafting table.\nNo need crafting table.\nThe server finds the matching Minecraft recipe from the supplied pattern and slot items.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Crafting grid rows separated by \"|\". Use letters for ingredients."
+        },
+        "key": {
+          "type": "object",
+          "description": "Map from pattern letter to player inventory slot id, such as {\"A\": 5}.",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "times": {
+          "type": "integer",
+          "description": "Number of crafting batches. Default is 1 and must be positive.",
+          "minimum": 1
+        },
+        "test": {
+          "type": "boolean",
+          "description": "true previews consumed slots and result without changing inventory."
+        }
+      },
+      "required": [
+        "pattern",
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Craft",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "mod_list",
+    "title": "Mod List",
+    "description": "List all loaded mod ids in the current game instance.\nResponse is a space separated list of mod ids. Use these ids with mod info or to reason about available mod features.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Mod List",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "mod_info",
+    "title": "Mod Info",
+    "description": "Read metadata for one loaded mod.\nResponse includes mod id, display name, version, description, and dependency metadata.\nUse mod list first if you do not know the exact mod id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Exact mod id, such as minecraft, neoforge, create, or jei."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Mod Info",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "quest_chapter_list",
+    "title": "Quest Chapter List",
+    "description": "List FTB Quests chapters visible to the local player/team data.\nResponse is one chapter per line with chapter id, title, group, completion state, total quest count, and completed quest count.\nUse a chapter id from this response to query quests inside that chapter.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Quest Chapter List",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "quest_of_chapter",
+    "title": "Quest Of Chapter",
+    "description": "List quests inside one FTB Quests chapter.\nResponse is one quest per line with quest id, title, completion state, optional/repeatable flags, task count, reward count, and dependency ids.\nThis is a quest list/index, not full quest detail.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Chapter id from the chapter list response."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Quest Of Chapter",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "recipe",
+    "title": "Recipe",
+    "description": "List possible single-step recipe processes for one or more output item ids.\nUse res_id_resolve first when the user gives fuzzy item names.\nResponse shows direct recipe methods only, not a recursive material tree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "description": "Exact output item ids.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "includeHidden": {
+          "type": "boolean",
+          "description": "Default false."
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Recipe",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "recipe_tree",
+    "title": "Recipe Tree",
+    "description": "Build a compact recipe roadmap for crafting an output item recursively.\nResponse is a text roadmap and unresolved/material summary for LLM planning.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "outputItemId": {
+          "type": "string",
+          "description": "Exact item id to craft."
+        },
+        "outputCount": {
+          "type": "integer",
+          "description": "Target count. Default 1 and must be positive.",
+          "minimum": 1
+        },
+        "maxDepth": {
+          "type": "integer",
+          "description": "Recursion depth from 0 to 32. Default 8.",
+          "minimum": 0,
+          "maximum": 32
+        },
+        "includeAlternatives": {
+          "type": "boolean",
+          "description": "Default false."
+        },
+        "useInventory": {
+          "type": "boolean",
+          "description": "Default true, allowing current inventory to satisfy needed materials."
+        },
+        "recipeId": {
+          "type": "string",
+          "description": "Selected recipe id for this output when multiple recipes exist."
+        },
+        "ingredientItemId": {
+          "type": "string",
+          "description": "Selected ingredient item id for this output when a recipe input accepts alternatives."
+        }
+      },
+      "required": [
+        "outputItemId"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Recipe Tree",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "res_id_resolve",
+    "title": "Res Id Resolve",
+    "description": "Resolve player text into exact Minecraft resource ids.\nUse this before calling APIs that require exact ids when the user gives fuzzy names or localized names.\nResponse contains the best matching resource ids and their kind.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Search text, such as oak plank, create seat, or wood slab."
+        },
+        "kinds": {
+          "type": "array",
+          "description": "Optional resource kind filters.",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "annotations": {
+      "title": "Res Id Resolve",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  }
+]

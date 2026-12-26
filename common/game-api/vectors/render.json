@@ -1,0 +1,333 @@
+[
+  {
+    "tool": "player",
+    "data": {
+      "dim": "minecraft:overworld",
+      "uuid": "d46ac366-6054-47b6-b484-6a6e62160c28",
+      "name": "Rdi",
+      "pos": {
+        "x": -16.25,
+        "y": 72.0,
+        "z": 7.5,
+        "yaw": 45.0,
+        "pitch": -12.5,
+        "chunkX": -2,
+        "chunkZ": 0,
+        "sectionY": 4
+      },
+      "health": 19.5,
+      "maxHealth": 20.0,
+      "food": 17,
+      "gameMode": "survival"
+    },
+    "text": "name Rdi\nuuid d46ac366-6054-47b6-b484-6a6e62160c28\ndim minecraft:overworld\npos -16.25 72.0 7.5 yaw=45.0 pitch=-12.5 chunk=-2,0 sectionY=4\nhealth 19.5/20.0\nfood 17\ngameMode survival"
+  },
+  {
+    "tool": "inventory",
+    "data": {
+      "inv": [
+        {
+          "id": 0,
+          "itemId": "minecraft:stone",
+          "count": 64
+        },
+        {
+          "id": 1,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 4,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 3,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 2,
+          "itemId": "minecraft:stick",
+          "count": 5
+        }
+      ],
+      "armor": [
+        {
+          "id": 0,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 1,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 2,
+          "itemId": "air",
+          "count": 0
+        },
+        {
+          "id": 3,
+          "itemId": "air",
+          "count": 0
+        }
+      ],
+      "offhand": [
+        {
+          "id": 0,
+          "itemId": "minecraft:shield",
+          "count": 1
+        }
+      ]
+    },
+    "text": "inventory\nslotID count itemID\n0 64 minecraft:stone\n2 5 minecraft:stick\nempty 1 3..4\n\narmor\nslotID count itemID\nempty 0..3\n\noffhand\nslotID count itemID\n0 1 minecraft:shield"
+  },
+  {
+    "tool": "screen_read",
+    "data": {
+      "version": 9223372036854775807,
+      "screen": "net.minecraft.client.gui.screens.TitleScreen",
+      "title": "主菜单",
+      "guiWidth": 640,
+      "guiHeight": 360,
+      "guiScale": 2.0,
+      "widgets": [
+        {
+          "id": 0,
+          "type": "Button",
+          "text": "单人游戏",
+          "x": 220,
+          "y": 80,
+          "width": 200,
+          "height": 20,
+          "active": false,
+          "visible": false,
+          "focused": false,
+          "value": null
+        },
+        {
+          "id": 1,
+          "type": "EditBox",
+          "text": "名称",
+          "x": 220,
+          "y": 104,
+          "width": 200,
+          "height": 20,
+          "active": true,
+          "visible": true,
+          "focused": true,
+          "value": "测试存档"
+        }
+      ]
+    },
+    "text": "version 9223372036854775807\nscreen net.minecraft.client.gui.screens.TitleScreen \"主菜单\"\ngui 640x360 scale 2.0\n#0 Button \"单人游戏\" at 220,80 200x20 inactive hidden\n#1 EditBox \"名称\" at 220,104 200x20 value=\"测试存档\" focused"
+  },
+  {
+    "tool": "screen_key",
+    "data": {
+      "version": 0,
+      "screen": null,
+      "title": "",
+      "guiWidth": 640,
+      "guiHeight": 360,
+      "guiScale": 2.0,
+      "widgets": []
+    },
+    "text": "version 0\nno screen open (in world or loading); screen_key Escape opens the pause menu\ngui 640x360 scale 2.0"
+  },
+  {
+    "tool": "command",
+    "data": {
+      "command": "time query day",
+      "messages": [
+        "Day 5",
+        "<friend> hi"
+      ]
+    },
+    "text": "ran /time query day\nchat messages received (may include unrelated chat):\nDay 5\n<friend> hi"
+  },
+  {
+    "tool": "command",
+    "data": {
+      "command": "say hello",
+      "messages": []
+    },
+    "text": "ran /say hello\nno chat messages received; the command may have no output, or try a longer waitMs"
+  },
+  {
+    "tool": "mod_info",
+    "data": {
+      "id": "create",
+      "name": "Create",
+      "version": "0.5.1",
+      "description": "Kinetic blocks\nTrains",
+      "dependencies": [
+        {
+          "id": "minecraft",
+          "type": "required",
+          "ordering": "none",
+          "side": "both",
+          "versionRange": "[1.20.1]"
+        },
+        {
+          "id": "jei",
+          "type": "optional",
+          "ordering": "after",
+          "side": "client",
+          "versionRange": "[1,)"
+        }
+      ]
+    },
+    "text": "id create\nname Create\nversion 0.5.1\ndescription Kinetic blocks Trains\ndependencies minecraft[type=required,ordering=none,side=both,range=[1.20.1]]; jei[type=optional,ordering=after,side=client,range=[1,)]"
+  },
+  {
+    "tool": "block_find",
+    "data": {
+      "groups": [
+        {
+          "id": "minecraft:stone",
+          "count": 4,
+          "range": {
+            "discrete": [
+              "0 64 1",
+              "0 64 3"
+            ],
+            "box": [
+              {
+                "pos1": "1 64 2",
+                "pos2": "2 64 2"
+              }
+            ]
+          }
+        },
+        {
+          "id": "minecraft:oak_log",
+          "count": 1,
+          "range": {
+            "discrete": [
+              "-1 64 2"
+            ],
+            "box": []
+          }
+        }
+      ]
+    },
+    "text": "4x minecraft:stone\ndiscrete\n0 64 1 , 0 64 3\n\nbox\n1 64 2 ~ 2 64 2\n1x minecraft:oak_log\ndiscrete\n-1 64 2"
+  },
+  {
+    "tool": "block_fetch_box",
+    "data": {
+      "to": "1 65 2",
+      "sizeX": 2,
+      "sizeY": 2,
+      "sizeZ": 2,
+      "total": 8,
+      "palette": [
+        "minecraft:air",
+        "minecraft:stone"
+      ],
+      "layers": [
+        {
+          "y": 64,
+          "rows": [
+            "1 0",
+            "0 1"
+          ]
+        },
+        {
+          "y": 65,
+          "rows": [
+            "0 0",
+            "1 1"
+          ]
+        }
+      ],
+      "from": "0 64 1"
+    },
+    "text": "from 0 64 1 to 1 65 2 size 2x2x2 total 8\norder layer=y row=z col=x\npalette\n0 minecraft:air\n1 minecraft:stone\n\ny=64\n1 0\n0 1\ny=65\n0 0\n1 1"
+  },
+  {
+    "tool": "mod_list",
+    "data": [
+      "minecraft",
+      "neoforge",
+      "create"
+    ],
+    "text": "minecraft neoforge create"
+  },
+  {
+    "tool": "quest_chapter_list",
+    "data": [
+      {
+        "id": "A1",
+        "title": "采矿",
+        "groupId": "B1",
+        "groupTitle": "基础",
+        "completed": false,
+        "questCount": 2,
+        "completedQuestCount": 1
+      }
+    ],
+    "text": "A1 title=采矿 group=B1:基础 completed=false quests=2 completedQuests=1"
+  },
+  {
+    "tool": "quest_of_chapter",
+    "data": [
+      {
+        "id": "C1",
+        "title": "挖铁",
+        "state": {
+          "completed": true
+        },
+        "rules": {
+          "optional": false,
+          "repeatable": false
+        },
+        "dependencies": [],
+        "tasks": [
+          {
+            "id": "T1"
+          }
+        ],
+        "rewards": []
+      },
+      {
+        "id": "C2",
+        "title": "炼铁",
+        "state": {
+          "completed": false
+        },
+        "rules": {
+          "optional": true,
+          "repeatable": true
+        },
+        "dependencies": [
+          {
+            "id": "C1"
+          },
+          {
+            "id": "C3"
+          }
+        ],
+        "tasks": [
+          {
+            "id": "T2"
+          }
+        ],
+        "rewards": [
+          {
+            "id": "R1"
+          }
+        ]
+      }
+    ],
+    "text": "C1 title=挖铁 completed=true optional=false repeatable=false tasks=1 rewards=0 deps=none\nC2 title=炼铁 completed=false optional=true repeatable=true tasks=1 rewards=1 deps=C1,C3"
+  },
+  {
+    "tool": "quest_of_chapter",
+    "data": [],
+    "text": "none"
+  }
+]
