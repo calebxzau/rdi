@@ -565,7 +565,7 @@ impl RoomsUi {
                     anyhow::ensure!(host.id == id, "DM房间编号与请求不符");
                     let pack = async {
                         let pack_id = crate::play::room::dm_pack_id(&host)?;
-                        crate::play::room::pack_brief(api.server(), &pack_id).await
+                        crate::play::room::installed_brief(api.server(), &crate::local_packs::versions_dir(), &pack_id, &host.pack_ver).await
                     }.await;
                     let pack = match pack {
                         Ok(pack) => Some(pack),

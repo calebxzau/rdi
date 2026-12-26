@@ -130,6 +130,20 @@ fn install(
     Ok(())
 }
 
+fn verify_cached(dir: &Path, receipt: &Path, url: &str) -> Result<()> {
+    let (source, manifest): (String, Manifest) = serde_json::from_slice(
+        &fs::read(receipt).context("核心发布端不可用，需要联网更新一次RDI核心")?,
+    )?;
+    ensure!(source == url, "核心发布端已变更，请联网更新");
+    manifest.validate("1.21.1-neoforge")?;
+    let installed = inspect(dir, &manifest)?;
+    ensure!(
+        installed.current.as_ref() == Some(&dir.join(FILE)) && installed.obsolete.is_empty(),
+        "本机核心与最新发布记录不一致，请联网更新"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     server: &ServerApi,
@@ -147,16 +161,42 @@ pub async fn prepare(
     cancel.check()?;
     status("检查RDI核心版本...".into());
     let url = server.file_url(&format!("/update/mc/{slug}/manifest"));
-    let manifest: Manifest = server
+    let response = server
         .http
         .get(&url)
         .timeout(std::time::Duration::from_secs(30))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await;
+    ensure!(SLUGS.contains(&slug), "未知的游戏核心版本");
+    let receipt = store
+        .root
+        .join("core-receipts")
+        .join(format!("{slug}.json"));
+    let manifest: Manifest = match response {
+        Ok(response) => {
+            ensure!(
+                response.status() == reqwest::StatusCode::OK,
+                "核心发布端返回HTTP{}",
+                response.status()
+            );
+            response.json().await?
+        }
+        Err(error) if slug == "1.21.1-neoforge" && (error.is_connect() || error.is_timeout()) => {
+            let dir = mods_dir.to_owned();
+            tokio::task::spawn_blocking(move || verify_cached(&dir, &receipt, &url)).await??;
+            cancel.check()?;
+            status("核心发布端暂不可用，已核验本机核心版本及文件摘要".into());
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
     manifest.validate(slug)?;
+    // Record a newer requirement before attempting a download. If the download
+    // fails, an older installed file must no longer pass the offline check.
+    if slug == "1.21.1-neoforge" {
+        crate::pack_install::tx::atomic(&receipt, &(&url, &manifest))
+            .context("无法保存最新核心版本要求")?;
+    }
     let dir = mods_dir.to_owned();
     let m = manifest.clone();
     let installed = tokio::task::spawn_blocking(move || inspect(&dir, &m)).await??;
@@ -221,6 +261,24 @@ mod tests {
             },
             bytes,
         )
+    }
+
+    #[test]
+    fn offline_core_requires_exact_origin_slug_and_installed_bytes() -> Result<()> {
+        let dir = TestDir::new("core-receipt");
+        let receipt = dir.join("receipt.json");
+        let (mut m, _) = fixture();
+        fs::write(dir.join(FILE), b"current")?;
+        assert!(verify_cached(&dir, &receipt, "primary").is_err());
+        crate::pack_install::tx::atomic(&receipt, &("primary", &m))?;
+        assert!(verify_cached(&dir, &receipt, "primary").is_err());
+        m.slug = "1.21.1-neoforge".into();
+        crate::pack_install::tx::atomic(&receipt, &("primary", &m))?;
+        verify_cached(&dir, &receipt, "primary")?;
+        assert!(verify_cached(&dir, &receipt, "other").is_err());
+        fs::write(dir.join(FILE), b"changed")?;
+        assert!(verify_cached(&dir, &receipt, "primary").is_err());
+        Ok(())
     }
 
     fn legacy(path: &Path) -> Result<()> {

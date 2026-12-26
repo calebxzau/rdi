@@ -346,6 +346,34 @@ fn hidden(versions: &Path) -> Vec<String> {
 }
 
 #[test]
+fn offline_dm_rejects_another_origin_version_modified_mod_or_receipt() -> Result<()> {
+    let e = env("1.0");
+    let id = start(&e.deps, request("1.0", true))?;
+    assert_eq!(wait(&e.deps, &id)["status"], 2);
+    let versions = &e.deps.versions;
+    let root = versions.join(version_id(PACK, "1.0"));
+    let pack = serde_json::from_value(json!({"id":PACK, "name":"测试包"}))?;
+    let source = dm_cache::source(&e.deps.server)?;
+    assert!(dm_cache::lookup(versions, &source, PACK, "1.0").is_err());
+    let mut mods = diff::exact(&root, PACK, "1.0")?.unwrap().launch_mods;
+    mods[0].download_urls.clear();
+    dm_cache::remember(&root, source.clone(), &pack, "1.0", &mods)?;
+    let (_, base) = dm_cache::lookup(versions, &source, PACK, "1.0")?;
+    mods[0].hash.push('0');
+    assert!(dm_cache::remember(&root, source.clone(), &pack, "1.0", &mods).is_err());
+    assert!(dm_cache::lookup(versions, &source, PACK, "1.0").is_err());
+    dm_cache::remember(&root, source.clone(), &pack, "1.0", &base.launch_mods)?;
+    dm_cache::verify_mods(&root, &base)?;
+    assert!(dm_cache::lookup(versions, "other", PACK, "1.0").is_err());
+    assert!(dm_cache::lookup(versions, &source, PACK, "2.0").is_err());
+    std::fs::write(root.join(&base.official_mods[0].relative_path), b"changed")?;
+    assert!(dm_cache::verify_mods(&root, &base).is_err());
+    std::fs::write(root.join(diff::BASELINE), b"{}")?;
+    assert!(dm_cache::lookup(versions, &source, PACK, "1.0").is_err());
+    Ok(())
+}
+
+#[test]
 fn installs_room_pack_with_extras_and_kotlin_layout() {
     let e = env("1.0");
     assert_eq!(state(&e.deps, PACK, "1.0"), State::Missing);

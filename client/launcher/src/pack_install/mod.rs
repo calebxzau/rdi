@@ -4,6 +4,7 @@
 pub mod archive;
 mod delta;
 mod diff;
+pub(crate) mod dm_cache;
 pub mod extras;
 pub mod manifest;
 pub mod mods;

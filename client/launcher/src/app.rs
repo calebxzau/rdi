@@ -38,10 +38,32 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
         return Ok(Vec::new());
     }
     let ids: HashSet<_> = hosts.iter().filter_map(|host| crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string())).collect();
-    let packs: Vec<crate::play::room::Brief> = api.post("/modpack/infos", &serde_json::json!(ids)).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "DM房间整合包信息加载失败");
-        Vec::new()
-    });
+    let packs: Vec<crate::play::room::Brief> = match api.post("/modpack/infos", &serde_json::json!(ids)).await {
+        Ok(packs) => packs,
+        Err(error) if crate::pack_install::dm_cache::unavailable(&error) => {
+            let source = crate::pack_install::dm_cache::source(api.server())?;
+            return Ok(tokio::task::spawn_blocking(move || {
+                let versions = crate::local_packs::versions_dir();
+                hosts.into_iter().map(|host| {
+                    let pack = crate::play::room::dm_pack_id(&host).and_then(|id|
+                        crate::pack_install::dm_cache::lookup(&versions, &source, &id, &host.pack_ver)
+                    ).map(|(pack, _)| pack);
+                    let pack = match pack {
+                        Ok(pack) => Some(pack),
+                        Err(error) => {
+                            tracing::warn!(%error, "本机缺少已核验的DM启动记录");
+                            None
+                        }
+                    };
+                    (host, pack)
+                }).collect()
+            }).await?);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "DM房间整合包信息加载失败");
+            Vec::new()
+        }
+    };
     let packs: HashMap<_, _> = packs.into_iter().map(|pack| (pack.id.to_ascii_lowercase(), pack)).collect();
     Ok(hosts.into_iter().map(|host| {
         let pack = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned());

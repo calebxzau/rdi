@@ -172,7 +172,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
     let check = match host {
         HostId::Traditional(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
         HostId::Dm(id) => {
-            let (host, pack) = dm_pack(&kit.api, id).await?;
+            let (host, pack) = dm_pack(&kit.api, &deps.versions, id).await?;
             ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
             match pack_install::state(&deps, &pack.id, &host.pack_ver) {
                 pack_install::State::Installed => room::PackCheck::Installed,
@@ -261,17 +261,17 @@ async fn dm_list(api: &Client) -> Result<Value> {
     Ok(json!({"hosts": rows, "warnings": warnings}))
 }
 
-async fn dm_pack(api: &Client, id: Uuid) -> Result<(dm::Host, Brief)> {
+async fn dm_pack(api: &Client, versions: &std::path::Path, id: Uuid) -> Result<(dm::Host, Brief)> {
     let host = api.dm_host(id).await.context("获取DM房间信息失败")?;
     ensure!(host.id == id, "DM房间编号与请求不符");
     let pack_id = room::dm_pack_id(&host)?;
-    let pack = room::pack_brief(api.server(), &pack_id).await?;
+    let pack = room::installed_brief(api.server(), versions, &pack_id, &host.pack_ver).await?;
     Ok((host, pack))
 }
 
 async fn dm_detail(context: &Context, id: Uuid) -> Result<Value> {
     let account = tools::signed_in(context).await?;
-    let (host, pack) = dm_pack(&account.api, id).await?;
+    let (host, pack) = dm_pack(&account.api, &context.versions, id).await?;
     let state = pack_install::state_in(&context.tasks, &context.versions, &pack.id, &host.pack_ver);
     Ok(dm_detail_value(&host, &pack, state))
 }

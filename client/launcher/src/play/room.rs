@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Kotlin `Modpack.BriefVo`; the server leaves out fields equal to their defaults.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Brief {
     pub id: String,
@@ -532,8 +532,8 @@ pub struct SoloStart {
 /// `rdiPackPlayArgs` + `startSession`: the room flow with the RDI core and the room connection, but
 /// no room mods, no room start and no host id. The room line of `-Drdi.play` is `test`, port 55555.
 pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted> {
-    let (pack_id, _) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
-    let pack = pack_brief(&deps.install.server, &pack_id).await?;
+    let (pack_id, version) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
+    let pack = installed_brief(&deps.install.server, &deps.install.versions, &pack_id, &version).await?;
     prepare_solo(deps, request, pack, None).await
 }
 
@@ -553,7 +553,7 @@ pub async fn enter_dm(
     ensure!(host.id == id, "DM房间编号与请求不符");
     let pack_id = dm_pack_id(&host)?;
     let version = host.pack_ver.clone();
-    let pack = pack_brief(api.server(), &pack_id).await?;
+    let pack = installed_brief(api.server(), versions, &pack_id, &version).await?;
     check_dm_play(&pack, &host)?;
     if let Some(expected) = &request.expected {
         expected.check(tasks, &pack_id, &version)?;
@@ -587,6 +587,18 @@ pub(crate) async fn pack_brief(server: &ServerApi, pack_id: &str) -> Result<Brie
     packs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(pack_id)).context("整合包在服务器不存在")
 }
 
+pub(crate) async fn installed_brief(server: &ServerApi, versions: &Path, id: &str, version: &str) -> Result<Brief> {
+    use crate::pack_install::dm_cache;
+    match pack_brief(server, id).await {
+        Err(error) if dm_cache::unavailable(&error) => {
+            let (versions, id, version) = (versions.to_owned(), id.to_owned(), version.to_owned());
+            let source = dm_cache::source(server)?;
+            tokio::task::spawn_blocking(move || dm_cache::lookup(&versions, &source, &id, &version).map(|p| p.0)).await?
+        }
+        result => result,
+    }
+}
+
 fn check_dm_play(pack: &Brief, host: &Host) -> Result<()> {
     let capabilities = capabilities::for_pack(pack);
     ensure!(capabilities.join, "该整合包的游戏版本或加载器不支持DM房间");
@@ -598,7 +610,7 @@ pub async fn start_dm(deps: &RoomDeps, host: Host, window: (u32, u32), allow_dup
     let pack_id = dm_pack_id(&host)?;
     let version_id = crate::pack_install::version_id(&pack_id, &host.pack_ver);
     ensure!(deps.install.versions.join(&version_id).is_dir(), "请先安装房间所需的整合包版本");
-    let pack = pack_brief(&deps.install.server, &pack_id).await?;
+    let pack = installed_brief(&deps.install.server, &deps.install.versions, &pack_id, &host.pack_ver).await?;
     check_dm_play(&pack, &host)?;
     prepare_solo(deps, SoloStart { version_id, window, allow_duplicate }, pack, Some((host.id, host.name))).await
 }
@@ -614,7 +626,32 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     let active = if kotlin_migration::supported(mc_version, loader) {
         let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
         match server.get::<Version>(&path).await {
-            Ok(version) => version.mods,
+            Ok(version) => {
+                ensure!(version.name == version_name, "整合包版本与请求不匹配");
+                if capabilities::for_pack(&pack).join {
+                    let root = deps.install.versions.join(&request.version_id);
+                    let source = crate::pack_install::dm_cache::source(&server)?;
+                    let (p, v) = (pack.clone(), version_name.clone());
+                    let mods = version.mods.clone();
+                    let result = tokio::task::spawn_blocking(move || crate::pack_install::dm_cache::remember(&root, source, &p, &v, &mods)).await?;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "无法保存DM启动记录");
+                    }
+                }
+                version.mods
+            }
+            Err(error) if capabilities::for_pack(&pack).join && crate::pack_install::dm_cache::unavailable(&error) => {
+                use crate::pack_install::dm_cache;
+                let versions = deps.install.versions.clone();
+                let root = versions.join(&request.version_id);
+                let source = dm_cache::source(&server)?;
+                let (id, version) = (pack_id.clone(), version_name.clone());
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (_, installed) = dm_cache::lookup(&versions, &source, &id, &version)?;
+                    dm_cache::verify_mods(&root, &installed)?;
+                    Ok(installed.launch_mods)
+                }).await??
+            }
             Err(error) if dm_host.is_none() => {
                 crate::pack_install::retired_solo_mods(&deps.install, &pack_id, &version_name)
                     .await.with_context(|| format!("获取整合包版本信息失败，{error}"))?

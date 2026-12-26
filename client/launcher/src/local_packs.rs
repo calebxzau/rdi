@@ -143,6 +143,32 @@ pub async fn load(api: &Client) -> PackList {
     } else {
         api.post::<Vec<Brief>>("/modpack/infos", &json!(ids)).await
     };
+    if let Err(error) = &briefs
+        && crate::pack_install::dm_cache::unavailable(error)
+        && let Ok(source) = crate::pack_install::dm_cache::source(api.server())
+    {
+        let local = tokio::task::spawn_blocking(move || {
+            let mut list = merge(Scan { local: scan.local, remote: vec![] }, Ok(vec![]));
+            let versions = versions_dir();
+            for entry in scan.remote {
+                match crate::pack_install::dm_cache::lookup(&versions, &source, &entry.modpack_id, &entry.ver_name) {
+                    Ok((pack, _)) => list.packs.push(InstalledPack {
+                        id:entry.version_id, name:pack.name, icon:pack.icon, version:entry.ver_name,
+                        local:false, latest:None, directory:entry.directory,
+                        minecraft:mc_version_name(&pack.mc_ver).unwrap_or(&pack.mc_ver).to_owned(),
+                        loader:pack.modloader, created_at:entry.created_at,
+                    }),
+                    Err(error) => {
+                        tracing::warn!(%error, "本机缺少已核验的DM启动记录");
+                        list.error = INFO_ERROR.into();
+                    }
+                }
+            }
+            list.packs.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+            list
+        }).await;
+        return local.unwrap_or_else(|error| PackList {packs:vec![],error:format!("读取本机安装记录失败 {error}")});
+    }
     merge(scan, briefs)
 }
 
