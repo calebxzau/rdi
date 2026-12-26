@@ -164,7 +164,8 @@ impl From<db::Error> for ApiError {
                 Forbidden => "没有执行此操作的权限",
                 NotFound => "找不到整合包或修订",
                 NameTaken => "整合包名已被占用",
-                QuotaExceeded => "已达到整合包名额上限",
+                PackLimit => "已达到整合包名额上限",
+                QuotaExceeded => "覆盖文件总大小超过本次发布额度，请申请管理员放宽",
                 PublicationMismatch => "发布标识与原请求不匹配",
                 SessionExpired => "上传会话已过期，请重新预检",
                 MissingBlob => "缺少覆盖文件，请重新预检",
@@ -377,6 +378,7 @@ fn publication(p: wire::Publish) -> Result<db::Publication, ApiError> {
         })
         .collect();
     Ok(db::Publication {
+        metadata: p.metadata,
         publication_id: p.publication_id,
         request_digest: digest,
         target: target(p.draft.target),
@@ -415,8 +417,13 @@ async fn check_target(
     SafeJson(check): SafeJson<CheckTarget>,
 ) -> ApiResult {
     check.target.validate().map_err(invalid)?;
-    s.repo
+    match s
+        .repo
         .check_target(player.id, &target(check.target), &check.version_name)
-        .await?;
-    ok(true)
+        .await
+    {
+        Ok(()) => ok(wire::TargetCheck::Available),
+        Err(db::Error::VersionExists) => ok(wire::TargetCheck::RevisionRequired),
+        Err(err) => Err(err.into()),
+    }
 }

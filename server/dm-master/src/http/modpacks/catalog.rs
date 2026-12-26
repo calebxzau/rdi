@@ -26,6 +26,8 @@ struct Summary {
     name: String,
     summary: String,
     icon_url: Option<String>,
+    source_url: Option<String>,
+    categories: Vec<String>,
     owner_id: Uuid,
     open_contributions: bool,
     status: String,
@@ -50,7 +52,7 @@ pub(super) async fn list(
     };
     let mut rows:Vec<Summary>=sqlx::query_as(
         "WITH candidates AS (
-           SELECT p.id AS modpack_id,p.name,p.summary,p.icon_url,p.owner_id,p.status,p.open_contributions,
+           SELECT p.id AS modpack_id,p.name,p.summary,p.icon_url,p.source_url,p.owner_id,p.status,p.open_contributions,
               (p.owner_id=$1 OR $6) AS can_manage,
               (p.owner_id=$1 OR m.account_id IS NOT NULL) AS mine,
               (coalesce(a.has_msid,false) AND (p.open_contributions OR p.owner_id=$1 OR m.account_id IS NOT NULL)) AS can_contribute
@@ -58,7 +60,7 @@ pub(super) async fn list(
            LEFT JOIN modpack_upload_eligibility a ON a.id=$1
            WHERE p.owner_id IS NOT NULL AND ($2::uuid IS NULL OR p.id<$2)
            AND (strpos(lower(p.name),lower(btrim($3)))>0 OR strpos(lower(p.summary),lower(btrim($3)))>0))
-         SELECT p.*,v.version_id,v.version_name,v.rev_id,v.published_at FROM candidates p
+         SELECT p.*,ARRAY(SELECT category FROM modpack_category WHERE modpack_id=p.modpack_id ORDER BY category) categories,v.version_id,v.version_name,v.rev_id,v.published_at FROM candidates p
          LEFT JOIN LATERAL (
            SELECT v.id version_id,v.name version_name,r.id rev_id,(extract(epoch from v.published_at)*1000)::bigint published_at
            FROM modpack_version v JOIN modpack_rev r ON v.id=r.version_id
@@ -189,6 +191,9 @@ pub(super) async fn manifest(
     deny_unknown_fields
 )]
 pub(super) enum Change {
+    Info {
+        metadata: wire::PackInfo,
+    },
     Visibility {
         value: wire::Visibility,
     },
@@ -225,6 +230,7 @@ pub(super) async fn manage(
         rev_id,
     };
     match change {
+        Change::Info { metadata } => s.repo.set_info(actor, pack, &metadata).await?,
         Change::Visibility { value } => {
             s.repo
                 .set_visibility(actor, pack, visibility(value))

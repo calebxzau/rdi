@@ -1,7 +1,9 @@
 //! Shared launcher / dm-master protocol. A Rev selects two immutable snapshots.
 mod manifest;
+mod metadata;
 mod publication;
 pub use manifest::*;
+pub use metadata::*;
 pub use publication::*;
 
 use anyhow::{Result, ensure};

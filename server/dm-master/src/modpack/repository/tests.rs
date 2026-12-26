@@ -32,6 +32,7 @@ async fn setup(pool: &PgPool) -> (PgModpackRepo, Uuid, Uuid) {
 
 fn draft(name: &str) -> Publication {
     Publication {
+        metadata: None,
         publication_id: Uuid::now_v7(),
         request_digest: [42; 20],
         target: Target::NewPack {
@@ -736,5 +737,43 @@ async fn host_binding_blocks_purge(pool: PgPool) {
     let mut tx = pool.begin().await.unwrap();
     assert!(
         matches!(lock_host_revision(&mut tx,target).await,Err(Error::Unavailable(s)) if s == "purged")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires an isolated local PostgreSQL 18 test server"]
+async fn metadata_permission_and_name_conflicts_are_atomic(pool: PgPool) {
+    let (repo, owner, admin) = setup(&pool).await;
+    let other = account(&pool).await;
+    let id = publish(&repo, owner, &draft("original")).await.modpack_id;
+    publish(&repo, other, &draft("occupied")).await;
+    repo.set_maintainer(owner, id, other, true).await.unwrap();
+    let mut patch = rdi_modpack::PackInfo {
+        name: Some(" OCCUPIED ".to_owned()),
+        summary: Some("edited".to_owned()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        repo.set_info(other, id, &patch).await,
+        Err(Error::Forbidden)
+    ));
+    assert!(matches!(
+        repo.set_info(owner, id, &patch).await,
+        Err(Error::NameTaken)
+    ));
+    let name_and_summary = || {
+        sqlx::query_as::<_, (String, String)>("SELECT name,summary FROM modpack WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+    };
+    assert_eq!(
+        name_and_summary().await.unwrap(),
+        ("original".to_owned(), String::new())
+    );
+    patch.name = Some("renamed".to_owned());
+    repo.set_info(admin, id, &patch).await.unwrap();
+    assert_eq!(
+        name_and_summary().await.unwrap(),
+        ("renamed".to_owned(), "edited".to_owned())
     );
 }

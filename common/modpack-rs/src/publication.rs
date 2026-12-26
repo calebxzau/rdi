@@ -40,6 +40,15 @@ pub enum Target {
     },
 }
 
+/// A name collision can be resolved on the same draft. No authorization to
+/// revise is implied until the server checks the explicitly selected revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetCheck {
+    Available,
+    RevisionRequired,
+}
+
 impl Target {
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -162,6 +171,8 @@ pub struct TestResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Publish {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<crate::PackInfo>,
     pub publication_id: Uuid,
     pub draft: Draft,
     pub test: TestResult,
@@ -177,6 +188,13 @@ impl Publish {
             "发布标识必须为UUIDv7"
         );
         self.draft.validate(max_bytes)?;
+        if let Some(info) = &self.metadata {
+            ensure!(
+                matches!(self.draft.target, Target::NewPack { .. }) && info.name.is_none(),
+                "仅建包时可随发布提交资料，包名由发布目标指定"
+            );
+            info.check()?;
+        }
         ensure!(
             u128::from(self.test.healthy_millis) >= HEALTHY_FOR.as_millis()
                 && self.test.test_key == self.draft.test_key()?,
@@ -186,22 +204,49 @@ impl Publish {
     }
 
     pub fn fingerprint(&self) -> Result<String> {
-        digest(&(
-            self.draft.test_key()?,
-            &self.draft.target,
-            &self.changelog,
-            &self.note,
-        ))
+        self.draft
+            .publication_fingerprint(self.metadata.as_ref(), &self.changelog, &self.note)
     }
 
     pub fn preflight(&self) -> Result<Preflight> {
-        let content = &self.draft.content;
+        self.draft.preflight(
+            self.publication_id,
+            self.metadata.as_ref(),
+            &self.changelog,
+            &self.note,
+        )
+    }
+}
+
+impl Draft {
+    fn publication_fingerprint(
+        &self,
+        metadata: Option<&crate::PackInfo>,
+        changelog: &str,
+        note: &str,
+    ) -> Result<String> {
+        let content = (self.test_key()?, &self.target, changelog, note);
+        match metadata {
+            None => digest(&content),
+            Some(info) => digest(&(content, info)),
+        }
+    }
+
+    /// The caller can request a larger allowance before starting Minecraft.
+    pub fn preflight(
+        &self,
+        publication_id: Uuid,
+        metadata: Option<&crate::PackInfo>,
+        changelog: &str,
+        note: &str,
+    ) -> Result<Preflight> {
         Ok(Preflight {
-            publication_id: self.publication_id,
-            target: self.draft.target.clone(),
-            version_name: self.draft.version_name.clone(),
-            fingerprint: self.fingerprint()?,
-            files: content
+            publication_id,
+            target: self.target.clone(),
+            version_name: self.version_name.clone(),
+            fingerprint: self.publication_fingerprint(metadata, changelog, note)?,
+            files: self
+                .content
                 .files
                 .iter()
                 .map(|f| (f.sha1.clone(), f.raw_size))

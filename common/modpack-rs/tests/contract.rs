@@ -18,6 +18,7 @@ fn publication() -> Publish {
         content: manifest().content,
     };
     Publish {
+        metadata: None,
         publication_id: Uuid::now_v7(),
         test: TestResult {
             test_key: draft.test_key().unwrap(),
@@ -220,4 +221,39 @@ fn ten_continuous_seconds_need_both_client_and_server() {
     assert_eq!(h.observe(s(14), true, true, Some(14)), s(0));
     assert_eq!(h.observe(s(25), true, true, Some(25)), s(0));
     assert_eq!(h.observe(s(26), true, true, None), s(0));
+}
+
+#[test]
+fn metadata_changes_publication_but_keeps_world_test() {
+    let mut p = publication();
+    let original = p.fingerprint().unwrap();
+    p.metadata = Some(PackInfo {
+        summary: Some("简介".into()),
+        categories: Some(vec!["TECH".into()]),
+        ..Default::default()
+    });
+    p.check(DEFAULT_BYTES).unwrap();
+    assert_ne!(original, p.fingerprint().unwrap());
+    assert_eq!(
+        p.draft
+            .preflight(p.publication_id, p.metadata.as_ref(), "", "")
+            .unwrap(),
+        p.preflight().unwrap()
+    );
+    p.metadata.as_mut().unwrap().name = Some("另一个包".into());
+    assert!(p.check(DEFAULT_BYTES).is_err());
+    p.metadata.as_mut().unwrap().name = None;
+    p.draft.target = Target::NewVersion {
+        modpack_id: Uuid::now_v7(),
+    };
+    p.test.test_key = p.draft.test_key().unwrap();
+    assert!(p.check(DEFAULT_BYTES).is_err());
+    assert!(
+        PackInfo {
+            categories: Some(vec!["TECH".into(), "TECH".into()]),
+            ..Default::default()
+        }
+        .check()
+        .is_err()
+    );
 }

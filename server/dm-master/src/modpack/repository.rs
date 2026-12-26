@@ -17,6 +17,7 @@ pub enum Error {
     NotFound,
     NameTaken,
     QuotaExceeded,
+    PackLimit,
     PublicationMismatch,
     SessionExpired,
     MissingBlob,
@@ -100,6 +101,7 @@ pub struct OverlayFile {
 
 #[derive(Clone, Serialize)]
 pub struct Publication {
+    pub metadata: Option<rdi_modpack::PackInfo>,
     pub publication_id: Uuid,
     pub request_digest: [u8; 20],
     pub target: Target,
@@ -486,7 +488,7 @@ impl PgModpackRepo {
                     return Err(Error::NameTaken);
                 }
                 if !self.admins.contains(&actor) && !quota_available(db, actor).await? {
-                    return Err(Error::QuotaExceeded);
+                    return Err(Error::PackLimit);
                 }
                 return Ok(CheckedTarget {
                     version: None,
@@ -779,6 +781,64 @@ impl PgModpackRepo {
     }
 }
 
+async fn apply_info(db: &mut PgConnection, pack: Uuid, info: &rdi_modpack::PackInfo) -> Result<()> {
+    info.check().map_err(|_| Error::Invalid("整合包信息有误"))?;
+    for (value, icon) in [(&info.icon_url, true), (&info.source_url, false)] {
+        let Some(link) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let url = reqwest::Url::parse(link).map_err(|_| Error::Invalid("链接无效"))?;
+        let host = url.host_str().ok_or(Error::Invalid("链接缺少域名"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(Error::Invalid("链接必须是无凭据的HTTP或HTTPS地址"));
+        }
+        if icon
+            && !rdi_modpack::ICON_DOMAINS
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        {
+            return Err(Error::Invalid("只接受整合包发布网页的图标链接"));
+        }
+    }
+    let result = sqlx::query(
+        "UPDATE modpack SET name=coalesce($2,name), summary=coalesce($3,summary),
+           icon_url=nullif(coalesce($4,icon_url),''), source_url=nullif(coalesce($5,source_url),'')
+           WHERE id=$1",
+    )
+    .bind(pack)
+    .bind(info.name.as_deref().map(str::trim))
+    .bind(&info.summary)
+    .bind(info.icon_url.as_deref().map(str::trim))
+    .bind(info.source_url.as_deref().map(str::trim))
+    .execute(&mut *db)
+    .await;
+    match result {
+        Err(sqlx::Error::Database(e)) if e.constraint() == Some("uq_modpack_name") => {
+            return Err(Error::NameTaken);
+        }
+        other => {
+            other?;
+        }
+    }
+    if let Some(categories) = &info.categories {
+        sqlx::query("DELETE FROM modpack_category WHERE modpack_id=$1")
+            .bind(pack)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO modpack_category (modpack_id,category) SELECT $1,unnest($2::text[])",
+        )
+        .bind(pack)
+        .bind(categories)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn allocate_version(
     db: &mut PgConnection,
     request: &Publication,
@@ -796,10 +856,14 @@ async fn allocate_version(
     }
     let pack = match &request.target {
         Target::NewPack { name, .. } => {
-            sqlx::query_scalar("INSERT INTO modpack (name) VALUES ($1) RETURNING id")
+            let id = sqlx::query_scalar("INSERT INTO modpack (name) VALUES ($1) RETURNING id")
                 .bind(name)
                 .fetch_one(&mut *db)
-                .await?
+                .await?;
+            if let Some(info) = &request.metadata {
+                apply_info(db, id, info).await?;
+            }
+            id
         }
         Target::NewVersion { modpack_id } => *modpack_id,
         Target::Revision { .. } => return Err(Error::NotFound),
@@ -1004,6 +1068,19 @@ impl PgModpackRepo {
         if actor != owner && !self.admins.contains(&actor) {
             return Err(Error::Forbidden);
         }
+        Ok(())
+    }
+
+    pub async fn set_info(
+        &self,
+        actor: Uuid,
+        pack: Uuid,
+        info: &rdi_modpack::PackInfo,
+    ) -> Result<()> {
+        let mut tx = write_transaction(&self.pool).await?;
+        self.require_manager(&mut tx, actor, pack).await?;
+        apply_info(&mut tx, pack, info).await?;
+        tx.commit().await?;
         Ok(())
     }
 
