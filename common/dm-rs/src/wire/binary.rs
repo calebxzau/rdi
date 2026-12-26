@@ -180,6 +180,9 @@ pub fn pack(raw: &[u8], level: i32, dict: &[u8], max: usize) -> Result<Vec<u8>> 
         zstd::stream::Encoder::with_dictionary(Limited::new(Vec::new(), max as u64), level, dict)?;
     enc.include_checksum(true)?;
     enc.window_log(23)?;
+    // Kotlin's single-shot encoder knows the source length. Give Zstd the
+    // same input size for bounded frames, including dictionary-backed ones.
+    enc.set_pledged_src_size(Some(raw.len() as u64))?;
     enc.write_all(raw)?;
     Ok(enc.finish()?.writer)
 }

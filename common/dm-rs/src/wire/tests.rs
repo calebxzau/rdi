@@ -220,6 +220,23 @@ fn verify(s: &Samples) -> Result<()> {
 }
 
 #[test]
+fn bounded_frames_declare_their_input_size() -> Result<()> {
+    let dictionary = data(1);
+    for raw in [data(0), data(2), vec![3; 256 * 1024]] {
+        for dict in [&[][..], dictionary.as_slice()] {
+            let packed = pack(&raw, 3, dict, MAX_PACKED)?;
+            assert_eq!(
+                zstd::zstd_safe::get_frame_content_size(&packed).unwrap(),
+                Some(raw.len() as u64)
+            );
+            assert_eq!(unpack(&packed, dict, raw.len())?, raw);
+            assert!(pack(&raw, 3, dict, packed.len() - 1).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interoperability() -> Result<()> {
     let generated = samples()?;
     if let Some(path) = std::env::var_os("DM_V3_EXPORT") {
