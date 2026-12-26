@@ -379,12 +379,30 @@ async fn check(traffic: Traffic) {
         fallback: None,
     };
     let source = Source::default();
-    let tunnel = tunnel::spawn(config.clone(), source.clone());
+    let tunnel = tunnel::spawn_gated(config.clone(), source.clone());
     let mut status = tunnel.status();
     let first_ready = ready(&mut status).await;
     // The gateway can defer registration until its initial snapshot is committed.
     assert!(first_ready.base.sequence >= 301);
-    let (mut one, mut left) = guest(addr, &game, first_ready.game_port.get()).await;
+    // Reproduce a losing candidate reconnecting between registration and
+    // the game thread binding the new session. Keep the same socket throughout.
+    let mut one = TcpStream::connect(addr).await.unwrap();
+    let login = handshake(first_ready.game_port.get());
+    one.write_all(&login).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(500), game.accept())
+            .await
+            .is_err()
+    );
+    assert!(tunnel.accept_visitors(first_ready.session_id));
+    let (mut left, _) = timeout(Duration::from_secs(2), game.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut received = vec![0; login.len()];
+    left.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, login);
+    println!("PASS early guest held for game admission and forwarded on the original connection");
     let (mut two, mut right) = guest(addr, &game, first_ready.game_port.get()).await;
     one.shutdown().await.unwrap();
     assert_eq!(
@@ -416,6 +434,8 @@ async fn check(traffic: Traffic) {
     let second_ready = ready(&mut status).await;
     assert_ne!(second_ready.session_id, first_ready.session_id);
     assert!(second_ready.base.sequence > first_ready.base.sequence);
+    assert!(!tunnel.accept_visitors(first_ready.session_id));
+    assert!(tunnel.accept_visitors(second_ready.session_id));
     let guests = stress(addr, &game, &tunnel, second_ready).await;
     let start = Instant::now();
     tunnel.shutdown().await.unwrap();
