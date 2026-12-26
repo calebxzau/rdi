@@ -260,11 +260,22 @@ impl InternalOp {
             ModpackSearch => super::modpack_query::schema("modpack_search"),
             ModpackVersionList => super::modpack_query::schema("modpack_version_list"),
             ModpackInstalledList => no_arguments(),
-            ModpackUploadableList => no_arguments(),
+            ModpackUploadableList => json!({"type":"object","properties":{
+                "source":{"type":"string","enum":["v1","v2"],"description":"Only query this system. Omit to query both."},
+                "before":{"type":"string","description":"Resume V2 results using next_v2."},
+                "limit":{"type":"integer","minimum":1,"maximum":100}
+            },"additionalProperties":false}),
             ModpackVersionModList => version_mod_list_schema(),
             ModpackInstall => super::modpack_play::schema("modpack_install"),
             ModpackPlay => super::modpack_play::schema("modpack_play"),
-            ModpackEdit => json!({"type":"object","properties":{"modpack_id":{"type":"string"},"name":{"type":"string"},"info":{"type":"string"},"icon_url":{"type":"string"},"source_url":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}}},"required":["modpack_id"],"additionalProperties":false}),
+            ModpackEdit => json!({"type":"object","properties":{"modpack_id":{"type":"string"},"name":{"type":"string"},"info":{"type":"string"},"icon_url":{"type":"string"},"source_url":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}},
+                "v2":{"type":"object","description":"V2 only. Choose one operation.",
+                    "properties":{"action":{"type":"string","enum":["visibility","contributions","maintainer","yank"]},
+                        "value":{"type":"string","enum":["listed","unlisted"]},"open":{"type":"boolean"},
+                        "account_id":{"type":"string"},"enabled":{"type":"boolean"},"version_id":{"type":"string"},
+                        "rev_id":{"type":"integer","minimum":1}},
+                    "required":["action"],"additionalProperties":false}
+            },"required":["modpack_id"],"additionalProperties":false}),
             ModpackVersionModAdd => version_mod_add_schema(),
             ModpackVersionModEdit => version_mod_edit_schema(),
             ModpackVersionRebuild => version_schema(),
@@ -368,7 +379,7 @@ pub(super) async fn run_op(context: &Context, op: InternalOp, arguments: &Value)
         ModFileInspect | BytecodeInspect => Ok(super::inspect::run(context, name, arguments).await),
         PixelProjectManage | PixelCanvasEdit | PixelImageInspect => super::pixel::run(context, name, arguments).await,
         ModpackEdit => super::versions::edit_info(context, arguments).await,
-        ModpackUploadableList => list_my_modpacks(context).await,
+        ModpackUploadableList => list_my_modpacks(context, arguments).await,
         DraftCreate => upload_modpack_check(context, arguments).await,
         DraftList => Ok(context.drafts.list()),
         DraftAnalyze => super::preflight::analyze(context, arguments).await,
@@ -735,14 +746,51 @@ async fn game_call(context: &Context, arguments: &Value) -> Result<Value> {
     super::game::execute(crate::game::GameClient::new(&link, &cache), tool, &inner).await
 }
 
-async fn list_my_modpacks(context: &Context) -> Result<Value> {
+async fn list_my_modpacks(context: &Context, arguments: &Value) -> Result<Value> {
     let account = signed_in(context).await?;
-    let packs = crate::upload::api::uploadable(&account.api).await?;
-    let packs: Vec<Value> = packs
-        .into_iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "versions": p.versions, "categories": p.categories}))
-        .collect();
-    Ok(json!({"modpacks": packs}))
+    let source = optional_string(arguments, "source")?;
+    let before = optional_string(arguments, "before")?.map(uuid::Uuid::parse_str).transpose()?;
+    let limit = arguments["limit"].as_u64().unwrap_or(50) as u32;
+    let v1 = async {
+        let packs = crate::upload::api::uploadable(&account.api).await?;
+        Ok::<_, anyhow::Error>(packs.into_iter().map(|p| json!({"source":"v1","id":p.id,"name":p.name,"versions":p.versions,"categories":p.categories})).collect::<Vec<_>>())
+    };
+    let v2 = async {
+        let page = crate::modpack_v2::catalog::list(&account.api, "uploadable", "", before, limit).await?;
+        let rows = page.items.into_iter().map(|p| json!({"source":"v2","id":p.modpack_id,"name":p.name,
+            "versions":p.version_name.into_iter().collect::<Vec<_>>(), "version_id":p.version_id, "rev_id":p.rev_id,
+            "can_manage":p.can_manage,"can_contribute":p.can_contribute,"open_contributions":p.open_contributions})).collect::<Vec<_>>();
+        Ok::<_, anyhow::Error>((rows, page.next))
+    };
+    if source == Some("v1") {
+        anyhow::ensure!(before.is_none(), "V1列表不使用V2分页位置");
+        return Ok(json!({"modpacks":v1.await?}));
+    }
+    if source == Some("v2") || before.is_some() {
+        let (rows, next) = v2.await?;
+        return Ok(json!({"modpacks":rows,"next_v2":next}));
+    }
+    let (a,b) = tokio::join!(v1,v2);
+    let mut missing = Vec::new();
+    let mut rows = match a {
+        Ok(rows) => rows,
+        Err(error) => {
+            missing.push(format!("V1 {error:#}"));
+            Vec::new()
+        }
+    };
+    let next = match b {
+        Ok((v2, next)) => {
+            rows.extend(v2);
+            next
+        }
+        Err(error) => {
+            missing.push(format!("V2 {error:#}"));
+            None
+        }
+    };
+    anyhow::ensure!(missing.len() < 2, "可上传列表读取失败 {}", missing.join("，"));
+    Ok(json!({"modpacks":rows,"next_v2":next,"missing":missing}))
 }
 
 fn string_list(arguments: &Value, name: &str) -> Result<Vec<String>> {
