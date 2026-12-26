@@ -974,6 +974,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tunnel_excludes_game_registration() -> Result<()> {
+        let (mut dm, attach) = managed();
+        let mut offer = attach.clone();
+        offer["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("launcherTunnel"));
+        assert!(call(&dm, "dm.attach", &offer).await.is_err());
+        Arc::get_mut(&mut dm).unwrap().identity.launcher_tunnel = true;
+        assert!(call(&dm, "dm.attach", &attach).await.is_err());
+        let reply = call(&dm, "dm.attach", &offer).await?;
+        assert_eq!(reply["writer"], "launcher");
+        assert_eq!(
+            reply["capabilities"],
+            json!([
+                "join",
+                "host",
+                "takeover",
+                "prefetch",
+                "launcherWriter",
+                "launcherTunnel"
+            ])
+        );
+        let id = offer["dmSessionId"].clone();
+        let body = json!({"dmSessionId":id, "hostId":offer["hostId"]});
+        assert!(call(&dm, "dm.tunnel.status", &body).await.is_err());
+        let other = json!({"dmSessionId":Uuid::now_v7(), "hostId":offer["hostId"]});
+        assert!(call(&dm, "dm.tunnel.status", &other).await.is_err());
+        let mut active = Managed::new(serde_json::from_value(offer["hostId"].clone())?);
+        for method in ["dm.registration", "dm.ready", "dm.disconnected"] {
+            let error = active
+                .run(
+                    &dm.identity,
+                    std::path::Path::new("."),
+                    method,
+                    &body,
+                    Instant::now(),
+                    &Cancellation::default(),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "不支持的房间操作");
+        }
+        call(&dm, "dm.detach", &json!({"dmSessionId":id})).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn long_session_can_save_and_replay_old_batch_receipts() -> Result<()> {
         let (dm, attach) = managed();
         call(&dm, "dm.attach", &attach).await?;
