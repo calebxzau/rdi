@@ -203,8 +203,8 @@ class ModpackServiceUploadTest {
         val player = ModpackServiceTestFixtures.account()
         val dto = Modpack.CreateWithVersionDto(
             name = "Parallel_New_Pack",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             verName = "1.0.0",
             info = "valid description with enough characters",
             iconUrl = "https://modrinth.com/icon.png",
@@ -269,8 +269,8 @@ class ModpackServiceUploadTest {
         val player = ModpackServiceTestFixtures.account().copy(msid = null)
         val dto = Modpack.CreateWithVersionDto(
             name = "New_Pack",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             verName = "1.0.0",
             info = "valid description with enough characters",
             iconUrl = "https://example.invalid/icon.png",
@@ -293,8 +293,8 @@ class ModpackServiceUploadTest {
         val dto = ModpackUploadPreflightDto(
             name = "bad/name",
             verName = "1.0.0",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             iconUrl = "https://modrinth.com/icon.png",
             info = "valid description with enough characters",
             categories = listOf(Modpack.Category.OTHER),
@@ -315,8 +315,8 @@ class ModpackServiceUploadTest {
         val dto = ModpackUploadPreflightDto(
             name = "Valid Pack",
             verName = "1.0.0",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             iconUrl = "https://modrinth.com/icon.png",
             info = "valid description with enough characters",
             categories = listOf(Modpack.Category.OTHER),
@@ -326,6 +326,56 @@ class ModpackServiceUploadTest {
 
         coVerify(exactly = 0) { collection.insertOne(any<Modpack>(), any()) }
         assertTrue(ServerTaskManager.testSubmitter == null)
+    }
+
+    @Test
+    fun `NeoForge new packs require the new launcher before preflight or publication touches storage`() = runTest {
+        val player = ModpackServiceTestFixtures.account()
+        val dto = Modpack.CreateWithVersionDto(
+            name = "New_NeoForge_Pack",
+            mcVer = McVersion.V211,
+            modLoader = ModLoader.neoforge,
+            verName = "1.0.0",
+            info = "valid description with enough characters",
+            iconUrl = "https://modrinth.com/icon.png",
+            categories = listOf(Modpack.Category.OTHER),
+            mods = mutableListOf(),
+        )
+        val preflight = ModpackUploadPreflightDto(
+            name = dto.name,
+            mcVer = dto.mcVer,
+            modLoader = dto.modLoader,
+            verName = dto.verName,
+            info = dto.info,
+            iconUrl = dto.iconUrl,
+            categories = dto.categories,
+        )
+        val root = ModpackServiceTestFixtures.tempRoot("neoforge-create-rejected")
+        val archive = ModpackServiceTestFixtures.writeTarZst(root, "overrides/config/test.txt" to byteArrayOf(1))
+        try {
+            val message = "新建Minecraft1.21.1／NeoForge整合包请使用新版启动器"
+            assertEquals(message, assertFailsWith<RequestError> { preflight.preflight(player) }.message)
+            assertEquals(message, assertFailsWith<RequestError> { dto.createWithVersion(player, archive) }.message)
+            assertTrue(archive.exists())
+            coVerify(exactly = 0) { collection.countDocuments(any<Bson>()) }
+            coVerify(exactly = 0) { collection.insertOne(any<Modpack>(), any()) }
+        } finally {
+            root.deleteRecursivelyNoSymlink()
+        }
+    }
+
+    @Test
+    fun `existing NeoForge pack still accepts a new version preflight`() = runTest {
+        val player = ModpackServiceTestFixtures.account()
+        val pack = ModpackServiceTestFixtures.modpack(player._id, mcVersion = McVersion.V211)
+        stubPack(pack)
+        ModpackUploadPreflightDto(
+            modpackId = pack._id,
+            name = pack.name,
+            verName = "2.0.0",
+            mcVer = McVersion.V211,
+            modLoader = ModLoader.neoforge,
+        ).preflight(player)
     }
 
     @Test
@@ -566,8 +616,8 @@ class ModpackServiceUploadTest {
         val player = ModpackServiceTestFixtures.account()
         val dto = Modpack.CreateWithVersionDto(
             name = "New_Pack",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             verName = "1.0.0",
             info = "valid description with enough characters",
             iconUrl = "https://modrinth.com/icon.png",
@@ -604,8 +654,8 @@ class ModpackServiceUploadTest {
         val player = ModpackServiceTestFixtures.account()
         val dto = Modpack.CreateWithVersionDto(
             name = "Rollback_Pack",
-            mcVer = McVersion.V211,
-            modLoader = McVersion.V211.loaderVersions.keys.first(),
+            mcVer = McVersion.V201,
+            modLoader = ModLoader.forge,
             verName = "1.0.0",
             info = "valid description with enough characters",
             iconUrl = "https://modrinth.com/icon.png",

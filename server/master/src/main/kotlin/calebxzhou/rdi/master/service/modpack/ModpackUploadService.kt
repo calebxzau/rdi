@@ -109,6 +109,9 @@ object ModpackUploadService {
         requireUploadAccount(player)
         requireModpackUploadVersion(mcVer)
         requireModpackUploadLoader(mcVer, modLoader)
+        if (mcVer == McVersion.V211 && modLoader == ModLoader.neoforge) {
+            throw RequestError("新建Minecraft1.21.1／NeoForge整合包请使用新版启动器")
+        }
         val normalizedVerName = ModpackQueryService.run { verName.validateVerName() }.getOrThrow()
         val normalizedCategories = Modpack.normalizeCategories(categories)
         if (dbcl.countDocuments(eq(Modpack::authorId.name, player._id)) >= MAX_MODPACK_PER_USER && !player.isDav) {
