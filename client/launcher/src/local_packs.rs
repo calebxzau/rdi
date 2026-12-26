@@ -230,6 +230,17 @@ fn scan(root: &Path) -> Result<Scan> {
                 version_id: name,
                 directory: path,
             });
+        } else if v2_main(&name) {
+            match crate::modpack_v2::install::installed(&path) {
+                Ok(Some(m)) => scan.local.push(InstalledPack {
+                    id: name, name: m.name, icon: None, local: false, latest: None,
+                    version: format!("{} · Rev{}", m.version_name, m.revision.rev_id),
+                    created_at: created_at(&path), directory: path,
+                    minecraft: m.content.mc_version, loader: m.content.loader,
+                }),
+                Ok(None) => (),
+                Err(error) => tracing::warn!(dir = %name, %error, "读取整合包修订失败"),
+            }
         } else if name.starts_with(LOCAL_PREFIX) && !name.ends_with(INSTALLING_SUFFIX) {
             local_dirs.push((name, path));
         }
@@ -257,6 +268,12 @@ fn scan(root: &Path) -> Result<Scan> {
         }
     }
     Ok(scan)
+}
+
+pub(crate) fn v2_main(name: &str) -> bool {
+    name.strip_prefix("v2-")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .is_some_and(|id| id.get_version_num() == 7 && name == format!("v2-{id}"))
 }
 
 /// `^([0-9a-fA-F]{24})_(.+)$`, with the id lowercased as Kotlin `ObjectId.toHexString` does.

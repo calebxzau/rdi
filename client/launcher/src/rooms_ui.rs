@@ -176,6 +176,27 @@ fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, f
 
 /// Kotlin `UUID.toObjectId`: an ObjectId-derived UUID holds the 12 id bytes and four zero bytes.
 /// `None` for any other UUID, where Compose's `objectId` would throw.
+pub(crate) async fn v2_room_pack(
+    api: &Client, host: &crate::api::dm::Host, revision: rdi_modpack::Revision,
+) -> Result<crate::play::room::Brief> {
+    let manifest = crate::modpack_v2::manifest(api, revision, Some(host.id)).await?;
+    Ok(crate::play::room::Brief {
+        id: revision.modpack_id.to_string(),
+        name: manifest.name,
+        mc_ver: manifest.content.mc_version,
+        modloader: manifest.content.loader,
+        icon: None,
+    })
+}
+
+pub(crate) fn dm_version(host: &crate::api::dm::Host) -> String {
+    match host.revision() {
+        Ok(Some(revision)) => format!("{} · Rev{}", host.pack_ver, revision.rev_id),
+        Ok(None) => host.pack_ver.clone(),
+        Err(_) => "修订信息无效".into(),
+    }
+}
+
 pub(crate) fn uuid_object_id(uuid: &str) -> Option<String> {
     let hex: String = uuid.trim().chars().filter(|c| *c != '-').collect::<String>().to_lowercase();
     if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) || &hex[24..] != "00000000" {
@@ -543,6 +564,9 @@ impl RoomsUi {
                     let (host, members) = tokio::try_join!(api.dm_host(id), api.dm_members(id))?;
                     anyhow::ensure!(host.id == id, "DM房间编号与请求不符");
                     let pack = async {
+                        if let Some(revision) = host.revision()? {
+                            return v2_room_pack(&api, &host, revision).await;
+                        }
                         let pack_id = crate::play::room::dm_pack_id(&host)?;
                         crate::play::room::pack_brief(api.server(), &pack_id).await
                     }.await;
@@ -579,12 +603,17 @@ impl RoomsUi {
     fn show_dm_detail(&mut self, ui: &AppWindow, host: crate::api::dm::Host, pack: Option<crate::play::room::Brief>, members: Vec<crate::api::dm::Member>) {
         let g = rooms(ui);
         let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
-        let modpack = uuid_object_id(&host.modpack_id.to_string()).unwrap_or_default();
+        let modpack = match host.revision() {
+            Ok(Some(revision)) => revision.modpack_id.to_string(),
+            Ok(None) => uuid_object_id(&host.modpack_id.to_string()).unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let version = dm_version(&host);
         let can_play = pack.as_ref().is_some_and(|pack| crate::dm::capabilities::for_pack(pack).can_play(host.state));
         let previous = g.get_info();
         let same_pack = previous.mid == modpack.as_str() && previous.has_pack_icon;
         g.set_info(RoomInfo {
-            name: host.name.into(), pack_name: pack_name.into(), pack_version: host.pack_ver.into(),
+            name: host.name.into(), pack_name: pack_name.into(), pack_version: version.into(),
             pack_initial: name_placeholder(pack_name), hid: host.id.to_string().into(), mid: modpack.into(),
             pack_icon: if same_pack { previous.pack_icon } else { Default::default() }, has_pack_icon: same_pack,
             is_dm: true, dm_status: host.state.label().into(), is_owner: host.role == crate::api::dm::Role::Owner,
