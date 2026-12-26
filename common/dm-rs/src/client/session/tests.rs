@@ -410,6 +410,64 @@ fn restored_final_upload_survives_reopen_and_settles_against_the_new_session() -
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn temporary_rename_denial_rechecks_authority_and_keeps_the_only_original() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    for (release, lost) in [(true, false), (true, true), (false, false)] {
+        let game = tempdir()?;
+        let (pool, base) = cache(&paths(game.path())?)?;
+        local_world(&pool, &base)?;
+        let version = base.version()?;
+        let old = pool.paths().hosting();
+        let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+        // A real directory reader without FILE_SHARE_DELETE blocks the first MoveFileExW.
+        let mut reader = Some(
+            stdfs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(old)?,
+        );
+        let mut calls = 0;
+        let result = plan.install(WorldLayout::Anvil1211, || {
+            calls += 1;
+            if calls == 3 {
+                assert_eq!(stdfs::read(old.join("world/data.bin"))?, b"original");
+                if release {
+                    drop(reader.take());
+                }
+                if lost {
+                    return Ok(Version {
+                        cycle: id(9),
+                        ..version
+                    });
+                }
+            }
+            Ok(version)
+        });
+        assert!(calls >= 3, "missing revalidation after the denied move");
+        drop(reader);
+        if release && !lost {
+            assert_eq!(result?, old.join("world"));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(stdfs::read(old.join("world/data.bin"))?, b"original");
+            assert!(resume_install(&pool, || Ok(version))?.is_some());
+        }
+        assert_eq!(
+            stdfs::read(rescue_directory(&pool)?.join("world/data.bin"))?,
+            b"original"
+        );
+        assert!(resume_install(&pool, || Ok(version))?.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn resumes_at_each_directory_boundary_without_replacing_the_only_rescue() -> Result<()> {
     use crate::client::layout::WorldLayout;

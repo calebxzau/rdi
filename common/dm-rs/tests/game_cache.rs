@@ -69,13 +69,46 @@ fn install_game_checkpoint_in_a_fresh_instance() -> Result<()> {
         "output inside input"
     );
     copy_cache(&source, paths.root())?;
+    // Optional real interruption between publishing install.json and moving
+    // the previous world to rescue. Work on a private copy of that host only.
+    let interrupted = env::var_os("RDI_DM_INTERRUPTED_DM").map(PathBuf::from);
+    if let Some(dm) = &interrupted {
+        let host = server.host.to_string();
+        ensure!(source.canonicalize()?.starts_with(dm.canonicalize()?));
+        ensure!(!game.path().canonicalize()?.starts_with(dm.canonicalize()?));
+        copy_cache(&dm.join("hosting").join(&host), paths.hosting())?;
+        let locks = Path::new("locks").join(&host);
+        copy_cache(&dm.join(&locks), &paths.dm().join(locks))?;
+    }
     let pool = WorldPool::open(paths, || false)?;
     assert_eq!(pool.current(true)?.as_ref(), Some(&server));
     let version = server.version()?;
-    let recovery = session::inspect(&pool, version)?;
-    assert_eq!(recovery.choice(), Choice::Current);
-    let plan = recovery.confirm(&pool, version, Decision::UseHost)?;
-    let world = plan.install(WorldLayout::Anvil1211, || Ok(version))?;
+    let world = if let Some(dm) = interrupted {
+        let original = dm.join("hosting").join(server.host.to_string());
+        let old = pool
+            .read_session_meta()?
+            .context("missing original session")?;
+        assert!(old.last_confirmed.sequence < version.sequence);
+        assert!(session::inspect(&pool, version).is_err());
+        let world = session::resume_install(&pool, || Ok(version))?.context("missing journal")?;
+        assert!(session::resume_install(&pool, || Ok(version))?.is_none());
+        let rescues =
+            fs::read_dir(pool.paths().dm().join("rescue"))?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(rescues.len(), 1);
+        for file in ["session-meta.json", "world/level.dat"] {
+            assert_eq!(
+                fs::read(original.join(file))?,
+                fs::read(rescues[0].path().join(file))?
+            );
+        }
+        println!("rescued original sequence {}", old.last_confirmed.sequence);
+        world
+    } else {
+        let recovery = session::inspect(&pool, version)?;
+        assert_eq!(recovery.choice(), Choice::Current);
+        let plan = recovery.confirm(&pool, version, Decision::UseHost)?;
+        plan.install(WorldLayout::Anvil1211, || Ok(version))?
+    };
     assert!(world.join("level.dat").is_file());
     assert_eq!(pool.read_session_meta()?.unwrap().last_confirmed, version);
     assert_eq!(pool.current(true)?, Some(server));

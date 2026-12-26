@@ -69,23 +69,72 @@ pub(super) fn world_lock(directory: &Path) -> Result<Option<SaveSourceLock>> {
 }
 
 fn move_session(
+    pool: &WorldPool,
     source: &Path,
     destination: &Path,
     lock: &mut Option<SaveSourceLock>,
+    expected: &Evidence,
+    mut revalidate: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    // Windows refuses to rename a directory containing an open session.lock.
-    // Both DM locks stay held. A game opening the source during this interval
-    // causes the rename to fail, leaving the journal ready for a later retry.
-    #[cfg(windows)]
-    drop(lock.take());
-    fs::move_directory(source, destination)?;
+    revalidate()?;
+    #[cfg(not(windows))]
+    {
+        let _ = (pool, lock, expected);
+        fs::move_directory(source, destination)
+    }
     #[cfg(windows)]
     {
-        *lock = world_lock(destination)?;
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
+        let had_world = lock.is_some();
+        let mut delays = [25, 75, 200].into_iter();
+        loop {
+            // Windows refuses to move a directory containing an open session.lock.
+            // Hold both DM locks and close the world lock only for the move.
+            drop(lock.take());
+            let error = match fs::move_directory(source, destination) {
+                Ok(()) => {
+                    *lock = world_lock(destination)?;
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            let code = error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                .map(|code| code as u32);
+            let Some(delay) = delays.next().filter(|_| {
+                matches!(
+                    code,
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+            }) else {
+                return Err(error).with_context(|| {
+                    format!(
+                        "move DM session {} to {}",
+                        source.display(),
+                        destination.display()
+                    )
+                });
+            };
+            // Another reader can transiently block the rename. A game taking
+            // the world lock, a changed source or a lost lease must stop it.
+            let dm = pool.paths().dm();
+            ensure!(fs::checked_chain(dm, source, false)?, "missing DM source");
+            *lock = world_lock(source)?;
+            ensure!(lock.is_some() == had_world, "DM world changed during move");
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            pool.active()?;
+            ensure!(
+                fs::checked_chain(dm, source, false)?
+                    && !fs::checked_chain(dm, destination, false)?
+                    && Evidence::at(pool, source, false)? == *expected,
+                "DM session changed before retry"
+            );
+            revalidate()?;
+        }
     }
-    #[cfg(not(windows))]
-    let _ = lock;
-    Ok(())
 }
 
 fn copy_local(plan: &RecoveryPlan<'_>, destination: &Path) -> Result<()> {
@@ -284,8 +333,9 @@ impl Journal {
             );
             if !backup_exists {
                 fs::checked_chain(paths.dm(), backup.parent().unwrap(), true)?;
-                check_authority(pool, self.authoritative, refresh)?;
-                move_session(hosting, &backup, &mut old_lock)?;
+                move_session(pool, hosting, &backup, &mut old_lock, previous, || {
+                    check_authority(pool, self.authoritative, refresh)
+                })?;
                 #[cfg(windows)]
                 ensure!(
                     Evidence::at(pool, &backup, false)? == *previous,
@@ -305,8 +355,14 @@ impl Journal {
         }
         if staged_exists {
             fs::checked_chain(paths.dm(), hosting.parent().unwrap(), true)?;
-            check_authority(pool, self.authoritative, refresh)?;
-            move_session(&staged, hosting, &mut candidate_lock)?;
+            move_session(
+                pool,
+                &staged,
+                hosting,
+                &mut candidate_lock,
+                &self.candidate,
+                || check_authority(pool, self.authoritative, refresh),
+            )?;
         }
         check_authority(pool, self.authoritative, refresh)?;
         ensure!(candidate_lock.is_some(), "installed DM world lock missing");
