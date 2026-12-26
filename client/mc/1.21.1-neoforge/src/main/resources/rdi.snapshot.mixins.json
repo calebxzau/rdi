@@ -17,6 +17,7 @@
     "mDmEntities",
     "mDmLevel",
     "mDmPlayer",
+    "mDmPlayerLimit",
     "mDmRegionFileStorage",
     "mDmReplace",
     "mDmSavedData",
