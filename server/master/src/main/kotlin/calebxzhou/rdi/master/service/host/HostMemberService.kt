@@ -93,6 +93,7 @@ object HostMemberService {
         withMemberMutationLocks("host:${hostId}", "player:${playerId}") {
             val current = HostQueryService.getById(hostId) ?: throw RequestError("无此房间")
             if (current.members.any { it.id == playerId }) return@withMemberMutationLocks
+            if (PlayerService.getById(playerId) == null) throw RequestError("玩家账号不存在")
             memberAddProblem(current, playerId, current.members.size)?.let { throw RequestError(it) }
             dbcl.updateOne(eq("_id", current._id), Updates.push(Host::members.name, Host.Member(playerId, Role.MEMBER)))
         }

@@ -44,7 +44,7 @@ class SaveMarkingIdentityTest {
         assertEquals(friend, scan.singleplayerHostUuid)
         assertEquals(setOf(owner, friend, rdi), scan.players.map { it.uuid }.toSet())
         for (keep in DualIdentityKeep.entries) {
-            val mapping = SaveIdentityMapping.build(scan, mapOf(friend to rdi), mapOf(friend to keep)).getOrThrow()
+            val mapping = SaveIdentityMapping.build(scan, mapOf(friend to rdi), setOf(rdi), mapOf(friend to keep)).getOrThrow()
             val target = source.root.resolveSibling("result-${keep}")
             SaveUuidRemapper(mapping).remapTree(source.root, target, SaveSnapshot.take(source.root).getOrThrow()).getOrThrow()
             val actual = NbtMetadataReader.openGzipFile(target.resolve("playerdata/${rdi}.dat")).getOrThrow()

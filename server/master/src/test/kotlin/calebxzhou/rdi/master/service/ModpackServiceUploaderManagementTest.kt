@@ -126,9 +126,10 @@ class ModpackServiceUploaderManagementTest {
         assertFailsWith<RequestError> {
             context.updateUploaderPolicy(Modpack.UploaderPolicyUpdateDto(listOf(author._id)))
         }
-        coEvery { PlayerService.getByIds(listOf(ObjectId())) } returns emptyList()
+        val missing = ObjectId()
+        coEvery { PlayerService.getByIds(listOf(missing)) } returns emptyList()
         assertFailsWith<RequestError> {
-            context.updateUploaderPolicy(Modpack.UploaderPolicyUpdateDto(listOf(ObjectId())))
+            context.updateUploaderPolicy(Modpack.UploaderPolicyUpdateDto(listOf(missing)))
         }
         assertFailsWith<RequestError> {
             context.updateUploaderPolicy(Modpack.UploaderPolicyUpdateDto(List(101) { ObjectId() }))

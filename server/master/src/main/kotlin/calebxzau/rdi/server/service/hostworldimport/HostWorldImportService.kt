@@ -306,6 +306,8 @@ class HostWorldImportService(
                         requestCheck(hosts.isStopped(fresh), "房间已启动，存档导入已取消")
                         val freshModpack = hosts.modpack(fresh.modpackId) ?: throw RequestError("无此整合包")
                         verifyLevel(paths.stage, freshModpack)
+                        val targets = session.metadata.memberPlayerIds.map { ObjectId(it) }
+                        requestCheck(hosts.accountsExist(targets), "部分玩家账号不存在")
                         swapStarted = true
                         swap.swap(claim, paths, store.journalStore(session)).getOrThrow()
                             .also { HostRollbackService.discardForReplacedWorld(hosts.hostDir(fresh)) }

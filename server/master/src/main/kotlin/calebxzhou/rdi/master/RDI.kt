@@ -14,7 +14,6 @@ import calebxzhou.rdi.master.net.response
 import io.ktor.server.response.header
 import calebxzhou.rdi.master.net.isClientDisconnect
 import calebxzhou.rdi.master.service.*
-import calebxzhou.rdi.master.service.PlayerService.accountCol
 import calebxzhou.rdi.master.service.host.HostPresenceService
 import calebxzhou.rdi.master.service.host.HostService
 import calebxzhou.rdi.master.service.host.hostPlayRoutes
@@ -30,7 +29,6 @@ import calebxzau.rdi.server.service.gamelib.gameLibSourceRoutes
 import calebxzau.rdi.server.service.hostworldimport.hostWorldImportAdminRoutes
 import calebxzhou.rdi.common.service.McServerPlayers
 import calebxzhou.rdi.common.service.McServerPlayerSample
-import calebxzhou.rdi.common.util.toUUID
 import calebxzau.rdi.master.service.GameStatusService
 import calebxzhou.rdi.master.ygg.YggdrasilService.yggdrasilRoutes
 import com.mongodb.client.model.IndexOptions
@@ -41,7 +39,8 @@ import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.application.*
 import io.ktor.server.auth.*
-import io.ktor.server.auth.jwt.*
+import calebxzau.rdi.server.account.AccountJwtVerifier
+import calebxzau.rdi.server.account.accountJwt
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import io.ktor.server.plugins.compression.*
@@ -150,8 +149,6 @@ fun main(args: Array<String>): Unit = runBlocking {
     lgr.info { "world bkup: ${WORLD_BACKUP_DIR.absolutePath}" }
     lgr.info { "init db" }
 
-    accountCol.createIndex(Indexes.ascending("qq"), IndexOptions().unique(true))
-    accountCol.createIndex(Indexes.ascending("name"), IndexOptions().unique(true))
     ModpackService.dbcl.createIndex(Indexes.ascending(Modpack::name.name), IndexOptions().unique(true))
     ModpackService.dbcl.createIndex(Indexes.ascending(Modpack::categories.name))
     ModpackService.dbcl.createIndex(Indexes.ascending(Modpack::mcVer.name))
@@ -184,7 +181,7 @@ fun main(args: Array<String>): Unit = runBlocking {
             online = ids.size,
             sample = ids.mapNotNull { id ->
                 accounts[id]?.let { account ->
-                    McServerPlayerSample(name = account.name, id = account._id.toUUID().toString())
+                    McServerPlayerSample(name = account.name, id = requireNotNull(account.uuid).toString())
                 }
             }
         )
@@ -192,7 +189,6 @@ fun main(args: Array<String>): Unit = runBlocking {
     Runtime.getRuntime().addShutdownHook(Thread {
         lgr.info { "Application shutdown initiated..." }
         gameStatusService.close()
-        EmailService.shutdown()
         HostService.shutdown()
         lgr.info { "Application shutdown complete" }
     })
@@ -322,7 +318,6 @@ private fun createKeyStoreFromPem(certFile: File, keyFile: File): KeyStore {
 
 private fun Application.configureServer() {
     configurePostgresServices()
-    EmailService.startListener()
     install(StatusPages) {
         status(HttpStatusCode.NotFound) { call, status ->
             call.response<Unit>(-404, "找不到请求的内容", null, status)
@@ -359,18 +354,7 @@ private fun Application.configureServer() {
     }
 
     install(Authentication) {
-        val jwtConfig = CONF.jwt
-        jwt("auth-jwt") {
-            realm = jwtConfig.realm
-            verifier(JwtService.verifier)
-            validate { credential ->
-                val uidClaim = credential.payload.getClaim("uid").asString()
-                if (!uidClaim.isNullOrBlank()) JWTPrincipal(credential.payload) else null
-            }
-            challenge { _, _ ->
-                call.response<Unit>(-401, "token×", null, HttpStatusCode.Unauthorized)
-            }
-        }
+        accountJwt(AccountJwtVerifier(CONF.jwt.publicKeys), PlayerService::matches)
     }
     install(Compression) {
         val contentTypes = arrayOf(
@@ -417,7 +401,6 @@ private fun Application.configureServer() {
         playerRoutes()
         updateRoutes()
         launcherUpdateRoutes()
-        receiptRoutes()
         yggdrasilRoutes()
         gameNodeRoutes()
         /*get("/sponsors") {

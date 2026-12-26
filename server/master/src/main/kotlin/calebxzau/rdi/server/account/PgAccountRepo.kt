@@ -4,107 +4,86 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.java.javaUUID
-import org.jetbrains.exposed.v1.jdbc.insertIgnore
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.jdbc.select
+import calebxzhou.rdi.common.model.DEFAULT_SKIN_URL
+import calebxzhou.rdi.common.model.RAccount
+import org.bson.types.ObjectId
 import java.util.UUID
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 
-sealed interface InsertIfMissingResult {
-    data object INSERTED : InsertIfMissingResult
-    data object UPDATED : InsertIfMissingResult
-    data object EXISTING : InsertIfMissingResult
-    data class CONFLICT(
-        val field: String,
-        val conflictingAccountId: UUID?
-    ) : InsertIfMissingResult
-}
-
+/** Read-only projection. Keep credentials and QQ numbers out of legacy business objects. */
 class PgAccountRepo {
-    fun findById(id: UUID): AccountRecord? =
-        AccountTable.selectAll()
-            .where { AccountTable.id eq id }
-            .singleOrNull()
-            ?.toPgAccountRecord()
-
-    fun findByIdForUpdate(id: UUID): AccountRecord? =
-        AccountTable.selectAll()
-            .where { AccountTable.id eq id }
-            .forUpdate()
-            .singleOrNull()
-            ?.toPgAccountRecord()
-
-    /** Locks an account row for the surrounding transaction. */
-    fun lock(id: UUID): Boolean = findByIdForUpdate(id) != null
-
-    fun insertIfMissing(record: AccountRecord): InsertIfMissingResult {
-        val statement = AccountTable.insertIgnore {
-            it[id] = record.id
-            it[name] = record.name
-            it[pwd] = record.pwd
-            it[qq] = record.qq
-            it[msid] = record.msid
-            it[isSlim] = record.isSlim
-            it[skin] = record.skin
-            it[cape] = record.cape
-        }
-        if (statement.insertedCount > 0) return InsertIfMissingResult.INSERTED
-        return if (findById(record.id) != null) {
-            InsertIfMissingResult.EXISTING
-        } else {
-            findConflict(record) ?: InsertIfMissingResult.CONFLICT("unknown", null)
-        }
+    fun lockForBaseWorldCreate(ownerId: UUID): RAccount? {
+        TransactionManager.current().exec(
+            "SELECT pg_advisory_xact_lock(hashtextextended('baseworld:creator:' || ?::uuid::text, 0))",
+            listOf(AccountTable.id.columnType to ownerId),
+        ) { check(it.next()) }
+        return findById(ownerId)
     }
 
-    fun reconcile(record: AccountRecord): InsertIfMissingResult {
-        val current = findByIdForUpdate(record.id) ?: return insertIfMissing(record)
-        if (current == record) return InsertIfMissingResult.EXISTING
-        findConflict(record)?.let { return it }
-        upsert(record)
-        return InsertIfMissingResult.UPDATED
-    }
+    fun matches(account: AccountPrincipal): Boolean =
+        AccountTable.select(AccountTable.id)
+            .where { (AccountTable.id eq account.uuid) and (AccountTable.legacyOid eq account.legacyOid.toHexString()) }
+            .any()
 
-    private fun findConflict(record: AccountRecord): InsertIfMissingResult.CONFLICT? {
-        AccountTable.selectAll()
-            .where { AccountTable.name eq record.name }
-            .singleOrNull()
-            ?.takeIf { it[AccountTable.id] != record.id }
-            ?.let { return InsertIfMissingResult.CONFLICT("name", it[AccountTable.id]) }
+    fun findById(id: UUID): RAccount? =
+        profiles().where { AccountTable.id eq id }.singleOrNull()?.profile()
 
-        AccountTable.selectAll()
-            .where { AccountTable.qq eq record.qq }
-            .singleOrNull()
-            ?.takeIf { it[AccountTable.id] != record.id }
-            ?.let { return InsertIfMissingResult.CONFLICT("qq", it[AccountTable.id]) }
+    fun findByLegacyId(id: ObjectId): RAccount? =
+        profiles().where { AccountTable.legacyOid eq id.toHexString() }.singleOrNull()?.profile()
 
-        record.msid?.let { msidValue ->
-            AccountTable.selectAll()
-                .where { AccountTable.msid eq msidValue }
-                .singleOrNull()
-                ?.takeIf { it[AccountTable.id] != record.id }
-                ?.let { return InsertIfMissingResult.CONFLICT("msid", it[AccountTable.id]) }
-        }
+    fun findByLegacyIds(ids: Collection<ObjectId>): List<RAccount> =
+        profiles().where { AccountTable.legacyOid inList ids.map { it.toHexString() } }.map { it.profile() }
 
-        return null
-    }
+    fun findByIds(ids: Collection<UUID>): List<RAccount> =
+        profiles().where { AccountTable.id inList ids }.map { it.profile() }
 
-    fun upsert(record: AccountRecord) {
-        AccountTable.upsert(AccountTable.id) {
-            it[id] = record.id
-            it[name] = record.name
-            it[pwd] = record.pwd
-            it[qq] = record.qq
-            it[msid] = record.msid
-            it[isSlim] = record.isSlim
-            it[skin] = record.skin
-            it[cape] = record.cape
-        }
-    }
+    fun findByNames(names: Collection<String>): List<RAccount> =
+        profiles().where { AccountTable.name inList names }.map { it.profile() }
+
+    fun findByQq(qq: String): RAccount? =
+        profiles().where { AccountTable.qq eq qq }.singleOrNull()?.profile()
+
+    fun findByMsids(ids: Collection<UUID>): List<RAccount> =
+        profiles().where { AccountTable.msid inList ids }.map { it.profile() }
+
+    fun uniqueSkins(): List<String> =
+        AccountTable.select(AccountTable.skin)
+            .where { AccountTable.skin neq DEFAULT_SKIN_URL }
+            .withDistinct().limit(50).map { it[AccountTable.skin] }
+
+    fun crashReportOwner(id: ObjectId): Pair<String, String>? =
+        AccountTable.select(AccountTable.name, AccountTable.qq)
+            .where { AccountTable.legacyOid eq id.toHexString() }
+            .singleOrNull()?.let { it[AccountTable.name] to it[AccountTable.qq] }
+
+    private fun profiles() = AccountTable.select(
+        AccountTable.id, AccountTable.legacyOid, AccountTable.name, AccountTable.msid,
+        AccountTable.isSlim, AccountTable.skin, AccountTable.cape,
+    )
+
+    private fun ResultRow.profile() = RAccount(
+        _id = ObjectId(this[AccountTable.legacyOid]),
+        name = this[AccountTable.name],
+        pwd = "",
+        qq = "",
+        msid = this[AccountTable.msid],
+        cloth = RAccount.Cloth(
+            isSlim = this[AccountTable.isSlim],
+            skin = this[AccountTable.skin],
+            cape = this[AccountTable.cape]?.takeUnless { it == "null" },
+        ),
+        uuid = this[AccountTable.id],
+    )
 }
 
 private object AccountTable : Table("account") {
     val id = javaUUID("id")
     val name = text("name")
-    val pwd = text("pwd")
+    val legacyOid = varchar("legacy_oid", 24)
     val qq = text("qq")
     val msid = javaUUID("msid").nullable()
     val isSlim = bool("is_slim")
@@ -113,14 +92,3 @@ private object AccountTable : Table("account") {
 
     override val primaryKey = PrimaryKey(id)
 }
-
-private fun ResultRow.toPgAccountRecord(): AccountRecord = AccountRecord(
-    id = this[AccountTable.id],
-    name = this[AccountTable.name],
-    pwd = this[AccountTable.pwd],
-    qq = this[AccountTable.qq],
-    msid = this[AccountTable.msid],
-    isSlim = this[AccountTable.isSlim],
-    skin = this[AccountTable.skin],
-    cape = this[AccountTable.cape]
-)

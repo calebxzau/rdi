@@ -3,6 +3,12 @@ package calebxzhou.rdi.master.service
 import calebxzhou.rdi.common.exception.RequestError
 import calebxzhou.rdi.common.util.sha1
 import io.ktor.client.request.get
+import io.ktor.client.request.post
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.setBody
+import io.ktor.server.auth.Authentication
+import calebxzau.rdi.server.account.accountJwt
+import calebxzau.rdi.server.account.TestAccountJwt
 import io.ktor.client.request.head
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsBytes
@@ -30,6 +36,28 @@ class LauncherMigrationTest {
     @AfterTest
     fun cleanUp() {
         libs.deleteRecursively()
+    }
+
+    @Test
+    fun `old login only offers an upgrade and account writes are closed`() = testApplication {
+        application {
+            install(Authentication) { accountJwt(TestAccountJwt.verifier()) { error("Unexpected account lookup") } }
+            routing { playerRoutes() }
+        }
+        val login = client.post("/player/login") {
+            bearerAuth("expired")
+            setBody("unparseable request")
+        }
+        assertEquals(HttpStatusCode.OK, login.status)
+        assertEquals(null, login.headers["jwt"])
+        assertEquals(null, login.headers["Location"])
+        assertEquals(
+            """{"code":-1,"msg":"当前启动器版本过旧，请等待更新完成后重启启动器。若无法自动更新，请下载最新版覆盖安装到原目录。","data":null}""",
+            login.bodyAsText(),
+        )
+        for (route in listOf("jwt", "dm-ticket", "register", "reset-pwd/msa", "bind-ms", "skin")) {
+            assertEquals(HttpStatusCode.NotFound, client.post("/player/$route").status)
+        }
     }
 
     @Test
@@ -86,6 +114,7 @@ class LauncherMigrationTest {
 
         assertEquals(hash, data("/update/updater/hash"))
         assertContentEquals(blob, client.get("/update/updater").bodyAsBytes())
+        assertContentEquals(blob, client.get("/update/updater") { bearerAuth("expired") }.bodyAsBytes())
         assertEquals(core.sha1, data("/update/mc/1.19.2-forge/hash"))
         assertEquals("core", client.get("/update/mc/1.19.2-forge").bodyAsText())
     }

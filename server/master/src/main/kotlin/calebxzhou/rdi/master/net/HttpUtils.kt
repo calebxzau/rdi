@@ -12,7 +12,7 @@ import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.application.*
 import io.ktor.server.auth.*
-import io.ktor.server.auth.jwt.*
+import calebxzau.rdi.server.account.AccountPrincipal
 import io.ktor.server.plugins.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
@@ -67,18 +67,15 @@ infix fun Parameters.got(param: String): String {
     return this[param] ?: throw ParamError("参数不全")
 }
 
+private val ApplicationCall.account: AccountPrincipal
+    get() = principal<AccountPrincipal>() ?: throw AuthError("账密错")
+
 val ApplicationCall.uid: ObjectId
-    get() {
-        principal<JWTPrincipal>()?.let { jwt ->
-            val uid = jwt.payload.getClaim("uid").asString()
-            if (!uid.isNullOrBlank()) {
-                return runCatching { ObjectId(uid) }.getOrElse {
-                    throw AuthError("认证信息无效")
-                }
-            }
-        }
-        throw AuthError("账密错")
-    }
+    get() = account.legacyOid
+
+val ApplicationCall.accountUuid
+    get() = account.uuid
+
 val RoutingContext.uid
     get() = call.uid
 

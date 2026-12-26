@@ -5,9 +5,7 @@ import calebxzhou.rdi.common.DEBUG
 import calebxzhou.rdi.common.json
 import calebxzhou.rdi.common.model.Host
 import calebxzhou.rdi.common.model.HostStatus
-import calebxzhou.rdi.common.model.RAccount
 import calebxzhou.rdi.common.service.McServerPinger
-import calebxzhou.rdi.common.util.objectId
 import calebxzhou.rdi.master.model.RGlobalPlayerList
 import calebxzhou.rdi.master.service.DockerService
 import calebxzhou.rdi.master.service.ModpackService
@@ -210,14 +208,8 @@ object HostPresenceService {
                 host.fetchOnlinePlayersNow()
             } catch (cancel: KxCancellationException) {
                 throw cancel
-            }.mapNotNull {
-                if (it == ObjectId("000000000000000000000000")) {
-                    RAccount.DEFAULT
-                } else {
-                    PlayerService.getById(it)
-                }
             }
-            lgr.info { "${host.name}在线：${onlinePlayers.map { it.name }}" }
+            lgr.info { "${host.name}在线：$onlinePlayers" }
             if (onlinePlayers.isEmpty()) {
                 if (forceStop) {
                     clearShutFlag(host._id)
@@ -250,16 +242,24 @@ object HostPresenceService {
             val players = McServerPinger.ping(port, timeoutMillis = 1_000).players
             val playerIds = players?.let { players ->
                 lgr.info { "get online players for ${this.name} = $players" }
-                players.sample.map { UUID.fromString(it.id).objectId }
+                resolveOnlinePlayers(players.sample.mapNotNull { it.id })
             } ?: emptyList()
             onlinePlayersCache[_id] = OnlinePlayersCacheEntry(playerIds, System.currentTimeMillis())
             playerIds
         } catch (cancel: KxCancellationException) {
             throw cancel
         } catch (t: Throwable) {
-            lgr.warn { "Failed to ping host ${this._id}: ${t.message}" }
-            emptyList()
+            lgr.warn(t) { "Failed to read online players for host ${this._id}" }
+            onlinePlayersCache[_id]?.playerIds.orEmpty()
         }
+    }
+
+    internal suspend fun resolveOnlinePlayers(ids: List<String>): List<ObjectId> {
+        val uuids = ids.mapNotNull { id ->
+            runCatching { UUID.fromString(id) }.getOrNull()?.takeIf { it.toString().equals(id, ignoreCase = true) }
+        }.distinct()
+        val accounts = PlayerService.getByUuids(uuids).associateBy { it.uuid }
+        return uuids.mapNotNull { accounts[it]?._id }
     }
 
     internal fun Host.refreshOnlinePlayersInBackground() {

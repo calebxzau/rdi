@@ -37,20 +37,7 @@ data class PostgresConfig(
 
 @Serializable
 data class JwtConfig(
-    val secret: String = "change-me",
-    val issuer: String = "rdi",
-    val audience: String = "rdi-clients",
-    val realm: String = "RDI",
-    val expiresInSeconds: Long = 7 * 24 * 3600, // default 7 days
-)
-
-/** Ed25519 key that signs DM tickets; `privateKey` is base64 PKCS#8 DER. */
-@Serializable
-data class DmTicketConfig(
-    val keyId: String = "1",
-    val privateKey: String = "",
-    /** Read at login. Controls only the launcher's automatic DM host list refresh. */
-    val listEnabled: Boolean = true,
+    val publicKeys: Map<String, String> = emptyMap(),
 )
 
 @Serializable
@@ -91,28 +78,6 @@ data class StorageConfig(
 )
 
 @Serializable
-data class ImapConfig(
-    val enabled: Boolean = false,
-    val host: String = "",
-    val port: Int = 993,
-    val username: String = "",
-    val password: String = "",
-    val folder: String = "INBOX",
-    val ssl: Boolean = true,
-    val startTls: Boolean = false,
-    val connectionTimeoutMillis: Int = 10000,
-    val timeoutMillis: Int = 10000,
-    val pollIntervalSeconds: Int = 5,
-    val operationSubject: String = "rdi-opr",
-    val markAsSeenAfterHandle: Boolean = true
-)
-
-@Serializable
-data class EmailConfig(
-    val imap: ImapConfig = ImapConfig()
-)
-
-@Serializable
 data class GameNodeRuleConfig(
     val id: Int,
     val name: String,
@@ -141,9 +106,7 @@ data class AppConfig(
     val apiKey: ApiKeyConfig = ApiKeyConfig(),
     val download: DownloadConfig = DownloadConfig(),
     val jwt: JwtConfig = JwtConfig(),
-    val dmTicket: DmTicketConfig = DmTicketConfig(),
     val storage: StorageConfig = StorageConfig(),
-    val email: EmailConfig = EmailConfig(),
     val gameNode: GameNodeConfig = GameNodeConfig(),
 ) {
     companion object {
