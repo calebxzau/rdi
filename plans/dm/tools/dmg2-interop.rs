@@ -13,23 +13,100 @@ use rdi_dm::{
     wire::Version,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    sync::{Barrier, Notify, mpsc},
+    task::JoinSet,
     time::timeout,
 };
+use tracing::{
+    Event, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, filter::LevelFilter, layer::Context, prelude::*};
 use uuid::{Uuid, uuid};
 
 const HOST: Uuid = uuid!("018f1234-5678-7abc-8000-0123456789ab");
 const CLAIM: Uuid = uuid!("018f1234-5678-7abc-8000-0123456789cd");
 const CYCLE: Uuid = uuid!("018f1234-5678-7abc-8000-0123456789ef");
+const VISITORS: usize = 8;
+const UP: usize = 1 << 20;
+const DOWN: usize = 512 << 10;
+
+#[derive(Clone, Default)]
+struct Traffic(Arc<Mutex<BTreeMap<(Uuid, u64), (u64, u64)>>>);
 
 #[derive(Default)]
-struct Source(AtomicU8);
+struct RelayEvent {
+    session: Option<Uuid>,
+    connection: u64,
+    to_host: u64,
+    to_guest: u64,
+}
+
+impl Visit for RelayEvent {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "connection" => self.connection = value,
+            "to_host" => self.to_host = value,
+            "to_guest" => self.to_guest = value,
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "session" {
+            self.session = Some(format!("{value:?}").parse().unwrap());
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Traffic {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        if event.metadata().fields().field("to_host").is_none() {
+            return;
+        }
+        let mut relay = RelayEvent::default();
+        event.record(&mut relay);
+        let key = (relay.session.unwrap(), relay.connection);
+        assert!(
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key, (relay.to_host, relay.to_guest))
+                .is_none()
+        );
+    }
+}
+
+impl Traffic {
+    fn check(&self, session: Uuid) {
+        let records = self.0.lock().unwrap();
+        let relays: Vec<_> = records
+            .iter()
+            .filter(|((id, _), _)| *id == session)
+            .collect();
+        assert_eq!(relays.len(), VISITORS);
+        // The gateway includes the eight-byte login handshake, the visitor ID
+        // and one byte in each direction sent after new visitors are rejected.
+        for (_, counters) in &relays {
+            assert_eq!(**counters, ((UP + 10) as u64, (DOWN + 1) as u64));
+        }
+        println!(
+            "PASS 1 host + {VISITORS} simultaneous visitors, gateway counters to_host={} to_guest={}",
+            (UP + 10) * VISITORS,
+            (DOWN + 1) * VISITORS
+        );
+    }
+}
+
+#[derive(Clone, Default)]
+struct Source(Arc<AtomicU8>);
 impl RegistrationSource for Source {
     async fn ticket(&self, host: Uuid) -> Result<String, RegistrationError> {
         assert_eq!(host, HOST);
@@ -46,7 +123,12 @@ impl RegistrationSource for Source {
     }
 }
 
-async fn master(listener: TcpListener, registrations: Arc<Mutex<Vec<Value>>>, synced: Arc<Notify>) {
+async fn master(
+    listener: TcpListener,
+    registrations: Arc<Mutex<Vec<Value>>>,
+    synced: Arc<Notify>,
+    offline: mpsc::UnboundedSender<Uuid>,
+) {
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -79,7 +161,7 @@ async fn master(listener: TcpListener, registrations: Arc<Mutex<Vec<Value>>>, sy
                         status = "503 Service Unavailable";
                         json!(null)
                     }
-                    4 => json!({"allowed": false, "refusal": "notOwner"}),
+                    5 => json!({"allowed": false, "refusal": "notOwner"}),
                     _ => json!({"allowed": true}),
                 }
             }
@@ -94,6 +176,12 @@ async fn master(listener: TcpListener, registrations: Arc<Mutex<Vec<Value>>>, sy
         stream.write_all(message.as_bytes()).await.unwrap();
         if path == "/gateway/sessions" {
             synced.notify_one();
+        }
+        if method == "DELETE" {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            offline
+                .send(serde_json::from_value(body["sessionId"].clone()).unwrap())
+                .unwrap();
         }
     }
 }
@@ -113,16 +201,21 @@ async fn start_gateway(
     task
 }
 
+fn handshake(port: u16) -> Vec<u8> {
+    // Login handshake, protocol 767, empty hostname and the logical port.
+    let mut bytes = vec![7, 0, 0xff, 0x05, 0];
+    bytes.extend(port.to_be_bytes());
+    bytes.push(2);
+    bytes
+}
+
 async fn guest(
     gateway: std::net::SocketAddr,
     game: &TcpListener,
     port: u16,
 ) -> (TcpStream, TcpStream) {
     let mut guest = TcpStream::connect(gateway).await.unwrap();
-    // Login handshake, protocol 767, empty hostname and the logical port.
-    let mut bytes = vec![7, 0, 0xff, 0x05, 0];
-    bytes.extend(port.to_be_bytes());
-    bytes.push(2);
+    let mut bytes = handshake(port);
     bytes.extend(b"payload");
     guest.write_all(&bytes).await.unwrap();
     let (mut local, _) = game.accept().await.unwrap();
@@ -130,6 +223,119 @@ async fn guest(
     local.read_exact(&mut got).await.unwrap();
     assert_eq!(got, bytes);
     (guest, local)
+}
+
+async fn assert_eof(stream: &mut TcpStream) {
+    let mut byte = [0];
+    match stream.read(&mut byte).await {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected closed stream, got {other:?}"),
+    }
+}
+
+async fn reject_stale(gateway: std::net::SocketAddr, game: &TcpListener, old: Ready) {
+    let mut data = TcpStream::connect(gateway).await.unwrap();
+    let mut frame = Vec::from(*b"DMG2\x02");
+    frame.extend_from_slice(old.session_id.as_bytes());
+    frame.extend_from_slice(&1u64.to_be_bytes());
+    data.write_all(&frame).await.unwrap();
+    assert_eof(&mut data).await;
+    let mut guest = TcpStream::connect(gateway).await.unwrap();
+    guest
+        .write_all(&handshake(old.game_port.get()))
+        .await
+        .unwrap();
+    assert_eof(&mut guest).await;
+    assert!(
+        timeout(Duration::from_millis(50), game.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn stress(
+    gateway: std::net::SocketAddr,
+    game: &TcpListener,
+    tunnel: &Tunnel,
+    ready: Ready,
+) -> Vec<(TcpStream, TcpStream)> {
+    let mut guests = Vec::new();
+    for id in 0..VISITORS {
+        let mut stream = TcpStream::connect(gateway).await.unwrap();
+        let mut frame = handshake(ready.game_port.get());
+        frame.push(id as u8);
+        stream.write_all(&frame).await.unwrap();
+        guests.push(Some(stream));
+    }
+    let barrier = Arc::new(Barrier::new(VISITORS + 1));
+    let mut relays = JoinSet::new();
+    for _ in 0..VISITORS {
+        let (mut local, _) = game.accept().await.unwrap();
+        let mut header = [0; 9];
+        local.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..8], handshake(ready.game_port.get()));
+        let id = header[8];
+        let mut guest = guests[id as usize].take().unwrap();
+        let start = barrier.clone();
+        relays.spawn(async move {
+            let to_host = vec![id; UP / 2];
+            let to_guest = vec![255 - id; DOWN / 2];
+            let mut received_host = vec![0; UP / 2];
+            let mut received_guest = vec![0; DOWN / 2];
+            let (mut gr, mut gw) = guest.split();
+            let (mut lr, mut lw) = local.split();
+            for half in 0..2 {
+                start.wait().await;
+                tokio::try_join!(
+                    gw.write_all(&to_host),
+                    lw.write_all(&to_guest),
+                    lr.read_exact(&mut received_host),
+                    gr.read_exact(&mut received_guest),
+                )
+                .unwrap();
+                assert_eq!(received_host, to_host);
+                assert_eq!(received_guest, to_guest);
+                received_host.fill(0);
+                received_guest.fill(0);
+                if half == 0 {
+                    start.wait().await;
+                }
+            }
+            (guest, local)
+        });
+    }
+    barrier.wait().await;
+    // All eight pairs finish their first half before the save gate closes.
+    // Release the second half only after rejecting the late guest.
+    barrier.wait().await;
+    tunnel.stop_accepting_visitors();
+    let mut late = TcpStream::connect(gateway).await.unwrap();
+    late.write_all(&handshake(ready.game_port.get()))
+        .await
+        .unwrap();
+    assert_eof(&mut late).await;
+    assert!(tunnel.is_ready(ready.session_id));
+    barrier.wait().await;
+    let mut active = Vec::new();
+    while let Some(pair) = relays.join_next().await {
+        let (mut guest, mut local) = pair.unwrap();
+        guest.write_u8(0x55).await.unwrap();
+        local.write_u8(0xaa).await.unwrap();
+        assert_eq!(local.read_u8().await.unwrap(), 0x55);
+        assert_eq!(guest.read_u8().await.unwrap(), 0xaa);
+        active.push((guest, local));
+    }
+    assert_eq!(active.len(), VISITORS);
+    assert!(
+        timeout(Duration::from_millis(50), game.accept())
+            .await
+            .is_err()
+    );
+    println!(
+        "PASS leaving during eight full-duplex transfers, late visitor rejected, all existing connections usable"
+    );
+    active
 }
 
 async fn ready(status: &mut tokio::sync::watch::Receiver<TunnelStatus>) -> Ready {
@@ -143,12 +349,18 @@ async fn ready(status: &mut tokio::sync::watch::Receiver<TunnelStatus>) -> Ready
     ready
 }
 
-async fn check() {
+async fn check(traffic: Traffic) {
     let registrations = Arc::new(Mutex::new(Vec::new()));
     let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let master_addr = server.local_addr().unwrap();
     let synced = Arc::new(Notify::new());
-    let requests = tokio::spawn(master(server, registrations.clone(), synced.clone()));
+    let (offline, mut departures) = mpsc::unbounded_channel();
+    let requests = tokio::spawn(master(
+        server,
+        registrations.clone(),
+        synced.clone(),
+        offline,
+    ));
     let addr = TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap()
@@ -166,7 +378,8 @@ async fn check() {
         },
         fallback: None,
     };
-    let tunnel = tunnel::spawn(config, Source::default());
+    let source = Source::default();
+    let tunnel = tunnel::spawn(config.clone(), source.clone());
     let mut status = tunnel.status();
     let first_ready = ready(&mut status).await;
     // The gateway can defer registration until its initial snapshot is committed.
@@ -203,12 +416,42 @@ async fn check() {
     let second_ready = ready(&mut status).await;
     assert_ne!(second_ready.session_id, first_ready.session_id);
     assert!(second_ready.base.sequence > first_ready.base.sequence);
-    let (mut guest, mut local) = guest(addr, &game, second_ready.game_port.get()).await;
+    let guests = stress(addr, &game, &tunnel, second_ready).await;
+    let start = Instant::now();
+    tunnel.shutdown().await.unwrap();
+    for (mut guest, mut local) in guests {
+        assert_eof(&mut guest).await;
+        assert_eof(&mut local).await;
+    }
+    assert_eq!(departures.recv().await.unwrap(), second_ready.session_id);
+    assert!(matches!(*status.borrow(), TunnelStatus::Stopped));
+    traffic.check(second_ready.session_id);
+    println!(
+        "PASS 8 guest connections released and offline acknowledged in {} ms",
+        start.elapsed().as_millis()
+    );
+
+    let replacement = tunnel::spawn(
+        TunnelConfig {
+            claim_id: None,
+            ..config
+        },
+        source,
+    );
+    let mut status = replacement.status();
+    let current = ready(&mut status).await;
+    assert_ne!(current.session_id, second_ready.session_id);
+    assert_ne!(current.game_port, second_ready.game_port);
+    assert!(!replacement.is_ready(second_ready.session_id));
+    reject_stale(addr, &game, second_ready).await;
+    let (mut guest, mut local) = guest(addr, &game, current.game_port.get()).await;
     local.write_all(b"new").await.unwrap();
     let mut answer = [0; 3];
     guest.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"new");
-    println!("PASS gateway restart, original guest cleanup, role 1, new session rejoin");
+    println!(
+        "PASS restart, orderly re-registration, stale data and guest rejection, new session rejoin"
+    );
     second.abort();
     assert!(second.await.unwrap_err().is_cancelled());
     let third = start_gateway(addr, master_addr, &synced).await;
@@ -221,11 +464,11 @@ async fn check() {
         end,
         TunnelStatus::Terminal(TerminalFailure::TakenOver)
     ));
-    tunnel.shutdown().await.unwrap();
+    replacement.shutdown().await.unwrap();
     third.abort();
     assert!(third.await.unwrap_err().is_cancelled());
     let regs = registrations.lock().unwrap();
-    assert_eq!(regs.len(), 4);
+    assert_eq!(regs.len(), 5);
     let mut previous = 0;
     for (i, reg) in regs.iter().enumerate() {
         let sequence = reg["base"]["sequence"].as_u64().unwrap();
@@ -240,13 +483,20 @@ async fn check() {
         );
     }
     println!(
-        "PASS 4 registrations with fresh tickets and bases, no claims after first READY, NOT_OWNER terminal"
+        "PASS 5 registrations with fresh tickets and bases, no claims after first READY, NOT_OWNER terminal"
     );
     requests.abort();
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_target(false).init();
-    timeout(Duration::from_secs(30), check()).await.unwrap();
+    let traffic = Traffic::default();
+    tracing_subscriber::registry()
+        .with(LevelFilter::INFO)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(traffic.clone())
+        .init();
+    timeout(Duration::from_secs(45), check(traffic))
+        .await
+        .unwrap();
 }
