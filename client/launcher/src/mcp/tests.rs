@@ -56,7 +56,6 @@ pub(crate) fn context_with_ui() -> (tools::Context, FakeUi) {
         // Never created here; a test that installs something points it at its own folder.
         versions: std::env::temp_dir().join(format!("rdi-mcp-missing-{}", uuid::Uuid::now_v7())).join("versions"),
         java: || crate::java_runtime::State::Searching,
-        game: game::Forwarder::new(),
         // Never created here either; draft tests point it at their own folder.
         drafts: crate::upload::drafts::Drafts::new(std::env::temp_dir().join(format!("rdi-mcp-drafts-{}", uuid::Uuid::now_v7()))),
         agent: Default::default(),
@@ -874,19 +873,19 @@ fn tasks_can_be_listed_read_and_cancelled() {
 
 // ---- M3: game tools ----
 
-/// Real loopback Hello, ready event, JSON-RPC and binary image replies.
+/// Loopback game API. No MCP envelopes or tool descriptions on the socket.
 fn ready_game(runtime: &tokio::runtime::Runtime, sessions: &crate::play::Sessions, title: &str, log: Arc<Mutex<Vec<Value>>>) -> String {
     use crate::ipc::wire::{Codec, Meta, Packet, decode, encode, frame_len};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let id = sessions.admit_room(title, &format!("pack_{title}"), false).unwrap().unwrap();
     let port = runtime.block_on(sessions.test_ipc(&id));
     let hello = json!({"instanceId":id, "pid":42, "mcVersion":"1.21.1", "loader":"neoforge",
-        "coreVersion":"test", "features":["lifecycle.v1","mcp.v1","screenshot.v1"]});
+        "coreVersion":"test", "features":["lifecycle.v1","game.v1","screenshot.v1"]});
     runtime.spawn(async move {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let json = Meta { codec: Codec::Json, more: false };
         let hello = Packet::Hello { version: 1, json: hello.to_string() };
-        let ready = Packet::Event { topic: "lifecycle.ready".into(), meta: json, body: br#"{"mcp":true}"#.to_vec() };
+        let ready = Packet::Event { topic: "lifecycle.ready".into(), meta: json, body: br#"{"operations":["screen.get","screen.click","screenshot.capture","command.execute","unknown.injected"]}"#.to_vec() };
         for packet in [hello, ready] { stream.write_all(&encode(&packet).unwrap()).await.unwrap(); }
         while let Ok(size) = stream.read_u32().await {
             let len = frame_len(size.to_be_bytes()).unwrap();
@@ -905,14 +904,19 @@ fn ready_game(runtime: &tokio::runtime::Runtime, sessions: &crate::play::Session
                 image.extend_from_slice(b"\x89PNG\r\n\x1a\n");
                 (Meta { codec: Codec::JsonBin, more: false }, image)
             } else {
-                assert_eq!(method, "mcp.call");
-                log.lock().unwrap().push(request.clone());
-                let result = match (request["method"].as_str(), request["params"]["name"].as_str()) {
-                    (Some("tools/list"), _) => json!({"result":{"tools":[{"name":"screen_read","description":"Read the screen","inputSchema":{"type":"object"}}]}}),
-                    (Some("tools/call"), Some("command")) => json!({"result":{"content":[{"type":"text","text":"Unknown command"}],"isError":true}}),
-                    _ => json!({"error":{"code":-32602,"message":"unknown tool: nope"}}),
-                };
-                (json, serde_json::to_vec(&result).unwrap())
+                log.lock().unwrap().push(json!({"method":method,"params":request}));
+                match method.as_str() {
+                    "command.execute" => {
+                        let code = if request["command"] == "slow" { "TIMEOUT" } else { "EXECUTION_FAILED" };
+                        let err = Packet::RpcErr { req_id, code: code.into(), message: "Unknown command".into() };
+                        stream.write_all(&encode(&err).unwrap()).await.unwrap();
+                        continue;
+                    }
+                    "screen.get" | "screen.click" => (json, serde_json::to_vec(&json!({
+                        "version":17, "screen":"TitleScreen","title":"Test","guiWidth":800,"guiHeight":600,"guiScale":2.0,"widgets":[]
+                    })).unwrap()),
+                    _ => panic!("unexpected IPC method {method}"),
+                }
             };
             stream.write_all(&encode(&Packet::RpcResp { req_id, meta, body }).unwrap()).await.unwrap();
         }
@@ -948,7 +952,8 @@ fn game_tools_pick_the_ready_session() {
     assert!(!error, "{tools}");
     assert_eq!(tools["session"], one.as_str());
     assert_eq!(tools["tools"][0]["name"], "screen_read");
-    assert_eq!(seen.lock().unwrap()[0]["method"], "tools/list");
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 4);
+    assert!(seen.lock().unwrap().is_empty(), "discovery must be local");
 
     let two = ready_game(&runtime, &context.sessions, "丙", seen.clone());
     let (error, message) = call(&context, &runtime, "game_tool_list", json!({}));
@@ -964,25 +969,25 @@ fn game_tools_pick_the_ready_session() {
 }
 
 #[test]
-fn game_call_returns_the_game_result_unchanged() {
+fn game_call_uses_concrete_operations_and_passes_through_images() {
     let runtime = runtime();
     let (context, _) = context_with_ui();
     let seen = Arc::new(Mutex::new(Vec::new()));
     ready_game(&runtime, &context.sessions, "甲", seen.clone());
 
-    let image = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "screenshot", "arguments": {"scale": 0.5}}))).unwrap();
+    let image = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "screenshot", "arguments": {}}))).unwrap();
     assert_eq!(image, json!({"content": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}], "isError": false}));
     let request = seen.lock().unwrap().last().cloned().unwrap();
     assert_eq!(request["method"], "screenshot.capture");
-    assert_eq!(request["params"], json!({"scale": 0.5}));
+    assert_eq!(request["params"], json!({}));
 
-    let failed = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "command"}))).unwrap();
+    let failed = runtime.block_on(tools::call(&context, "game_tool_call", &json!({"tool": "command", "arguments":{"command":"unknown"}}))).unwrap();
     assert_eq!(failed["isError"], true);
-    assert_eq!(failed["content"][0]["text"], "Unknown command");
-    assert_eq!(seen.lock().unwrap().last().unwrap()["params"]["arguments"], json!({}));
+    assert!(failed["content"][0]["text"].as_str().unwrap().contains("Unknown command"), "{failed}");
+    assert_eq!(seen.lock().unwrap().last().unwrap()["params"], json!({"command":"unknown"}));
 
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "nope"}));
-    assert_eq!((error, message), (true, json!("游戏返回错误：unknown tool: nope")));
+    assert_eq!((error, message), (true, json!("Unknown game tool: nope")));
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({"tool": "screenshot", "arguments": [1]}));
     assert_eq!((error, message), (true, json!("参数arguments必须是对象")));
     let (error, message) = call(&context, &runtime, "game_tool_call", json!({}));

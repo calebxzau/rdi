@@ -1,19 +1,23 @@
-//! Forward JSON-RPC over the registered game's IPC connection. Only the outer MCP
-//! response needs a Base64 image. No per-game HTTP listener is required.
-use crate::ipc::{
-    Session,
-    wire::{Codec, split_json_bin},
-};
-use anyhow::{Context as _, Result, bail, ensure};
+//! Launcher-owned game tools. The game supplies data and executes concrete operations.
+pub(super) mod catalog;
+mod format;
+
+use super::protocol;
+use crate::game::GameClient;
+use crate::ipc::{Session, wire::Codec};
+use anyhow::{Result, ensure};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(30);
-
 pub(super) async fn dm_status(link: &Session) -> Result<Value> {
     let (codec, body) = link
-        .call("dm.query", Codec::Json, b"{}".to_vec(), Duration::from_secs(2))
+        .call(
+            "dm.query",
+            Codec::Json,
+            b"{}".to_vec(),
+            Duration::from_secs(2),
+        )
         .await?;
     ensure!(codec == Codec::Json, "房间状态格式无效");
     let status: Value = serde_json::from_slice(&body)?;
@@ -24,44 +28,59 @@ pub(super) async fn dm_status(link: &Session) -> Result<Value> {
     Ok(status)
 }
 
-#[derive(Clone, Default)]
-pub struct Forwarder;
+pub(super) fn tools(link: &Session) -> Vec<&'static Value> {
+    catalog::supported(link)
+}
 
-impl Forwarder {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub async fn request(&self, link: &Session, method: &str, params: Value) -> Result<Value> {
-        if method == "tools/call" && params["name"] == "screenshot" {
-            ensure!(link.supports("screenshot.v1"), "游戏不支持截图");
-            let (codec, body) = link
-                .call(
-                    "screenshot.capture",
-                    Codec::Json,
-                    serde_json::to_vec(&params["arguments"])?,
-                    TIMEOUT,
-                )
-                .await?;
-            ensure!(codec == Codec::JsonBin, "游戏截图格式无效");
-            let (meta, data) = split_json_bin(&body)?;
-            let info: Value = serde_json::from_str(meta)?;
-            ensure!(
-                info["mimeType"] == "image/png" && data.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "游戏截图不是PNG"
+pub(super) async fn execute(client: GameClient<'_>, tool: &str, args: &Value) -> Result<Value> {
+    let route = catalog::find(tool)?;
+    route.validate(args)?;
+    let text = match route.tool {
+        "screenshot" => {
+            let png = client.screenshot().await?;
+            let scale = args["scale"].as_f64().unwrap_or(1.0);
+            let data = tokio::task::spawn_blocking(move || encode_screenshot(png, scale)).await??;
+            return Ok(
+                json!({"content":[{"type":"image","data":data,"mimeType":"image/png"}],"isError":false}),
             );
-            let data = base64::engine::general_purpose::STANDARD.encode(data);
-            return Ok(json!({"content":[{"type":"image","data":data,"mimeType":"image/png"}],"isError":false}));
         }
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let (codec, body) = link
-            .call("mcp.call", Codec::Json, serde_json::to_vec(&request)?, TIMEOUT)
-            .await?;
-        ensure!(codec == Codec::Json, "游戏的回应格式无效");
-        let answer: Value = serde_json::from_slice(&body).context("游戏的回应无法读取")?;
-        if let Some(error) = answer.get("error") {
-            bail!("游戏返回错误：{}", error["message"].as_str().unwrap_or("未知错误"));
+        "recipe" | "recipe_tree" => client.recipes(route.tool, args).await?,
+        "res_id_resolve" => client.resolve_resource(args).await?,
+        _ => {
+            let data = client.request(route.method, args).await.map_err(|error| {
+                let reason = error.to_string();
+                if !route.read_only()
+                    && (reason.contains("TIMEOUT") || reason.contains("connection closed"))
+                {
+                    error.context("Operation outcome unknown. Check game state before repeating it")
+                } else {
+                    error
+                }
+            })?;
+            format::render(route.tool, &data)?
         }
-        answer.get("result").cloned().context("游戏的回应缺少结果")
+    };
+    Ok(protocol::text_result(text, false))
+}
+
+fn encode_screenshot(mut png: Vec<u8>, scale: f64) -> Result<String> {
+    if scale < 1.0 {
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(&png), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let frame = reader.decode()?;
+        let dim = |v| ((v as f64 * scale).round() as u32).max(1);
+        let small = frame.resize_exact(
+            dim(frame.width()),
+            dim(frame.height()),
+            image::imageops::FilterType::Triangle,
+        );
+        png.clear();
+        small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
     }
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }

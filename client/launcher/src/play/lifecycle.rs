@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(super) struct Lifecycle {
     pub link: Option<Session>,
+    pub game_cache: Option<std::sync::Arc<crate::game::Cache>>,
     pub stop: Option<oneshot::Sender<()>>,
     pub forced: bool,
     pub window: Vec<String>,
@@ -194,11 +195,14 @@ impl Sessions {
                             }
                         });
                     }
+                    if status.closed {
+                        s.lifecycle.game_cache = None;
+                    }
                     s.ai = if status.closed || !status.responsive {
                         GameAi::Disconnected
                     } else if !status.ready {
                         GameAi::Waiting
-                    } else if status.mcp && link.supports("mcp.v1") {
+                    } else if !status.operations.is_empty() && link.supports("game.v1") {
                         GameAi::Ready
                     } else {
                         GameAi::Unsupported
@@ -249,6 +253,13 @@ impl Sessions {
             .find(|s| s.id == id && s.alive() && !s.stop_requested)
             .context("游戏已结束或正在退出")?;
         s.lifecycle.link.clone().context("游戏通信尚未就绪")
+    }
+
+    pub(crate) fn game_cache(&self, id: &str) -> Result<std::sync::Arc<crate::game::Cache>> {
+        let mut inner = self.0.lock().unwrap();
+        let s = inner.list.iter_mut().find(|s| s.id == id && s.alive() && !s.stop_requested && s.ai == GameAi::Ready)
+            .context("游戏通信已断开")?;
+        Ok(s.lifecycle.game_cache.get_or_insert_with(Default::default).clone())
     }
 
     pub fn begin_close(&self) {

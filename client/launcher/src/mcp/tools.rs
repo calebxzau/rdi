@@ -5,7 +5,7 @@
 use super::bridge::Bridge;
 use super::protocol::{self, RpcError};
 use crate::play::room::Entered;
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 pub const NOT_SIGNED_IN: &str = "请先在启动器登录";
@@ -26,7 +26,6 @@ pub struct Context {
     pub versions: std::path::PathBuf,
     /// The Java 25 search state (`java_runtime::state`); tests pass their own.
     pub java: fn() -> crate::java_runtime::State,
-    pub game: super::game::Forwarder,
     /// The upload draft of the upload tools (one at a time).
     pub drafts: crate::upload::drafts::Drafts,
     /// The agent behind the requests, for the title bar.
@@ -292,8 +291,10 @@ impl InternalOp {
     }
 }
 
-pub fn list() -> Value {
-    dispatch::public_tools()
+pub fn list(context: &Context) -> Value {
+    let mut list = dispatch::public_tools();
+    super::game::catalog::extend(&context.sessions, &mut list);
+    list
 }
 
 pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Value, RpcError> {
@@ -310,7 +311,7 @@ pub async fn call(context: &Context, name: &str, arguments: &Value) -> Result<Va
     }
     tracing::info!(tool = name, operation = ?op, "AI助手调用工具");
     Ok(match run_op(context, op, &args).await {
-        Ok(value) if op == InternalOp::GameToolCall => super::render::game_response(value),
+        Ok(value) if op == InternalOp::GameToolCall => value,
         Ok(value) => response(op, &args, &value),
         Err(error) => failed(op, &error),
     })
@@ -706,8 +707,7 @@ pub fn game_connection(sessions: &crate::play::Sessions, given: Option<&str>) ->
 
 async fn game_tools(context: &Context, arguments: &Value) -> Result<Value> {
     let (view, link) = game_connection(&context.sessions, optional_string(arguments, "session")?)?;
-    let result = context.game.request(&link, "tools/list", json!({})).await?;
-    Ok(json!({"session": view.id, "title": view.title, "tools": result.get("tools").cloned().unwrap_or_else(|| json!([]))}))
+    Ok(json!({"session": view.id, "title": view.title, "tools": super::game::tools(&link)}))
 }
 
 async fn game_call(context: &Context, arguments: &Value) -> Result<Value> {
@@ -719,9 +719,8 @@ async fn game_call(context: &Context, arguments: &Value) -> Result<Value> {
     };
     let (view, link) = game_connection(&context.sessions, optional_string(arguments, "session")?)?;
     tracing::info!(tool, session = %view.id, "AI助手调用游戏工具");
-    let result = context.game.request(&link, "tools/call", json!({"name": tool, "arguments": inner})).await?;
-    ensure!(result.is_object() && result.get("_meta").is_none_or(Value::is_object), "游戏返回的工具结果无效");
-    Ok(result)
+    let cache = context.sessions.game_cache(&view.id)?;
+    super::game::execute(crate::game::GameClient::new(&link, &cache), tool, &inner).await
 }
 
 async fn list_my_modpacks(context: &Context) -> Result<Value> {

@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 
 const FEATURES: &[&str] = &[
     "lifecycle.v1",
-    "mcp.v1",
+    "game.v1",
     "window.v1",
     "screenshot.v1",
     "dm.v1",

@@ -265,10 +265,6 @@ fn registered_tools_have_non_json_responses() {
     }
     let output = text("modpack_upload_draft_exec", json!({"exit_code":1,"stdout":"{\"n\":1}\n","stderr":"oops","truncated":true}));
     assert!(output.starts_with("The command failed with exit code 1.") && output.contains("truncated") && output.contains("{\"n\":1}\n") && output.ends_with("oops"));
-    let game = super::render::game_response(json!({"content":[{"type":"text","text":"{\"y\":20}"}],"structuredContent":{"y":20}}));
-    assert_eq!(game["content"].as_array().unwrap().len(), 1);
-    assert!(game["content"][0]["text"].as_str().unwrap().contains("y is 20"));
-    assert!(game.get("structuredContent").is_none());
 }
 
 #[test]

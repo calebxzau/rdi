@@ -827,4 +827,4 @@ fn upload_started(v: &Value) -> String {
 #[path = "prose.rs"]
 mod prose;
 use prose::*;
-pub(super) use prose::{failure,game_response};
+pub(super) use prose::{describe_arguments, failure};

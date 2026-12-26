@@ -35,7 +35,7 @@ pub(super) async fn write_packet(
 #[derive(Clone, Debug)]
 pub struct Status {
     pub ready: bool,
-    pub mcp: bool,
+    pub operations: Arc<[String]>,
     pub responsive: bool,
     pub closed: bool,
     pub progress: Option<Value>,
@@ -151,7 +151,7 @@ impl Session {
     ) -> Self {
         let status = Status {
             ready: false,
-            mcp: false,
+            operations: Arc::default(),
             responsive: true,
             closed: false,
             progress: None,
@@ -458,10 +458,21 @@ impl Session {
         ensure!(codec == Codec::Json, "invalid IPC lifecycle codec");
         let value: Value = serde_json::from_slice(body)?;
         ensure!(value.is_object(), "invalid IPC lifecycle event");
+        let operations = if topic == "lifecycle.ready" && self.supports("game.v1") {
+            let names: Vec<String> = serde_json::from_value(value["operations"].clone())
+                .context("invalid game operation list")?;
+            ensure!(names.len() <= 256, "too many game operations");
+            for name in &names {
+                validate_name(name)?;
+            }
+            Arc::from(names)
+        } else {
+            Arc::default()
+        };
         self.0.status.send_modify(|status| match topic {
             "lifecycle.ready" => {
                 status.ready = true;
-                status.mcp = self.supports("mcp.v1") && value["mcp"] == true;
+                status.operations = operations;
             }
             "lifecycle.state" => {
                 if value["state"] == "singleplayer"

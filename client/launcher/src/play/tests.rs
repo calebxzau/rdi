@@ -1,5 +1,7 @@
 use super::*;
 
+mod game_api;
+
 #[test]
 fn pack_removal_and_game_admission_exclude_each_other() {
     let sessions = Sessions::default();

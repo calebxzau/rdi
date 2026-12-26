@@ -25,7 +25,7 @@ async fn hello(server: &IpcServer, id: &str, pid: u32) -> TcpStream {
             json: serde_json::json!({
                 "instanceId": id, "pid": pid, "mcVersion": "1.21.1",
                 "loader": "neoforge", "coreVersion": "core",
-                "features": ["lifecycle.v1", "mcp.v1", "ignored"],
+                "features": ["lifecycle.v1", "game.v1", "ignored"],
             })
             .to_string(),
         },
@@ -70,10 +70,10 @@ async fn hello_waits_for_pid_and_binds_once() {
     let reply: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(
         reply["features"],
-        serde_json::json!(["lifecycle.v1", "mcp.v1"])
+        serde_json::json!(["lifecycle.v1", "game.v1"])
     );
     let session = timeout(LIMIT, receiver).await.unwrap().unwrap();
-    assert!(session.supports("mcp.v1"));
+    assert!(session.supports("game.v1"));
     assert!(!session.supports("ignored"));
     let _waiting = server.expect("other", "1.21.1", "neoforge").unwrap();
     server.set_pid("other", 42);
@@ -99,7 +99,7 @@ async fn lifecycle_events_survive_disconnect() {
     let (_server, session, mut stream) = connected().await;
     let mut status = session.events();
     for (topic, body) in [
-        ("lifecycle.ready", r#"{"mcp":true}"#),
+        ("lifecycle.ready", r#"{"operations":["player.get"]}"#),
         (
             "lifecycle.state",
             r#"{"state":"singleplayer","hosting":true}"#,
@@ -125,7 +125,8 @@ async fn lifecycle_events_survive_disconnect() {
         .await
         .unwrap()
         .unwrap();
-    assert!(last.ready && last.mcp && !last.responsive);
+    assert!(last.ready && !last.responsive);
+    assert_eq!(&*last.operations, &["player.get"]);
     assert_eq!(last.state.as_ref().unwrap()["hosting"], true);
     assert_eq!(last.progress.as_ref().unwrap()["sync"], "confirmed");
 }

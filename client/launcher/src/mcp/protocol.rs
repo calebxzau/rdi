@@ -197,7 +197,8 @@ impl<'a> Request<'a> {
             result["resultType"] = json!("complete");
             result["_meta"][SERVER] = server_info(version);
             if matches!(self.method, "server/discover" | "tools/list") {
-                result["ttlMs"] = json!(300_000);
+                // Connected games contribute methods dynamically.
+                result["ttlMs"] = json!(if self.method == "tools/list" { 0 } else { 300_000 });
                 result["cacheScope"] = json!("private");
             }
         }
@@ -209,7 +210,7 @@ fn server_info(version: &str) -> Value {
     json!({"name":"rdi-launcher","title":"RDI启动器","description":"Operate the RDI Minecraft launcher and the games it started.","version":version})
 }
 
-const INSTRUCTIONS: &str = "Tools of the RDI Minecraft launcher. Talk to the player in Chinese using 房间 (host), 整合包 (modpack) and 游戏 (game). Call launcher_status_get first. mod_catalog_query, mod_jar_inspect and standalone pixel_* tools need no sign-in; other tools use the signed-in account. For host creation, check host_query(action=creation_options) first and follow its returned DM or traditional host guide; never run /rdi host create for the player or fall back to a traditional host. For uploads, keep edits in the active draft and preserve the source export and shared cache. Ask for explicit player approval before large downloads, duplicate game launches, stopping/restarting games, migrating/recycling versions, host/member mutations, publishing or deleting versions. Follow task_get with after_event for async tasks and verify final state before claiming success.";
+const INSTRUCTIONS: &str = "Tools of the RDI Minecraft launcher. Talk to the player in Chinese using 房间 (host), 整合包 (modpack) and 游戏 (game). Call launcher_status_get first. Refresh tools/list when games change. Use game_tool_list for the selected session and game_tool_call if discovery is cached. mod_catalog_query, mod_jar_inspect and standalone pixel_* tools need no sign-in; other tools use the signed-in account. For host creation, check host_query(action=creation_options) first and follow its returned DM or traditional host guide; never run /rdi host create for the player or fall back to a traditional host. For uploads, keep edits in the active draft and preserve the source export and shared cache. Ask for explicit player approval before large downloads, duplicate game launches, stopping/restarting games, migrating/recycling versions, host/member mutations, publishing or deleting versions. Follow task_get with after_event for async tasks and verify final state before claiming success.";
 
 /// A tool result as MCP expects it: text content, optionally marked as an error.
 pub fn text_result(text: impl Into<String>, is_error: bool) -> Value {

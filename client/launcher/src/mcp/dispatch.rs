@@ -390,6 +390,9 @@ pub(super) enum ResolvedCall {
 /// Unknown tool and invalid request shape are protocol errors. Once the tool
 /// is selected, return actionable errors as tool results.
 pub(super) fn resolve(name: &str, args: &Value) -> Result<Result<ResolvedCall>, RpcError> {
+    if let Some(game_call) = super::game::catalog::resolve(name, args) {
+        return Ok(game_call);
+    }
     let tool = TOOLS
         .iter()
         .find(|t| t.name == name)

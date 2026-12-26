@@ -1,6 +1,6 @@
 //! Text for agents, independent of the player's UI language.
 use super::{list, s};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fmt::Write as _;
 
 pub(super) fn size(bytes: u64) -> String {
@@ -149,7 +149,7 @@ fn describe(value: &Value) -> String {
         other => other.to_string(),
     }
 }
-pub(super) fn describe_arguments(out: &mut String, schema: &Value) {
+pub(crate) fn describe_arguments(out: &mut String, schema: &Value) {
     let Some(fields) = schema["properties"].as_object() else {
         if schema.as_object().is_some_and(|m| m.len() > 1) {
             let _ = write!(out, "\n  Arguments: {}", describe(schema));
@@ -169,29 +169,4 @@ pub(super) fn describe_arguments(out: &mut String, schema: &Value) {
             let _ = write!(out, "\n  {key} is {}.", describe(value));
         }
     }
-}
-
-/// Preserve non-text content such as screenshots and the game's error flag.
-pub(crate) fn game_response(mut response: Value) -> Value {
-    let Some(object) = response.as_object_mut() else { return response };
-    let structured = object.remove("structuredContent");
-    let Some(blocks) = object.entry("content").or_insert_with(|| json!([])).as_array_mut() else {
-        return response;
-    };
-    let mut rendered = false;
-    for block in blocks.iter_mut() {
-        if block["type"] == "text" {
-            let text = s(&block["text"]);
-            if let Ok(value) = serde_json::from_str::<Value>(text)
-                && (value.is_array() || value.is_object())
-            {
-                rendered |= structured.as_ref() == Some(&value);
-                block["text"] = json!(format!("The game reported the following.\n{}", describe(&value)));
-            }
-        }
-    }
-    if !rendered && let Some(data) = structured {
-        blocks.push(json!({"type":"text","text":format!("The game reported the following.\n{}",describe(&data))}));
-    }
-    response
 }

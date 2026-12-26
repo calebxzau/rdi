@@ -84,7 +84,7 @@ fn discovery_and_initialization_share_one_catalog() {
     assert_eq!(legacy["result"], json!({"tools":list["result"]["tools"]}));
     for reply in [&discover, &list] {
         assert_eq!(reply["result"]["resultType"], "complete");
-        assert_eq!(reply["result"]["ttlMs"], 300000);
+        assert_eq!(reply["result"]["ttlMs"], if reply["result"]["tools"].is_array() { 0 } else { 300000 });
         assert_eq!(reply["result"]["cacheScope"], "private");
     }
     let status = rpc(&live, false, "tools/call", json!({"name":"launcher_status_get"}));
@@ -101,7 +101,7 @@ fn discovery_and_initialization_share_one_catalog() {
 #[test]
 fn all_help_examples_match_public_schemas_and_round_trip() {
     let live = Live::start();
-    let list = tools::list();
+    let list = tools::list(&live.controller.context);
     let mut names = HashSet::new();
     let mut ops = HashSet::new();
     for tool in dispatch::TOOLS {
@@ -200,13 +200,62 @@ fn retired_names_never_reach_a_handler() {
 }
 
 #[test]
+fn game_discovery_and_dispatch_are_scoped_to_the_live_session() {
+    let live = Live::start();
+    let sessions = &live.controller.context.sessions;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let one = ready_game(&live.runtime, sessions, "one", seen.clone());
+    for modern in [false, true] {
+        let result = rpc(&live, modern, "tools/list", json!({}));
+        let list = result["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 31 + 4);
+        let get = |name: &str| list.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(get("game_screen_get")["annotations"]["readOnlyHint"], true);
+        let control = get("game_screen_control");
+        assert_eq!(control["annotations"]["readOnlyHint"], false);
+        assert_eq!(control["inputSchema"]["properties"]["action"]["enum"], json!(["click","help"]));
+        if modern { assert_eq!(result["result"]["ttlMs"], 0); }
+    }
+    assert!(live.wire("game_screen_control", json!({"action":"help","topic":"click"}), false).contains("widget"));
+    live.wire("game_command_execute", json!({"command":"/rdi host create"}), true);
+    live.wire("game_tool_call", json!({"tool":"command","arguments":{"command":"rdi host create"}}), true);
+    live.wire("game_screen_control", json!({"action":"click","widget":1}), true);
+    live.wire("game_screen_control", json!({"action":"key","key":"Escape"}), true);
+    live.wire("game_screen_get", json!({"session":"bogus"}), true);
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(live.wire("game_screen_get", json!({}), false).contains("version 17"));
+
+    let others = Arc::new(Mutex::new(Vec::new()));
+    let two = ready_game(&live.runtime, sessions, "two", others.clone());
+    let click = json!({"version":17,"widget":1});
+    let mut args = click.clone();
+    args["action"] = json!("click");
+    let error = live.wire("game_screen_control", args.clone(), true);
+    assert!(error.contains(&one) && error.contains(&two), "{error}");
+    args["session"] = json!(two);
+    let direct = live.wire("game_screen_control", args, false);
+    let legacy = live.wire("game_tool_call", json!({"session":one,"tool":"screen_click","arguments":click}), false);
+    assert_eq!(direct, legacy);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap()[1], json!({"method":"screen.click","params":click}));
+    assert_eq!(*others.lock().unwrap(), vec![json!({"method":"screen.click","params":click})]);
+    let error = live.wire("game_command_execute", json!({"session":one,"command":"slow"}), true);
+    assert!(error.contains("outcome unknown"), "{error}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(others.lock().unwrap().len(), 1);
+    sessions.mark_exited(&one, None);
+    sessions.mark_exited(&two, None);
+    assert_eq!(rpc(&live, false, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 31);
+}
+
+#[test]
 fn errors_and_notifications_cannot_replay_game_operations() {
     for edition in [true, false] {
         let (ctx, _) = context_with_ui();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let live = Live::with_context(ctx);
         ready_game(&live.runtime, &live.controller.context.sessions, "test", seen.clone());
-        let call = json!({"name":"game_tool_call","arguments":{"tool":"command"}});
+        let call = json!({"name":"game_tool_call","arguments":{"tool":"command","arguments":{"command":"unknown"}}});
         let body = modern("tools/call", call.clone());
         for (k, v) in [
             ("Mcp-Name", ""),
@@ -258,7 +307,7 @@ fn errors_and_notifications_cannot_replay_game_operations() {
         );
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["method"], "tools/call");
+        assert_eq!(requests[0]["method"], "command.execute");
         assert_eq!(requests[1]["method"], "screenshot.capture");
     }
 }

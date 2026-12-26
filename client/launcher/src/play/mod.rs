@@ -556,6 +556,7 @@ impl Sessions {
             s.preparing = false;
             s.lifecycle.refresh();
             if let Some(server) = inner.server.get() { server.forget(id); }
+            s.lifecycle.game_cache = None;
             if let Some(link) = s.lifecycle.link.take() { link.close(); }
             let message = if s.lifecycle.forced && s.child.is_some() { Some("已强制结束".into()) } else { message };
             s.exit_message = s.lifecycle.exit_message(message);

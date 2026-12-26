@@ -235,7 +235,7 @@ pub async fn handle(context: &tools::Context, headers: &hyper::HeaderMap, body: 
     let result = match (request.edition, request.method) {
         (Legacy, "initialize") | (Modern, "server/discover") => Ok(request.discovery(&context.launcher_version)),
         (Legacy, "ping") => Ok(serde_json::json!({})),
-        (_, "tools/list") => Ok(tools::list()),
+        (_, "tools/list") => Ok(tools::list(context)),
         (_, "tools/call") => match params["name"].as_str() {
             Some(name) => {
                 let empty = serde_json::json!({});
