@@ -601,6 +601,16 @@ fn upload_target(out: &mut String, v: &Value) {
 
 /// The draft without its mod rows, as shown by default when polling.
 fn draft_summary(out: &mut String, v: &Value) {
+    if v["source"] == "v2" {
+        let _ = write!(out, "\nModpack V2 {} {}\n{}", s(&v["form"]["name"]), s(&v["form"]["version"]),
+            serde_norway::to_string(&v["v2"]).expect("V2 draft"));
+        problems_and_check(out, v);
+        if let Some(notice) = present(&v["notice"]) {
+            let _ = write!(out, "\n{notice}");
+        }
+        let _ = write!(out, "\nSingleplayer: {}", serde_norway::to_string(&v["tests"]["singleplayer"]).expect("V2 test"));
+        return;
+    }
     upload_target(out, v);
     catalog::fields(out, v, &["undo_available"]);
     let pack = &v["pack"];
@@ -764,7 +774,11 @@ fn draft(v: &Value, filter: Option<ModFilter>) -> String {
 fn checked(v: &Value) -> String {
     let mut out = format!("created draft_id={} {} (not uploaded)", s(&v["draft_id"]), draft_state(v));
     draft_summary(&mut out, v);
-    let _ = write!(out, "\n{UPLOAD_FLOW}");
+    if v["source"] == "v2" {
+        out.push_str("\nReview map candidates in action=analyze. Confirm original maps and the opening method in action=edit args.v2. Run action=test target=singleplayer before submission.");
+    } else {
+        let _ = write!(out, "\n{UPLOAD_FLOW}");
+    }
     if let Some(task) = present(&v["reading_task_id"]) {
         let _ = write!(out, "\nNext: task_get id={task}, then modpack_upload_draft_query action=get.");
     }
@@ -772,6 +786,9 @@ fn checked(v: &Value) -> String {
 }
 
 fn edited(v: &Value) -> String {
+    if v["source"] == "v2" {
+        return draft(v, None);
+    }
     let changed = v["sides_changed"].as_u64();
     let mut out = format!("updated draft_id={}", s(&v["draft_id"]));
     if let Some(count) = changed {
@@ -815,6 +832,9 @@ fn test_started(v: &Value) -> String {
     }
     let task = s(&v["task_id"]);
     let mut out = format!("started task_id={task} target={}", s(&v["target"]));
+    if v["target"] == "singleplayer" {
+        out.push_str("\n请按作者指定方式进入单人世界并保持游戏运行，等待连续响应10秒。");
+    }
     if v["target"] == "join" {
         out.push_str("\nKeep the game open.");
         if v["record_exceptions"] == true {

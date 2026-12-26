@@ -112,7 +112,11 @@ pub fn missing_mods(cache: &Path, mods: &[Mod]) -> Vec<Mod> {
 /// `prepareClientPack`: the pack read, its recognised files committed, the sides defaulted and
 /// the upload's mod rules applied.
 pub fn client(ctx: &Context, cache: &Path, input: &Path) -> Result<Loaded> {
-    let mut loaded = reader::load(ctx, input)?;
+    client_for(ctx, cache, input, false)
+}
+
+pub(super) fn client_for(ctx: &Context, cache: &Path, input: &Path, v2: bool) -> Result<Loaded> {
+    let mut loaded = reader::load_for(ctx, input, v2)?;
     commit_mods(cache, &ctx.cancel, &loaded.embedded_mods)?;
     commit_extras(cache, &ctx.cancel, &loaded.embedded_extras)?;
     let fabric = loaded.summary.loader == "Fabric";

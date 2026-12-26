@@ -246,10 +246,10 @@ fn find_file(root: &Path, name: &str) -> Result<Option<PathBuf>> {
 
 /// `collectEmbeddedModFiles`: jars the game would load from `mods`, one per game path and, per
 /// override layer, one per mod.
-fn collect_embedded(root: &Path) -> Result<Vec<PathBuf>> {
+fn collect_embedded(root: &Path, excluded: &std::collections::BTreeSet<PathBuf>) -> Result<Vec<PathBuf>> {
     let candidates: Vec<(PathBuf, rules::EntryPath)> = walk_files(root)?
         .into_iter()
-        .filter(|f| extension_is(f, "jar"))
+        .filter(|f| extension_is(f, "jar") && !excluded.contains(f))
         .filter_map(|f| {
             let mapped = client_entry_path(&relative(root, &f), true)?;
             if rdi_update_format::core::managed_path(&mapped.relative) { return None; }
@@ -580,10 +580,10 @@ fn stage_extra(ctx: &Context, content: Content, candidate: &Candidate, expected_
 }
 
 /// `matchEmbeddedClientExtras`: zip packs of the pack that Modrinth or CurseForge knows.
-fn match_extras(ctx: &Context, root: &Path) -> Result<Vec<EmbeddedExtra>> {
+fn match_extras(ctx: &Context, root: &Path, excluded: &std::collections::BTreeSet<PathBuf>) -> Result<Vec<EmbeddedExtra>> {
     let candidates: Vec<Candidate> = extra_candidates(ctx, root)?
         .into_iter()
-        .filter(|c| !c.directory && extension_is(&c.file, "zip") && !name_of(&c.file).to_lowercase().ends_with(".zip.txt"))
+        .filter(|c| !excluded.contains(&c.file) && !c.directory && extension_is(&c.file, "zip") && !name_of(&c.file).to_lowercase().ends_with(".zip.txt"))
         .collect();
     if candidates.is_empty() {
         return Ok(vec![]);
@@ -757,7 +757,7 @@ fn contains_mca(root: &Path) -> Result<bool> {
 }
 
 /// `loadUploadPayloadMods` and the rest of `loadLocalModpack`, on the extracted pack.
-fn load_from(ctx: &Context, summary: Summary, root: &Path) -> Result<Loaded> {
+fn load_from(ctx: &Context, summary: Summary, root: &Path, v2: bool) -> Result<Loaded> {
     ctx.phase("整合包结构检查完成");
     // The strict parse of Kotlin's data classes: a manifest missing a required field stops here.
     let (index, cf_manifest) = match summary.kind {
@@ -781,7 +781,13 @@ fn load_from(ctx: &Context, summary: Summary, root: &Path) -> Result<Loaded> {
     ctx.phase(format!("开始整理Mod列表 MC{} {}", crate::import::scanner::version_label(&summary.mc_version), summary.loader));
 
     ctx.phase("扫描包内内置mods");
-    let embedded = collect_embedded(root)?;
+    let excluded = if v2 {
+        let scan = super::v2::maps::Scan::run("local", root, &ctx.cancel)?;
+        scan.excluded_sources()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let embedded = collect_embedded(root, &excluded)?;
     ctx.phase(if embedded.is_empty() { "未发现包内内置mods".to_owned() } else { format!("发现包内内置mods{}个", embedded.len()) });
     let found = match_local(ctx, &embedded)?;
     let client_override = |file: &Path| client_entry_path(&relative(root, file), false).is_some_and(|p| p.priority == 2);
@@ -835,7 +841,7 @@ fn load_from(ctx: &Context, summary: Summary, root: &Path) -> Result<Loaded> {
         rules::post_process_sides(&mut mods);
     }
     let embedded_mods = stage_mods(ctx, &resolved)?;
-    let embedded_extras = match_extras(ctx, root)?;
+    let embedded_extras = match_extras(ctx, root, &excluded)?;
     let extras = merge_extras(ctx, root, declared, embedded_extras.iter().map(|e| e.content.clone()).collect())?;
     // Recognised jars come from the content store from now on.
     for file in &found.matched {
@@ -845,13 +851,17 @@ fn load_from(ctx: &Context, summary: Summary, root: &Path) -> Result<Loaded> {
     }
     ctx.cancel.check()?;
     ctx.phase(format!("Mod列表整理完成，共{}个，准备进入编辑", mods.len()));
-    let contains_mca = contains_mca(root)?;
+    let contains_mca = !v2 && contains_mca(root)?;
     Ok(Loaded { summary, source_dir: root.to_path_buf(), mods, embedded_names, embedded_mods, extras, embedded_extras, contains_mca })
 }
 
 /// `loadLocalModpack`: `input` is a CurseForge or Modrinth zip or folder. On failure the
 /// extracted copy is removed.
 pub fn load(ctx: &Context, input: &Path) -> Result<Loaded> {
+    load_for(ctx, input, false)
+}
+
+pub(super) fn load_for(ctx: &Context, input: &Path, v2: bool) -> Result<Loaded> {
     std::fs::create_dir_all(&ctx.work_dir)?;
     ctx.phase("开始读取整合包");
     ctx.phase("准备解析整合包概要");
@@ -860,5 +870,5 @@ pub fn load(ctx: &Context, input: &Path) -> Result<Loaded> {
     // extraction, with the same words.
     let summary = source::summary(input)?;
     let root = prepare_source(ctx, input).map_err(|error| if ctx.cancel.cancelled() { error } else { anyhow!("读取整合包文件失败: {error:#}") })?;
-    load_from(ctx, summary, &root).inspect_err(|_| remove_tree(&root))
+    load_from(ctx, summary, &root, v2).inspect_err(|_| remove_tree(&root))
 }

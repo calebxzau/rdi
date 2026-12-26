@@ -1,0 +1,272 @@
+use super::maps::Scan;
+use crate::digests::{Algorithm, hash};
+use crate::pack_install::{Deps, extras, mods::Side};
+use crate::tasks::Cancellation;
+use anyhow::{Context, Result, ensure};
+use rdi_modpack::{Content, FileEntry, Item, Kind, Platform, Policy};
+use rdi_modpack_archive::zip_profile::{self, Normalization};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Input {
+    pub id: String,
+    pub root: PathBuf,
+    pub source: PathBuf,
+    pub work: PathBuf,
+    pub mods: Vec<crate::pack_install::mods::Mod>,
+    pub extras: Vec<extras::Content>,
+    pub state: super::State,
+    pub version: String,
+}
+
+impl Input {
+    pub fn from_draft(draft: &super::super::drafts::Draft) -> Result<Self> {
+        let pack = draft.pack.as_ref().context("缺少整合包")?;
+        ensure!(pack.server.is_none(), "V2不接受独立服务端包");
+        Ok(Self {
+            id: draft.id.clone(),
+            root: pack.loaded.source_dir.clone(),
+            source: draft.path.clone(),
+            work: draft.work_dir.clone(),
+            mods: pack.mods.clone(),
+            extras: pack.loaded.extras.clone(),
+            state: draft.v2.clone().context("缺少V2草稿")?,
+            version: draft.form.version.clone(),
+        })
+    }
+
+    fn items(&self, deps: &Deps, cancel: &Cancellation) -> Result<Vec<Item>> {
+        let mut items = Vec::new();
+        for m in &self.mods {
+            if m.side == Side::Server || m.client_override_replaced {
+                continue;
+            }
+            items.push(Item {
+                platform: platform(&m.platform)?,
+                kind: Kind::Mod,
+                project_id: m.project_id.clone(),
+                file_id: m.file_id.clone(),
+                slug: m.slug.clone(),
+                hash: m.hash.to_ascii_lowercase(),
+                file_size: 0,
+                required: true,
+                target_path: format!("mods/{}", m.file_name()),
+            });
+        }
+        for extra in &self.extras {
+            if extra.side == extras::Side::Server {
+                continue;
+            }
+            let platform = match extra.platform {
+                extras::Platform::CurseForge => Platform::CurseForge,
+                extras::Platform::Modrinth => Platform::Modrinth,
+                extras::Platform::GitHub => Platform::GitHub,
+            };
+            let kind = match extra.kind {
+                extras::Kind::Mod => Kind::Mod,
+                extras::Kind::ResPack => Kind::Respack,
+                extras::Kind::ShaderPack => Kind::Shaderpack,
+                _ => anyhow::bail!("请将数据包作为覆盖文件放入草稿"),
+            };
+            items.push(Item {
+                platform,
+                kind,
+                project_id: extra.project_id.clone(),
+                file_id: extra.file_id.clone(),
+                slug: extra.slug.clone(),
+                hash: extra.hash.to_ascii_lowercase(),
+                file_size: 0,
+                required: extra.required,
+                target_path: extra.target()?,
+            });
+        }
+        let mut missing = Vec::new();
+        for item in &mut items {
+            cancel.check()?;
+            item.validate()?;
+            let digest = crate::digests::Digest::new(algorithm(item.platform), &item.hash)?;
+            let cached = crate::content_store::cache_file(&deps.store.root, &digest);
+            if cached.is_file() && hash(&cached, digest.algorithm, cancel)? == digest.value {
+                item.file_size = cached.metadata()?.len();
+                continue;
+            }
+            let platform = match item.platform {
+                Platform::CurseForge => crate::catalog::Platform::CurseForge,
+                Platform::Modrinth => crate::catalog::Platform::Modrinth,
+                Platform::GitHub => anyhow::bail!("请先提供GitHub原件并完成SHA-256校验"),
+            };
+            missing.push((
+                crate::catalog::FileRef {
+                    platform,
+                    id: item.file_id.clone(),
+                },
+                item,
+            ));
+        }
+        if !missing.is_empty() {
+            let refs = missing
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let files = deps.runtime.block_on(deps.catalog.get_files(&refs))?.value;
+            for (key, item) in missing {
+                let file = files.get(&key).context("缺少平台文件资料")?;
+                ensure!(
+                    file.project.id == item.project_id
+                        && file.digests.iter().any(
+                            |d| d.algorithm == algorithm(item.platform) && d.value == item.hash
+                        ),
+                    "平台文件标识或摘要不符 {}",
+                    item.target_path
+                );
+                item.file_size = file.size;
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn build(&self, deps: &Deps, cancel: &Cancellation) -> Result<Prepared> {
+        let original = super::maps::source_hash(&self.source, cancel)?;
+        ensure!(
+            self.state.source_hash.as_ref() == Some(&original),
+            "原始整合包已改变，请使用新文件重新建草稿和判别地图"
+        );
+        let scan = Scan::run(&self.id, &self.root, cancel)?;
+        let (worlds, files) = scan.select(&self.state.maps)?;
+        ensure!(
+            files.len() <= rdi_modpack::MAX_FILES,
+            "覆盖文件数量{}超过上限{}",
+            files.len(),
+            rdi_modpack::MAX_FILES
+        );
+        let mut stage = Prepared::new(&self.work)?;
+        let mut overlays = Vec::new();
+        let mut total = 0u64;
+        for (path, file) in files {
+            cancel.check()?;
+            rdi_modpack::validate_path(path)?;
+            let entry = stage.overlay(path, file, cancel)?;
+            total = total
+                .checked_add(entry.raw_size)
+                .context("覆盖文件大小溢出")?;
+            ensure!(
+                total <= rdi_modpack::DEFAULT_BYTES,
+                "覆盖文件总大小{total}超过上限{}",
+                rdi_modpack::DEFAULT_BYTES
+            );
+            overlays.push(entry);
+        }
+        let loader = crate::mc_install::meta::loader("1.21.1", "neoforge")?;
+        let loader_version = loader
+            .dir_name
+            .strip_prefix("neoforge-")
+            .context("NeoForge版本无效")?;
+        let draft = rdi_modpack::Draft {
+            target: self.state.target.clone(),
+            version_name: self.version.clone(),
+            start: self.state.start.clone(),
+            worlds,
+            content: Content {
+                mc_version: "1.21.1".into(),
+                loader: "neoforge".into(),
+                loader_version: loader_version.into(),
+                items: self.items(deps, cancel)?,
+                files: overlays,
+            },
+        };
+        draft.validate(rdi_modpack::DEFAULT_BYTES)?;
+        stage.draft = Some(draft);
+        Ok(stage)
+    }
+}
+
+fn platform(name: &str) -> Result<Platform> {
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "cf" | "curseforge" => Platform::CurseForge,
+        "mr" | "modrinth" => Platform::Modrinth,
+        "github" => Platform::GitHub,
+        _ => anyhow::bail!("无效的平台 {name}"),
+    })
+}
+
+pub fn algorithm(platform: Platform) -> Algorithm {
+    match platform {
+        Platform::CurseForge => Algorithm::Murmur2,
+        Platform::Modrinth => Algorithm::Sha1,
+        Platform::GitHub => Algorithm::Sha256,
+    }
+}
+
+pub struct Prepared {
+    root: PathBuf,
+    pub files: PathBuf,
+    pub game: PathBuf,
+    pub draft: Option<rdi_modpack::Draft>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        super::super::reader::remove_tree(&self.root);
+    }
+}
+
+fn create(path: &Path) -> Result<File> {
+    fs::create_dir_all(path.parent().context("缺少上级目录")?)?;
+    Ok(File::create_new(path)?)
+}
+
+impl Prepared {
+    pub(super) fn new(work: &Path) -> Result<Self> {
+        let root = work.join(format!("v2-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("files"))?;
+        Ok(Self {
+            files: root.join("files"),
+            game: root.join("game"),
+            root,
+            draft: None,
+        })
+    }
+
+    pub(super) fn overlay(
+        &self,
+        name: &str,
+        source: &Path,
+        cancel: &Cancellation,
+    ) -> Result<FileEntry> {
+        let target = self.game.join(name);
+        let wire = self.files.join(name);
+        let mut normalized = false;
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".zip") || lower.ends_with(".jar") {
+            let store = self.root.join("store.tmp");
+            let result = zip_profile::normalize(File::open(source)?, create(&store)?, 2 << 30)?;
+            if let Normalization::Stored(_) = result {
+                cancel.check()?;
+                zip_profile::install(
+                    File::open(&store)?,
+                    create(&target)?,
+                    rdi_modpack::DEFAULT_BYTES,
+                )?;
+                zip_profile::compress(
+                    File::open(&store)?,
+                    create(&self.files.join(format!("{name}.zst")))?,
+                    2 << 30,
+                )?;
+                normalized = true;
+            }
+            fs::remove_file(store)?;
+        }
+        if !normalized {
+            std::io::copy(&mut File::open(source)?, &mut create(&wire)?)?;
+            std::io::copy(&mut File::open(&wire)?, &mut create(&target)?)?;
+        }
+        Ok(FileEntry {
+            path: name.to_owned(),
+            sha1: hash(&target, Algorithm::Sha1, cancel)?,
+            raw_size: target.metadata()?.len(),
+            policy: Policy::Managed,
+        })
+    }
+}

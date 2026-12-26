@@ -31,6 +31,7 @@ Call launcher_status_get first. Call modpack_upload_draft_query action=list. Reu
 Ask where {location} is only if I have not given a path (a CurseForge or Modrinth export .zip or its unpacked folder). Let the tool match the plaza by name when I have not selected a pack. \
 Tell me the target and version, ask me to choose among similar names, and request an introduction, categories and an icon only for a new pack. \
 If the existing draft has a different target from the one I choose, use modpack_upload_draft_manage action=edit on the existing draft with args.update_modpack_id or args.confirmed_new=true. Preserve the original export. \
+For Modpack V2, confirm the opening method and only select original author-made maps in action=edit args.v2. Check release notes, original files, quests or startup scripts. Names and level.dat alone do not prove origin. Exclude personal, played, backup, DM and test worlds. If a required original is missing, ask me for it. Run the singleplayer test and wait for 10 continuous responsive seconds. \
 Follow the draft's preflight and test guidance. Retest after content or side changes, and get my approval for the target, version, form and mod sides before publishing. Report publication and local installation separately. \
 Tell me whenever you need me to do something.\n{}",
         crate::mcp::MANDARIN

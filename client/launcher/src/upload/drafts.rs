@@ -168,6 +168,8 @@ pub struct Draft {
     pub(super) publication: Option<Publication>,
     #[serde(default)]
     pub attempted_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<super::v2::State>,
 }
 
 /// Side names of the tools.
@@ -208,6 +210,7 @@ impl Draft {
 
     pub(super) fn pack_mut(&mut self) -> Result<&mut Pack> {
         ensure!(self.published.is_none(), "整合包已发布，仅可重试安装");
+        ensure!(self.v2.as_ref().is_none_or(|s| s.publication.is_none()), "V2发布已提交，请先核实回执");
         match &self.phase {
             Phase::Reading { .. } => bail!(READING),
             Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_manage action=create"),
@@ -324,6 +327,9 @@ impl Draft {
 
     pub fn invalidate(&mut self) {
         self.tests.mods_changed();
+        if let Some(state) = &mut self.v2 {
+            state.test = None;
+        }
         self.analysis = None;
         self.revision += 1;
         self.dirty = true;
@@ -419,6 +425,11 @@ impl Draft {
             "notice": self.notice,
             "tests": self.tests.view(&self.id),
         });
+        if let Some(state) = &self.v2 {
+            value["v2"] = state.view();
+            value["source"] = json!("v2");
+            value["tests"] = json!({"singleplayer":self.tests.singleplayer_view()});
+        }
         if let Some(pack) = &mut self.pack {
             let mut missing = 0;
             let mods: Vec<Value> = pack
@@ -466,7 +477,9 @@ impl Draft {
                 .collect();
             value["mods"] = json!(mods);
             value["jars_missing"] = json!(missing);
-            value["warnings"] = json!(pack.warnings);
+            value["warnings"] = if self.v2.is_some() {
+                json!(pack.warnings.iter().filter(|w| w.as_str() != MCA_WARNING).collect::<Vec<_>>())
+            } else { json!(pack.warnings) };
             value["extras"] = json!(pack.loaded.extras.len());
             value["server_pack"] = json!(pack.server.as_ref().map(ServerPack::name));
         }
@@ -586,7 +599,9 @@ impl Drafts {
                     }
                 }
                 d.notice = Some(
-                    if d.published.is_some() {
+                    if d.v2.is_some() {
+                        "已恢复V2草稿，提交前将重新核对清单和单人测试记录"
+                    } else if d.published.is_some() {
                         "已恢复提交记录，重试将核实发布结果并继续安装"
                     } else {
                         "已恢复草稿，需重新预检和进服测试"
@@ -605,7 +620,7 @@ impl Drafts {
         }
     }
 
-    fn save(d: &mut Draft) -> Result<()> {
+    pub(super) fn save(d: &mut Draft) -> Result<()> {
         if !d.dirty || d.pack.is_none() || d.phase != Phase::Ready {
             return Ok(());
         }
@@ -655,6 +670,7 @@ impl Drafts {
     pub fn list(&self) -> Value {
         let rows=self.slot.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|d| !Self::expired(d)).map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
             "status":match d.phase {Phase::Reading{..}=>"reading",Phase::Failed(_)=>"failed",Phase::Ready if d.tests.busy()=>"testing",Phase::Ready=>"ready"},
+            "source":if d.v2.is_some() {"v2"} else {"v1"},
             "published":d.published,"test":d.tests.view(&d.id)["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
         json!({"drafts":rows})
     }
@@ -680,7 +696,13 @@ impl Drafts {
     /// Create an independent draft.
     pub fn create(&self, check: super::Check, path: PathBuf, cache: PathBuf) -> (String, Dropped) {
         let id = uuid::Uuid::now_v7().simple().to_string();
+        let route = super::v2::target(&check.summary, &check.draft.name, check.update.as_ref().map(|t| t.id.as_str()));
+        let (v2, phase) = match route {
+            Ok(route) => (route.map(super::v2::State::new), Phase::Ready),
+            Err(error) => (None, Phase::Failed(format!("{error:#}"))),
+        };
         let draft = Draft {
+            v2,
             work_dir: self.root.join(format!("{DIR_PREFIX}{id}")),
             id: id.clone(),
             path,
@@ -691,7 +713,7 @@ impl Drafts {
             form_revision: 0,
             problems: check.problems,
             preflight: check.preflight,
-            phase: Phase::Ready,
+            phase,
             pack: None,
             notice: None,
             cache,
@@ -731,14 +753,42 @@ impl Drafts {
     }
 
     pub async fn edit_form(&self, id: &str, api: &crate::api::Client, change: FormChange, target: TargetChange) -> Result<()> {
-        let (summary, current, revision) = self.with(id, |draft| {
+        let switching = !matches!(target, TargetChange::Keep);
+        let (summary, current, revision, path, old_v2) = self.with(id, |draft| {
             draft.check_form_edit()?;
-            Ok((draft.summary.clone(), draft.form_state(), draft.form_revision))
+            ensure!(!draft.tests.busy(), "请等待测试完成");
+            Ok((draft.summary.clone(), draft.form_state(), draft.form_revision, draft.path.clone(), draft.v2.is_some()))
         })?;
         let prepared = super::prepare_form(api, &summary, &current, &change, target).await?;
+        let route = super::v2::target(&summary, &prepared.state.form.name, prepared.state.update.as_ref().map(|t| t.id.as_str()))?;
+        let original = if !old_v2 && route.is_some() {
+            Some(tokio::task::spawn_blocking(move || super::v2::maps::source_hash(&path, &crate::tasks::Cancellation::default())).await??)
+        } else {
+            None
+        };
         self.with(id, |draft| {
             draft.check_form_edit()?;
             ensure!(draft.form_revision == revision, "上传信息已更改，请重新编辑");
+            ensure!(!draft.tests.busy(), "请等待测试完成");
+            if let Some(state) = &draft.v2 {
+                ensure!(state.publication.is_none(), "发布结果待确认，请重试提交");
+            }
+            if switching || draft.v2.is_some() != route.is_some() {
+                ensure!(route.is_none() || draft.pack.as_ref().is_none_or(|p| p.server.is_none()), "请使用原始客户端包重新建立V2草稿");
+                let source_hash = draft.v2.as_ref().and_then(|state| state.source_hash.clone()).or(original);
+                draft.v2 = route.map(super::v2::State::new);
+                if let Some(state) = &mut draft.v2 {
+                    state.source_hash = source_hash;
+                }
+                draft.invalidate();
+            } else if let Some(state) = &mut draft.v2 {
+                if let rdi_modpack::Target::NewPack { name, .. } = &mut state.target {
+                    *name = prepared.state.form.name.clone();
+                }
+                if draft.form.version != prepared.state.form.version || draft.form.name != prepared.state.form.name {
+                    draft.invalidate();
+                }
+            }
             draft.form = prepared.state.form;
             draft.update = prepared.state.update;
             draft.new_form = prepared.state.new_form;
@@ -757,6 +807,11 @@ impl Drafts {
             Some(draft) if draft.id == id => {
                 ensure!(draft.form_state() == *form && draft.published.as_deref() == published, "上传信息已更改，请重新提交");
                 if published.is_some() {
+                    return Ok(slot.remove(id).expect("checked above"));
+                }
+                if let Some(state) = &draft.v2 {
+                    ensure!(!draft.tests.busy() && state.test.is_some(), "请先完成当前草稿的单人世界测试");
+                    Self::save(draft)?;
                     return Ok(slot.remove(id).expect("checked above"));
                 }
                 // A restart must recover the same upload target if publication is pending.
@@ -801,10 +856,14 @@ impl Drafts {
             Some(draft) if draft.id == id => draft,
             _ => bail!(GONE),
         };
+        if let Phase::Failed(error) = &draft.phase {
+            bail!("{error}");
+        }
         if draft.pack.is_some() || matches!(draft.phase, Phase::Reading { .. }) {
             bail!("这个草稿已经读取过整合包");
         }
         let (path, work_dir, this, draft_id) = (draft.path.clone(), draft.work_dir.clone(), self.clone(), draft.id.clone());
+        let v2 = draft.v2.clone();
         let title = format!("读取整合包 {}", draft.summary.name);
         // The lock is held across the submit, so the task cannot finish before the phase says
         // that it runs.
@@ -812,10 +871,24 @@ impl Drafts {
         let tasks = deps.tasks.clone();
         let task = tasks.submit(&runtime, title, format!("modpack-upload-read:{draft_id}"), move |ctx| {
             let cache = deps.store.root.clone();
-            let (result, warnings) = read(&deps, &ctx, &work_dir, |rctx| prepare::client(rctx, &cache, &path));
+            let mut source_hash = None;
+            let (result, warnings) = read(&deps, &ctx, &work_dir, |rctx| {
+                if v2.is_some() {
+                    source_hash = Some(super::v2::maps::source_hash(&path, &ctx.cancel)?);
+                }
+                let loaded = prepare::client_for(rctx, &cache, &path, v2.is_some())?;
+                if let Some(hash) = &source_hash {
+                    ensure!(hash == &super::v2::maps::source_hash(&path, &ctx.cancel)?, "读取期间源包已变化");
+                }
+                Ok(loaded)
+            });
             let result = result.and_then(|loaded| {
                 ctx.cancel.check()?;
                 let mut pack = Pack::new(loaded, &cache, warnings);
+                if let Some(state) = &v2 {
+                    let analysis = super::v2::analyze(&draft_id, &pack.loaded.source_dir, state, &ctx.cancel);
+                    return Ok((pack, analysis));
+                }
                 deps.runtime.block_on(sides::apply(&mut pack, &crate::data_db::current_path(), &deps.server));
                 ctx.cancel.check()?;
                 let summary = &pack.loaded.summary;
@@ -836,6 +909,9 @@ impl Drafts {
             let failed = result.as_ref().err().map(|error| format!("{error:#}"));
             this.finish(&draft_id, false, |draft| match result {
                 Ok((pack, analysis)) => {
+                    if let Some(state) = &mut draft.v2 {
+                        state.source_hash = source_hash;
+                    }
                     match analysis {
                         Ok(v) => draft.analysis = Some(v),
                         Err(e) => draft.notice = Some(format!("预检未完成，草稿已保留：{e:#}")),
@@ -864,6 +940,7 @@ impl Drafts {
             Some(draft) if draft.id == id => draft,
             _ => bail!(GONE),
         };
+        ensure!(draft.v2.is_none(), "V2只需要单人世界测试");
         // `canSelectServerPack`: not while a test runs.
         ensure!(!draft.tests.busy(), "整合包测试进行中，请等测试结束后再选择服务端整合包");
         let pack = draft.pack_mut()?;
@@ -909,13 +986,18 @@ impl Drafts {
     pub fn start_analysis(&self, deps: Deps, id: &str) -> Result<String> {
         self.with(id, |draft| {
             ensure!(!draft.tests.busy(), "测试进行中，请等待测试结束");
-            let input = super::analyze::Input::from_draft(draft)?;
+            let v2 = draft.v2.clone().map(|state| (state, draft.pack.as_ref().map(|p| p.loaded.source_dir.clone())));
+            let input = if v2.is_none() { Some(super::analyze::Input::from_draft(draft)?) } else { None };
             let this = self.clone();
             let id = id.to_owned();
             let runtime = deps.runtime.clone();
             let tasks = deps.tasks.clone();
             let task = tasks.submit(&runtime, format!("预检整合包 {}", draft.form.name), format!("modpack-analyze:{id}"), move |ctx| {
-                let result = super::analyze::prepare(&input, &deps, &ctx, &crate::data_db::current_path());
+                let result = match v2 {
+                    Some((state, Some(root))) => super::v2::analyze(&id, &root, &state, &ctx.cancel),
+                    Some((_, None)) => Err(anyhow::anyhow!("草稿尚未读取")),
+                    None => super::analyze::prepare(&input.unwrap(), &deps, &ctx, &crate::data_db::current_path()),
+                };
                 let failed = result.as_ref().err().map(|e| format!("{e:#}"));
                 this.finish(&id, false, |d| {
                     d.phase = Phase::Ready;
@@ -935,6 +1017,20 @@ impl Drafts {
         })
     }
 
+    pub fn start_singleplayer(&self, id: &str, needs: tester::Needs, api: crate::api::Client) -> Result<String> {
+        let mut slot = self.lock();
+        ensure!(!slot.values().any(|d| d.tests.busy()), "另一个整合包正在测试");
+        let draft = slot.get_mut(id).context(GONE)?;
+        ensure!(draft.phase == Phase::Ready && draft.analysis.is_some(), "请先完成预检");
+        let state = draft.v2.as_mut().context("仅V2草稿支持单人测试")?;
+        ensure!(state.publication.is_none(), "发布结果待确认");
+        state.test = None;
+        draft.dirty = true;
+        Self::checkpoint(draft);
+        let input = super::v2::stage::Input::from_draft(draft)?;
+        super::v2::singleplayer::start(self.clone(), input, needs, draft.tests.clone(), api)
+    }
+
     /// Starts the join or server test of a read draft as a launcher task. Preparation fetches missing files before starting Java.
     pub fn start_test(&self, id: &str, target: Target, needs: tester::Needs) -> Result<String> {
         // Reserve the test under the same draft lock used by file edits.
@@ -949,6 +1045,7 @@ impl Drafts {
         if let Some(expected) = needs.reviewed_revision {
             ensure!(draft.revision == expected && draft.analysis.is_some(), "预检后草稿已更改，请重新核对风险");
         }
+        ensure!(draft.v2.is_none(), "V2草稿须运行单人世界测试");
         let (input, tests) = Self::input(draft, target)?;
         let task = tester::start(&tests, input, needs, self.clone())?;
         draft.attempted_join |= target == Target::Join;

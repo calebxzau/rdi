@@ -252,6 +252,10 @@ impl Tests {
         }
     }
 
+    pub(crate) fn singleplayer_view(&self) -> Value {
+        self.lock().join.view()
+    }
+
     pub fn view(&self, draft_id: &str) -> Value {
         let inner = self.lock();
         let mut join = inner.join.view();
@@ -327,7 +331,9 @@ impl Tests {
         if target == Target::Join {
             slot.state.stage = Some("preflight");
         }
-        slot.state.push_line(if target == Target::Join { "[RDI] 启动进服测试..." } else { "[RDI] 启动测试服务器..." });
+        slot.state.push_line(if slot.signature == "singleplayer" {
+            "[RDI] 启动单人世界测试..."
+        } else if target == Target::Join { "[RDI] 启动进服测试..." } else { "[RDI] 启动测试服务器..." });
         Ok(slot.run)
     }
 
@@ -339,7 +345,7 @@ impl Tests {
     }
 
     /// `ensureRunActive`.
-    fn check(&self, target: Target, run: u64, cancel: &Cancellation) -> Result<()> {
+    pub(super) fn check(&self, target: Target, run: u64, cancel: &Cancellation) -> Result<()> {
         cancel.check()?;
         ensure!(self.current(target, run) && !self.lock().slot(target).stop_requested, "整合包测试已结束");
         Ok(())
@@ -352,7 +358,7 @@ impl Tests {
     }
 
     /// `emitLog`: only the current run reaches the console.
-    fn log(&self, target: Target, run: u64, line: &str) {
+    pub(super) fn log(&self, target: Target, run: u64, line: &str) {
         let mut inner = self.lock();
         let slot = inner.slot(target);
         if slot.run == run && slot.active {
@@ -360,7 +366,7 @@ impl Tests {
         }
     }
 
-    fn set_task(&self, target: Target, run: u64, task: &str, cancel: Cancellation) {
+    pub(super) fn set_task(&self, target: Target, run: u64, task: &str, cancel: Cancellation) {
         let mut inner = self.lock();
         let closed = inner.closed;
         let slot = inner.slot(target);
@@ -422,13 +428,13 @@ impl Tests {
     }
 
     /// The target's folders of the run before go.
-    fn clear_dirs(&self, target: Target) {
+    pub(super) fn clear_dirs(&self, target: Target) {
         let previous = std::mem::take(&mut self.lock().slot(target).dirs);
         previous.iter().for_each(|dir| super::reader::remove_tree(dir));
     }
 
     /// A new folder of the run.
-    fn new_dir(&self, target: Target, run: u64, make: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+    pub(super) fn new_dir(&self, target: Target, run: u64, make: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
         let dir = make()?;
         let mut inner = self.lock();
         let slot = inner.slot(target);
@@ -454,14 +460,15 @@ impl Tests {
         slot.state.pass_seconds = Some(format!("{elapsed:.1}"));
         slot.state.signature = Some(slot.signature.clone());
         slot.state.error = None;
-        slot.state.push_line(&format!("[RDI] {}通过", target.label()));
+        let label = if slot.signature == "singleplayer" { "单人世界测试" } else { target.label() };
+        slot.state.push_line(&format!("[RDI] {label}通过"));
     }
 
     fn set_stage(&self, target: Target, run: u64, stage: join::Stage) {
         self.set_phase(target, run, stage.name());
     }
 
-    fn set_phase(&self, target: Target, run: u64, stage: &'static str) {
+    pub(super) fn set_phase(&self, target: Target, run: u64, stage: &'static str) {
         let mut inner = self.lock();
         let slot = inner.slot(target);
         if slot.run == run {
@@ -809,7 +816,7 @@ fn prepare_server(tests: &Tests, run: u64, input: &Input, mods: &[Mod], needs: &
 }
 
 /// The Java and the folders of a run.
-fn install_deps(deps: &RoomDeps) -> Result<crate::mc_install::Deps> {
+pub(super) fn install_deps(deps: &RoomDeps) -> Result<crate::mc_install::Deps> {
     let jdk = deps.install.runtime.block_on(crate::java_runtime::resolved()).ok_or_else(|| anyhow!(crate::java_runtime::MISSING_MESSAGE))?;
     let mut install = deps.play.install.clone();
     install.java = jdk.java();
@@ -1204,17 +1211,24 @@ fn materialize_extras(deps: &RoomDeps, dir: &Path, extras: &[Content], cancel: &
 /// `prepareClientLoader` and `prepareClientLaunch`: the install, the game runtime and the
 /// command of a room game without the RDI core, joining the test server on `port` by itself.
 fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String]) -> Result<Vec<String>> {
+    let args = ["--quickPlayMultiplayer".to_owned(), format!("127.0.0.1:{port}")];
+    game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args)
+}
+
+pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir: &Path,
+    cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String], mc_version: &str,
+    loader: &str, args: &[String]) -> Result<Vec<String>> {
     use crate::mc_launch;
     let deps = &needs.room;
     let handle = &deps.install.runtime;
     let version_id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let target = crate::mc_install::Target { mc_version: &input.mc_version, loader: &input.loader, version_id: &version_id, version_dir: dir };
+    let target = crate::mc_install::Target { mc_version: mc_version, loader: loader, version_id: &version_id, version_dir: dir };
     let launch = handle.block_on(crate::mc_install::prepare_for_launch(install, &target, cancel, say))?;
     if let Err(error) = crate::play::clean_early_display(dir) {
         tracing::warn!(error = %format!("{error:#}"), "旧版加载界面清理失败");
     }
     let runtime = crate::play::runtime::GameRuntime::load(&deps.runtime_dir)?;
-    let selection = crate::play::runtime::Selection::for_room(&input.mc_version, &input.loader);
+    let selection = crate::play::runtime::Selection::for_room(mc_version, loader);
     say("准备游戏媒体运行库".into());
     let natives = if selection.media {
         Some(runtime.prepare_media_natives(&deps.tools).map_err(|e| {
@@ -1227,13 +1241,12 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
     let dirs = install.directories();
     handle.block_on(crate::play::check_launch(&launch, dir, &dirs, &install.host))?;
     let account = crate::play::offline_account(join::PLAYER)?;
-    let join_args = ["--quickPlayMultiplayer".to_owned(), format!("127.0.0.1:{port}")];
     let java = install.java.to_string_lossy().into_owned();
     let classpath = runtime.classpath_for(selection);
     let free = || crate::play::free_memory_mb();
     mc_launch::command(
         &mc_launch::Request {
-            mc_version: &input.mc_version,
+            mc_version: mc_version,
             version_id: &version_id,
             version_dir: dir,
             manifest: &launch.manifest,
@@ -1243,8 +1256,8 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
             java_override: None,
             max_memory_override: (deps.play.max_memory_mb <= 0).then_some(CLIENT_MEMORY_MB),
             extra_jvm_args: jvm_args,
-            extra_game_args: &join_args,
-            rdi: Some(mc_launch::RdiRuntime { loader: &input.loader, classpath: &classpath, media_natives: natives.as_deref() }),
+            extra_game_args: args,
+            rdi: Some(mc_launch::RdiRuntime { loader: loader, classpath: &classpath, media_natives: natives.as_deref() }),
             gtnh_root: None,
         },
         &mc_launch::Environment {
