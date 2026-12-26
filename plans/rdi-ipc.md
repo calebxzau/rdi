@@ -1,6 +1,6 @@
 # RDI启动器与Minecraft客户端本机IPC协议设计与实施计划
 
-本文定义RDI启动器（Rust+Tokio）与Minecraft客户端（Java25+）之间的通用本机IPC协议、选型论证、进程生命周期绑定机制及分阶段落地计划。本方案采用**固定原语组合的定长二进制帧协议**，用于统一承接双向事件、控制RPC、RMCP转发、按需截图、大型对象以及[DM客户端](dm/launcher-embedded-rust.md)交互。
+本文定义RDI启动器（Rust+Tokio）与Minecraft客户端（Java25+）之间的通用本机IPC协议、选型论证、进程生命周期绑定机制及分阶段落地计划。本方案采用**固定原语组合的定长二进制帧协议**，用于统一承接双向事件、控制RPC、游戏数据与操作、按需截图、大型对象以及[DM客户端](dm/launcher-embedded-rust.md)交互。
 
 > 本计划取代`2026-12-24`的初版草案（保留于Git提交`fd49bd4e8`），根据已确认的产品与运行约束移除了stdin秘密引导、鉴权凭据、受限会合文件、崩溃重连与代次状态机。
 
@@ -9,10 +9,10 @@
 ## 1. 目标、范围与硬约束
 
 ### 1.1 目标
-1. **统一收口现有割裂通路**：取代当前“启动期静态JVM参数 + 抓`stdout`解析`AI MCP URL:` + 本地HTTP单向转发RMCP”的拼装方式，提供单连接全双工通信底座。
+1. **统一收口现有割裂通路**：使用启动器与游戏之间的单连接全双工通信。外部MCP客户端只访问启动器。
 2. **兼顾四类本机负载**：双向控制RPC、低延迟状态/诊断事件、按需截图（PNG/AVIF等零Base64二进制）、以及中等/大型对象传输。
 3. **高扩展性与低维护成本**：底层帧解析、分片、错误传递、取消与背压一次性封箱；新增业务无需修改帧格式或手写跨语言二进制偏移。
-4. **低性能开销**：本地回环直连、定长帧头、二进制免Base64、IPC层透传RMCP正文。用大包传输期间的控制延迟和两进程峰值内存验收。
+4. **低性能开销**：本地回环直连、定长帧头、二进制免Base64、IPC只传具体操作参数和游戏数据。用大包传输期间的控制延迟和两进程峰值内存验收。
 
 ### 1.2 已确认的硬约束
 1. **通信范围**：仅面向同机**MC客户端 ↔ RDI启动器**，不复用给MC Host（服务端）↔ Master/Proxy。
@@ -39,7 +39,7 @@
 
 **为什么反向连接（Launcher做Server，MC主动连）**：
 - 启动器只需监听一个系统分配的`127.0.0.1:0`随机端口，天然支持同时管理多个MC多开实例。
-- MC客户端不监听任何端口，避免触发Windows防火墙弹窗，也无需像现有[StandardMcpServer.kt](../mc/rmcp/client/src/main/kotlin/calebxzhou/rdi/mc/client/mcp/standard/StandardMcpServer.kt)那样写端口文件或处理端口冲突。
+- MC客户端不监听任何端口，无需写端口文件或处理端口冲突。
 - 必开`TCP_NODELAY = true`，避免Nagle算法叠加Delayed ACK造成40–200ms控制延迟。
 
 ### D2：引导方式选用JVM参数（`-Drdi.ipc.port`与`-Drdi.ipc.instance`），而非环境变量或stdin
@@ -70,7 +70,7 @@
 
 ### D5：IPC直接传输`JSON`、`RAW`和`JSON_BIN`正文
 
-- **不引入Protobuf**：需要跨Rust/Java的`.proto`代码生成工具链；`protobuf-java`体积大且在整合包环境中极易与其他Mod发生依赖冲突；不适合透传RMCP的动态JSON Schema。
+- **不引入Protobuf**：需要跨Rust/Java的`.proto`代码生成工具链；`protobuf-java`体积大且在整合包环境中极易与其他Mod发生依赖冲突。MCP工具Schema由启动器本地管理。
 - **不引入CBOR**：在取消实时视频流和高频同步后，剩余控制与事件消息均为低频小JSON，Rust已有`serde_json`、MC1.20+自带`Gson`，零新增依赖即可实现微秒级编解码，省去Java侧手写和维护CBOR解析器的成本。
 - **用`JSON_BIN`优雅解决“元数据+裸二进制”**：截图（宽高/格式+PNG或AVIF裸字节）和带头部的二进制对象采用`[u32 json_len][json_utf8][raw_bytes...]`，仅需4字节前缀即彻底消除Base64的33%膨胀和编解码CPU开销，同时保留`codec=3`预留位供未来扩展。
 - **大文件交接**。按需截图用64KiB分片。超过32MiB或已落盘的对象通过JSON交接受控暂存目录内的相对路径、长度、摘要与完成标记。接收方校验路径、拒绝越界和链接，确认释放后再清理。DM只交接冻结批次，禁止直接读取活动世界文件。
@@ -79,7 +79,7 @@
 ### D6：单次连接软状态 + 业务RPC无状态 + 双保险进程联动退出
 
 - **单次绑定**。每次启动使用独立的游戏会话ID，连接断开后不重连、不跨进程接管。保留[recovery.rs](../client/launcher/src/play/recovery.rs)的进程身份检查和`running_games.json`，继续保护[整合包事务恢复](../client/launcher/src/pack_install/tx.rs)与[旧运行库清理](../client/launcher/src/update/apply.rs)。只有确认进程退出后才能释放版本占用。
-- **会话层轻量有状态、业务RPC无状态**：连接仅维护握手信息、在途请求表（`req_id -> responder`）和可选事件订阅表；具体业务RPC（如`mcp.call`、`window.set_title`、`screenshot.capture`）自包含完整参数，支持多路并发乱序执行。
+- **会话层轻量有状态、业务RPC无状态**：连接仅维护握手信息、在途请求表（`req_id -> responder`）和可选事件订阅表；具体业务RPC（如`screen.get`、`window.set_title`、`screenshot.capture`）自包含完整参数，支持多路并发乱序执行。
 - **退出与通信健康分开处理**。正常关闭走`lifecycle.shutdown`，等待游戏存盘和DM最终同步。通信异常先停止派发新调用，只有独立确认启动器死亡才触发崩溃退出路径。Windows和Linux由平台机制保护握手前及无Core的游戏，macOS的限制见第4.2节。
 
 ### D7：MC侧采用Java25+虚拟线程 + 阻塞式`Socket`
@@ -159,7 +159,7 @@ bit 0    : MORE     (1 = 还有后续Chunk；0 = 最后一片，触发重组与�
 
 ### 3.5 `codec`编码与重组规则
 
-1. **`codec = 0 (JSON)`**：`body`为UTF-8 JSON字节（允许空对象`{}`）。RMCP调用直接透传原始JSON-RPC负载，零二次编解码。
+1. **`codec = 0 (JSON)`**：`body`为UTF-8 JSON字节（允许空对象`{}`）。游戏操作只传请求参数和采集结果，JSON-RPC封装由启动器处理。
 2. **`codec = 1 (RAW)`**：`body`为原始二进制字节流，无任何包裹。
 3. **`codec = 2 (JSON_BIN)`**。重组后先检查正文至少4字节且`json_len`不超过剩余字节数，再切分元数据与二进制。
    ```text
@@ -181,7 +181,7 @@ bit 0    : MORE     (1 = 还有后续Chunk；0 = 最后一片，触发重组与�
   "mcVersion": "1.21.1",
   "loader": "neoforge",
   "coreVersion": "5-mc-client-1.21.1-neoforge",
-  "features": ["lifecycle.v1", "mcp.v1", "window.v1", "screenshot.v1", "dm.v1"]
+  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1"]
 }
 ```
 - `instanceId`必须与启动器启动该进程时通过`-Drdi.ipc.instance=...`传入的会话ID一致；若不匹配或重复绑定同一会话，启动器拒绝并断连。
@@ -192,10 +192,10 @@ bit 0    : MORE     (1 = 还有后续Chunk；0 = 最后一片，触发重组与�
   "launcherVersion": "6.10.1",
   "maxFrameLen": 262144,
   "chunkPayloadSize": 65536,
-  "features": ["lifecycle.v1", "mcp.v1", "window.v1", "screenshot.v1", "dm.v1"]
+  "features": ["lifecycle.v1", "game.v1", "window.v1", "screenshot.v1", "dm.v1"]
 }
 ```
-- 双方必须支持`lifecycle.v1`，应答只返回`features`交集。其余功能按协商结果启用（例如未加载RMCP或未开启DM时不调用对应方法）。
+- 双方必须支持`lifecycle.v1`，应答只返回`features`交集。其余功能按协商结果启用（例如未加载游戏操作模块或未开启DM时不调用对应方法）。
 
 ### 3.7 标准错误码（`0x05 RpcErr`）
 
@@ -241,7 +241,7 @@ Launcher (Rust)                                     MC Client (Java25)
   │    校验 instanceId、PID、MC版本、Loader和协议版本                          │
   ├─────────────── 0x00 Hello (ok, features) ─────────────►│
   │                    [READY 全双工]                        │
-  │ ◄─────────────── 0x06 Event("lifecycle.ready") ────────┤ (RMCP/客户端初始化就绪)
+  │ ◄─────────────── 0x06 Event("lifecycle.ready") ────────┤ (游戏就绪并上报操作列表)
   │ ◄═══════════════ RpcReq / RpcResp / Chunk / Event ════►│
   │                                                        │
   │ [场景A: 启动器正常关闭 / 用户点停止]                       │
@@ -300,19 +300,19 @@ Launcher (Rust)                                     MC Client (Java25)
 
 | 命名空间 | 方法 / 事件 | 方向 | 编码 | 职责与替代对象 |
 | --- | --- | --- | --- | --- |
-| `lifecycle` | `Event lifecycle.ready` | MC→RDI | `JSON` | 携带可用能力（含`mcp`就绪态），**替代`stdout`抓`AI MCP URL:`**（[play/mod.rs](../client/launcher/src/play/mod.rs)） |
+| `lifecycle` | `Event lifecycle.ready` | MC→RDI | `JSON` | 携带`operations`数组，按会话列出可用的游戏操作ID。仅协商`game.v1`后读取 |
 | `lifecycle` | `Event lifecycle.state` | MC→RDI | `JSON` | 上报游戏状态切换（`loading` / `title` / `singleplayer` / `multiplayer`） |
 | `lifecycle` | `RpcReq lifecycle.shutdown` | RDI→MC | `JSON` | 携带`reason`，幂等请求正常退出，回复`accepted`表示已接收 |
 | `lifecycle` | `Event lifecycle.shutdown_progress` | MC→RDI | `JSON` | 退出阶段`saving_world`、`final_sync`、`finished`，同步时携带`remainingMs`，结束时报告`confirmed`、`failed`、`unknown`或`not_applicable`。最终结果不可合并丢弃 |
 | `lifecycle` | `Event lifecycle.crash` | MC→RDI | `JSON` | 崩前上报摘要与崩溃报告路径 |
-| `mcp` | `RpcReq mcp.call` | RDI→MC | `JSON` | 将普通JSON-RPC请求转交[StandardMcpProtocol.handle](../mc/rmcp/client/src/main/kotlin/calebxzhou/rdi/mc/client/mcp/standard/McpProtocol.kt)，保留业务错误响应 |
+| `game.v1` | `player.get`、`screen.click`、`recipe.query`等 | RDI→MC | `JSON` | [操作对照表](../common/game-api/methods.json)定义允许的方法，JVM只做采集、实时检查和执行 |
 | `window` | `RpcReq window.set_title` | RDI→MC | `JSON` | 运行期动态更新游戏窗口标题（`-Drdi.window.title`留作首帧兜底） |
 | `window` | `RpcReq window.set_icon` | RDI→MC | `JSON_BIN` | 运行期动态更新窗口图标 |
 | `screenshot` | `RpcReq screenshot.capture` | RDI→MC | `JSON`→`JSON_BIN` | 采集当前游戏画面，以`JSON_BIN`+`64KiB Chunk`返回元信息与PNG裸字节，零Base64 |
 | `dm` | `dm.query` | RDI→MC | `JSON` | 报告托管状态、房间和会话标识、存档布局与写入方。传入过期的`sessionId`时拒绝 |
 | `dm` | `dm.inspect` | MC→RDI | `JSON` | 恢复时只读核对已冻结的最终上传包，游戏持有离线锁。启动器从实例和房间ID推导固定位置，校验元数据、版本、大小和摘要，不读活动世界。游戏仍负责原有校验、玩家选择和全部写入 |
 
-[启动器游戏工具](../client/launcher/src/mcp/tools.rs)按游戏会话路由。普通调用走`mcp.call`，`screenshot`工具直接走`screenshot.capture`并复用`screenshotPngData()`，避开[ScreenshotTool](../mc/rmcp/client/src/main/kotlin/calebxzhou/rdi/mc/client/mcp/standard/tools/ScreenshotTool.kt)的Base64编码。仅在启动器向外部MCP客户端返回图片时按其协议编码。开发期`/rdi mcp`可独立开启本地HTTP，正式链路不依赖端口文件或日志抓取。
+[启动器游戏工具](../client/launcher/src/mcp/game.rs)由Rust注册、校验、执行和格式化。每次调用都会核对目标会话的`operations`，截图另需`screenshot.v1`。游戏返回PNG原始字节，启动器按需缩放，只在对外返回时编码Base64。开发与正式环境统一使用启动器MCP。详见[RMCP迁移与验收](rmcp-rust.md)。
 
 ---
 
@@ -330,14 +330,14 @@ Launcher (Rust)                                     MC Client (Java25)
 - `chunk.rs`负责64KiB切片、`ChunkAssembler`重组、并发与字节预算、无进展超时和释放。
 - `server.rs`：启动器全局单实例`127.0.0.1:0` `TcpListener`、待绑定会话登记表（`instanceId -> ExpectedSession`）、`Hello`校验与连接生命周期管理。
 - `session.rs`：单连接双优先写队列（`high_tx` + `bulk_tx`）、在途`req_id` `oneshot`匹配、超时与`Cancel`、心跳保活。
-- `play/lifecycle.rs`协调退出，`play/dm_ipc.rs`负责冻结包只读校验，`mcp/game.rs`负责工具转发和截图。
+- `play/lifecycle.rs`协调退出，`play/dm_ipc.rs`负责冻结包只读校验，`mcp/game.rs`负责工具调度、结果展示和截图。
 - `tests.rs`：加载`common/ipc-vectors/`做交叉测试 + 环回并发/分片/断连测试。
 
 **现有文件接入点**：
 - [mc_launch/mod.rs](../client/launcher/src/mc_launch/mod.rs)在创建游戏时绑定进程保护。按调用场景区分游戏、[安装程序](../client/launcher/src/mc_install/loader.rs)与[整合包测试](../client/launcher/src/upload/tester.rs)，避免对共享的`spawn`入口一律启用游戏IPC。
 - [client/launcher/src/play/room.rs](../client/launcher/src/play/room.rs)与[client/launcher/src/play/mod.rs](../client/launcher/src/play/mod.rs)：登记IPC期望会话，注入`-Drdi.ipc.port`、`-Drdi.ipc.instance`、`-Drdi.ipc.launcherPid`和`-Drdi.ipc.launcherStartedAt`并过滤`extra_jvm_args`里的`-Drdi.ipc.*`；会话保存`ipc::Session`；`GameAi`从依赖`game_mcp_url`抓日志切换为由`lifecycle.ready`驱动，并逐步移除`GameAi::Recovered`与不再需要的跨崩溃接管假设。
 - [closing.rs](../client/launcher/src/closing.rs)、[app.rs](../client/launcher/src/app.rs)、[main.rs](../client/launcher/src/main.rs)共用退出协调，移除常规退出直接`stop_all(true)`的路径。[startup.rs](../client/launcher/src/startup.rs)最多等候90秒，关闭期间每5秒刷新一次标记并保留单实例锁。[restart.rs](../client/launcher/src/play/restart.rs)改用相同阶段状态，取消固定10秒后强杀。
-- [client/launcher/src/mcp/game.rs](../client/launcher/src/mcp/game.rs)与[client/launcher/src/mcp/tools.rs](../client/launcher/src/mcp/tools.rs)：将`Forwarder`从`reqwest` HTTP POST迁移到`ipc::Session::call("mcp.call", Codec::Json, ...)`。
+- [游戏操作客户端](../client/launcher/src/game/mod.rs)复用`ipc::Session`。启动器本地计算资源匹配和配方树，按游戏会话隔离索引。
 
 ### 6.3 MC客户端侧（Java25+：`client/mc/`）
 - 在[client/mc/common](../client/mc/common)下新增新包 `calebxzau.rdi.mc.ipc`（遵循仓库规则：新包使用`calebxzau.*`，零第三方依赖，仅依赖JDK25标准库）：
@@ -350,8 +350,8 @@ Launcher (Rust)                                     MC Client (Java25)
   - `ParentProcessGuard.java`独立监听启动器退出，按第4.2节处理身份不明和进程死亡。
 - **构建边界**。为[共享模块](../client/mc/common/build.gradle)提供独立IPC源码集和JUnit5测试，避免[1.7.10 Forge](../client/mc/1.7.10-forge/build.gradle.kts)直接纳入`common/src/main/java`时连带编译IPC。核对[1.20.1 Forge](../client/mc/1.20.1-forge/build.gradle)对共享模块和Kotlin目标的Java21覆盖，按Java25运行要求验证编译、打包和实际加载。[Fabric](../client/mc/1.20.1-fabric/build.gradle)和[NeoForge](../client/mc/1.21.1-neoforge/build.gradle)已有Java25工具链。
 - **版本适配层接入顺序**：
-  1. `client/mc/1.21.1-neoforge`（[RDIMain.kt](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzhou/rdi/mc/client/RDIMain.kt)）：首个完整接入，绑定`IpcClient`启动、主线程调度器、`StandardMcpProtocol`直接桥接（免HTTP）、`window.*`、`screenshot.capture`和`lifecycle.shutdown`。
-  2. `client/mc/1.20.1-forge`与`client/mc/1.20.1-fabric`：复用`calebxzau.rdi.mc.ipc`与共享RMCP桥接，仅写薄生命周期/主线程/窗口适配。
+  1. `client/mc/1.21.1-neoforge`（[RDIMain.kt](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzhou/rdi/mc/client/RDIMain.kt)）：首个完整接入，绑定`IpcClient`启动、主线程调度器、`GameOperations`具体操作、`window.*`、`screenshot.capture`和`lifecycle.shutdown`。
+  2. `client/mc/1.20.1-forge`与`client/mc/1.20.1-fabric`：复用`calebxzau.rdi.mc.ipc`与游戏操作分发器，仅写薄生命周期/主线程/窗口适配。
   3. `client/mc/26.1.2-neoforge`待Core可运行后复用同一协议层接入。
 
 ---
@@ -370,7 +370,7 @@ Launcher (Rust)                                     MC Client (Java25)
 
 ### M2：分片、RMCP、截图与窗口控制
 - [x] 双端测试分片、取消、迟到片、共享预算和无进展超时。[跨进程测试](../common/ipc-vectors/README.md)覆盖16+32MiB和32+32MiB同时回显。
-- [x] 接入`mcp.call`、`screenshot.capture`、`window.set_title`和`window.set_icon`。实机验证工具列表、标题和截图。NeoForge两实例共10张2560×1440截图，耗时中位数279.5ms。渲染帧间隔P95从两端基线18ms变为19ms和18ms。
+- [x] M2时通过`mcp.call`转发，已在[RMCP迁移](rmcp-rust.md)中移除。接入`screenshot.capture`、`window.set_title`和`window.set_icon`。实机验证工具列表、标题和截图。NeoForge两实例共10张2560×1440截图，耗时中位数279.5ms。渲染帧间隔P95从两端基线18ms变为19ms和18ms。
 - [x] 2026-12-26混合负载，30张2～4MiB合成图与1000个控制请求并发。Windows启动器排队P99为0.362ms，往返P99为6.876ms。WSL分别为0.136ms和25.432ms。每20ms采样，Windows的Rust和Java进程RSS峰值分别为18.8MiB和410.0MiB，WSL分别为33.3MiB和220.7MiB。数值包含整个测试进程，不能当作IPC增量。
 - [ ] 补测断连后持续内存占用、图标实机切换与全部工具结果等价性。
 

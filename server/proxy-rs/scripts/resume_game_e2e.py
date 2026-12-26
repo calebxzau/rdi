@@ -224,80 +224,64 @@ class Stack:
 
 
 class GameControl:
-    """Talks to the game's loopback control endpoint."""
+    """Run game tools on the launcher's loopback MCP endpoint."""
 
-    def __init__(self, port_file: str) -> None:
-        self.port_file = port_file
-        self.session: Optional[str] = None
+    VERSION = "2025-11-25"
+
+    def __init__(self, launcher_port: int, game_session: Optional[str] = None) -> None:
+        self.launcher_port = launcher_port
+        self.game_session = game_session
         self.next_id = 1
         self.lock = threading.Lock()
 
-    def _post(self, payload: dict, port: int, limit: float) -> tuple[dict, Optional[str]]:
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=limit)
-        try:
-            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-            if self.session:
-                headers["Mcp-Session-Id"] = self.session
-            connection.request("POST", "/mcp", json.dumps(payload), headers)
-            response = connection.getresponse()
-            body = response.read().decode("utf-8", "replace")
-            session = response.getheader("Mcp-Session-Id")
-            return (json.loads(body) if body.strip() else {}), session
-        finally:
-            connection.close()
-
-    def _port(self) -> int:
-        with open(self.port_file, encoding="utf-8") as handle:
-            return int(handle.read().strip())
-
-    def connect(self) -> None:
-        port = self._port()
-        self.session = None
-        _, session = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "resume-e2e", "version": "1"},
-                },
-            },
-            port,
-            5.0,
-        )
-        self.session = session
-        self.next_id = 1
-
-    def _tool(self, name: str, arguments: dict, limit: float) -> str:
+    def _rpc(self, method: str, params: dict, limit: float) -> dict:
         with self.lock:
             request_id = self.next_id
             self.next_id += 1
-        reply, _ = self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            },
-            self._port(),
-            limit,
-        )
-        return json.dumps(reply, ensure_ascii=False)
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        connection = http.client.HTTPConnection("127.0.0.1", self.launcher_port, timeout=limit)
+        try:
+            headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                       "MCP-Protocol-Version": self.VERSION}
+            connection.request("POST", "/mcp", json.dumps(payload), headers)
+            response = connection.getresponse()
+            reply = json.loads(response.read())
+            if response.status != 200 or reply.get("id") != request_id or "error" in reply:
+                raise ValueError(f"Launcher MCP failed ({response.status}): {reply.get('error')}")
+            return reply["result"]
+        finally:
+            connection.close()
+
+    def connect(self) -> None:
+        result = self._rpc("initialize", {
+            "protocolVersion": self.VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "resume-e2e", "version": "2"},
+        }, 5.0)
+        if result.get("protocolVersion") != self.VERSION:
+            raise ValueError("Incompatible launcher MCP version")
+
+    def _tool(self, name: str, arguments: dict, limit: float) -> str:
+        if self.game_session is not None:
+            arguments = {**arguments, "session": self.game_session}
+        result = self._rpc("tools/call", {"name": name, "arguments": arguments}, limit)
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            raise ValueError(f"{name} failed: {text}")
+        return text
 
     def command(self, text: str, wait_ms: int = 1000, limit: float = 12.0) -> str:
-        return self._tool("command", {"command": text, "waitMs": wait_ms}, limit)
+        return self._tool("game_command_execute", {"command": text, "waitMs": wait_ms}, limit)
 
     def click_join_button(self) -> bool:
         """Walks to the same join button a player uses and presses it."""
-        screen = json.loads(self._tool("screen_read", {}, 10.0))["result"]["content"][0]["text"]
+        screen = self._tool("game_screen_get", {}, 10.0)
         version = re.search(r"version (\d+)", screen)
         for label in ("进入地图", "进入房间", "多人游戏", "返回"):
             button = re.search(rf'#(\d+) Button "{label}', screen)
             if version and button:
-                arguments = {"version": int(version.group(1)), "widget": int(button.group(1))}
-                self._tool("screen_click", arguments, 10.0)
+                arguments = {"action": "click", "version": int(version.group(1)), "widget": int(button.group(1))}
+                self._tool("game_screen_control", arguments, 10.0)
                 return True
         return False
 
@@ -563,7 +547,8 @@ def main() -> int:
     parser.add_argument("--listen", default="", help="address the game client connects to")
     parser.add_argument("--backend-port", type=int, default=0)
     parser.add_argument("--player", required=True)
-    parser.add_argument("--port-file", required=True, help="the client's standard_mcp_port.txt")
+    parser.add_argument("--launcher-port", required=True, type=int, help="RDI launcher MCP port on localhost")
+    parser.add_argument("--game-session", help="game session from launcher_status_get, required with multiple games")
     parser.add_argument("--server-log", required=True)
     parser.add_argument("--per-fault", type=int, default=10, help="trials of each fault under each load")
     parser.add_argument("--manual", type=int, default=5)
@@ -581,7 +566,7 @@ def main() -> int:
     stack = Stack(args)
     print(f"local proxy ready on {stack.bound}; start the game client now", flush=True)
     try:
-        game = GameControl(args.port_file)
+        game = GameControl(args.launcher_port, args.game_session)
         wait_for_player(stack, game, args.join_timeout)
         print("player is in the world", flush=True)
         if args.hold_fault_every > 0:

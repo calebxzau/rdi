@@ -112,7 +112,7 @@ public final class Interop implements IpcClient.Handler {
                     instanceof Reply.Success) || !pending.cancel(true)) {
                 throw new IllegalStateException("Java cancellation failed");
             }
-            client.emitAndFlush("lifecycle.ready", Codec.JSON, "{\"mcp\":false}".getBytes(StandardCharsets.UTF_8))
+            client.emitAndFlush("lifecycle.ready", Codec.JSON, "{\"operations\":[]}".getBytes(StandardCharsets.UTF_8))
                     .get(10, TimeUnit.SECONDS);
             fixture.disconnected.get(120, TimeUnit.SECONDS);
         }

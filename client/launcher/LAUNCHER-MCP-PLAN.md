@@ -1,5 +1,9 @@
 # Launcher MCP plan: one MCP address for the launcher and the game
 
+> The game HTTP and log discovery sections below describe the original implementation.
+> [The current design](../../plans/rmcp-rust.md) runs game tools in Rust and uses
+> [typed game operations](../../common/game-api/README.md) over launcher IPC.
+
 Drafted 2026-11-25. Status: **approved by the owner on 2026-11-25; implement M1 to M4 without
 stopping between them.** Replaces the Compose plan `client/ui/launcher-mcp-plan.md` (archived
 under `DEL/20261125-launcher-mcp-compose-plan/`).
