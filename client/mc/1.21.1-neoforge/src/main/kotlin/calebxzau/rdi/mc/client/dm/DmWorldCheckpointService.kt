@@ -475,17 +475,63 @@ object DmWorldCheckpointService {
 
     private fun runLauncherJob(job: Job) {
         val current = job.binding
+        val deadline = job.finalDeadline
+        if (!DmIpc.launcherTunnel || deadline == null) {
+            captureForLauncher(job, current.sessionId)
+            return
+        }
+        // During shutdown the client thread can be blocked on the integrated
+        // server. Re-read the launcher's binding on this worker, under the
+        // original final deadline. Only a new registration permits recapture.
+        var attempted: UUID? = null
+        var failure: Exception? = null
+        while (true) {
+            checkActive(job)
+            val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (left <= 0) throw TimeoutException("退出同步超时")
+            val status = DmLauncherTunnel.status(current.ipc, current.hostId, left)
+            when (status["state"].asString) {
+                "Final" -> {
+                    DmIpc.confirmed(current.ipc, status.getAsJsonObject("confirmed").asVersion())
+                    return
+                }
+                "Ready" -> {
+                    val gateway = UUID.fromString(status["sessionId"].asString)
+                    if (gateway == attempted) throw checkNotNull(failure)
+                    attempted = gateway
+                    val base = status.getAsJsonObject("confirmed").asVersion()
+                    if (DmIpc.confirmed(current.ipc) != base) {
+                        current.confirmed = DmConfirmedColumns()
+                        DmIpc.confirmed(current.ipc, base)
+                    }
+                    try {
+                        captureForLauncher(job, gateway)
+                        return
+                    } catch (error: Exception) {
+                        failure = error
+                        logger.warn("Checking DM registration after interrupted final capture", error)
+                    }
+                }
+                "Busy", "Retry", "Starting" -> Unit
+                else -> throw failure ?: IllegalStateException("房间连接已关闭")
+            }
+            Thread.sleep(50)
+        }
+    }
+
+    private fun captureForLauncher(job: Job, gateway: UUID) {
+        val current = job.binding
         val cache = current.cache
         fun active() {
             checkActive(job)
-            check(!current.paused && !current.ipc.ended.isDone) { "启动器或网关通信已中断" }
+            check((!current.paused || job.finalDeadline != null && DmIpc.launcherTunnel) && !current.ipc.ended.isDone) { "启动器或网关通信已中断" }
             check(job.finalDeadline == null || System.nanoTime() < job.finalDeadline) { "退出同步超时" }
         }
         active()
         while (true) {
             val version = checkNotNull(DmIpc.confirmed(current.ipc)) { "缺少已确认存档基准" }
             DmLauncherCapture(
-                current.ipc, cache.dm.parent.parent, cache, version, current.sessionId, job.finalDeadline, ::active,
+                current.ipc, cache.dm.parent.parent, cache, version, gateway, job.finalDeadline, ::active,
             ).use { capture ->
                 val updated = capture.begin()
                 if (updated != null) {

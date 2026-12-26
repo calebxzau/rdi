@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.dm.DmBridge
+import calebxzau.rdi.mc.client.dm.v3.Version
 import com.google.gson.JsonParser
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -49,6 +50,17 @@ object DmHostService {
         var preparation: Future<*>? = null
         var state: State = State.Connecting
         @Volatile var tunnel: DmHostTunnel? = null
+        @Volatile var launcherTunnel: DmLauncherTunnel? = null
+
+        fun isReady(id: UUID): Boolean = if (DmIpc.launcherTunnel) {
+            launcherTunnel?.isReady(id) == true
+        } else tunnel?.isReady(id) == true
+
+        fun closeTunnel() {
+            launcherTunnel?.close()
+            tunnel?.close()
+        }
+
         val startedAt = System.nanoTime()
         var openingShown = false
         var opened = false
@@ -210,7 +222,7 @@ object DmHostService {
     internal fun joinSession(server: IntegratedServer): JoinSession? {
         val hosting = active?.takeIf { it.owner === server && !it.leaving } ?: return null
         val sessionId = hosting.sessionId ?: return null
-        if (hosting.tunnel?.isReady(sessionId) != true) return null
+        if (!hosting.isReady(sessionId)) return null
         return JoinSession(hosting.hostId, hosting.config, sessionId)
     }
 
@@ -231,10 +243,84 @@ object DmHostService {
         }
     }
 
+    private fun bind(
+        minecraft: Minecraft, hosting: Hosting, session: UUID, gamePort: Int, confirmed: Version?,
+    ) {
+        onClient(minecraft, hosting) {
+            if (!hosting.isReady(session)) return@onClient
+            check(gamePort in 1..65535) { "房间端口无效" }
+            if (!hosting.opened) {
+                check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
+            }
+            confirmed?.let { DmIpc.confirmed(hosting.ipc, it) }
+            SyncChunkService.begin(hosting.hostId, session, hosting.owner, hosting.ipc)
+            DmWorldCheckpointService.begin(
+                hosting.hostId, session, hosting.owner, hosting.config, hosting.mods,
+                DmModFingerprints.playerId(), hosting.ipc,
+            )
+            // Install the login binding before opening the launcher gate. Only
+            // report this session as connected after admission is acknowledged.
+            hosting.sessionId = session
+            val tunnel = hosting.launcherTunnel
+            if (tunnel == null) {
+                connected(minecraft, hosting)
+            } else {
+                executor.execute {
+                    try {
+                        if (tunnel.accept(session)) onClient(minecraft, hosting) {
+                            if (hosting.sessionId == session && tunnel.isReady(session)) connected(minecraft, hosting)
+                        }
+                    } catch (error: Exception) {
+                        logger.error("DM gateway admission failed for {}", hosting.hostId, error)
+                        onClient(minecraft, hosting) {
+                            if (tunnel.isReady(session)) failHosting(minecraft, hosting, "无法开放房间")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun connected(minecraft: Minecraft, hosting: Hosting) {
+        hosting.state = State.Connected
+        if (hosting.opened) {
+            sendMessage(minecraft, "房间已重新连接")
+        } else {
+            sendMessage(minecraft, Component.literal("房间已开放，好友可以从RDI加入了！").withStyle(ChatFormatting.GREEN))
+            hosting.opened = true
+            DmTakeoverService.onHostingReady(hosting.hostId)
+        }
+    }
+
+    private fun pause(minecraft: Minecraft, hosting: Hosting, reason: String) {
+        onClient(minecraft, hosting) {
+            if (hosting.state == State.Retrying && hosting.sessionId == null) return@onClient
+            sendMessage(minecraft, "房间连接中断，正在重新连接…")
+            hosting.sessionId = null
+            hosting.state = State.Retrying
+            DmIpc.failure(hosting.ipc, reason)
+            DmWorldCheckpointService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
+            SyncChunkService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
+        }
+    }
+
     private fun startTunnel(minecraft: Minecraft, hosting: Hosting, endpoint: DmEndpoint) {
         val targetPort = hosting.owner.port
         check(targetPort in 1..65535) { "单人世界端口无效" }
         DmStrictCaptureGuard.begin(hosting.owner)
+        if (DmIpc.launcherTunnel) {
+            val tunnel = DmLauncherTunnel(
+                hosting.ipc, hosting.hostId, hosting.claimId, targetPort,
+                ready = { session, gamePort, version -> bind(minecraft, hosting, session, gamePort, version) },
+                retry = { reason -> pause(minecraft, hosting, reason) },
+                failed = { reason, refused ->
+                    onClient(minecraft, hosting) { failHosting(minecraft, hosting, reason, refused) }
+                },
+            )
+            hosting.launcherTunnel = tunnel
+            tunnel.start()
+            return
+        }
         var attemptId: UUID? = null
         var claim = hosting.claimId
         val tunnel = DmHostTunnel({
@@ -264,40 +350,11 @@ object DmHostService {
                     })
                     JsonParser.parseString(result.toString()).asJsonObject.getAsJsonObject("confirmed").asVersion()
                 } else null
-                onClient(minecraft, hosting) {
-                    if (hosting.tunnel?.isReady(session) != true) return@onClient
-                    check(gamePort in 1..65535) { "房间端口无效" }
-                    if (!hosting.opened) {
-                        check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
-                    }
-                    confirmed?.let { DmIpc.confirmed(hosting.ipc, it) }
-                    SyncChunkService.begin(hosting.hostId, session, hosting.owner, hosting.ipc)
-                    DmWorldCheckpointService.begin(
-                        hosting.hostId, session, hosting.owner, hosting.config, hosting.mods,
-                        DmModFingerprints.playerId(), hosting.ipc,
-                    )
-                    hosting.state = State.Connected
-                    hosting.sessionId = session
-                    if (hosting.opened) {
-                        sendMessage(minecraft, "房间已重新连接")
-                    } else {
-                        sendMessage(minecraft, Component.literal("房间已开放，好友可以从RDI加入了！").withStyle(ChatFormatting.GREEN))
-                        hosting.opened = true
-                        DmTakeoverService.onHostingReady(hosting.hostId)
-                    }
-                }
+                bind(minecraft, hosting, session, gamePort, confirmed)
             }
 
             override fun onRetry(attempt: Int, reason: String) {
-                onClient(minecraft, hosting) {
-                    if (hosting.state == State.Retrying) return@onClient
-                    sendMessage(minecraft, "房间连接中断，正在重新连接…")
-                    hosting.sessionId = null
-                    hosting.state = State.Retrying
-                    DmIpc.failure(hosting.ipc, reason)
-                    DmWorldCheckpointService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
-                    SyncChunkService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
-                }
+                pause(minecraft, hosting, reason)
                 if (DmIpc.launcherWriter && !hosting.leaving && active === hosting) {
                     attemptId?.let { id ->
                         DmIpc.operation(hosting.ipc, "dm.disconnected", hosting.hostId, buildJsonObject {
@@ -326,7 +383,7 @@ object DmHostService {
     fun beginLeaving(): Boolean {
         val current = active ?: return false
         if (current.leaving) return true
-        if (current.state != State.Retrying && (current.state != State.Connected || current.sessionId == null)) return false
+        if (current.state != State.Retrying && current.sessionId == null) return false
         // Minecraft.disconnect clears singleplayerServer before LoggingOut fires; the server thread is still running.
         if (current.owner.isShutdown) return false
         current.leaving = true
@@ -340,15 +397,16 @@ object DmHostService {
     /** Server thread, before guests are disconnected, so they wait instead of seeing the room online. */
     fun announceLeaving(server: IntegratedServer) {
         val current = active?.takeIf { it.leaving && it.owner === server } ?: return
-        val session = current.sessionId ?: return
+        val session = current.sessionId
+        if (session == null && !DmIpc.launcherTunnel) return
         val result = if (DmIpc.launcherWriter) {
             runCatching {
                 DmIpc.operation(current.ipc, "dm.leaving", current.hostId, buildJsonObject {
-                    put("sessionId", session.toString())
+                    put("sessionId", session?.toString())
                 }, timeoutMillis = 3_000L)
             }
         } else {
-            DmHttpClient(current.config).announceLeaving(current.hostId, session)
+            DmHttpClient(current.config).announceLeaving(current.hostId, checkNotNull(session))
         }
         result.onFailure { error -> logger.warn("Failed to tell the DM master that host {} is leaving", current.hostId, error) }
     }
@@ -356,7 +414,7 @@ object DmHostService {
     /** Server thread, after the final checkpoint: closes the session so the room goes offline. */
     fun finishLeaving(server: IntegratedServer) {
         val current = active?.takeIf { it.leaving && it.owner === server } ?: return
-        current.tunnel?.close()
+        current.closeTunnel()
         DmIpc.leave(current.ipc)
         Minecraft.getInstance().execute { if (active === current) stop() }
     }
@@ -371,7 +429,7 @@ object DmHostService {
             DmIpc.leave(current.ipc)
         }
         current.preparation?.cancel(true)
-        runCatching { current.tunnel?.close() }.onFailure { logger.error("Failed to close DM tunnel", it) }
+        runCatching { current.closeTunnel() }.onFailure { logger.error("Failed to close DM tunnel", it) }
         runCatching { DmWorldCheckpointService.stop(current.owner) }.onFailure { logger.error("Failed to stop DM checkpoints", it) }
         runCatching { SyncChunkService.stop(current.owner) }.onFailure { logger.error("Failed to stop DM sync chunks", it) }
         return true

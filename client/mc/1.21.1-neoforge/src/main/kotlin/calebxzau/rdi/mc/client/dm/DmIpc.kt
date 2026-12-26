@@ -19,7 +19,9 @@ internal object DmIpc {
     private val logger = LoggerFactory.getLogger(DmIpc::class.java)
     private val bridge = DmBridge(GameIpc::callDm) { message, error -> logger.warn(message, error) }
     val launcherWriter = System.getProperty("rdi.dm.writer") == "launcher"
+    val launcherTunnel = launcherWriter && System.getProperty("rdi.dm.tunnel") == "launcher"
     private val capabilities = when {
+        launcherTunnel -> DmBridge.TUNNEL_CAPABILITIES
         launcherWriter -> DmBridge.WRITER_CAPABILITIES
         DmPrefetchMode.requested -> DmBridge.VISITOR_CAPABILITIES
         else -> linkedSetOf("join", "host", "takeover")

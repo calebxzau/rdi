@@ -379,6 +379,22 @@ class DmBridgeTest {
     }
 
     @Test
+    fun tunnelRequiresExplicitAgreementOnBothSides() {
+        val withTunnel = JsonObject(writerReply() + ("capabilities" to Json.parseToJsonElement(
+            """["join","host","takeover","prefetch","launcherWriter","launcherTunnel"]"""
+        )))
+        for (offered in listOf(false, true)) for (accepted in listOf(false, true)) {
+            val link = Link()
+            val bridge = link.bridge
+            bridge.connection(DmBridge.Connection.Connected)
+            val caps = if (offered) DmBridge.TUNNEL_CAPABILITIES else DmBridge.WRITER_CAPABILITIES
+            val session = bridge.enter(identity.copy(capabilities = caps), id)
+            link.take("dm.attach").complete(if (accepted) withTunnel else writerReply())
+            assertEquals(offered == accepted, bridge.binding(session) != null)
+        }
+    }
+
+    @Test
     fun writerSendsOneRequestAndPollsItsOwnOperationId() {
         val link = Link()
         val bridge = link.bridge

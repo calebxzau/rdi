@@ -26,6 +26,7 @@ internal class DmBridge(
         const val FEATURE = "dm.session.v1"
         val VISITOR_CAPABILITIES = setOf("join", "prefetch")
         val WRITER_CAPABILITIES = setOf("join", "host", "takeover", "launcherWriter")
+        val TUNNEL_CAPABILITIES = WRITER_CAPABILITIES + "launcherTunnel"
     }
 
     enum class Connection { Connected, Unresponsive, Disconnected }
@@ -294,7 +295,8 @@ internal class DmBridge(
             }
             require(capabilities.size == capabilities.toSet().size) { "DM会话能力重复" }
             if (writer == "launcher") {
-                require(capabilities.toSet() == WRITER_CAPABILITIES + "prefetch") { "启动器DM写入能力不完整" }
+                val required = if ("launcherTunnel" in identity.capabilities) TUNNEL_CAPABILITIES else WRITER_CAPABILITIES
+                require(capabilities.toSet() == required + "prefetch") { "启动器DM写入能力不完整" }
             } else {
                 require(identity.capabilities.containsAll(capabilities)) { "DM会话能力超出游戏提供范围" }
             }
