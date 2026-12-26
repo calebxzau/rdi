@@ -35,6 +35,7 @@ impl Default for WorldCheckpointLimits {
 pub struct Config {
     pub http_listen: SocketAddr,
     pub data_dir: PathBuf,
+    pub modpack: dm_config::Modpack,
     pub max_upload_bytes: u64,
     pub sync_chunk_max_total: usize,
     pub database: Option<PgConnectOptions>,
@@ -54,6 +55,7 @@ impl Default for Config {
         Self {
             http_listen: "0.0.0.0:15566".parse().unwrap(),
             data_dir: PathBuf::from("./data"),
+            modpack: Default::default(),
             max_upload_bytes: 512 * 1024 * 1024,
             sync_chunk_max_total: 256,
             database: None,
@@ -98,6 +100,7 @@ impl Config {
         Ok(Self {
             http_listen: ([0, 0, 0, 0], master.port).into(),
             data_dir: master.data_dir,
+            modpack: settings.modpack,
             max_upload_bytes,
             sync_chunk_max_total,
             max_hosts_per_player,
