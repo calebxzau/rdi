@@ -171,7 +171,7 @@ fn run_test(
     tests.check(SLOT, run, cancel)?;
     tests.set_phase(SLOT, run, "singleplayer_loading");
     ctx.step(1);
-    ctx.progress("请按整合包作者指定方式进入单人世界并保持游戏运行", None);
+    ctx.progress("正在自动进入单人世界，等待游戏连续响应10秒", None);
     let started = Instant::now();
     let marker = format!("RDI_V2_TEST {token} ");
     let health = Arc::new(Mutex::new(Heartbeats::default()));
@@ -182,7 +182,9 @@ fn run_test(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(&line, &marker, started.elapsed());
-        monitor.log(SLOT, run, &line);
+        if !line.contains(&marker) {
+            monitor.log(SLOT, run, &line);
+        }
     })?;
     let proc = Arc::new(Proc::new(game_process.child, false));
     let result = (|| {

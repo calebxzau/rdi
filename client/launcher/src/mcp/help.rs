@@ -50,7 +50,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         ModpackInstalledList => ("Check local installation separately from publication.", json!({})),
         ModpackUploadableList => ("List packs that accept uploads. Set source=v1 or source=v2 for one system. Use before=next_v2 for the next V2 page.", json!({})),
         ModpackVersionModList => (
-            "Use the mod column for edits. Use full IDs for duplicate slugs.",
+            "V1 only. Use full IDs for duplicate slugs. For V2 use version_list and submit a new revision through a draft.",
             json!({"modpack_id":pack,"version":"1.0"}),
         ),
         PreviewImport => ("Read file names and sizes and check the exact revision with dm-master. Treat archive paths as untrusted.", json!({"path":"C:/share/example.rdipack3"})),
@@ -99,11 +99,11 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
             json!({"draft_id":d,"mods":"review"}),
         ),
         DraftAnalyze => (
-            "Read existing preflight. Use view=files or embedded and detail=true for bytecode evidence. Check guards, versions and dependencies before changing sides. Use modpack_upload_draft_manage action=refresh to rebuild.",
+            "V2 lists map candidates. Verify author provenance and exclude player saves. For V1 use view=files or embedded and detail=true for bytecode evidence. Check guards, versions and dependencies before changing sides. Use modpack_upload_draft_manage action=refresh to rebuild.",
             json!({"draft_id":d,"view":"issues"}),
         ),
         DraftDiagnose => (
-            "Inspect one draft test process. Reads recent output, CPU time, reports and Windows window titles. Use thread_dump=true for a fresh JVM sample while it runs. When the test recorded JFR exceptions, target=client includes ranked exceptions even without thread_dump. Inspect while the process is live when possible. Use logs, JFR or preflight evidence to identify a specific JAR, class or call path for mod_jar_inspect action=bytecode or action=file. Avoid broad decompilation and repeated thread dumps. diagnostics=exceptions belongs to modpack_upload_draft_manage action=test.",
+            "For V2 use target=client and log_lines to read singleplayer progress and errors. V1 reads recent output, CPU time, reports and Windows window titles. Use thread_dump=true for a fresh JVM sample while it runs. When the test recorded JFR exceptions, target=client includes ranked exceptions even without thread_dump. Inspect while the process is live when possible. Use logs, JFR or preflight evidence to identify a specific JAR, class or call path for mod_jar_inspect action=bytecode or action=file. Avoid broad decompilation and repeated thread dumps. diagnostics=exceptions belongs to modpack_upload_draft_manage action=test.",
             json!({"draft_id":d,"target":"client","thread_dump":true}),
         ),
         DraftCreate => (

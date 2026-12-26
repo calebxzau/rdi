@@ -222,6 +222,23 @@ fn client_mods_with_content_are_named_before_and_after_join() {
 }
 
 #[test]
+fn v2_upload_reports_only_singleplayer_and_revision_checks() {
+    let started = text("modpack_upload_draft_test", json!({"task_id":"t1","target":"singleplayer"}));
+    assert!(started.contains("automatically") && started.contains("10 responsive seconds"));
+    let test = json!({"target":"singleplayer","status":"failed","error":"missing map","last_lines":["game log"]});
+    let view = text("modpack_upload_draft_get", json!({"source":"v2","status":"ready","draft_id":"d1","v2":{},"tests":{"singleplayer":test}}));
+    assert!(view.contains("missing map") && view.contains("action=diagnose"));
+    assert!(!view.contains("game log") && !view.contains("join test"));
+    let diagnostic = text("modpack_upload_test_diagnose", test);
+    assert!(diagnostic.contains("game log") && diagnostic.contains("missing map"));
+    for result in ["started", "already_running"] {
+        let reply = text("modpack_upload_draft_submit", json!({"result":result,"task_id":"t2","source":"v2"}));
+        assert!(reply.contains("action=version_list") && reply.contains("local_status"));
+        assert!(!reply.contains("version_mod_list"));
+    }
+}
+
+#[test]
 fn upload_actions_are_one_sentence_and_a_next_step() {
     let join = text("modpack_upload_draft_test", json!({"result": "started", "task_id": "t52", "target": "join"}));
     assert!(join.starts_with("started task_id=t52 target=join") && join.contains("Keep the game open"), "{join}");

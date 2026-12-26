@@ -171,8 +171,8 @@ fn upload_draft_schema() -> Value {
 }
 fn diagnose_schema() -> Value {
     let mut schema = draft_id_schema();
-    schema["properties"]["target"] = json!({"type":"string","enum":["client","server","join_server"],"description":"The join client (default), the standalone server, or the server of the join test."});
-    schema["properties"]["thread_dump"] = json!({"type":"boolean","description":"Take a fresh JVM thread sample if running. Defaults to false."});
+    schema["properties"]["target"] = json!({"type":"string","enum":["client","server","join_server"],"description":"Use client for V2 singleplayer. V1 accepts client (default), server or join_server."});
+    schema["properties"]["thread_dump"] = json!({"type":"boolean","description":"Take a fresh JVM thread sample for V1 only. Defaults to false."});
     schema["properties"]["log_lines"] = json!({"type":"integer","minimum":0,"maximum":100,"default":20});
     schema
 }
@@ -878,6 +878,9 @@ async fn diagnose(context: &Context, arguments: &Value) -> Result<Value> {
         if drafts.peek(&id, |draft| Ok(draft.v2.is_some()))? {
             anyhow::ensure!(!server && !dump, "V2单人测试仅支持客户端日志");
             let mut view = tests.singleplayer_view();
+            if let Some(lines) = view["last_lines"].as_array_mut() {
+                lines.drain(..lines.len().saturating_sub(tail as usize));
+            }
             view["target"] = json!("singleplayer");
             view["draft_id"] = json!(id);
             return Ok(view);
@@ -1057,15 +1060,17 @@ async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
         runtime_dir: crate::play::runtime::default_dir(),
         tools: crate::paths::data_dir().join("tools"),
     };
-    let started = if context.drafts.peek(&id, |draft| Ok(draft.v2.is_some()))? {
+    let v2 = context.drafts.peek(&id, |draft| Ok(draft.v2.is_some()))?;
+    let started = if v2 {
         crate::upload::submit::start_v2(&context.drafts, &id, needs, bool_arg(arguments, "install")?)?
     } else {
         crate::upload::submit::start(&context.drafts, &id, needs).await?
     };
-    Ok(match started {
-        crate::upload::submit::Started::Task(task) => json!({"result": "started", "task_id": task}),
-        crate::upload::submit::Started::Running(task) => json!({"result": "already_running", "task_id": task}),
-    })
+    let (result, task) = match started {
+        crate::upload::submit::Started::Task(task) => ("started", task),
+        crate::upload::submit::Started::Running(task) => ("already_running", task),
+    };
+    Ok(json!({"result":result, "task_id":task, "source":if v2 {"v2"} else {"v1"}}))
 }
 
 async fn upload_modpack_test(context: &Context, arguments: &Value) -> Result<Value> {

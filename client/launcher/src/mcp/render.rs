@@ -79,7 +79,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "draft_refresh" | "modpack_upload_draft_analyze" => super::preflight::describe(value),
         "modpack_upload_draft_list" => {
             let mut out = format!("Upload drafts: {}", list(&value["drafts"]).len());
-            table(&mut out, &value["drafts"], &["draft_id", "name", "version", "status", "test", "published", "analysis"]);
+            table(&mut out, &value["drafts"], &["draft_id", "source", "name", "version", "status", "test", "published", "analysis"]);
             out
         }
         "mod_search" => mod_search(value),
@@ -92,6 +92,7 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
         "modpack_upload_draft_create" => checked(value),
         "modpack_upload_draft_get" => draft(value, arguments["mods"].as_str().and_then(ModFilter::parse)),
         "modpack_upload_draft_exec" => return command_output(value),
+        "modpack_upload_test_diagnose" if value["target"] == "singleplayer" => yaml(value),
         "modpack_upload_test_diagnose" => {
             let mut out = String::new();
             catalog::fields(&mut out, value, &["draft_id", "task_id", "target", "status"]);
@@ -622,7 +623,12 @@ fn draft_summary(out: &mut String, v: &Value) {
         if let Some(notice) = present(&v["notice"]) {
             let _ = write!(out, "\n{notice}");
         }
-        let _ = write!(out, "\nSingleplayer: {}", serde_norway::to_string(&v["tests"]["singleplayer"]).expect("V2 test"));
+        let test = &v["tests"]["singleplayer"];
+        let _ = write!(out, "\nSingleplayer {}", s(&test["status"]));
+        catalog::fields(out, test, &["task_id", "stage", "error"]);
+        if matches!(s(&test["status"]), "failed" | "stopped") {
+            out.push_str("\nRead modpack_upload_draft_query action=diagnose target=client for the log tail.");
+        }
         return;
     }
     upload_target(out, v);
@@ -847,7 +853,7 @@ fn test_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
     let mut out = format!("started task_id={task} target={}", s(&v["target"]));
     if v["target"] == "singleplayer" {
-        out.push_str("\n请按作者指定方式进入单人世界并保持游戏运行，等待连续响应10秒。");
+        out.push_str("\nThe isolated client opens the selected world automatically. Wait for 10 responsive seconds.");
     }
     if v["target"] == "join" {
         out.push_str("\nKeep the game open.");
@@ -861,6 +867,9 @@ fn test_started(v: &Value) -> String {
 
 fn upload_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
+    if v["source"] == "v2" {
+        return format!("{} task_id={task} source=v2\nFollow task_get id={task}. Check publication.revision with modpack_query action=version_list using modpack_id. Report local_status separately.", s(&v["result"]));
+    }
     format!("{} task_id={task}\nNext: task_get id={task}. Verify publication and local installation separately. Use modpack_query action=version_mod_list and action=installed_list.", s(&v["result"]))
 }
 
