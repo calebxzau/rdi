@@ -142,6 +142,13 @@ impl Candidate {
         let response = match send(transport, request, check) {
             Ok(data) => data,
             Err(error)
+                if error.downcast_ref::<Rejected>().is_some_and(|e| {
+                    matches!(e.reason.as_str(), "HostLeaving" | "GatewayUnavailable")
+                }) =>
+            {
+                return Ok(Decision::Pending(Duration::from_secs(1)));
+            }
+            Err(error)
                 if error
                     .downcast_ref::<Rejected>()
                     .is_some_and(|e| e.reason == "HostOnline") =>
@@ -170,12 +177,16 @@ impl Candidate {
             }
             Outcome::Claimed { retry_after_ms } => {
                 ensure!(retry_after_ms <= 30_000, "invalid DM election delay");
-                Ok(Decision::WaitForHost(WaitForHost {
-                    host: self.host,
-                    started: Instant::now(),
-                }))
+                Ok(Decision::WaitForHost(self.wait_for_host()))
             }
             Outcome::Incompatible => Ok(Decision::Incompatible),
+        }
+    }
+
+    pub fn wait_for_host(&self) -> WaitForHost {
+        WaitForHost {
+            host: self.host,
+            started: Instant::now(),
         }
     }
 }

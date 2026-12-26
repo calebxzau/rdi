@@ -199,6 +199,49 @@ fn new_session_discards_previous_periodic_only_after_base_is_confirmed() -> Resu
 }
 
 #[test]
+fn final_reconnect_confirms_only_the_original_target_within_budget() -> Result<()> {
+    use std::time::Duration;
+    let game = tempdir()?;
+    let (pool, base, target, original) = fixture(game.path(), true)?;
+    let budget = FinalBudget::from_remaining(Duration::from_secs(20));
+    let expired = FinalBudget::from_remaining(Duration::ZERO);
+    let conflict = Version {
+        digest: [9; 20],
+        ..target
+    };
+    assert!(final_registration_base(&pool, target, target, expired).is_err());
+    assert!(final_registration_base(&pool, conflict, target, budget).is_err());
+    assert!(final_registration_base(&pool, target, conflict, budget).is_err());
+    assert_eq!(metadata(&pool)?.last_confirmed, base);
+    assert_eq!(std::fs::read(body(&pool))?, original);
+    assert_eq!(
+        final_registration_base(&pool, target, target, budget)?,
+        target
+    );
+    assert_eq!(metadata(&pool)?.state, SessionState::Clean);
+    assert!(metadata(&pool)?.pending_upload.is_none());
+    assert!(!body(&pool).exists());
+    assert_eq!(
+        final_registration_base(&pool, target, target, budget)?,
+        target
+    );
+    Ok(())
+}
+
+#[test]
+fn final_reconnect_cannot_mark_a_periodic_or_failed_save_clean() -> Result<()> {
+    let game = tempdir()?;
+    let (pool, base, target, original) = fixture(game.path(), false)?;
+    save_failed(&pool)?;
+    let budget = FinalBudget::from_remaining(std::time::Duration::from_secs(20));
+    assert!(final_registration_base(&pool, target, target, budget).is_err());
+    assert_eq!(metadata(&pool)?.state, SessionState::FinalSaveFailed);
+    assert_eq!(metadata(&pool)?.last_confirmed, base);
+    assert_eq!(std::fs::read(body(&pool))?, original);
+    Ok(())
+}
+
+#[test]
 fn registration_settles_a_known_target_even_after_pointer_only_commit() -> Result<()> {
     let game = tempdir()?;
     let (pool, base, target, _) = fixture(game.path(), true)?;
@@ -399,8 +442,9 @@ fn final_budget_is_shared_by_the_upload_and_lost_receipt_probe() -> Result<()> {
     assert_eq!(std::fs::read(body(&pool))?, original);
     let budget = FinalBudget::from_remaining(Duration::from_secs(5));
     let before = budget.remaining();
+    assert_eq!(final_registration_base(&pool, base, target, budget)?, base);
     assert_eq!(
-        ready(&pool, session(7), base)?.finish_final(&mut http, budget)?,
+        ready(&pool, session(8), base)?.finish_final(&mut http, budget)?,
         target
     );
     let [
@@ -412,6 +456,9 @@ fn final_budget_is_shared_by_the_upload_and_lost_receipt_probe() -> Result<()> {
         panic!("unexpected requests {:?}", http.attempts)
     };
     assert!(before >= first && first >= second && second > third);
+    let mut resealed = original;
+    resealed[21..37].copy_from_slice(id(8).as_bytes());
+    assert_eq!(http.sha, Some(hex::encode(Sha1::digest(resealed))));
     assert_eq!(metadata(&pool)?.state, SessionState::Clean);
     assert!(!body(&pool).exists());
     Ok(())

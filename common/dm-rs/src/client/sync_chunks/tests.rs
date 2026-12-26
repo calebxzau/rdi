@@ -155,6 +155,60 @@ fn timeout_resolves_through_get_and_retries_only_the_frozen_revision() -> Result
 }
 
 #[test]
+fn competing_add_between_recovery_read_and_retry_preserves_the_other_owner() -> Result<()> {
+    let mut transport = Script::new();
+    let session = transport.session;
+    let mut controller = Controller::new(session)?;
+    let player = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let add = change(Action::Add, player);
+    transport.load(snapshot(7, None));
+    controller.load(&mut transport, session, &|| Ok(()))?;
+    transport.write(
+        &add,
+        7,
+        Err(Failure::Unknown(anyhow::anyhow!("lost response"))),
+    );
+    transport.load(snapshot(7, None));
+    assert_eq!(
+        controller.mutate(&mut transport, session, add, &|| Ok(()))?,
+        ResultState::RetryPending
+    );
+    transport.load(snapshot(7, None));
+    transport.write(
+        &change(Action::Add, player),
+        7,
+        Err(Failure::rejected(
+            "RevisionConflict",
+            "another player changed the list",
+        )),
+    );
+    transport.load(snapshot(8, Some(other)));
+    assert_eq!(
+        controller.retry_pending(&mut transport, session, &|| Ok(()))?,
+        ResultState::Reconciled { achieved: false }
+    );
+    assert_eq!(
+        controller.current().unwrap().chunks.values().next(),
+        Some(&other)
+    );
+    assert_eq!(
+        controller
+            .mutate(
+                &mut transport,
+                session,
+                change(Action::Remove, player),
+                &|| Ok(())
+            )
+            .unwrap_err()
+            .reason(),
+        Some("OwnedByOther")
+    );
+    assert!(transport.responses.is_empty());
+    Ok(())
+}
+
+#[test]
 fn stale_session_cannot_apply_a_delayed_reply_or_retry_an_old_operation() -> Result<()> {
     let mut transport = Script::new();
     let session = transport.session;

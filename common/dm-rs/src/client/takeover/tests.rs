@@ -183,6 +183,90 @@ fn other_winner_requires_an_online_port_or_a_fresh_election() -> Result<()> {
         candidate.claim(&mut transport, None, &|| Ok(()))?,
         Decision::Reconnect
     ));
+    let wait = candidate.wait_for_host();
+    transport.expect(
+        Method::Get,
+        path,
+        Value::Null,
+        json!({"code":0,"data":{"id":host,"state":"Online","gamePort":22123}}),
+    );
+    assert_eq!(wait.poll(&mut transport, &|| Ok(()))?, Next::Reconnect);
+    assert!(transport.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn claim_retries_only_transient_presence_changes() -> Result<()> {
+    let host = Uuid::now_v7();
+    let candidate = Candidate::new(host, true)?;
+    let mut transport = Script::new();
+    for reason in ["HostLeaving", "GatewayUnavailable", "MembershipRevoked"] {
+        transport.expect(
+            Method::Post,
+            format!("/hosts/{host}/takeover"),
+            json!({"candidateId":candidate.id()}),
+            json!({"code":1,"data":{"reason":reason}}),
+        );
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            candidate.claim(&mut transport, None, &|| Ok(()))?,
+            Decision::Pending(delay) if delay == Duration::from_secs(1)
+        ));
+    }
+    let error = candidate
+        .claim(&mut transport, None, &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Rejected>().unwrap().reason,
+        "MembershipRevoked"
+    );
+    assert!(transport.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn losing_candidate_rejoins_only_after_the_winner_has_a_game_port() -> Result<()> {
+    let host = Uuid::now_v7();
+    let winner = Candidate::new(host, true)?;
+    let loser = Candidate::new(host, true)?;
+    let claim = Uuid::now_v7();
+    let mut transport = Script::new();
+    let path = format!("/hosts/{host}");
+    for (candidate, result) in [
+        (
+            winner,
+            json!({"outcome":"Granted","leaseMs":30000,"claimId":claim}),
+        ),
+        (loser, json!({"outcome":"Claimed","retryAfterMs":1000})),
+    ] {
+        transport.expect(
+            Method::Post,
+            format!("{path}/takeover"),
+            json!({"candidateId":candidate.id()}),
+            json!({"code":0,"data":result}),
+        );
+    }
+    let check = || Ok(());
+    let Decision::Granted(lease) = winner.claim(&mut transport, None, &check)? else {
+        panic!("no winner")
+    };
+    let Decision::WaitForHost(wait) = loser.claim(&mut transport, None, &check)? else {
+        panic!("loser must wait")
+    };
+    assert_eq!(lease.claim_id(), claim);
+    for (port, expected) in [
+        (None, Next::PollAfter(HOST_POLL)),
+        (Some(25565), Next::Reconnect),
+    ] {
+        transport.expect(
+            Method::Get,
+            &path,
+            Value::Null,
+            json!({"code":0,"data":{"id":host,"state":"Online","gamePort":port}}),
+        );
+        assert_eq!(wait.poll(&mut transport, &check)?, expected);
+    }
     assert!(transport.requests.is_empty());
     Ok(())
 }

@@ -203,13 +203,18 @@ impl Takeover {
             Some("UseHost") => Decision::UseHost,
             _ => bail!("存档恢复选择无效"),
         };
+        let current = self.active.as_ref().context("没有待确认的接管操作")?;
+        ensure!(
+            matches!(current.state, State::Choosing(_)),
+            "没有待确认的存档"
+        );
+        ensure!(version == current.version, "玩家选择的存档版本已变化");
         let mut active = self.active.take().context("没有待确认的接管操作")?;
         let result = (|| {
             let State::Choosing(recovery) = std::mem::replace(&mut active.state, State::Ready)
             else {
                 bail!("没有待确认的存档")
             };
-            ensure!(version == active.version, "玩家选择的存档版本已变化");
             if decision == Decision::Cancel {
                 return Ok(json!({"state":"Cancelled"}));
             }
@@ -357,6 +362,13 @@ fn pause(stop: &Cancellation, duration: Duration) -> Result<()> {
     }
 }
 
+fn online_port(info: &Value) -> bool {
+    info["state"] == "Online"
+        && info["gamePort"]
+            .as_u64()
+            .is_some_and(|port| (1..=65535).contains(&port))
+}
+
 fn elect(
     http: &mut Election,
     candidate: Candidate,
@@ -371,7 +383,9 @@ fn elect(
             let info = http.host_info(&check)?;
             match info["state"].as_str() {
                 Some("Offline") => break,
-                Some("Online") if start.elapsed() >= Duration::from_secs(30) => {
+                Some("Online")
+                    if start.elapsed() >= Duration::from_secs(30) && online_port(&info) =>
+                {
                     return Ok(ElectionResult::Reconnect);
                 }
                 Some("Online" | "Unavailable" | "Leaving") => pause(stop, Duration::from_secs(1))?,
@@ -385,16 +399,23 @@ fn elect(
     }
     loop {
         ensure!(start.elapsed() < Duration::from_secs(300), "等待接管超时");
-        match candidate.claim(http, completed, &check)? {
-            ElectionResult::Pending(delay) => pause(stop, delay)?,
-            ElectionResult::WaitForHost(wait) => loop {
-                match wait.poll(http, &check)? {
-                    Next::PollAfter(delay) => pause(stop, delay)?,
-                    Next::ClaimAgain => break,
-                    Next::Reconnect => return Ok(ElectionResult::Reconnect),
-                }
-            },
+        let wait = match candidate.claim(http, completed, &check)? {
+            ElectionResult::Pending(delay) => {
+                pause(stop, delay)?;
+                continue;
+            }
+            ElectionResult::WaitForHost(wait) => wait,
+            // A host can register between the offline read and claim. Check
+            // its port before reconnecting, just as for a losing candidate.
+            ElectionResult::Reconnect => candidate.wait_for_host(),
             result => return Ok(result),
+        };
+        loop {
+            match wait.poll(http, &check)? {
+                Next::PollAfter(delay) => pause(stop, delay)?,
+                Next::ClaimAgain => break,
+                Next::Reconnect => return Ok(ElectionResult::Reconnect),
+            }
         }
     }
 }

@@ -132,6 +132,22 @@ async fn dm_takeover_recovery_prompt_releases_locks_and_cancel_releases_claim() 
         );
         drop(WorldPool::open(paths.clone(), || false)?);
         assert!(takeover.verify(claim, &stop).is_err());
+        let stale = Version {
+            cycle: Uuid::now_v7(),
+            ..version
+        };
+        assert!(
+            takeover
+                .run(
+                    &identity,
+                    &root,
+                    host,
+                    "dm.takeover.confirm",
+                    &json!({"confirmed":stale,"decision":"UseHost"}),
+                    &stop,
+                )
+                .is_err()
+        );
         let cancelled = takeover.run(
             &identity,
             &root,

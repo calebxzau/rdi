@@ -22,7 +22,7 @@ impl FinalBudget {
         self.0.saturating_duration_since(Instant::now())
     }
 
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         ensure!(!self.remaining().is_zero(), "DM final upload timed out");
         Ok(())
     }

@@ -184,13 +184,42 @@ fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Versi
 /// Before registering a tunnel the host query can settle a known target, but
 /// cannot authorize the caller to query session-scoped status or submit bytes.
 pub fn registration_base(pool: &WorldPool, authoritative: Version) -> Result<Version> {
+    resolve_registration(pool, authoritative, None)
+}
+
+/// Reconnect during the same shutdown. Only the exact sealed final target
+/// can complete this exit, even if an earlier cleanup was interrupted.
+pub fn final_registration_base(
+    pool: &WorldPool,
+    authoritative: Version,
+    target: Version,
+    budget: FinalBudget,
+) -> Result<Version> {
+    budget.check()?;
+    resolve_registration(pool, authoritative, Some(target))
+}
+
+fn resolve_registration(
+    pool: &WorldPool,
+    authoritative: Version,
+    final_target: Option<Version>,
+) -> Result<Version> {
     let mut registered = registration(pool)?;
     *registered = None;
     let meta = metadata(pool)?;
+    if let Some(target) = final_target {
+        ensure!(
+            match &meta.pending_upload {
+                Some(upload) => upload.final_upload && upload.target == target,
+                None => meta.state == SessionState::Clean && meta.last_confirmed == target,
+            },
+            "DM final upload changed during reconnection"
+        );
+    }
     if let Some(upload) = &meta.pending_upload
         && upload.target == authoritative
     {
-        return confirm(pool, meta, false);
+        return confirm(pool, meta, final_target.is_some());
     }
     ensure!(
         meta.last_confirmed == authoritative,

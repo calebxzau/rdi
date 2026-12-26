@@ -358,6 +358,59 @@ fn installs_only_a_revalidated_candidate_and_preserves_pending_and_older_rescues
 }
 
 #[test]
+fn restored_final_upload_survives_reopen_and_settles_against_the_new_session() -> Result<()> {
+    use crate::client::{
+        layout::WorldLayout,
+        remote::{Receipt, Session},
+        submit,
+    };
+    let game = tempdir()?;
+    let paths = paths(game.path())?;
+    let (pool, base) = cache(&paths)?;
+    let target = pending(&pool, &base, id(1))?.version()?;
+    let version = base.version()?;
+    let original = stdfs::read(paths.hosting().join("pending-upload/upload.dmup"))?;
+    let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::RestoreUpload)?;
+    let world = plan.install(WorldLayout::Anvil1211, || Ok(version))?;
+    drop(pool);
+    let pool = WorldPool::open(paths, || false)?;
+    let registered = submit::registration_base(&pool, version)?;
+    let session = Session {
+        account: id(1),
+        host: id(2),
+        session: id(7),
+    };
+    let ready = submit::ready(&pool, session, registered)?;
+    let receipt = Receipt {
+        version,
+        upload_sha1: None,
+    };
+    let submit::Reconciled::Upload(request) = ready.reconcile(receipt, false)? else {
+        anyhow::bail!("missing restored final upload")
+    };
+    let mut expected = original.clone();
+    expected[21..37].copy_from_slice(session.session.as_bytes());
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut request.open_body()?, &mut bytes)?;
+    assert_eq!(bytes, expected);
+    assert_eq!(request.accept(target, false)?, target);
+    let meta = pool.read_session_meta()?.unwrap();
+    assert_eq!(meta.state, SessionState::Hosting);
+    assert_eq!(meta.last_confirmed, target);
+    assert!(meta.pending_upload.is_none());
+    assert_eq!(pool.current(true)?.unwrap().version()?, target);
+    assert_eq!(
+        NbtDocument::open_gzip_file(&world.join("level.dat"))?.bytes(),
+        NEXT
+    );
+    assert_eq!(
+        stdfs::read(rescue_directory(&pool)?.join("pending-upload/upload.dmup"))?,
+        original
+    );
+    Ok(())
+}
+
+#[test]
 fn resumes_at_each_directory_boundary_without_replacing_the_only_rescue() -> Result<()> {
     use crate::client::layout::WorldLayout;
     for stop_at in [2, 3, 4] {
