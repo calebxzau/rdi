@@ -1,12 +1,8 @@
 //! Instance-bound DM operations. Only local debug visitors may opt into cache downloads.
 //! The caller has no choice of path. The game's existing transaction remains authoritative.
-use crate::{
-    content_store::no_symlink_under,
-    digests::{Algorithm, hash},
-    ipc::wire::Codec,
-    tasks::Cancellation,
-};
+use crate::{ipc::wire::Codec, tasks::Cancellation};
 use anyhow::{Context, Result, ensure};
+use rdi_dm::{client::cache::CachePaths, wire::Version};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -21,8 +17,8 @@ struct Inspect {
     host_id: uuid::Uuid,
     account_id: uuid::Uuid,
     origin: String,
-    base: Value,
-    target: Value,
+    base: Version,
+    target: Version,
     bytes: u64,
     sha1: String,
 }
@@ -57,10 +53,18 @@ pub(super) async fn handle(
     dm.verify_identity(request.account_id, &request.origin)?;
     if let Some(id) = request.dm_session_id {
         let raw = serde_json::from_slice(&body)?;
-        let result = dm.inspect(id, request.operation_id, request.host_id, raw, move |cancel| {
-            let _permit = slot.try_acquire_owned().context("正在核对本地存档")?;
-            inspect(&root, &request, &cancel)
-        }).await?;
+        let result = dm
+            .inspect(
+                id,
+                request.operation_id,
+                request.host_id,
+                raw,
+                move |cancel| {
+                    let _permit = slot.try_acquire_owned().context("正在核对本地存档")?;
+                    inspect(&root, &request, &cancel)
+                },
+            )
+            .await?;
         return Ok((Codec::Json, serde_json::to_vec(&result)?));
     }
     let permit = slot.try_acquire_owned().context("正在核对本地存档")?;
@@ -75,45 +79,11 @@ pub(super) async fn handle(
 }
 
 fn inspect(root: &Path, req: &Inspect, cancel: &Cancellation) -> Result<Value> {
-    let dir = root.join("rdi/dm/hosting").join(req.host_id.to_string());
-    let meta = dir.join("session-meta.json");
-    let upload = dir.join("pending-upload/upload.dmup");
-    for path in [&meta, &upload] {
-        no_symlink_under(root, path)?;
-        ensure!(path.symlink_metadata()?.is_file(), "存档交接文件无效");
-    }
-    let snapshot = || -> Result<Vec<u8>> {
-        use std::io::Read;
-        let mut bytes = vec![];
-        std::fs::File::open(&meta)?.take(65_537).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 65_536, "房间记录过大");
-        Ok(bytes)
-    };
-    let before = snapshot()?;
-    let record: Value = serde_json::from_slice(&before)?;
-    let pending = &record["pendingUpload"];
-    ensure!(
-        record["hostId"] == req.host_id.to_string()
-            && record["accountId"] == req.account_id.to_string()
-            && record["origin"] == req.origin
-            && record["state"] == "FinalUploadTimedOut",
-        "房间记录已变化"
-    );
-    let base = req.base["sequence"].as_u64().context("缺少存档基准")?;
-    ensure!(
-        base < u32::MAX as u64
-            && req.target["sequence"] == base + 1
-            && record["lastConfirmed"] == req.base
-            && pending["target"] == req.target
-            && pending["final"] == true,
-        "存档基准或目标版本已变化"
-    );
-    ensure!(
-        (1..=512 << 20).contains(&req.bytes) && upload.metadata()?.len() == req.bytes && pending["sha1"] == req.sha1,
-        "待上传存档已变化"
-    );
-    ensure!(hash(&upload, Algorithm::Sha1, cancel)? == req.sha1, "待上传存档校验失败");
-    ensure!(before == snapshot()?, "校验期间房间记录已变化");
+    CachePaths::new(root, &req.origin, req.account_id, req.host_id)?
+        .inspect_pending(req.base, req.target, req.bytes, &req.sha1, || {
+            cancel.check()
+        })
+        .context("待上传的房间存档未通过校验")?;
     Ok(
         json!({"operationId":req.operation_id,"hostId":req.host_id,"target":req.target,
         "verified":true,"bytes":req.bytes,"writer":"game"}),
@@ -123,44 +93,89 @@ fn inspect(root: &Path, req: &Inspect, cancel: &Cancellation) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdi_dm::client::cache::WorldPool;
+    use rdi_dm::wire::{Delta, Envelope, File, Key, Kind, Manifest, Object, Records, Upload};
+    use uuid::Uuid;
+
     #[test]
-    fn only_a_complete_matching_pending_upload_can_be_verified() {
+    fn only_a_complete_matching_pending_upload_can_be_verified() -> Result<()> {
         let root = crate::test_dir::TestDir::new("ipc-dm");
-        let host = uuid::Uuid::now_v7();
-        let account = uuid::Uuid::now_v7();
-        let dir = root.join("rdi/dm/hosting").join(host.to_string());
-        std::fs::create_dir_all(dir.join("pending-upload")).unwrap();
+        let host = Uuid::now_v7();
+        let account = Uuid::now_v7();
+        let origin = "http://127.0.0.1:15566/";
+        let paths = CachePaths::new(&root, origin, account, host)?;
+        let pool = WorldPool::open(paths.clone(), || false)?;
+        let object = Object::of(b"frozen")?;
+        let mut records = Records::default();
+        records.files.insert("data/one".into(), File::Raw(object));
+        let base = Manifest {
+            host,
+            sequence: 8,
+            cycle: Uuid::now_v7(),
+            records,
+        };
+        pool.put(Key(Kind::Raw, object), b"frozen", None)?;
+        pool.publish(&base)?;
+        let mut target = base.clone();
+        target.sequence += 1;
+        target.cycle = Uuid::now_v7();
+        target
+            .records
+            .files
+            .insert("data/two".into(), File::Raw(object));
+        let mut records = Records::default();
+        records.files.insert("data/two".into(), File::Raw(object));
+        let mut bytes = vec![];
+        Envelope::Upload(
+            Upload {
+                session: Uuid::now_v7(),
+                player: account,
+                captured_at: 1700000000000,
+                mods: vec![],
+            },
+            Delta {
+                host,
+                base: base.version()?,
+                target: target.version()?,
+                records,
+            },
+        )
+        .encode(&mut bytes, Some(&base), |_| Ok(b"frozen".to_vec()))?;
+        let dir = paths.hosting();
+        std::fs::create_dir_all(dir.join("pending-upload"))?;
         let body = dir.join("pending-upload/upload.dmup");
-        std::fs::write(&body, b"frozen").unwrap();
+        std::fs::write(&body, &bytes)?;
         let cancel = Cancellation::default();
         let mut req = Inspect {
             dm_session_id: None,
-            operation_id: uuid::Uuid::now_v7(),
+            operation_id: Uuid::now_v7(),
             host_id: host,
             account_id: account,
-            origin: "local".into(),
-            base: json!({"sequence":8}),
-            target: json!({"sequence":9}),
-            bytes: 6,
-            sha1: hash(&body, Algorithm::Sha1, &cancel).unwrap(),
+            origin: origin.into(),
+            base: base.version()?,
+            target: target.version()?,
+            bytes: bytes.len() as u64,
+            sha1: crate::digests::hash(&body, crate::digests::Algorithm::Sha1, &cancel)?,
         };
-        let meta = json!({"hostId":host,"accountId":account,"origin":"local","lastConfirmed":req.base,
-            "state":"FinalUploadTimedOut","pendingUpload":{"final":true,"target":req.target,"sha1":req.sha1}});
-        std::fs::write(dir.join("session-meta.json"), meta.to_string()).unwrap();
-        assert_eq!(inspect(&root, &req, &cancel).unwrap()["verified"], true);
-        req.base = json!({"sequence":7});
+        let meta = json!({"hostId":host,"accountId":account,"origin":origin,
+            "openedBase":req.base,"lastConfirmed":req.base,"state":"FinalUploadTimedOut",
+            "pendingUpload":{"final":true,"target":req.target,"sha1":req.sha1}})
+        .to_string();
+        let record = dir.join("session-meta.json");
+        std::fs::write(&record, &meta)?;
+        let tmp = paths.root().join("objects/.tmp/object-live.tmp");
+        std::fs::write(&tmp, "owned by game")?;
+        assert_eq!(inspect(&root, &req, &cancel)?["verified"], true);
+        req.base.cycle = Uuid::now_v7();
         assert!(inspect(&root, &req, &cancel).is_err());
-        req.base = json!({"sequence":8});
-        std::fs::write(&body, b"broken").unwrap();
+        req.base = base.version()?;
+        bytes[0] ^= 1;
+        std::fs::write(&body, &bytes)?;
         assert!(inspect(&root, &req, &cancel).is_err());
-        assert_eq!(std::fs::read(&body).unwrap(), b"broken");
-        #[cfg(unix)]
-        {
-            let other = root.join("other");
-            std::fs::rename(&body, &other).unwrap();
-            std::fs::write(&other, b"frozen").unwrap();
-            std::os::unix::fs::symlink(&other, &body).unwrap();
-            assert!(inspect(&root, &req, &cancel).is_err());
-        }
+        assert_eq!(std::fs::read(&body)?, bytes);
+        assert_eq!(std::fs::read_to_string(record)?, meta);
+        assert_eq!(std::fs::read_to_string(tmp)?, "owned by game");
+        assert_eq!(pool.current(true)?, Some(base));
+        Ok(())
     }
 }

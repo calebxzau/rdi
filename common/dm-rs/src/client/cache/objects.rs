@@ -25,6 +25,15 @@ pub(in crate::client) struct FileObjects {
 }
 
 impl FileObjects {
+    // The game holds the cache locks during dm.inspect. Opening a writer here
+    // would delete temporary files that still belong to that game.
+    pub(super) fn reader(root: &Path) -> Result<impl Fn(Key) -> Result<Vec<u8>>> {
+        let dir = root.join("objects");
+        ensure!(fs::checked_dir(&dir)?, "missing DM objects directory");
+        let store = Self { dir };
+        Ok(move |key| store.get(key))
+    }
+
     pub(in crate::client) fn open(root: &Path) -> Result<Self> {
         let dir = root.join("objects");
         fs::create_dir(&dir)?;

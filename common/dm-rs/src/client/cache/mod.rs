@@ -1,6 +1,7 @@
 //! The Java-compatible DM object pool and its recovery records.
 
 pub(super) mod fs;
+mod inspect;
 pub(super) mod lock;
 pub(super) mod objects;
 mod paths;
@@ -41,6 +42,36 @@ pub struct WorldPool {
     pub(super) registered: Mutex<Option<super::remote::Session>>,
     _host_lock: lock::Lock,
     _cache_lock: lock::Lock,
+}
+
+impl CachePaths {
+    fn manifest(&self, id: Version) -> PathBuf {
+        self.cache
+            .join("manifests")
+            .join(format!("{}_{}.bin", id.sequence, id.cycle))
+    }
+
+    fn read_manifest(&self, path: &std::path::Path) -> Result<Option<Manifest>> {
+        let fs::Bounded::Bytes(bytes) = fs::read_bounded(path, 1, MAX_PACKED)? else {
+            return Ok(None);
+        };
+        Ok(unpack_manifest(&bytes)
+            .ok()
+            .filter(|manifest| manifest.host == self.host))
+    }
+
+    fn read_pointer(&self) -> Result<Option<Version>> {
+        let fs::Bounded::Bytes(bytes) = fs::read_bounded(&self.cache.join("current.bin"), 57, 61)?
+        else {
+            return Ok(None);
+        };
+        let (mut data, crc) = bytes.split_at(bytes.len() - 4);
+        if crc32fast::hash(data).to_le_bytes() != crc || data.uuid().ok() != Some(self.host) {
+            return Ok(None);
+        }
+        let version = data.version().ok();
+        Ok(version.filter(|_| data.is_empty()))
+    }
 }
 
 impl WorldPool {
@@ -129,31 +160,15 @@ impl WorldPool {
     }
 
     fn manifest(&self, id: Version) -> PathBuf {
-        self.paths
-            .cache
-            .join("manifests")
-            .join(format!("{}_{}.bin", id.sequence, id.cycle))
+        self.paths.manifest(id)
     }
 
     fn read_manifest(&self, path: &std::path::Path) -> Result<Option<Manifest>> {
-        let fs::Bounded::Bytes(bytes) = fs::read_bounded(path, 1, MAX_PACKED)? else {
-            return Ok(None);
-        };
-        Ok(unpack_manifest(&bytes)
-            .ok()
-            .filter(|manifest| manifest.host == self.paths.host))
+        self.paths.read_manifest(path)
     }
 
     fn read_pointer(&self) -> Result<Option<Version>> {
-        let fs::Bounded::Bytes(bytes) = fs::read_bounded(&self.pointer(), 57, 61)? else {
-            return Ok(None);
-        };
-        let (mut data, crc) = bytes.split_at(bytes.len() - 4);
-        if crc32fast::hash(data).to_le_bytes() != crc || data.uuid().ok() != Some(self.paths.host) {
-            return Ok(None);
-        }
-        let version = data.version().ok();
-        Ok(version.filter(|_| data.is_empty()))
+        self.paths.read_pointer()
     }
 
     pub fn current(&self, full: bool) -> Result<Option<Manifest>> {
