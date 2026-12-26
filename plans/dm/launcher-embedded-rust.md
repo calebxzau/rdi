@@ -4,15 +4,15 @@
 
 **建议1个主agent负责集成，常态并行4个subagent。** 首轮分别做共享协议、启动器入口与身份、游戏Bridge、旧版基线。第二轮可加第5个subagent提前开发隧道。分工见[第5节](#5-实施顺序与subagent分工)，具体任务与验收见[第6节](#6-分步实施与验收)。
 
-**实施进度（2026-12-26）**　[启动器会话](../../client/launcher/src/dm/session.rs)已通过[本机联调](tools/live/README.md)。两端NeoForge实测访客预下载，房主退出后用同一访客身份在独立实例申请接管、续租、下载和开档。Rust还在空库里重放真实冻结批次，完成建房、周期上传、重注册及最终上传，另起游戏核对第3版。正式房间仍为`writer=game`。下一步是把玩家的接管选择和运行中游戏的采集交给同一启动器会话，保留单一写入方。详见[实施与验收记录](launcher-embedded-validation.md)。
+**实施进度（2026-12-26）**　[启动器会话](../../client/launcher/src/dm/session.rs)已接入运行中游戏的建房、采集、提交、候选上报和接管。两端NeoForge[本机实测](tools/live/README.md)中，访客沿用同一游戏进程和DM会话，从第1版预下载切换到第4版开档，接任房主后提交第5版。仅本机debug实例可显式启用`writer=launcher`。默认仍为`writer=game`，真实游戏继续使用Kotlin隧道。下一步验证断线重注册、恢复选择和故障中断，再切换真实房主隧道。详见[实施与验收记录](launcher-embedded-validation.md)。
 
 | 阶段 | 已交付 | 启用前仍需完成 |
 | --- | --- | --- |
 | P0、P1 | 固定源码重放、服务端共享协议、旧Core单机互通、真实三版冻结归档按相同cycle逐字节比对、PG18回归 | 已发布启动器与对应Core整套互通、同一世界的流量和性能对照 |
 | P2 | 能力、票据、会话、进度及取消。实测挂起包只读校验、游戏和启动器退出、返回标题、断IPC及强制结束 | Slint实际入口、长暂停、超时后继续等待、崩溃重开及多线路 |
-| P3 | 真实访客可选Rust预下载。测试程序完成手动申请、续租、安装及独立实例开档 | 运行中访客切换、候选上报、断线竞选、落选重进及玩家的恢复选择 |
-| P4 | 实机采集、独立Rust写入、两次真实网关注册、同步区块冲突、回执核查、清理中断恢复 | 运行中游戏通过IPC交付冻结批次、关闭前结算、重连时重采与重新封装 |
-| P5、P6 | 独立DMG2客户端、真实网关配8个模拟访客、平台编译检查 | 真实房主隧道切换、三端换主、9个真实客户端压力、回退及分批启用 |
+| P3 | 手动申请与独立开档、真实访客预下载、候选上报、断线竞选及同实例换主 | 多人落选重进、恢复界面选择与ESC、租约中断、补传量对照 |
+| P4 | 运行中游戏交付冻结批次，Rust安装完整副本、核账、周期及最终提交。实测返回标题和保存中强退 | 实机重注册、挂起包恢复与重采、同步区块并发、双端中断与重开 |
+| P5、P6 | 独立DMG2客户端、真实网关配8个模拟访客、启动器隧道适配器回环测试、平台编译检查 | 真实房主隧道切换、三端换主、9个真实客户端压力、回退及分批启用 |
 
 ## 1. 目标与约束
 
@@ -174,21 +174,25 @@ P0～P6表示交付顺序。主agent先按5.1固定基线版本和首批接口�
 - [x] **P3a · A** 对照[DmWorldCache](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldCache.kt)和`v3/ObjectStore.kt`，实现旧目录读取、暂存、补缺、发布、修复和清理。用Kotlin产出的路径样本验证`SHA1(DataOutputStream.writeUTF(origin))`，包含两字节长度前缀。只兼容`DmWorldSession.readFrom`已允许的旧备用域名到主域映射。
 - [x] **P3a · A** 按顺序获取`cache/<env>/<account>/<hostId>/lock`和`locks/<hostId>/lock`，同时限制进程内并发。验证Rust和Java双向互斥，Unix可参考[现有文件锁](../../common/anvilrw-rs/src/snapshot.rs)。读旧元数据与挂起包，区分已确认、可恢复、已损坏和他人接管。玩家决定前释放锁，决定后重验。模拟不同账号共用游戏目录、同大小损坏对象、空间不足和清理撞上活动世界。
 - [x] **P3b · B** 实现`/sync`、`/entries`和流式校验。对P0数据逐个重放Current、DMWD、DMPT链及清单补缺，测410、断流、损坏字典、成员资格失效和取消。整条数据流校验通过后才允许发布清单。对照请求日志核对续传只补缺失或校验失败的对象。
-- [ ] **P3b · B** 迁移`DmParticipantSession`的候选上报和`DmTakeoverService`的申请、续租、释放、落选重进。游戏提供启动耗时、最大堆、处理器数与注册表指纹。下载只用真实样本，上行沿用24小时缓存及缺失时单次探测。预下载和上报各有一个执行方，测试换主时先撤销预下载并等锁，失去资格不得继续开档。
-- [ ] **P3c · C** 适配`DmJoinScreen`、`DmParticipantSession`、`DmTakeoverService`和`DmRecoveryScreen`。保留Mod差异确认、玩家决定、世界锁及主线程开档。分别覆盖手动接管、断线竞选、落选、ESC、玩家选择期间版本变化。P3试开档时阻止`DmHostService.autoStartIfAssociated`自动托管。
+- [x] **P3b · B** 迁移`DmParticipantSession`的候选上报和`DmTakeoverService`的申请、续租、释放、落选重进。游戏提供启动耗时、最大堆、处理器数与注册表指纹。下载只用真实样本，上行沿用24小时缓存及缺失时单次探测。换主前取消预下载并等待任务释放锁。
+- [x] **P3c · C** 适配`DmJoinScreen`、`DmParticipantSession`、`DmTakeoverService`和`DmRecoveryScreen`。保留Mod差异确认、玩家决定、世界锁及主线程开档。独立试开档时阻止自动托管，同实例换主时复用原DM会话。
+- [ ] **P3b、P3c** 实机覆盖手动接管界面、多候选落选重进、ESC、玩家选择期间版本变化、下载未结束时断线和失去资格时中止开档。
 - [ ] **P3d · D** 按[Materialize.kt](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/v3/Materialize.kt)从空目录写出世界。[anvilrw-rs的rewrite](../../common/anvilrw-rs/src/region.rs)需要已有源文件。覆盖负坐标、槽位0/1023、自定义维度、region/entities/poi、压缩类型8和占用至少256扇区时的外置`.mcc`。核对`level.dat`和`level.dat_old`都已去掉`Data.Player`，用独立读取器比较解压后内容，再进游戏验证背包、离线玩家和方块实体。
 - [x] **主agent** 离线回放、访客预下载和隔离接管开档分别通过。核对权威版本、清单、对象、离线房主与接管玩家背包，接管实例未发布。
-- [ ] **主agent** 在同一访客实例里从锚点切换到接管，核对下载取消、锁交接及实际补传量。Kotlin与Rust对照使用互相独立的副本。
+- [x] **主agent** 在同一访客实例里从锚点切换到接管，核对会话、权威版本、托管目录、背包和方块，接管后发布并最终保存。
+- [ ] **主agent** 记录下载中断、锁交接耗时和实际补传量。Kotlin与Rust对照使用互相独立的副本。
 
 ### P4　建房、周期保存与最终保存
 
 - [x] **P4a · A** 按[DmWorldSession](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldSession.kt)实现创建记录、挂起上传、确认、重新封装和崩溃重开。创建前持久化账号、origin、请求ID、原始DMIN及摘要。原`create-*`的`upload.started`只保护现场。重试同一请求可返回首版回执，打开前另查当前权威版本和离线资格，禁止用首版覆盖已前进的房间。
-- [ ] **P4b · B** 实现`POST /hosts`、`/upload`、`/status`、离开通知和同步区块读写。区分成功、永久拒绝、可重试错误和结果未知，由A的事务逻辑裁定是否重发。沿用`expectedRevision`、`ownerId`和房间总配额，超时先重读列表。验证重复添加、满额、非所有者删除和换会话迟到回复。上传至少512KiB且持续至少100ms才更新测速缓存。
-- [ ] **P4c · C** 按`DmHostCreationService`区分建房的完整本机副本与只含保留集的公网初始快照。保留原单人世界。在`SyncChunkService`替换`DmSyncChunkSessionController.Transport`，接入`DmCapturedRegions`、`DmTickCapture`和`DmWorldCheckpointService`，从Rust获取已确认的槽位，交付同tick冻结结果和保留集。保留`prepareFinal`与`runFinal`的时序。回执确认后才更新`DmConfirmedColumns`。
+- [x] **P4b · B** 实现`POST /hosts`、`/upload`、`/status`、离开通知和同步区块读写。区分成功、永久拒绝、可重试错误和结果未知，由A的事务逻辑裁定是否重发。沿用`expectedRevision`、`ownerId`和房间总配额，超时先重读列表。仅回执匹配、上传至少512KiB且持续至少100ms才更新测速缓存。
+- [x] **P4c · C** 按`DmHostCreationService`区分建房的完整本机副本与只含保留集的公网初始快照。保留原单人世界。在`SyncChunkService`替换`DmSyncChunkSessionController.Transport`，接入`DmCapturedRegions`、`DmTickCapture`和`DmWorldCheckpointService`，从已确认的清单获取槽位，交付同tick冻结结果和保留集。保留`prepareFinal`与`runFinal`的时序。回执确认后才更新`DmConfirmedColumns`。
+- [ ] **P4b、P4c** 在真实游戏里验证区块重复添加、满额、非所有者删除、采集期间修改及换会话迟到回复。
 - [x] **P4d · D** 每个批次携带操作ID、序号、文件或槽位清单、长度和摘要。逐批校验、确认释放，封存时核对批数和完整文件列表。槽位明确区分写入、删除和沿用，缺批不得推断删除。保留未变槽位时间戳，按[DmWorldBuilder](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldBuilder.kt)在`REUSE_BASE`前逐字节比对新内容和基准对象。DMUP只允许基准序号加一。验证同键异内容、旧基准、越界路径、链接和半写批次均不能封存。
 - [x] **主agent与A、B、C、E** 从真实房主取得DMIN和两次DMUP，按固定cycle验证封装一致。在独立空库用Rust重放创建、网关注册、同步区块、丢回执、换会话和最终结算，校验接管后的游戏内容。
-- [ ] **主agent与C** 让Kotlin隧道每次注册前向Rust请求`registrationBase`，只回传当前尝试的`Ready/Retry/Terminal`。Rust成为试验会话唯一存档写入方，Kotlin停用原对象池、上传和清理任务。先结算旧挂起上传，基准已变则废弃依赖旧槽位的周期采集并重采。
-- [ ] **主agent** 扩展`awaiting_games`、重启判断和版本占用。游戏退出后，已封存但未结算的任务仍由启动器管理。确认成功或将失败、未知状态持久化后，启动器须等写权限收回再进入3秒通用收尾。游戏停止阶段不依赖普通入站RPC回调。实测本地保存超过15秒后另起20秒预算、两端同时退出、超时后强制结束及恢复。
+- [x] **主agent与C** Kotlin隧道每次注册前向Rust请求注册基准，按`attemptId`绑定就绪及断开事件。Rust成为试验会话唯一存档写入方，Kotlin停用原对象池、上传和清理任务。先结算旧挂起上传，基准已变则通知游戏重采。
+- [x] **主agent** 启动器监督已受理的封存和建房操作，等待任务及租约释放，未确认时禁止自动重启。实测重复关闭、返回标题，以及本地保存超时后强制结束并检查恢复分支。
+- [ ] **主agent与C** 在运行中游戏触发换会话、基准前进及最终包重新封装。覆盖两端同时退出、超时后继续等待、20秒预算耗尽、重开恢复与下表故障，记录版本占用和锁释放时刻。
 
 **P4合并后按下表逐点中断并重启。** 每例记录故障前后权威版本、挂起记录、可打开的本地副本、实际提交次数和释放锁的时间。
 
@@ -204,6 +208,7 @@ P0～P6表示交付顺序。主agent先按5.1固定基线版本和首批接口�
 ### P5　替换隧道
 
 - [x] **P5a · E或接手的B** 对照`DmProtocol.kt`、`DmHostTunnel.kt`和[网关协议](../../server/dm-gateway/README.md)固定DMG2角色1/2/3的帧样本。实现控制连接、每访客独立转发、半关闭、背压及失败清理。每次注册取新票据，首次注册成功后不再携带`claimId`。用回环端点验证短读、控制连接断开、503退避、拒票、版本过期和迟到的`Ready`。
+- [x] **P5b准备 · E** [启动器隧道适配器](../../client/launcher/src/dm/tunnel.rs)已在测试配置接入票据与写入接口，回环覆盖本机端口、换会话、迟到的就绪回调及票据拒绝。
 - [ ] **P5b · C与主agent** 游戏打开世界并通过Mod校验、发布本机端口后，向Rust交付端口。仅当前`Ready`允许接客并绑定同步区块与上传。断线暂停二者，重连按新`sessionId`重绑。游戏保留登录握手、一次性加入票据交付、成员校验和UI。退出期间停止接收新访客，保留结算所需的网关会话。
 - [ ] **A、C与隧道负责人** 对本地真实网关测重启、短断网、主线路与加速线路切换、注册被拒、离开与接管并发。核对旧连接全部释放，旧房主失去资格后不能覆盖新房主。新会话只开一个隧道，复测P4中与换会话有关的全部故障。
 

@@ -1,10 +1,50 @@
 # 启动器内嵌DM实施与验收记录
 
-2026-12-26，源码截至`7f337856`，对应[实施计划](launcher-embedded-rust.md)。本轮使用独立本机服务、临时数据库、测试身份和新建世界。未部署，未推送，未更改生产配置。
+2026-12-26，对应[实施计划](launcher-embedded-rust.md)。各轮使用独立本机服务、临时数据库、测试身份和新建世界。未部署，未推送，未更改生产配置。
 
-**正式游戏继续使用Kotlin管理存档和隧道。** 启动器负责协商、查询、进度及检查冻结包。Rust已能独立完成下载、还原、建房、上传、回执核查与DMG2转发。真实访客试验已从启动器预下载。接管与写入验证仅编入Windows调试测试，正式游戏尚未切换。
+**默认游戏继续由Kotlin管理存档和隧道。** 第三轮已接通运行中游戏与Rust写入方。仅本机debug构建可通过`RDI_DM_MANAGED_GAME_DIR`选择单个游戏实例，要求数字回环HTTP地址，与仅预下载试验互斥。协商失败或断开时禁止回退到第二个写入方。真实游戏仍由Kotlin隧道转发。
 
-## 第二轮实机联调
+## 第三轮实机联调
+
+| 实现提交 | 实施内容 |
+| --- | --- |
+| `9c2006d4` | [共享库](../../common/dm-rs/src/client/)校验冻结批次，原子安装建房副本，处理周期丢回执、换会话和测速 |
+| `e26aef1b` | [启动器会话](../../client/launcher/src/dm/session.rs)按受理顺序执行任务，按注册尝试绑定网关，管理候选、接管、恢复、同步区块、提交、退出和重启判断。Rust隧道适配器限测试配置 |
+| `a4efd8c2` | [共享Bridge](../../mc/common/2021/src/client/kotlin/calebxzau/rdi/mc/dm/DmBridge.kt)和[游戏适配层](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/)负责冻结、完整副本、玩家选择、主线程开档、发布和退出 |
+| `34e8b3a0` | [启动器实机用例](../../client/launcher/src/play/tests/dm_live.rs)、[游戏探针](tools/live/WorldProbe.java)与[回环测试工具](tools/live/live.py) |
+
+### 本机游戏
+
+[复跑步骤](tools/live/README.md)使用Windows启动器6.10.1测试程序、JDK25、NeoForge 21.1.250、Create 6.0.10和打包Core。测试入口选择独立路径，实际执行启动器会话、进程守卫、IPC和游戏方法。临时程序提供账号和签票，回环dm-master、dm-gateway及PG18处理真实请求。没有操作Slint窗口或恢复界面。
+
+| `client/launcher/target/`下的目录 | 场景 | 核验结果 |
+| --- | --- | --- |
+| `dm17` | `rust-force` | 本地保存阶段注入40秒等待，出现超时提示后强制结束测试JVM。启动器提示保留本机世界，禁止自动重启。PG和本地均为第2版，世界保留，记录为`FinalSaveFailed`且无挂起包。释放锁后重新检查返回`DamagedWorld`，须由玩家决定 |
+| `dm18` | `rust-takeover` | 访客持续在线75016毫秒，断线至游戏报告接管耗时10.371秒。原房主从第1版到第4版，访客从第1版锚点切换到第4版，接任后提交第5版。双方均为`Clean` |
+| `dm19` | `rust-host` | 建房、周期第2版、连续两次请求退出。注入16001毫秒本地延迟后仍收到`finished/confirmed`，本地为`Clean`，PG第3版。延迟来自测试探针 |
+| `dm20` | `rust-title` | 保存返回标题后已确认并解绑。关闭空闲游戏收到`finished/not_applicable`，保留先前同步成功的提示。PG第3版 |
+| `dm21` | `launcher --inspect` | 默认Kotlin写入，启动器只读核对6796字节的挂起包。26个文件均未改动，PG第3版 |
+| `dm22` | `rust-takeover` | 最终构建复测。访客持续在线75010毫秒，断线至游戏报告接管耗时8.912秒。沿用同一JVM及`dmSessionId`，打开第4版后发布并保存第5版，双方均为`Clean`。新房主本地清单摘要与PG一致 |
+
+两次换主均在游戏中核对种子53531、主世界、下界、末地、离线房主的37颗钻石、访客槽4的11枚金锭和原位置金块。耗时取访客日志中`Lost the connection`至`Took over DM host`的时间差，未测新访客重进耗时。
+
+实机证据保存在各目录的`prepared.json`、`receipts.txt`、`final.txt`、游戏日志及`rdi/dm/hosting/<hostId>/session-meta.json`。探针加入私有Core副本，输入Core SHA-256为`4756db35ca449a55557c832e6afe47a8328f10919a9e04981461edf92feecbbd`。回环服务复用本轮`dm13/target/debug`，每例新建数据库、账号和世界。
+
+| Windows测试程序 | SHA-256 | 使用范围 |
+| --- | --- | --- |
+| `dm-managed-5.exe` | `e36b14d757b7caecaeca545a679ee8e5458a7fff3d22c029733953324f6f6045` | `dm18` |
+| `dm-managed-6.exe` | `1a0bfeda51a89ad7563e1325b0017d247d4710235690b3aa009ca3e52728bd03` | 增加强退和返回标题测试入口，运行`dm17`、`dm19`、`dm20`、`dm21` |
+| `dm-managed-7.exe` | `7bcaa32982a20108ab24b26f04937b655fcd571122179dbf3b36a1bee805db3e` | 增加长会话回执归档及权限测试，运行全量、跨进程回归和`dm22` |
+
+### 自动测试和编译
+
+- 共享库在WSL运行`cargo test --locked --offline`通过9项，启用`--features client`通过106项单元测试和1项checkpoint集成测试。另有2项单元测试及3项外部样本测试默认忽略。
+- Windows启动器`cargo test --locked --offline --bin start`通过932项，默认忽略39项。对应程序按`dm`过滤通过58项，按`ipc::`过滤通过16项。含长会话完成4096个批次后仍可保存、旧请求重发复用回执、访客无法直接注册、过期取消不能中止新采集，以及5项Rust隧道回环测试。
+- 另行运行`ipc::interop`和`managed_java_shutdown`各通过1项。前者用30次合成图像响应穿插1000个控制请求，写队列P99为353微秒，往返P99为8657微秒。后者使用独立测试JVM覆盖最终回执成功、失败与丢失。以上均未测游戏帧时间。
+- NeoForge定向测试226项，全量616项，共享Java IPC 110项。JUnit XML无失败或跳过。`:jar :packCore`打包并核验CRC、清单及Zstd解压。
+- Windows环境下`cargo-zigbuild check --locked --offline --bin start --release`检查Linux x86_64和macOS ARM64通过，仅有`java_discovery.rs`的两个Windows专用常量未使用警告。两个平台均未实机运行。
+
+## 第二轮实机联调（截至7f337856）
 
 [复跑步骤](tools/live/README.md)使用Windows Cargo生成的[启动器测试程序](../../client/launcher/src/play/tests/dm_live.rs)，调用真实的`Sessions`、`spawn_and_watch`、IPC、进程守卫、退出及恢复记录。未打开Slint界面。游戏使用NeoForge 21.1.250、Create 6.0.10和新建平坦世界。账号和签票由临时程序提供，dm-master、dm-gateway与PG18均为本机回环服务。
 
@@ -142,7 +182,7 @@ cargo test --offline --locked --features client --test frozen_batches -- --ignor
 
 ## 下一轮并行安排
 
-- **主agent**固定调试会话的写入方、注册基准、封存和结算接口。接入游戏退出后仍持有写权的任务，未核账前禁止自动重启。
-- **A和B**分别负责重注册与挂起包恢复、真实选路及候选上报。先验证同一访客实例取消预下载、等锁、申请租约和补传。
-- **C**在游戏接入恢复选择、开档与实时批次交付。凡是Rust接管的写操作都须停用相应Kotlin任务。失去通信时保留现场。
-- **D和E**分别测同一世界的性能与传输、真实房主端口和重连。写入与退出联调通过后再切换隧道。三端带Create换主10轮、9个真实客户端、平台实机及回退演练仍待完成。
+- **主agent**负责集成与故障矩阵。真实房主重注册、离开、重采与恢复验证通过后，再切换真实房主隧道。
+- **A和B**分别测重注册后挂起包结算、多人候选与落选重进。验证租约中断、旧回调、权限变化及补传量。
+- **C**测玩家恢复选择、ESC、双端中断、重开与超时后继续等待，核实单人原档和本机副本。
+- **D和E**分别测同一世界的性能与传输、真实房主端口交接和隧道重连。三端带Create换主10轮、9个真实客户端、平台实机及回退演练仍待完成。
