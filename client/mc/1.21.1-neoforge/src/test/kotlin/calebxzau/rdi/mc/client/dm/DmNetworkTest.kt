@@ -33,7 +33,7 @@ class DmNetworkTest {
         service.validate(routed, issuer)
         service.validate(DmConfig(origin), issuer)
         for (prefix in listOf("https://backup.example/api", "https://backup.example/api/")) {
-            assertEquals(URI("https://backup.example/api/player/dm-ticket"), ticketEndpoint(service, URI(prefix)))
+            service.validate(routed, URI(prefix))
         }
         assertFailsWith<IllegalArgumentException> { service.validate(DmConfig(origin.resolve("other")), issuer) }
         assertFailsWith<IllegalArgumentException> { service.validate(routed.copy(master = origin.resolve("other")), issuer) }

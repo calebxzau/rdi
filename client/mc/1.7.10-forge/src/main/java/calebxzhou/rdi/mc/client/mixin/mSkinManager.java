@@ -90,8 +90,8 @@ public abstract class mSkinManager {
             return Collections.emptyMap();
         }
 
-        String queryUrl = RDI.getTextureQueryUrl(profileId, "4");
         try {
+            String queryUrl = RDI.getTextureQueryUrl(profileId, "4");
             String response = RDI$readUrl(queryUrl);
             java.lang.reflect.Type responseType =
                 new TypeToken<Map<MinecraftProfileTexture.Type, MinecraftProfileTexture>>() {

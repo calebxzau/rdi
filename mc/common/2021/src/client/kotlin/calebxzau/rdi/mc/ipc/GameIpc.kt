@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 object GameIpc {
+    private const val TICKET_FEATURE = "dm.ticket.v1"
     private val logger = LoggerFactory.getLogger("rdi-ipc")
     private val stopping = AtomicBoolean()
     private var hosting: () -> Boolean = { false }
@@ -52,7 +53,10 @@ object GameIpc {
         val version = game.gameVersion()
         val offered = mutableSetOf("lifecycle.v1", "game.v1", "window.v1", "screenshot.v1")
         if (query != null) offered.add("dm.v1")
-        if (query != null && dmHealth != null) offered.add(DmBridge.FEATURE)
+        if (query != null && dmHealth != null) {
+            offered.add(DmBridge.FEATURE)
+            offered.add(TICKET_FEATURE)
+        }
         val hello = buildJsonObject {
             put("instanceId", System.getProperty("rdi.ipc.instance"))
             put("pid", ProcessHandle.current().pid())
@@ -64,7 +68,7 @@ object GameIpc {
         val handler = GameHandler(game, query, dmHealth)
         IpcClient.connect(hello.toString(), { response ->
             val features = Json.parseToJsonElement(response).jsonObject.getValue("features").jsonArray
-            handler.features = features.map { it.jsonPrimitive.content }.toSet().intersect(offered)
+            handler.features = negotiatedFeatures(offered, features.map { it.jsonPrimitive.content }.toSet())
             handler.features
         }, handler).whenComplete { connection, error ->
             if (error != null) {
@@ -166,13 +170,27 @@ object GameIpc {
         finalReceipt = connection.emitAndFlush("lifecycle.crash", Codec.JSON, body)
     }
 
+    internal fun negotiatedFeatures(offered: Set<String>, accepted: Set<String>): Set<String> {
+        val features = offered.intersect(accepted)
+        return if (DmBridge.FEATURE in features) features else features - TICKET_FEATURE
+    }
+
     fun callDm(method: String, json: String): CompletableFuture<String> {
         val connection = client
-        val feature = if (method == "dm.inspect") "dm.v1" else DmBridge.FEATURE
-        if (connection == null || feature !in connection.features()) {
-            return CompletableFuture.failedFuture(IOException("DM通信不可用"))
+        val feature = when (method) {
+            "dm.inspect" -> "dm.v1"
+            "dm.ticket" -> TICKET_FEATURE
+            else -> DmBridge.FEATURE
         }
-        return connection.call(method, Codec.JSON, json.encodeToByteArray(), Duration.ofSeconds(10)).thenApply { reply ->
+        if (connection == null || connection.health() == IpcClient.Health.DISCONNECTED) {
+            return CompletableFuture.failedFuture(IOException("启动器通信已断开"))
+        }
+        if (feature !in connection.features()) {
+            val message = if (method == "dm.ticket") "启动器不支持DM取票，请更新启动器和游戏核心" else "DM通信不可用"
+            return CompletableFuture.failedFuture(IllegalArgumentException(message))
+        }
+        val timeout = if (method == "dm.ticket") Duration.ofSeconds(45) else Duration.ofSeconds(10)
+        return connection.call(method, Codec.JSON, json.encodeToByteArray(), timeout).thenApply { reply ->
             when (reply) {
                 is Reply.Error -> throw IOException("${reply.code}: ${reply.message}")
                 is Reply.Success -> {
