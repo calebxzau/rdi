@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod http;
 pub mod model;
+pub mod modpack;
 pub mod mods;
 pub mod presence;
 mod routing;
