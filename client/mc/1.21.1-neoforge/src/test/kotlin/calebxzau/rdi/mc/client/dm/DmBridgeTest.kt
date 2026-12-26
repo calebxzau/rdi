@@ -359,6 +359,114 @@ class DmBridgeTest {
         assertTrue(link.calls.isEmpty())
     }
 
+    @Test
+    fun writerNegotiationRejectsFallbackAndMissingCapabilities() {
+        for (invalid in listOf(
+            vector("attached"),
+            JsonObject(writerReply() + ("capabilities" to Json.parseToJsonElement("""["join","host","takeover"]"""))),
+        )) {
+            val link = Link()
+            val bridge = link.bridge
+            bridge.connection(DmBridge.Connection.Connected)
+            val session = bridge.enter(identity.copy(capabilities = DmBridge.WRITER_CAPABILITIES), id)
+            link.take("dm.attach").complete(invalid)
+            assertNull(bridge.binding(session))
+            assertFailsWith<IOException> {
+                bridge.runOperation(session, "dm.capture.begin", identity.hostId, JsonObject(emptyMap()), 500)
+            }
+            assertTrue(link.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun writerSendsOneRequestAndPollsItsOwnOperationId() {
+        val link = Link()
+        val bridge = link.bridge
+        bridge.connection(DmBridge.Connection.Connected)
+        val session = bridge.enter(identity.copy(hostId = null, capabilities = DmBridge.WRITER_CAPABILITIES), id)
+        link.take("dm.attach").complete(writerReply())
+        assertEquals("launcher", bridge.binding(session)?.writer)
+        val result = JsonObject(mapOf("sequence" to JsonPrimitive(1)))
+        val methods = mutableListOf<String>()
+        var operation: UUID? = null
+        link.onCall = { call ->
+            methods += call.method
+            val key = call.body.id("operationId")
+            assertEquals(7, key.version())
+            if (call.method == "dm.capture.begin") {
+                operation = key
+                assertEquals(JsonNull, call.body["hostId"])
+                call.complete(JsonObject(call.body + ("state" to JsonPrimitive("running"))))
+            } else {
+                assertEquals(operation, key)
+                assertEquals(setOf("operationId", "dmSessionId"), call.body.keys)
+                call.complete(JsonObject(call.body + mapOf(
+                    "state" to JsonPrimitive("completed"), "result" to result,
+                )))
+            }
+        }
+        assertEquals(result, bridge.runOperation(session, "dm.capture.begin", null, JsonObject(emptyMap()), 5000))
+        assertEquals(listOf("dm.capture.begin", "dm.operation"), methods)
+    }
+
+    @Test
+    fun interruptedWriterWaitsForCancellationToReleaseItsOperation() {
+        val link = Link()
+        val bridge = link.bridge
+        bridge.connection(DmBridge.Connection.Connected)
+        val session = bridge.enter(identity.copy(capabilities = DmBridge.WRITER_CAPABILITIES), id)
+        link.take("dm.attach").complete(writerReply())
+        val methods = mutableListOf<String>()
+        link.onCall = { call ->
+            methods += call.method
+            val state = when (call.method) {
+                "dm.capture.batch" -> {
+                    Thread.currentThread().interrupt()
+                    "running"
+                }
+                "dm.cancel" -> "cancelling"
+                else -> "cancelled"
+            }
+            call.complete(JsonObject(call.body + ("state" to JsonPrimitive(state))))
+        }
+        try {
+            assertFailsWith<InterruptedException> {
+                bridge.runOperation(session, "dm.capture.batch", identity.hostId, JsonObject(emptyMap()), 5000)
+            }
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+        assertEquals(listOf("dm.capture.batch", "dm.cancel", "dm.operation"), methods)
+        assertEquals(1, link.calls.map { it.body.id("operationId") }.toSet().size)
+    }
+
+    @Test
+    fun serverShutdownDoesNotWaitPastItsDeadlineForCancellation() {
+        for (method in listOf("dm.leaving", "dm.saveFailed")) {
+            val link = Link()
+            val bridge = link.bridge
+            bridge.connection(DmBridge.Connection.Connected)
+            val session = bridge.enter(identity.copy(capabilities = DmBridge.WRITER_CAPABILITIES), id)
+            link.take("dm.attach").complete(writerReply())
+            val start = System.nanoTime()
+            val error = assertFailsWith<IOException> {
+                bridge.runOperation(session, method, identity.hostId, JsonObject(emptyMap()), 30)
+            }
+            assertTrue(System.nanoTime() - start < 2_000_000_000L)
+            assertTrue(error.cause is java.util.concurrent.TimeoutException)
+            val request = link.take(method)
+            val cancel = link.take("dm.cancel")
+            assertEquals(request.body.id("operationId"), cancel.body.id("operationId"))
+            assertTrue(link.calls.isEmpty())
+        }
+    }
+
+    private fun writerReply() = JsonObject(vector("attached") + mapOf(
+        "writer" to JsonPrimitive("launcher"),
+        "capabilities" to Json.parseToJsonElement("""["join","host","takeover","prefetch","launcherWriter"]"""),
+    ))
+
     private fun vector(name: String) = vectors.getValue(name).jsonObject
 
     private fun JsonObject.id(key: String) = UUID.fromString(getValue(key).jsonPrimitive.content)

@@ -14,10 +14,12 @@ internal class DmRecoveryScreen(
 ) : Screen(Component.literal(when (choice) {
     Choice.CompleteUpload -> "本地存档尚未同步到云端"
     Choice.DamagedWorld -> "上次游戏可能没有正常保存"
+    Choice.PreserveLocal -> "无法验证本地存档"
 })) {
     private val message = Component.literal(when (choice) {
         Choice.CompleteUpload -> "上次退出时，游戏进度已完整保存在本地。建议恢复本地存档并上传到云端。"
         Choice.DamagedWorld -> "使用云端存档可以从上次成功同步的进度继续。\n恢复本地存档可能找回未同步的进度，也可能出现物品异常或部分回档。"
+        Choice.PreserveLocal -> "本地存档无法验证，已保留原始文件。使用房主存档或取消接管？"
     })
     private var lines = MultiLineLabel.EMPTY
     private var top = 0
@@ -41,6 +43,7 @@ internal class DmRecoveryScreen(
                 button("使用云端存档（推荐）", Decision.UseHost)
                 button("尝试恢复本地存档", Decision.RescueLocal)
             }
+            Choice.PreserveLocal -> button("使用房主存档", Decision.UseHost)
         }
         button("取消进入", Decision.Cancel)
     }

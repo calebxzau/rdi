@@ -5,6 +5,11 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.Mode
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import calebxzau.rdi.mc.dm.DmBridge
+import com.google.gson.JsonParser
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.network.Connection
@@ -14,6 +19,7 @@ import java.lang.management.ManagementFactory
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -39,14 +45,14 @@ object DmParticipantSession {
 
     private var expected: Expected? = null
     private var active: Session? = null
-    private var pendingTakeover: Participant? = null
+    private var pendingTakeover: Session? = null
     private var helloTicket: String? = null
     @Volatile private var startupMillis: Long? = null
 
     /** Called on the client thread right before connecting to a DM room at [address]. */
     @Synchronized
     fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String, downloadBps: Long?) {
-        pendingTakeover = null
+        discardPending()
         helloTicket = null
         expected = Expected(hostId, config, address, joinTicket, downloadBps)
     }
@@ -58,6 +64,7 @@ object DmParticipantSession {
     @JvmStatic
     @Synchronized
     fun onConnecting(address: String?) {
+        discardPending()
         val joining = expected?.takeIf { address != null && it.address == address && it.joinTicket != null }
         expected = joining
         helloTicket = joining?.joinTicket
@@ -82,6 +89,7 @@ object DmParticipantSession {
     fun onTitle() {
         expected = null
         helloTicket = null
+        discardPending()
         if (DmPrefetchMode.requested) stop()
     }
 
@@ -98,13 +106,23 @@ object DmParticipantSession {
             .onFailure { error -> logger.error("Cannot read the registry fingerprint", error) }
     }
 
+    internal fun candidateMetrics(candidate: UUID, downloadBps: Long? = null) = buildJsonObject {
+        val runtime = Runtime.getRuntime()
+        put("candidateId", candidate.toString())
+        startupMillis?.let { put("startupMs", it) }
+        put("maxMemoryBytes", runtime.maxMemory())
+        put("cpuCores", runtime.availableProcessors())
+        put("registryFingerprint", DmModFingerprints.registries().overall)
+        downloadBps?.let { put("downloadBps", it) }
+    }
+
     @Synchronized
     fun onLoggingIn(minecraft: Minecraft, connection: Connection) {
         if (minecraft.connection?.connection !== connection) return
         val joining = expected?.takeIf { it.joinTicket == null && helloTicket == null }
         expected = null
         helloTicket = null
-        pendingTakeover = null
+        discardPending()
         active?.cancel()
         active = null
         // A failed DM connection must not activate a later login that never sent this ticket.
@@ -126,6 +144,7 @@ object DmParticipantSession {
         try {
             session.start(joining.downloadBps)
         } catch (error: Throwable) {
+            active = null
             session.cancel()
             logger.error("Failed to start DM background tasks for {}", joining.hostId, error)
         }
@@ -136,23 +155,29 @@ object DmParticipantSession {
         val session = active ?: return
         if (connection != null && session.connection !== connection) return
         active = null
-        session.cancel()
+        session.cancel(keepIpc = DmIpc.launcherWriter && !DmPrefetchMode.requested)
         if (DmPrefetchMode.requested) return
-        val participant = session.participant
-        pendingTakeover = participant
+        pendingTakeover = session
         // The disconnect screen is set after this event. A new connection invalidates this queued check.
         minecraft.tell {
-            if (pendingTakeover !== participant) return@tell
-            pendingTakeover = null
-            if (minecraft.screen is DisconnectedScreen) DmTakeoverService.begin(participant)
+            synchronized(this) {
+                if (pendingTakeover !== session) return@tell
+                pendingTakeover = null
+                if (minecraft.screen is DisconnectedScreen) session.beginTakeover() else session.cancel()
+            }
         }
+    }
+
+    private fun discardPending() {
+        pendingTakeover?.cancel()
+        pendingTakeover = null
     }
 
     @Synchronized
     fun stop() {
         expected = null
         helloTicket = null
-        pendingTakeover = null
+        discardPending()
         active?.cancel()
         active = null
     }
@@ -173,6 +198,8 @@ object DmParticipantSession {
         private val samples = ArrayBlockingQueue<Long>(1)
         private var reporter: Future<*>? = null
         private var prefetch: Future<*>? = null
+        private var launcherWorker: Thread? = null
+        private val launcherStopped = CompletableFuture<Unit>()
 
         private fun stopped() = cancelled || Thread.currentThread().isInterrupted
 
@@ -185,16 +212,83 @@ object DmParticipantSession {
                 prefetch = submit(trial::run)
                 return
             }
+            if (DmIpc.launcherWriter) {
+                launcherWorker = Thread.ofVirtual().start {
+                    try {
+                        launcherLoop(initial)
+                        launcherStopped.complete(Unit)
+                    } catch (_: InterruptedException) {
+                        // DmIpc.operation waits for cancellation to finish before returning.
+                        launcherStopped.complete(Unit)
+                    } catch (error: Exception) {
+                        launcherStopped.completeExceptionally(error)
+                        logger.error("DM launcher guest operation failed for {}", participant.hostId, error)
+                        if (!cancelled) {
+                            val reason = error.cause?.message ?: error.message ?: "启动器通信失败"
+                            DmIpc.failure(ipc, reason)
+                            minecraft.execute {
+                                if (active === this) minecraft.gui.setOverlayMessage(Component.literal(reason), false)
+                            }
+                        }
+                    }
+                }
+                return
+            }
             prefetch = submit(::prefetchLoop)
             reporter = submit { reportLoop(initial) }
         }
 
-        fun cancel() {
+        fun cancel(keepIpc: Boolean = false) {
             cancelled = true
+            launcherWorker?.interrupt()
             trial?.cancel()
             prefetch?.cancel(true)
             reporter?.cancel(true)
-            DmIpc.leave(ipc)
+            if (!keepIpc) DmIpc.leave(ipc)
+        }
+
+        fun beginTakeover() {
+            if (DmIpc.launcherWriter) DmTakeoverService.begin(participant, ipc, launcherStopped)
+            else DmTakeoverService.begin(participant)
+        }
+
+        /** The launcher serializes operations per session. A disconnect interrupts the active RPC or the delay. */
+        private fun launcherLoop(initial: Long?) {
+            val host = participant.hostId
+            val candidate = participant.candidateId.toString()
+            val metrics = candidateMetrics(participant.candidateId, initial)
+            val download = buildJsonObject { put("candidateId", candidate) }
+            var reportAt = System.nanoTime()
+            var downloadAt = reportAt
+            while (!stopped()) {
+                val reporting = reportAt <= downloadAt
+                TimeUnit.NANOSECONDS.sleep(minOf(reportAt, downloadAt) - System.nanoTime())
+                if (stopped()) return
+                val delay = try {
+                    if (reporting) {
+                        val report = DmIpc.operation(ipc, "dm.candidate", host, metrics)
+                        val interval = report.getValue("nextAfterMs").jsonPrimitive.long
+                        require(interval in 1..900_000L) { "候选上报间隔无效" }
+                        interval
+                    } else {
+                        val sample = DmIpc.operation(ipc, "dm.prefetch", host, download, timeoutMillis = 30 * 60_000L)
+                        val confirmed = JsonParser.parseString(sample.getValue("confirmed").toString()).asJsonObject
+                        val poll = sample.getValue("poll").jsonPrimitive.long
+                        require(poll in 30..900L) { "预下载轮询间隔无效" }
+                        DmIpc.confirmed(ipc, confirmed.asVersion())
+                        TimeUnit.SECONDS.toMillis((poll + kotlin.random.Random.nextLong(16)).coerceAtMost(900))
+                    }
+                } catch (error: DmBridge.OperationFailure) {
+                    // A terminal failure released the launcher task. A communication failure may still hold the lock.
+                    if (stopped()) return
+                    logger.warn("DM launcher guest operation failed for {}", host, error)
+                    DmIpc.failure(ipc, error.message ?: "后台房间操作失败")
+                    if (error.reason in setOf("ClientAhead", "NotMember", "HostNotFound", "MembershipRevoked")) return
+                    60_000L
+                }
+                val next = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay)
+                if (reporting) reportAt = next else downloadAt = next
+            }
         }
 
         private fun submit(task: () -> Unit): Future<*> = executor.submit worker@{

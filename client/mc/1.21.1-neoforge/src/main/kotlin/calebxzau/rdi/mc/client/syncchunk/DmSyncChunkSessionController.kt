@@ -81,6 +81,7 @@ class DmSyncChunkSessionController(
 
     fun currentSnapshot(): DmSyncChunkSnapshot? = snapshot
     fun canEdit(): Boolean = !loading && !paused && snapshot != null
+    internal fun canCapture(): Boolean = canEdit() && inFlight == null
 
     fun request(operation: DmSyncChunkOperation): Boolean {
         if (!canEdit()) {

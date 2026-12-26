@@ -3,6 +3,8 @@ package calebxzau.rdi.mc.client.syncchunk
 import calebxzau.rdi.mc.client.dm.DmConfig
 import calebxzau.rdi.mc.client.dm.DmSyncUi
 import calebxzau.rdi.mc.client.dm.DmHttpClient
+import calebxzau.rdi.mc.client.dm.DmIpc
+import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import calebxzau.rdi.mc.syncchunk.SyncChunkList
 import calebxzau.rdi.mc.syncchunk.network.RSyncChunksPayload
@@ -45,7 +47,7 @@ object SyncChunkService {
         val welcomed: MutableSet<Connection>,
     )
 
-    fun begin(hostId: UUID, sessionId: UUID, integratedServer: IntegratedServer) {
+    internal fun begin(hostId: UUID, sessionId: UUID, integratedServer: IntegratedServer, ipc: DmBridge.Session) {
         val epoch = lifecycle.incrementAndGet()
         integratedServer.execute {
             if (lifecycle.get() != epoch) return@execute
@@ -54,22 +56,26 @@ object SyncChunkService {
             val snapshot = retained?.controller?.currentSnapshot()
             previous?.controller?.stop()
             binding = null
-            val config = DmConfig.fromSystemProperty().getOrElse { error ->
-                notifyAll(integratedServer, "无法加载标记列表：${error.message ?: "配置无效"}")
-                sendPayload(integratedServer, emptyList())
-                return@execute
-            } ?: run {
-                notifyAll(integratedServer, "未配置房间服务，无法加载标记列表")
-                sendPayload(integratedServer, emptyList())
-                return@execute
-            }
-            val transport = object : DmSyncChunkSessionController.Transport {
-                private val client = DmHttpClient(config)
-                override fun get(hostId: UUID, sessionId: UUID) = client.getSyncChunks(hostId, sessionId)
-                override fun add(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
-                    client.addSyncChunk(hostId, sessionId, revision, playerId, chunk)
-                override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
-                    client.removeSyncChunk(hostId, sessionId, revision, playerId, chunk)
+            val transport = if (DmIpc.launcherWriter) {
+                LauncherSyncChunkTransport(ipc)
+            } else {
+                val config = DmConfig.fromSystemProperty().getOrElse { error ->
+                    notifyAll(integratedServer, "无法加载标记列表：${error.message ?: "配置无效"}")
+                    sendPayload(integratedServer, emptyList())
+                    return@execute
+                } ?: run {
+                    notifyAll(integratedServer, "未配置房间服务，无法加载标记列表")
+                    sendPayload(integratedServer, emptyList())
+                    return@execute
+                }
+                object : DmSyncChunkSessionController.Transport {
+                    private val client = DmHttpClient(config)
+                    override fun get(hostId: UUID, sessionId: UUID) = client.getSyncChunks(hostId, sessionId)
+                    override fun add(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
+                        client.addSyncChunk(hostId, sessionId, revision, playerId, chunk)
+                    override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
+                        client.removeSyncChunk(hostId, sessionId, revision, playerId, chunk)
+                }
             }
             val controller = DmSyncChunkSessionController(
                 transport = transport,
@@ -169,6 +175,7 @@ object SyncChunkService {
         expectedSessionId?.let { check(current.sessionId == it) { "房间连接已变化" } }
         check(current.epoch == lifecycle.get()) { "房间连接已变化" }
         check(current.controller.canEdit()) { "DM标记列表暂时不可用" }
+        if (DmIpc.launcherWriter) check(current.controller.canCapture()) { "区块标记正在确认，请稍后同步" }
         val snapshot = current.controller.currentSnapshot() ?: error("标记列表尚未加载")
         BackupSnapshot(snapshot.revision, snapshot.chunks.map { it.key })
     }

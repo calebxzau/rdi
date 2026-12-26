@@ -1,6 +1,9 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.dm.DmBridge
+import com.google.gson.JsonParser
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
@@ -77,12 +80,16 @@ object DmHostService {
         val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.user.profileId)
         if (server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize() != cache.world)
             return Result.failure(IllegalStateException("请从房间列表打开房间副本"))
-        val opened = runCatching { cache.session.read().confirmed }.getOrElse { return Result.failure(it) }
+        val opened = if (DmIpc.launcherWriter) null else {
+            runCatching { cache.session.read().confirmed }.getOrElse { return Result.failure(it) }
+        }
         val mods = runCatching { DmModFingerprints.local(server) }.getOrElse { error ->
             logger.error("Failed to read the mod fingerprint for DM host {}", hostId, error)
             return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
         }
-        val ipc = DmIpc.startHosting(cache, DmTakeoverService.ipcSession(hostId), opened)
+        val ipc = runCatching { DmIpc.startHosting(cache, DmTakeoverService.ipcSession(hostId), opened) }
+            .getOrElse { return Result.failure(it) }
+        val expected = checkNotNull(DmIpc.confirmed(ipc))
         val hosting = Hosting(generationCounter.incrementAndGet(), server, hostId, config, cache, mods, ipc)
         active = hosting
         return runCatching {
@@ -95,7 +102,7 @@ object DmHostService {
                     }
                 }
                 check(room.id == hostId && room.state == "Offline") { "房间当前不可托管，请稍后重试" }
-                check(room.version() == opened) { "房间已由其他玩家接管，这个世界已过期。请通过「加入房间」进入" }
+                check(room.version() == expected) { "房间已由其他玩家接管，这个世界已过期。请通过「加入房间」进入" }
                 val recorded = client.getHostMods(hostId).getOrThrow()
                 val difference = recorded?.let { DmModFingerprint.diff(it.fingerprint, mods) }
                 if (recorded != null && difference != null && !difference.isEmpty) {
@@ -156,6 +163,7 @@ object DmHostService {
         val publicHost = info.publicHost ?: hosting.config.baseUri.host
         val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${info.tunnelPort}")
             .getOrElse { error -> throw IllegalArgumentException("房间地址无效：${error.message}", error) }
+        if (DmIpc.launcherWriter) require(endpoint.host in setOf("127.0.0.1", "::1")) { "试验仅支持本机网关" }
         onClient(minecraft, hosting) {
             check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
             info.serverTimeSeconds?.let(DmJoinGate::syncClock)
@@ -227,21 +235,43 @@ object DmHostService {
         val targetPort = hosting.owner.port
         check(targetPort in 1..65535) { "单人世界端口无效" }
         DmStrictCaptureGuard.begin(hosting.owner)
+        var attemptId: UUID? = null
+        var claim = hosting.claimId
         val tunnel = DmHostTunnel({
             val cancelled = { active !== hosting || hosting.leaving || Thread.currentThread().isInterrupted }
-            hosting.cache.session.registrationBase(cancelled) {
-                DmHttpClient(hosting.config, cancelled = cancelled).getHost(hosting.hostId).getOrThrow().version()
+            if (DmIpc.launcherWriter) {
+                check(!cancelled()) { "房间已关闭" }
+                val id = newCycle()
+                attemptId = id
+                val result = DmIpc.operation(hosting.ipc, "dm.registration", hosting.hostId, buildJsonObject {
+                    put("attemptId", id.toString())
+                    claim?.let { put("claimId", it.toString()) }
+                })
+                JsonParser.parseString(result.toString()).asJsonObject.getAsJsonObject("confirmed").asVersion()
+            } else {
+                hosting.cache.session.registrationBase(cancelled) {
+                    DmHttpClient(hosting.config, cancelled = cancelled).getHost(hosting.hostId).getOrThrow().version()
+                }
             }
         }, hosting.config.gateway ?: endpoint, hosting.hostId, targetPort, direct = endpoint,
             claimId = hosting.claimId, listener = object : DmHostTunnel.Listener {
             override fun onReady(session: UUID, gamePort: Int) {
+                claim = null
+                val confirmed = if (DmIpc.launcherWriter) {
+                    val result = DmIpc.operation(hosting.ipc, "dm.ready", hosting.hostId, buildJsonObject {
+                        put("attemptId", checkNotNull(attemptId).toString())
+                        put("sessionId", session.toString())
+                    })
+                    JsonParser.parseString(result.toString()).asJsonObject.getAsJsonObject("confirmed").asVersion()
+                } else null
                 onClient(minecraft, hosting) {
                     if (hosting.tunnel?.isReady(session) != true) return@onClient
                     check(gamePort in 1..65535) { "房间端口无效" }
                     if (!hosting.opened) {
                         check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
                     }
-                    SyncChunkService.begin(hosting.hostId, session, hosting.owner)
+                    confirmed?.let { DmIpc.confirmed(hosting.ipc, it) }
+                    SyncChunkService.begin(hosting.hostId, session, hosting.owner, hosting.ipc)
                     DmWorldCheckpointService.begin(
                         hosting.hostId, session, hosting.owner, hosting.config, hosting.mods,
                         DmModFingerprints.playerId(), hosting.ipc,
@@ -267,6 +297,14 @@ object DmHostService {
                     DmIpc.failure(hosting.ipc, reason)
                     DmWorldCheckpointService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
                     SyncChunkService.pause(hosting.owner, SyncChunkService.CONNECTION_PAUSED)
+                }
+                if (DmIpc.launcherWriter && !hosting.leaving && active === hosting) {
+                    attemptId?.let { id ->
+                        DmIpc.operation(hosting.ipc, "dm.disconnected", hosting.hostId, buildJsonObject {
+                            put("attemptId", id.toString())
+                        })
+                    }
+                    attemptId = null
                 }
             }
 
@@ -303,8 +341,16 @@ object DmHostService {
     fun announceLeaving(server: IntegratedServer) {
         val current = active?.takeIf { it.leaving && it.owner === server } ?: return
         val session = current.sessionId ?: return
-        DmHttpClient(current.config).announceLeaving(current.hostId, session)
-            .onFailure { error -> logger.warn("Failed to tell the DM master that host {} is leaving", current.hostId, error) }
+        val result = if (DmIpc.launcherWriter) {
+            runCatching {
+                DmIpc.operation(current.ipc, "dm.leaving", current.hostId, buildJsonObject {
+                    put("sessionId", session.toString())
+                }, timeoutMillis = 3_000L)
+            }
+        } else {
+            DmHttpClient(current.config).announceLeaving(current.hostId, session)
+        }
+        result.onFailure { error -> logger.warn("Failed to tell the DM master that host {} is leaving", current.hostId, error) }
     }
 
     /** Server thread, after the final checkpoint: closes the session so the room goes offline. */
@@ -335,6 +381,10 @@ object DmHostService {
         val current = active ?: return
         val minecraft = Minecraft.getInstance()
         if (current.leaving) return
+        if (DmIpc.launcherWriter && current.ipc.ended.isDone) {
+            failHosting(minecraft, current, "启动器通信已断开，已停止托管")
+            return
+        }
         if (!minecraft.hasSingleplayerServer() || minecraft.getSingleplayerServer() !== current.owner) {
             stop()
         } else if (current.state == State.Connecting && !current.openingShown &&

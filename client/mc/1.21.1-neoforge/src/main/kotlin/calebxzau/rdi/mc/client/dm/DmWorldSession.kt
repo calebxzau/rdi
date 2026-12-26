@@ -24,7 +24,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
     private val body = pending.resolve("upload.dmup")
     private val logger = LoggerFactory.getLogger(DmWorldSession::class.java)
     enum class State { Hosting, FinalUploadTimedOut, FinalSaveFailed, Clean }
-    enum class Choice { CompleteUpload, DamagedWorld }
+    enum class Choice { CompleteUpload, DamagedWorld, PreserveLocal }
     enum class Decision { RestoreUpload, RescueLocal, UseHost, Cancel }
     class RecoveryCancelled : java.util.concurrent.CancellationException("已取消接管")
     data class Pending(val target: Version, val sha: String, val final: Boolean)
@@ -212,6 +212,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
             check(decision == Decision.UseHost || decision == when (choice) {
                 Choice.CompleteUpload -> Decision.RestoreUpload
                 Choice.DamagedWorld -> Decision.RescueLocal
+                Choice.PreserveLocal -> Decision.UseHost
             }) { "恢复选项与本机存档状态不符" }
             pool.active()
             return decision

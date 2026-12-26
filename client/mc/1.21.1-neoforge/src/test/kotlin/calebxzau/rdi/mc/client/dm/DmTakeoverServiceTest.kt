@@ -1,13 +1,46 @@
 package calebxzau.rdi.mc.client.dm
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DmTakeoverServiceTest {
     private val id = UUID.fromString("0199a000-0000-7000-8000-000000000001")
+
+    @Test
+    fun launcherMustRevalidateTheSameClaimAndVersionInTheManagedWorld() {
+        val claim = UUID.fromString("0199a000-0000-7000-8000-000000000002")
+        val path = "rdi/dm/hosting/$id/world"
+        fun ready(world: String = path, lease: UUID = claim, sequence: Int = 1) = buildJsonObject {
+            put("state", "Ready")
+            put("world", world)
+            put("claimId", lease.toString())
+            putJsonObject("confirmed") {
+                put("sequence", sequence)
+                put("cycleId", id.toString())
+                put("manifestSha1", "ab".repeat(20))
+            }
+        }
+        val result = DmTakeoverService.verifyLauncherWorld(id, ready()) {
+            assertEquals(claim, it)
+            ready()
+        }
+        assertEquals(1u, result.version.sequence)
+        assertFailsWith<IllegalStateException> {
+            DmTakeoverService.verifyLauncherWorld(id, ready(world = "saves/world")) { error("invalid path") }
+        }
+        for (changed in listOf(ready(lease = id), ready(sequence = 2), ready(world = "$path/../world"))) {
+            assertFailsWith<IllegalStateException> {
+                DmTakeoverService.verifyLauncherWorld(id, ready()) { changed }
+            }
+        }
+    }
 
     @Test
     fun onlyLostClaimsRestartCancelledDownloads() {

@@ -5,6 +5,8 @@ import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import com.google.gson.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
@@ -44,6 +46,9 @@ object DmHostCreationService {
         @Volatile var uploadStarted = false
         @Volatile var worker: Thread? = null
         @Volatile var createdHost: UUID? = null
+        val requestId = newCycle()
+        var receipt: DmReceipt? = null
+        var fullCopy: Path? = null
     }
 
     fun create(): Result<Unit> {
@@ -73,6 +78,7 @@ object DmHostCreationService {
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
         if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
+        runCatching { DmIpc.validateLauncher(config) }.onFailure { return Result.failure(it) }
         // Opening the pause screen itself triggers an autosave before the explicit flush.
         DmStrictCaptureGuard.begin(server)
         val ipc = DmIpc.enter(minecraft.user.profileId, config, null, DmIpc.Phase.Creating)
@@ -85,6 +91,31 @@ object DmHostCreationService {
     }
 
     fun isRunning(): Boolean = job != null
+
+    fun canRetry(): Boolean = DmIpc.launcherWriter && job?.let {
+        !it.processing && it.uploadStarted && !it.ipc.ended.isDone
+    } == true
+
+    fun retry() {
+        val current = job ?: return
+        if (!canRetry()) return
+        current.processing = true
+        current.cancelled.set(false)
+        DmIpc.phase(current.ipc, DmIpc.Phase.Creating)
+        DmHostCreationScreen.update("正在核对原建房请求", 0f, true, current.createdHost, pauseWorld = false)
+        executor.submit {
+            current.worker = Thread.currentThread()
+            try {
+                installLauncherCopy(current)
+            } catch (error: Throwable) {
+                logger.error("DM creation retry failed", error)
+                showFailure(current, "建房请求核对失败：${error.message ?: "未知错误"}", current.createdHost, error)
+            } finally {
+                current.worker = null
+                current.processing = false
+            }
+        }
+    }
 
     fun cancel(): Boolean {
         val current = job ?: return false
@@ -132,7 +163,7 @@ object DmHostCreationService {
             val dm = current.minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm")
             Files.createDirectories(dm)
             val account = current.minecraft.user.profileId
-            DmDiskCleanup.sweep(dm, current.config, account)
+            if (!DmIpc.launcherWriter) DmDiskCleanup.sweep(dm, current.config, account)
             val bytes = Files.walk(current.root).use { paths ->
                 paths.filter { Files.isRegularFile(it) }.mapToLong { Files.size(it) }.sum()
             }
@@ -155,26 +186,52 @@ object DmHostCreationService {
             check(!current.cancelled.get()) { "已取消房间创建" }
             checkCurrentWorld(current)
 
-            val lease = DmDiskCleanup.create(dm)
-            staging = lease
-            val workspace = lease.path
-            val archive = workspace.resolve("initial.dmin")
             val player = requireNotNull(current.minecraft.player)
             val pos = player.chunkPosition()
             val center = SyncChunkKey(player.level().dimension().location().toString(), pos.x, pos.z)
             fun active() { if (current.cancelled.get()) throw CancellationException() }
             showProgress("正在准备房间存档", 0f, true)
-            val builder = DmWorldBuilder(workspace, null, ::active)
-            builder.capture(current.root, DmCheckpointKeepSet.build(emptySet(), listOf(center)), null, emptyMap())
+            val keep = DmCheckpointKeepSet.build(emptySet(), listOf(center))
+            val capturedAt = System.currentTimeMillis()
             val meta = JsonObject().apply {
                 addProperty("name", current.name)
                 addProperty("hostPlayerId", account.toString())
                 addProperty("modpackId", current.pack.modpackId.toString())
                 addProperty("packVer", current.pack.packVer)
-                addProperty("createRequestId", newCycle().toString())
-                addProperty("capturedAtMs", builder.time)
+                addProperty("createRequestId", current.requestId.toString())
+                addProperty("capturedAtMs", capturedAt)
                 add("modFingerprint", current.mods.toJson())
             }
+            if (DmIpc.launcherWriter) {
+                val game = dm.parent.parent
+                val capture = DmLauncherCapture(current.ipc, game, null, null, null, null, ::active)
+                capture.use {
+                    check(it.begin() == null)
+                    current.receipt = it.capture(
+                        current.root, keep, null, emptyMap(), null, meta.toString().encodeToByteArray(), capturedAt,
+                    ) {
+                        showProgress("正在保留完整本机副本", 0f, true)
+                        val copy = Files.createDirectory(game.resolve("dm-create-copy-${current.requestId}"))
+                        current.fullCopy = copy
+                        val world = copy.resolve(DmWorldCache.WORLD_NAME)
+                        copyOriginal(current.root, world, ::active)
+                        DmWorldCache.removeLevelPlayer(world).getOrThrow()
+                        checkCurrentWorld(current)
+                        active()
+                        current.uploadStarted = true
+                        showProgress("正在上传房间存档", 0f, true)
+                    }.first
+                }
+                installLauncherCopy(current)
+                return
+            }
+            val lease = DmDiskCleanup.create(dm)
+            staging = lease
+            val workspace = lease.path
+            val archive = workspace.resolve("initial.dmin")
+            val builder = DmWorldBuilder(workspace, null, ::active)
+            builder.capture(current.root, keep, null, emptyMap())
+            meta.addProperty("capturedAtMs", builder.time)
             builder.initial(meta.toString().encodeToByteArray(), archive)
             val copy = workspace.resolve("copy")
             showProgress("正在保留完整本机副本", 0f, true)
@@ -221,19 +278,50 @@ object DmHostCreationService {
                 ""
             }
             val message = "房间创建失败：${error.message ?: "未知错误"}${uncertainty}"
-            if (current.createdHost == null) finishWithoutHost(current, message)
-            else showFailure(current, message, current.createdHost, error)
+            if (current.createdHost == null && !(DmIpc.launcherWriter && current.uploadStarted)) {
+                finishWithoutHost(current, message)
+            } else {
+                showFailure(current, message, current.createdHost, error)
+            }
         } finally {
             DmStrictCaptureGuard.end(current.server)
             runCatching { staging?.close() }.onFailure { logger.warn("DM creation workspace cleanup deferred", it) }
+            if (!current.uploadStarted) current.fullCopy?.let { copy ->
+                runCatching { deleteTree(copy) }.onFailure { logger.warn("Cannot remove the private DM copy", it) }
+            }
             current.worker = null
             current.processing = false
         }
     }
 
+    private fun installLauncherCopy(current: Job) {
+        val request = buildJsonObject { put("requestId", current.requestId.toString()) }
+        val receipt = current.receipt ?: DmReceipt.parse(
+            DmIpc.operation(current.ipc, "dm.create.resume", null, request, timeoutMillis = 10 * 60_000L),
+        ).also { current.receipt = it }
+        current.createdHost = receipt.host
+        val cache = DmWorldCache(current.minecraft.gameDirectory.toPath(), receipt.host, current.config,
+            current.minecraft.user.profileId)
+        current.fullCopy?.let { copy ->
+            val parent = cache.dm.resolve("create-${current.requestId}")
+            require(Files.isDirectory(parent, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            DmWorldDataCapture.rejectWindowsReparsePoint(parent)
+            val destination = parent.resolve("copy")
+            check(Files.notExists(destination, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            Files.move(copy, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            current.fullCopy = null
+        }
+        val installed = DmReceipt.parse(DmIpc.operation(current.ipc, "dm.create.install", receipt.host, request))
+        check(installed == receipt) { "建房安装回执不匹配" }
+        finishCreated(current, cache, receipt.confirmed)
+    }
+
     private fun finishCancelled(current: Job) {
         val hostId = current.createdHost
         when {
+            DmIpc.launcherWriter && current.uploadStarted -> showFailure(
+                current, "已取消建房，结果待核对。可重试原建房请求。", hostId,
+            )
             hostId != null -> showFailure(current, "房间已创建。已取消切换，可从房间列表重新打开", hostId)
             current.uploadStarted -> finishWithoutHost(current, "上传已取消，创建结果可能未知；不会自动重试")
             else -> finishWithoutHost(current, "已取消房间创建")

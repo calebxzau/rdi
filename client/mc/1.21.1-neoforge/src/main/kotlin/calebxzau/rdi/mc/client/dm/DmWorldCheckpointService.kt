@@ -74,7 +74,15 @@ object DmWorldCheckpointService {
         @Volatile var finalKeep: Set<SyncChunkKey>? = null
     }
 
-    private class Job(val binding: Binding, val saveTasks: CompletableFuture<Void>?, val keep: Set<SyncChunkKey>, val tick: DmTickCapture? = null) { val cancelled = AtomicBoolean(false) }
+    private class Job(
+        val binding: Binding,
+        val saveTasks: CompletableFuture<Void>?,
+        val keep: Set<SyncChunkKey>,
+        val tick: DmTickCapture? = null,
+        val finalDeadline: Long? = null,
+    ) {
+        val cancelled = AtomicBoolean(false)
+    }
 
     /** [mods] go into every checkpoint so the room keeps the fingerprint of whoever hosts it. */
     internal fun begin(
@@ -91,9 +99,14 @@ object DmWorldCheckpointService {
                 .onSuccess { count -> logger.info("Loaded {} saved DM player positions", count) }
                 .onFailure { error -> logger.error("Failed to load saved DM player positions", error) }
             check(created.root == created.cache.world) { "只能同步房间副本" }
-            val meta = created.cache.session.read()
-            DmIpc.confirmed(ipc, meta.confirmed)
-            val pending = meta.upload
+            val pending = if (DmIpc.launcherWriter) {
+                checkNotNull(DmIpc.confirmed(ipc)) { "启动器尚未确认房间存档" }
+                null
+            } else {
+                val meta = created.cache.session.read()
+                DmIpc.confirmed(ipc, meta.confirmed)
+                meta.upload
+            }
             created.recovering = pending != null
             binding = created
             owner.execute { if (binding === created) refreshProtection(owner) }
@@ -231,7 +244,7 @@ object DmWorldCheckpointService {
             val keep = current.finalKeep
             val result = current.session.health.finalResult(saveTasks, deadline, keep)
             check(result == FinalSaveResult.Success) { "最终保存失败，保留上次同步的世界 ($result)" }
-            val job = Job(current, saveTasks, checkNotNull(keep) { "标记列表不可用" })
+            val job = Job(current, saveTasks, checkNotNull(keep) { "标记列表不可用" }, finalDeadline = deadline)
             synchronized(monitor) { current.running = job }
             current.status = "正在上传最终存档"
             logger.info("Uploading the final DM checkpoint for {} before going offline", current.hostId)
@@ -246,8 +259,14 @@ object DmWorldCheckpointService {
                 throw TimeoutException("退出同步超时")
             }
         } catch (error: Throwable) {
-            if (current.running == null && !current.recovering) runCatching { current.cache.session.failed() }
-                .onFailure { logger.warn("Cannot mark failed DM save", it) }
+            if (current.running == null && !current.recovering) runCatching {
+                if (DmIpc.launcherWriter) {
+                    val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                    if (left > 0) DmIpc.operation(current.ipc, "dm.saveFailed", current.hostId, timeoutMillis = left)
+                } else {
+                    current.cache.session.failed()
+                }
+            }.onFailure { logger.warn("Cannot mark failed DM save", it) }
             logger.error("The final DM checkpoint for {} failed", current.hostId, error)
             DmIpc.failure(current.ipc, error.message ?: "最终存档同步失败")
             val client = Minecraft.getInstance()
@@ -394,10 +413,14 @@ object DmWorldCheckpointService {
         val cache = current.cache
         current.worker = Thread.currentThread()
         try {
-            val client = DmHttpClient(current.config)
             checkActive(job)
             job.saveTasks?.get(DmWorldSyncTiming.SAVE_WAIT_NANOS, TimeUnit.NANOSECONDS)
             checkActive(job)
+            if (DmIpc.launcherWriter) {
+                runLauncherJob(job)
+                return
+            }
+            val client = DmHttpClient(current.config)
             cache.access(cancelled = { job.cancelled.get() || binding !== current }) { pool ->
                 val session = cache.session
                 val pending = session.read().upload
@@ -447,6 +470,46 @@ object DmWorldCheckpointService {
         } finally {
             current.worker = null
             synchronized(monitor) { if (current.running === job) current.running = null }
+        }
+    }
+
+    private fun runLauncherJob(job: Job) {
+        val current = job.binding
+        val cache = current.cache
+        fun active() {
+            checkActive(job)
+            check(!current.paused && !current.ipc.ended.isDone) { "启动器或网关通信已中断" }
+            check(job.finalDeadline == null || System.nanoTime() < job.finalDeadline) { "退出同步超时" }
+        }
+        active()
+        while (true) {
+            val version = checkNotNull(DmIpc.confirmed(current.ipc)) { "缺少已确认存档基准" }
+            DmLauncherCapture(
+                current.ipc, cache.dm.parent.parent, cache, version, current.sessionId, job.finalDeadline, ::active,
+            ).use { capture ->
+                val updated = capture.begin()
+                if (updated != null) {
+                    active()
+                    current.confirmed = DmConfirmedColumns()
+                    confirmed(current, updated, "版本${updated.sequence}")
+                    // Never reuse slots selected against the previous base. A periodic
+                    // tick must be captured again. The final save reads the saved world.
+                    if (job.tick != null) {
+                        current.nextDue = System.nanoTime()
+                        return
+                    }
+                } else {
+                    val meta = current.mods?.toJson()?.toString()?.encodeToByteArray() ?: byteArrayOf()
+                    val (receipt, hashes) = capture.capture(
+                        current.root, job.keep, job.tick, current.confirmed.hashes, current.session.health,
+                        meta, System.currentTimeMillis(),
+                    )
+                    active()
+                    current.confirmed = DmConfirmedColumns(job.tick?.cutoff ?: 0L, hashes, job.tick?.disk.orEmpty())
+                    confirmed(current, receipt.confirmed, "版本${receipt.confirmed.sequence}")
+                    return
+                }
+            }
         }
     }
 

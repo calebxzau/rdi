@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzhou.rdi.mc.common.RDI
 import calebxzau.rdi.mc.client.dm.v3.Version
 import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.ipc.GameIpc
@@ -10,14 +11,19 @@ import com.google.gson.JsonParser
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.slf4j.LoggerFactory
+import java.net.URI
 import java.util.UUID
 
 /** Tracks launcher visibility for the current Kotlin DM flow. */
 internal object DmIpc {
     private val logger = LoggerFactory.getLogger(DmIpc::class.java)
     private val bridge = DmBridge(GameIpc::callDm) { message, error -> logger.warn(message, error) }
-    private val capabilities = if (DmPrefetchMode.requested) DmBridge.VISITOR_CAPABILITIES
-        else linkedSetOf("join", "host", "takeover")
+    val launcherWriter = System.getProperty("rdi.dm.writer") == "launcher"
+    private val capabilities = when {
+        launcherWriter -> DmBridge.WRITER_CAPABILITIES
+        DmPrefetchMode.requested -> DmBridge.VISITOR_CAPABILITIES
+        else -> linkedSetOf("join", "host", "takeover")
+    }
     private const val LAYOUT = "1.21.1"
 
     data class Session(
@@ -38,6 +44,29 @@ internal object DmIpc {
 
     fun hosting() = DmHostService.hosting()
 
+    fun validateLauncher(config: DmConfig) {
+        if (!launcherWriter) return
+        require(!DmPrefetchMode.requested && config.master == null && config.gateway == null &&
+            config.baseUri.rawPath == "/") { "启动器写入试验要求本机直连" }
+        DmPrefetchMode.requireLocal(config.baseUri)
+        DmPrefetchMode.requireLocal(URI(RDI.IHQ_URL))
+    }
+
+    /** Runs only on a worker; no caller may substitute a local write on failure. */
+    fun operation(
+        session: DmBridge.Session,
+        method: String,
+        hostId: UUID?,
+        arguments: kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.JsonObject(emptyMap()),
+        timeoutMillis: Long = 120_000L,
+    ): kotlinx.serialization.json.JsonObject {
+        check(launcherWriter && !session.ended.isDone) { "启动器DM会话已结束" }
+        return bridge.runOperation(session, method, hostId, arguments, timeoutMillis)
+    }
+
+    @Synchronized
+    fun confirmed(session: DmBridge.Session): Version? = scope?.takeIf { it.session === session }?.confirmed
+
     fun prefetch(session: DmBridge.Session, candidate: UUID) =
         DmGuestPrefetch(bridge, session, candidate, { version -> confirmed(session, version) })
 
@@ -48,26 +77,32 @@ internal object DmIpc {
             IpcClient.Health.UNRESPONSIVE -> DmBridge.Connection.Unresponsive
             IpcClient.Health.DISCONNECTED -> DmBridge.Connection.Disconnected
         })
-        if (health == IpcClient.Health.DISCONNECTED && DmPrefetchMode.requested) {
-            scope?.let { failure(it.session, "启动器通信已断开，访客预下载已停止") }
+        if (health == IpcClient.Health.DISCONNECTED && (DmPrefetchMode.requested || launcherWriter)) {
+            scope?.let { failure(it.session, "启动器通信已断开，DM操作已停止") }
         }
     }
 
     @Synchronized
-    fun enter(account: UUID, config: DmConfig, host: UUID?, phase: Phase): DmBridge.Session =
-        bridge.enter(identity(account, config.baseUri.normalize().toString(), host)).also {
+    fun enter(account: UUID, config: DmConfig, host: UUID?, phase: Phase): DmBridge.Session {
+        validateLauncher(config)
+        return bridge.enter(identity(account, config.baseUri.normalize().toString(), host)).also {
             scope = Scope(it, phase, host)
         }
+    }
 
     @Synchronized
-    fun startHosting(cache: DmWorldCache, takeover: DmBridge.Session?, opened: Version): DmBridge.Session {
+    fun startHosting(cache: DmWorldCache, takeover: DmBridge.Session?, opened: Version?): DmBridge.Session {
         val current = scope?.takeIf {
             it.hostId == cache.hostId && it.session.identity.accountId == cache.account &&
                 it.session.identity.origin == cache.origin &&
                 (it.phase == Phase.Opening || (it.session === takeover && it.phase == Phase.Recovering))
         }
+        if (launcherWriter) {
+            validateLauncher(cache.config)
+            check(current?.confirmed != null) { "房间尚未经过启动器确认" }
+        }
         val session = current?.session ?: bridge.enter(identity(cache.account, cache.origin, cache.hostId))
-        scope = Scope(session, Phase.Hosting, cache.hostId, opened)
+        scope = Scope(session, Phase.Hosting, cache.hostId, current?.confirmed ?: opened)
         return session
     }
 
@@ -124,7 +159,7 @@ internal object DmIpc {
         request["dmSessionId"]?.let { require(binding?.id?.toString() == it.asString) { "DM会话已切换" } }
         return JsonObject().apply {
             addProperty("hosting", current != null)
-            addProperty("writer", "game")
+            addProperty("writer", binding?.writer ?: if (launcherWriter) "launcher" else "game")
             addProperty("layout", LAYOUT)
             val hostId = current?.host ?: local?.hostId
             if (hostId != null) addProperty("hostId", hostId.toString())

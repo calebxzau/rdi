@@ -12,6 +12,7 @@ class DmHostCreationScreen : Screen(Component.literal("创建房间")) {
     private lateinit var cancelButton: Button
     private lateinit var returnButton: Button
     private lateinit var copyButton: Button
+    private lateinit var retryButton: Button
 
     override fun isPauseScreen(): Boolean = statePauseWorld
 
@@ -29,13 +30,17 @@ class DmHostCreationScreen : Screen(Component.literal("创建房间")) {
         copyButton = addRenderableWidget(Button.builder(Component.literal("复制房间ID")) {
             stateHostId?.let { id -> Minecraft.getInstance().keyboardHandler.clipboard = id.toString() }
         }.bounds(width / 2 - 105, height / 2 + 55, 210, 20).build())
+        retryButton = addRenderableWidget(Button.builder(Component.literal("重试原建房请求")) { DmHostCreationService.retry() }
+            .bounds(width / 2 - 105, height / 2 + 55, 210, 20).build())
         refreshButtons()
     }
 
     private fun refreshButtons() {
         cancelButton.active = stateCanCancel
         returnButton.active = !statePauseWorld
-        copyButton.visible = stateHostId != null
+        retryButton.visible = DmHostCreationService.canRetry()
+        retryButton.active = retryButton.visible
+        copyButton.visible = stateHostId != null && !retryButton.visible
         copyButton.active = copyButton.visible
     }
 

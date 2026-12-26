@@ -41,10 +41,12 @@ class DmSyncChunkSessionControllerTest {
         )
 
         assertTrue(fixture.controller.request(operation()))
+        assertFalse(fixture.controller.canCapture())
         assertEquals(0L, fixture.controller.currentSnapshot()?.revision)
         assertTrue(fixture.listener.accepted.isEmpty())
 
         fixture.background.runNext()
+        assertTrue(fixture.controller.canCapture())
         assertEquals(1L, fixture.controller.currentSnapshot()?.revision)
         assertEquals(1, fixture.listener.accepted.size)
     }

@@ -75,13 +75,12 @@ internal class DmJoinScreen(
             message = Component.literal("未配置房间服务")
             return
         }
-        if (DmPrefetchMode.requested) {
-            try {
-                DmPrefetchMode.validate(config, id)
-            } catch (error: IllegalArgumentException) {
-                message = Component.literal(DmPrefetchMode.GUEST_ONLY)
-                return
-            }
+        try {
+            DmIpc.validateLauncher(config)
+            DmPrefetchMode.validate(config, id)
+        } catch (error: IllegalArgumentException) {
+            message = Component.literal(error.message ?: "房间服务配置无效")
+            return
         }
         val token = generation.incrementAndGet()
         forgetOfflineRoom()
@@ -131,8 +130,8 @@ internal class DmJoinScreen(
                 val latestInfo = client.info().getOrThrow()
                 val publicHost = latestInfo.publicHost ?: config.baseUri.host
                 val direct = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
-                if (DmPrefetchMode.requested) {
-                    require(direct.host == "127.0.0.1" || direct.host == "::1") { DmPrefetchMode.GUEST_ONLY }
+                if (DmPrefetchMode.requested || DmIpc.launcherWriter) {
+                    require(direct.host == "127.0.0.1" || direct.host == "::1") { "本机测试仅允许连接本机房间" }
                 }
                 val endpoint = config.gateway?.reachableOr(direct) ?: direct
                 JoinTarget(

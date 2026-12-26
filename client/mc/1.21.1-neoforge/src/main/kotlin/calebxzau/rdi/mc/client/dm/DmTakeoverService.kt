@@ -4,6 +4,12 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
+import calebxzau.rdi.mc.client.dm.v3.Version
+import com.google.gson.JsonParser
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.GenericMessageScreen
@@ -13,9 +19,11 @@ import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
 import net.minecraft.network.chat.Component
 import net.minecraft.world.level.storage.LevelStorageSource
 import org.slf4j.LoggerFactory
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -78,6 +86,7 @@ object DmTakeoverService {
         @Volatile var back: Screen? = parent
         @Volatile var attempt: Attempt? = null
         @Volatile var finished = false
+        var launcherWorker: Future<*>? = null
     }
 
     private enum class HostingResult { Ready, Failed, ClaimRefused }
@@ -122,16 +131,23 @@ object DmTakeoverService {
         flow?.takeIf { it.participant.hostId == hostId && !it.finished }?.ipc
 
     /** Client thread, while the disconnect screen is up: the takeover screen replaces it at once. */
-    fun begin(participant: DmParticipantSession.Participant) {
+    internal fun begin(
+        participant: DmParticipantSession.Participant,
+        guest: DmBridge.Session? = null,
+        guestStopped: CompletableFuture<Unit>? = null,
+    ) {
         if (DmPrefetchMode.requested) return
         cancel()
-        val current = newFlow(participant, null)
+        val current = if (guest != null) {
+            DmIpc.phase(guest, DmIpc.Phase.Recovering, expected = DmIpc.Phase.Guest)
+            Flow(generation.incrementAndGet(), participant, guest)
+        } else newFlow(participant, null)
         flow = current
         title = CHECKING_TITLE
         status = "正在确认房主状态…"
         logger.info("Lost the connection to DM host {}; checking whether it went offline", participant.hostId)
         showScreen(current)
-        executor.submit { run(current) }
+        start(current, guestStopped)
     }
 
     /** Takes over a room nobody hosts, chosen on the join screen; client thread only. */
@@ -145,7 +161,15 @@ object DmTakeoverService {
         status = "房间还没开放，正在为你打开…"
         logger.info("Taking over offline DM host {} from the join screen", hostId)
         Minecraft.getInstance().setScreen(DmTakeoverScreen(parent))
-        executor.submit { run(current) }
+        start(current)
+    }
+
+    private fun start(current: Flow, guestStopped: CompletableFuture<Unit>? = null) {
+        if (DmIpc.launcherWriter) {
+            current.launcherWorker = executor.submit { runLauncher(current, guestStopped) }
+        } else {
+            executor.submit { run(current) }
+        }
     }
 
     private fun newFlow(participant: DmParticipantSession.Participant, parent: Screen?): Flow {
@@ -159,10 +183,12 @@ object DmTakeoverService {
         val current = flow ?: return
         flow = null
         generation.incrementAndGet()
+        current.launcherWorker?.cancel(true)
         if (!DmHostService.ownsIpcSession(current.ipc)) DmIpc.leave(current.ipc)
         current.attempt?.let { attempt ->
             attempt.hosting.complete(HostingResult.Failed)
             attempt.leftWorld.complete(Unit)
+            if (DmIpc.launcherWriter) return
             executor.submit {
                 DmHttpClient(current.participant.config).releaseTakeover(current.participant.hostId, attempt.claimId)
                     .onFailure { error -> logger.warn("Failed to release DM takeover claim", error) }
@@ -182,6 +208,122 @@ object DmTakeoverService {
     }
 
     private fun isCurrent(current: Flow): Boolean = flow === current && generation.get() == current.generation
+
+    private fun runLauncher(current: Flow, guestStopped: CompletableFuture<Unit>?) {
+        val participant = current.participant
+        val host = participant.hostId
+        try {
+            guestStopped?.get()
+            if (!isCurrent(current)) return
+            if (current.parent != null) {
+                val metrics = DmParticipantSession.candidateMetrics(participant.candidateId)
+                DmIpc.operation(current.ipc, "dm.candidate", host, metrics)
+            }
+            var manual = current.parent != null
+            while (isCurrent(current)) {
+                status = "正在确认接管资格并同步存档…"
+                val result = DmIpc.operation(current.ipc, "dm.takeover", host, buildJsonObject {
+                    put("candidateId", participant.candidateId.toString())
+                    put("manual", manual)
+                }, timeoutMillis = 30 * 60_000L)
+                when (val state = result.getValue("state").jsonPrimitive.content) {
+                    "Reconnect" -> return reconnect(current)
+                    "Incompatible" -> {
+                        val detail = modDifference(DmHttpClient(participant.config), host)
+                        return finish(current, "你的Mod和房间不一致，不能接管房间。$detail")
+                    }
+                    "RecoveryChoice", "Ready" -> {
+                        val ready = if (state == "RecoveryChoice") confirmLauncherRecovery(current, result) else result
+                        if (!isCurrent(current)) return
+                        if (ready.getValue("state").jsonPrimitive.content == "Cancelled") {
+                            return returnAfterCancellation(current)
+                        }
+                        if (!openLauncherWorld(current, ready)) return
+                        // The gateway refused this claim. Let the launcher wait for the other player or reapply.
+                        manual = true
+                    }
+                    else -> error("启动器返回了未知的接管状态")
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (error: Exception) {
+            if (!isCurrent(current)) return
+            logger.error("Launcher takeover failed for {}", host, error)
+            runCatching { releaseLauncher(current) }
+                .onFailure { logger.warn("Cannot release the launcher takeover claim for {}", host, it) }
+            val message = if (error is RecoveryTimedOut) {
+                "等了2分钟还没选择存档，已暂停进入。存档没有改动，请重新进入并选择存档。"
+            } else "接管失败：${error.cause?.message ?: error.message ?: "未知错误"}"
+            finish(current, message)
+        }
+    }
+
+    private fun confirmLauncherRecovery(current: Flow, result: JsonObject): JsonObject {
+        val option = DmWorldSession.Choice.valueOf(result.getValue("choice").jsonPrimitive.content)
+        val decision = chooseRecovery(current, option) { !isCurrent(current) }
+        return DmIpc.operation(current.ipc, "dm.takeover.confirm", current.participant.hostId, buildJsonObject {
+            put("decision", decision.name)
+            put("confirmed", result.getValue("confirmed"))
+        }, timeoutMillis = 30 * 60_000L)
+    }
+
+    internal data class ReadyWorld(val claim: UUID, val version: Version)
+
+    private fun readyWorld(host: UUID, result: JsonObject): ReadyWorld {
+        val reply = JsonParser.parseString(result.toString()).asJsonObject
+        check(reply["state"].asString == "Ready") { "启动器未确认接管资格" }
+        check(reply["world"].asString == "rdi/dm/hosting/$host/${DmWorldCache.WORLD_NAME}") { "托管世界路径不符" }
+        return ReadyWorld(UUID.fromString(reply["claimId"].asString), reply.getAsJsonObject("confirmed").asVersion())
+    }
+
+    internal fun verifyLauncherWorld(host: UUID, result: JsonObject, verify: (UUID) -> JsonObject): ReadyWorld {
+        val ready = readyWorld(host, result)
+        check(readyWorld(host, verify(ready.claim)) == ready) { "开档前接管资格或存档版本已变化" }
+        return ready
+    }
+
+    private fun openLauncherWorld(current: Flow, result: JsonObject): Boolean {
+        val host = current.participant.hostId
+        val directory = Minecraft.getInstance().gameDirectory.toPath().toAbsolutePath().normalize()
+            .resolve("rdi/dm/hosting/$host")
+        val ready = verifyLauncherWorld(host, result) { claim ->
+            DmIpc.operation(current.ipc, "dm.takeover.verify", host, buildJsonObject {
+                put("claimId", claim.toString())
+            })
+        }
+        if (!isCurrent(current)) return false
+        DmIpc.confirmed(current.ipc, ready.version)
+        val attempt = Attempt(ready.claim)
+        current.attempt = attempt
+        return when (openClaimedWorld(current, attempt, directory)) {
+            HostingResult.ClaimRefused -> {
+                releaseLauncher(current)
+                status = "接管资格已失效，正在重新申请…"
+                isCurrent(current)
+            }
+            HostingResult.Failed -> {
+                releaseLauncher(current)
+                finish(current, "无法开始托管房间")
+                false
+            }
+            else -> false
+        }
+    }
+
+    private fun releaseLauncher(current: Flow) {
+        if (!isCurrent(current) || DmHostService.ownsIpcSession(current.ipc)) return
+        current.attempt = null
+        DmIpc.operation(current.ipc, "dm.takeover.release", current.participant.hostId)
+    }
+
+    private fun returnAfterCancellation(current: Flow) = onClient(current) {
+        cancel()
+        val mc = Minecraft.getInstance()
+        if (mc.screen is DmTakeoverScreen || mc.screen is DmRecoveryScreen) {
+            mc.setScreen(current.back ?: TitleScreen())
+        }
+    }
 
     private fun run(current: Flow) {
         val client = DmHttpClient(current.participant.config)
@@ -326,43 +468,13 @@ object DmTakeoverService {
                 choose = { choice -> chooseRecovery(current, choice, cancelled) },
                 notify = { message -> onClient(current) { mc.gui.chat.addMessage(Component.literal(message)) } },
             )
-            if (!isCurrent(current)) return false
-            status = "正在打开世界…"
-            onClient(current) {
-                if (current.attempt !== attempt) return@onClient
-                // A claim lost up to here stops the takeover; a later loss is settled by the gateway.
-                attempt.opening = true
-                if (attempt.claimLost) {
-                    attempt.hosting.complete(HostingResult.ClaimRefused)
-                    return@onClient
-                }
-                val minecraft = Minecraft.getInstance()
-                WorldOpenFlows(minecraft, LevelStorageSource.createDefault(cache.directory))
-                    .openWorld(DmWorldCache.WORLD_NAME) { attempt.hosting.complete(HostingResult.Failed) }
-            }
-            val hosting = try {
-                attempt.hosting.get(HOSTING_START_MILLIS, TimeUnit.MILLISECONDS)
-            } catch (_: TimeoutException) {
-                HostingResult.Failed
-            }
-            if (!isCurrent(current)) return false
-            when (hosting) {
-                HostingResult.Ready -> {
-                    logger.info("Took over DM host {}", hostId)
-                    onClient(current) {
-                        current.attempt = null
-                        flow = null
-                    }
-                }
+            when (openClaimedWorld(current, attempt, cache.directory)) {
                 HostingResult.Failed -> {
-                    if (attempt.opening) leaveWorld(current, attempt)
                     release(current, client, claimId)
                     finish(current, "无法开始托管房间")
                 }
-                HostingResult.ClaimRefused -> {
-                    leaveWorld(current, attempt)
-                    return isCurrent(current) && onClaimLost(current, hostId)
-                }
+                HostingResult.ClaimRefused -> return isCurrent(current) && onClaimLost(current, hostId)
+                else -> Unit
             }
             return false
         } catch (error: Throwable) {
@@ -376,13 +488,7 @@ object DmTakeoverService {
             }
             if (error is DmWorldSession.RecoveryCancelled) {
                 logger.info("Cancelled save recovery for DM host {}", hostId)
-                onClient(current) {
-                    cancel()
-                    val mc = Minecraft.getInstance()
-                    if (mc.screen is DmTakeoverScreen || mc.screen is DmRecoveryScreen) {
-                        mc.setScreen(current.back ?: TitleScreen())
-                    }
-                }
+                returnAfterCancellation(current)
                 return false
             }
             if (!attempt.opening && shouldReclaim(error, attempt.claimLost)) {
@@ -394,6 +500,45 @@ object DmTakeoverService {
         } finally {
             renewer.cancel(true)
         }
+    }
+
+    /** Both writers open the managed world on the client thread and wait for the real gateway registration. */
+    private fun openClaimedWorld(current: Flow, attempt: Attempt, directory: Path): HostingResult? {
+        if (!isCurrent(current)) return null
+        status = "正在打开世界…"
+        onClient(current) {
+            if (current.attempt !== attempt) return@onClient
+            // A claim lost up to here stops the takeover; a later loss is settled by the gateway.
+            attempt.opening = true
+            if (attempt.claimLost) {
+                attempt.hosting.complete(HostingResult.ClaimRefused)
+                return@onClient
+            }
+            val minecraft = Minecraft.getInstance()
+            try {
+                WorldOpenFlows(minecraft, LevelStorageSource.createDefault(directory))
+                    .openWorld(DmWorldCache.WORLD_NAME) { attempt.hosting.complete(HostingResult.Failed) }
+            } catch (error: Exception) {
+                logger.error("Cannot open DM world {}", directory, error)
+                attempt.hosting.complete(HostingResult.Failed)
+            }
+        }
+        val hosting = try {
+            attempt.hosting.get(HOSTING_START_MILLIS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            HostingResult.Failed
+        }
+        if (!isCurrent(current)) return null
+        if (hosting == HostingResult.Ready) {
+            logger.info("Took over DM host {}", current.participant.hostId)
+            onClient(current) {
+                current.attempt = null
+                flow = null
+            }
+        } else if (attempt.opening) {
+            leaveWorld(current, attempt)
+        }
+        return hosting
     }
 
     // Another participant polling an older master can briefly occupy the checkpoint slot.

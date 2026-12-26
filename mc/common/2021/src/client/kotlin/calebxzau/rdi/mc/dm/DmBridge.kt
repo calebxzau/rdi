@@ -13,6 +13,9 @@ import kotlinx.serialization.json.putJsonArray
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** One DM binding at a time on the existing game connection. The transport must enqueue without waiting. */
 internal class DmBridge(
@@ -22,6 +25,7 @@ internal class DmBridge(
     companion object {
         const val FEATURE = "dm.session.v1"
         val VISITOR_CAPABILITIES = setOf("join", "prefetch")
+        val WRITER_CAPABILITIES = setOf("join", "host", "takeover", "launcherWriter")
     }
 
     enum class Connection { Connected, Unresponsive, Disconnected }
@@ -44,7 +48,9 @@ internal class DmBridge(
         }
     }
 
-    data class Binding(val id: UUID, val capabilities: Set<String>)
+    data class Binding(val id: UUID, val capabilities: Set<String>, val writer: String = "game")
+
+    class OperationFailure(message: String, val reason: String?) : IOException(message)
 
     private var current: Session? = null
     private var attempted: Session? = null
@@ -127,6 +133,86 @@ internal class DmBridge(
         })
     }
 
+    /** Worker-only. Each mutation has one operation ID. The initial request is never replayed. */
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    fun runOperation(
+        session: Session,
+        method: String,
+        hostId: UUID?,
+        arguments: JsonObject,
+        timeoutMillis: Long,
+    ): JsonObject {
+        require(timeoutMillis > 0)
+        require(arguments.keys.none { it in setOf("dmSessionId", "operationId", "hostId") })
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        val ready = session.ready.await(deadline)
+        check(ready.writer == "launcher") { "启动器未取得DM写入权限" }
+        val id = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
+        val payload = buildJsonObject {
+            put("hostId", hostId?.toString())
+            arguments.forEach { (name, value) -> put(name, value) }
+        }
+        try {
+            var result = operation(method, session, id, payload).await(deadline)
+            while (result.running()) {
+                pause(deadline)
+                result = operation(session, id).await(deadline)
+            }
+            return when (result.getValue("state").jsonPrimitive.content) {
+                "completed" -> result.getValue("result").jsonObject
+                "failed" -> throw OperationFailure(
+                    result["error"]?.jsonPrimitive?.contentOrNull ?: "DM操作失败",
+                    result["reason"]?.jsonPrimitive?.contentOrNull,
+                )
+                else -> throw OperationFailure("DM操作已取消", "Cancelled")
+            }
+        } catch (error: OperationFailure) {
+            throw error
+        } catch (error: Exception) {
+            // An interrupted waiter does not release the launcher's disk lock. Request
+            // cancellation and keep the original error until the task reaches a terminal state.
+            val interrupted = error is InterruptedException || Thread.interrupted()
+            try {
+                // The integrated server has a fixed shutdown budget. The launcher
+                // retains ownership of any work still running when that budget ends.
+                val cancelDeadline = if (method == "dm.leaving" || method == "dm.saveFailed") {
+                    deadline
+                } else {
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                }
+                var result = cancel(session, id).await(cancelDeadline)
+                while (result.running()) {
+                    pause(cancelDeadline)
+                    result = operation(session, id).await(cancelDeadline)
+                }
+            } catch (failure: Exception) {
+                error.addSuppressed(failure)
+                throw IOException("DM操作结果未知，未确认任务释放写入权限", error)
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+            throw error
+        }
+    }
+
+    private fun JsonObject.running() = getValue("state").jsonPrimitive.content in setOf("running", "cancelling")
+
+    private fun pause(deadline: Long) {
+        val remaining = deadline - System.nanoTime()
+        if (remaining <= 0) throw TimeoutException("DM操作超时")
+        TimeUnit.NANOSECONDS.sleep(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(50)))
+    }
+
+    private fun <T> CompletableFuture<T>.await(deadline: Long): T {
+        val remaining = deadline - System.nanoTime()
+        if (remaining <= 0) throw TimeoutException("DM操作超时")
+        return try {
+            get(remaining, TimeUnit.NANOSECONDS)
+        } catch (error: ExecutionException) {
+            throw IOException(error.cause?.message ?: "DM通信失败", error.cause)
+        }
+    }
+
     fun operation(session: Session, operationId: UUID) = operation("dm.operation", session, operationId)
 
     fun cancel(session: Session, operationId: UUID) = operation("dm.cancel", session, operationId)
@@ -199,15 +285,20 @@ internal class DmBridge(
             putJsonArray("capabilities") { identity.capabilities.forEach { add(JsonPrimitive(it)) } }
         }
         call("dm.attach", body).thenApply { reply ->
-            require(reply.id("dmSessionId") == session.id && reply["writer"] == JsonPrimitive("game") &&
+            val writer = if ("launcherWriter" in identity.capabilities) "launcher" else "game"
+            require(reply.id("dmSessionId") == session.id && reply["writer"] == JsonPrimitive(writer) &&
                 reply["layout"] == JsonPrimitive(identity.layout)) { "DM会话绑定响应无效" }
             val capabilities = reply.getValue("capabilities").jsonArray.map {
                 require(it.jsonPrimitive.isString)
                 it.jsonPrimitive.content
             }
             require(capabilities.size == capabilities.toSet().size) { "DM会话能力重复" }
-            require(identity.capabilities.containsAll(capabilities)) { "DM会话能力超出游戏提供范围" }
-            Binding(session.id, capabilities.toSet())
+            if (writer == "launcher") {
+                require(capabilities.toSet() == WRITER_CAPABILITIES + "prefetch") { "启动器DM写入能力不完整" }
+            } else {
+                require(identity.capabilities.containsAll(capabilities)) { "DM会话能力超出游戏提供范围" }
+            }
+            Binding(session.id, capabilities.toSet(), writer)
         }.whenComplete { result, error ->
             synchronized(this) {
                 pending = false
