@@ -21,12 +21,48 @@ directory: one file per UTC day, 14 kept. `DM_LOG_DIR` changes the directory and
 The default host limit is 256 unique chunks across all dimensions. There is no
 per-player limit. The limit must be greater than zero.
 
+## Account service
+
+Apply and verify the offline [account migration](../../plans/account-migration.md)
+before enabling account routes. Run dm-master with the usual DM database role
+and a separate account role on the same PostgreSQL database. The regular SQLx
+startup migration handles DM tables. The account service checks both roles'
+effective privileges and verifies the password key against the database canary.
+
+Create a private file based on [secrets.example.toml](../dm-deploy/secrets.example.toml).
+Give the dm-master service identity exclusive read access (Unix mode 0600).
+Supply the account role's credentials and the same password key used by the
+importer. For each of `jwt` and `ticket`, generate a separate Ed25519 seed and
+set `private_key` to standard Base64 of its raw 32 bytes. Publish the corresponding
+raw public keys in standard Base64 before changing signers. The JWT key must
+appear under its `kid` in `jwt.public_keys` and in the legacy Master verifier.
+The ticket key must appear in `auth.ticket_public_keys` and all game ticket
+verifiers. Keep still-trusted keys during rotation.
+
+Start the service with `./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`.
+Without `--secrets`, dm-master serves the existing DM endpoints only. With it,
+the direct HTTPS listener serves the account and public game profile APIs.
+Plain HTTP account requests require a loopback TCP peer. The local gateway
+listener serves gateway routes only.
+
+For QQ collection, stop the previous consumer and reconcile in-flight mail
+before enabling `[imap]`. The folder must be restricted at delivery to
+authenticated QQ senders. Verify this with the receiving provider before
+setting `trusted_qq_inbox = true`. The receiver checks the single QQ From
+address, any Return-Path and the operation's QQ. IMAP authenticates the
+mailbox, so an arbitrary message header cannot establish sender ownership.
+Omit `[imap]` to suspend collection. The worker takes an advisory lock, reads
+unseen messages by UID and marks them seen after the account and receipt
+transaction commits. Inspect persistent failures and incomplete receipts before
+resuming a stopped worker.
+
 ## Tests
 
 Run `cargo test` for tests that do not need a database. To include PostgreSQL
 integration tests, set `DATABASE_URL` to an isolated local PostgreSQL 18 instance
-with a test role that can create databases, and run `cargo test -- --include-ignored`.
-The fixtures apply the RDI account migration and the DM migrations in each test database.
+with a test role that can create databases and roles, and run `cargo test -- --include-ignored`.
+The fixtures apply the RDI account migration and the DM migrations in test databases.
+The account tests use synthetic mail and local IMAP and Minecraft profile substitutes.
 
 ## Route selection
 
@@ -156,9 +192,8 @@ When all receive slots are occupied, new uploads receive HTTP 503 `Busy`.
 Each host still allows only one checkpoint writer at a time.
 
 Player routes need `Authorization: Bearer <api ticket>` from the
-RDI master's `POST /player/dm-ticket`. dm-master holds only the Ed25519 public key
-(`auth.ticket_public_keys`, base64 of the raw 32 bytes, as an array during a key
-change). Routes that check `X-DM-Session` need no ticket: only a host that passed
+account service's `POST /player/dm-ticket`. dm-master verifies tickets against
+`auth.ticket_public_keys` (standard Base64 of raw 32-byte Ed25519 keys). Routes that check `X-DM-Session` need no ticket: only a host that passed
 registration knows its session. `/gateway/*` needs `Authorization: Bearer
 <auth.gateway_token>`. dm-master and dm-gateway refuse to start without these. One
 player may create `master.max_hosts_per_player` hosts (default 5).

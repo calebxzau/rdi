@@ -49,6 +49,7 @@ use worlds::*;
 pub struct AppState {
     limits: Arc<limits::Limits>,
     pub config: Config,
+    pub(crate) accounts: Option<crate::account::Accounts>,
     pub store: HostDiskStore,
     pub repo: PgHostRepo,
     creation_gate: Arc<Mutex<()>>,
@@ -157,6 +158,7 @@ impl AppState {
             store,
             repo,
             config,
+            accounts: None,
             worlds: Registry::default(),
             limits: Arc::default(),
             creation_gate: Arc::default(),
@@ -297,7 +299,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             limit_session_source,
         ));
-    Router::new()
+    let accounts = state.accounts.clone();
+    let insecure = state.config.tls.is_none();
+    let router = Router::new()
         .route("/info", get(info))
         .route("/server-entry", get(server_entry))
         .merge(player_routes)
@@ -309,7 +313,19 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             limit_anonymous,
         ))
-        .with_state(state)
+        .with_state(state);
+    match accounts {
+        Some(accounts) => {
+            let routes = crate::account::router(accounts);
+            let routes = if insecure {
+                routes.layer(middleware::from_fn(crate::account::require_loopback))
+            } else {
+                routes
+            };
+            router.merge(routes)
+        }
+        None => router,
+    }
 }
 
 pub fn gateway_router(state: AppState) -> Router {
