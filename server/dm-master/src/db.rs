@@ -20,6 +20,10 @@ struct ChunkRow {
 }
 
 impl PgHostRepo {
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.0
+    }
+
     pub async fn connect(options: sqlx::postgres::PgConnectOptions) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
