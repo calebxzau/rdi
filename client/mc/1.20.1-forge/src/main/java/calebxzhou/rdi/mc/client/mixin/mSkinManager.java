@@ -38,8 +38,8 @@ public abstract class mSkinManager {
     @Inject(method = "registerSkins",at=@At("HEAD"), cancellable = true)
     private void RDI$FetchRegisterSkins(GameProfile profile, SkinManager.SkinTextureCallback skinAvailableCallback, boolean requireSecure, CallbackInfo ci){
         Util.backgroundExecutor().execute(()->{
-            String queryUrl = RDI.IHQ_URL+"/mc-profile/"+profile.getId()+"/clothes?authlibVer=4";
             try {
+                String queryUrl = RDI.getTextureQueryUrl(profile.getId(), "4");
                 String resp = ((AMinecraft) Minecraft.getInstance()).getAuthenticationService().performGetRequest(HttpAuthenticationService.constantURL(queryUrl));
                 LOGGER.info(resp);
                 Map<MinecraftProfileTexture.Type, MinecraftProfileTexture> map = new Gson().fromJson(
@@ -59,9 +59,8 @@ public abstract class mSkinManager {
                     });
                 });
 
-            } catch (IOException e) {
-                LOGGER.error("Failed to fetch skins from RDI: {}", e.getMessage());
-                e.printStackTrace();
+            } catch (IOException | IllegalArgumentException e) {
+                LOGGER.error("Failed to fetch skins from RDI", e);
             }
         });
         ci.cancel();

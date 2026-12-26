@@ -1,6 +1,7 @@
 package calebxzhou.rdi.mc.common;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.BiConsumer;
@@ -41,8 +42,21 @@ public class RDI {
         }else throw new IllegalStateException("RDI参数错误，找不到游玩参数！");
     }
 
+    public static String getAccountServiceUrl() {
+        String configured = System.getProperty("rdi.dm.server", "").trim();
+        URI uri = URI.create(configured);
+        boolean loopback = "127.0.0.1".equals(uri.getHost()) || "[::1]".equals(uri.getHost());
+        if (!("https".equals(uri.getScheme()) || ("http".equals(uri.getScheme()) && loopback))
+                || uri.getHost() == null || uri.getRawUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null
+                || uri.getPort() == 0 || uri.getPort() > 65535 || uri.getRawPath().startsWith("//")) {
+            throw new IllegalArgumentException("RDI账号服务地址无效，请检查rdi.dm.server");
+        }
+        return configured.replaceFirst("/+$", "");
+    }
+
     public static String getTextureQueryUrl(UUID profileId, String authlibVer) {
-        return IHQ_URL + "/mc-profile/" + profileId + "/clothes?authlibVer=" + authlibVer;
+        return getAccountServiceUrl() + "/mc-profile/" + profileId + "/clothes?authlibVer=" + authlibVer;
     }
 
     @FunctionalInterface

@@ -71,7 +71,7 @@ class RMcSessionService : MinecraftSessionService {
     override fun fetchProfile(profileId: UUID, requireSecure: Boolean): ProfileResult? {
         try {
             val url = HttpAuthenticationService.constantURL(
-                RDI.IHQ_URL + "/session/minecraft/profile/" + UndashedUuid.toString(profileId)
+                RDI.getAccountServiceUrl() + "/session/minecraft/profile/" + UndashedUuid.toString(profileId)
             )
             val response = client.get<MinecraftProfilePropertiesResponse>(url, MinecraftProfilePropertiesResponse::class.java)
             if (response == null) {
