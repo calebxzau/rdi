@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Exercise the offline importer and the running account service on disposable databases."""
+import base64
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+STORE = Path(__file__).resolve().parents[1]
+SERVER = STORE.parent
+MASTER = SERVER / "dm-master"
+VECTORS = SERVER.parent / "common/account-vectors"
+DOCKER = shutil.which("docker.exe") or "docker"
+MIGRATOR = STORE / "target/debug/account-migration"
+DM = MASTER / "target/debug/dm-master"
+OLD = json.loads((VECTORS / "contract.json").read_text())["identities"][0]
+SKIN = "https://example.test/skin"
+CAPE = "https://example.test/cape"
+PWD = " testonly "
+RECEIPT = "66a000000000000000000010"
+
+
+def check(ok, step):
+    if not ok:
+        raise RuntimeError(step)
+
+
+def invoke(args, *, label, data=b"", env=None, reject=False):
+    result = subprocess.run(args, input=data, capture_output=True, env=env, timeout=120)
+    # Driver errors, service logs and request bodies can contain credentials.
+    check((result.returncode != 0) == reject, label)
+    return result.stdout
+
+
+@contextlib.contextmanager
+def database(image, port, password=None):
+    name = f"rdi-account-rehearsal-{uuid.uuid4().hex}"
+    args = [DOCKER, "run", "--rm", "-d", "--name", name, "-p", f"127.0.0.1::{port}"]
+    if password:
+        args += ["-e", "POSTGRES_PASSWORD=" + password]
+    try:
+        invoke(args + [image], label=f"start {image}")
+        address = invoke([DOCKER, "port", name, str(port)], label="read port").decode().strip()
+        host, exposed = address.split(":")
+        check(host == "127.0.0.1", "database must bind to loopback")
+        ready = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"] if password else [
+            "mongosh", "--quiet", "--eval", "quit(db.runCommand({ping:1}).ok ? 0 : 1)"
+        ]
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if subprocess.run([DOCKER, "exec", name, *ready], capture_output=True, timeout=10).returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f"{image} startup timeout")
+        yield name, int(exposed)
+    finally:
+        invoke([DOCKER, "rm", "-f", name], label=f"remove {image}")
+
+
+def sql(pg, statement, *, user="postgres", db="rdi", reject=False):
+    return invoke(
+        [DOCKER, "exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", db],
+        label=f"PostgreSQL check for {user}", data=statement.encode(), reject=reject,
+    ).decode().strip()
+
+
+def seed(pg, mongo, port, password):
+    migrations = SERVER / "master/src/main/resources/db/migration"
+    sql(pg, f"""
+        CREATE ROLE rdi_account_owner NOLOGIN;
+        CREATE ROLE rdi_account LOGIN PASSWORD '{password}';
+        CREATE ROLE rdi_dm LOGIN PASSWORD '{password}';
+        CREATE ROLE rdi_legacy LOGIN PASSWORD '{password}';
+        CREATE DATABASE rdi;
+    """, db="postgres")
+    for filename in ["V1__create_account_schema.sql", "V2__create_base_world_schema.sql"]:
+        sql(pg, (migrations / filename).read_text())
+    sql(pg, (SERVER / "dm-deploy/grant-startup.sql").read_text())
+    invoke([DM, "migrate"], label="DM schema", env={
+        **os.environ, "DM_MIGRATION_URL": f"postgres://rdi_dm:{password}@127.0.0.1:{port}/rdi",
+    })
+    sql(pg, f"""
+        INSERT INTO account (id,name,qq,pwd) VALUES ('{OLD["uuid"]}', 'OldMirror', '12345', 'old-mirror');
+        INSERT INTO base_world(owner_id,name,level_type,size) VALUES('{OLD["uuid"]}','Test','normal',1);
+        INSERT INTO host (creator_id,last_host_id,name,modpack_id,pack_ver)
+            VALUES ('{OLD["uuid"]}','{OLD["uuid"]}','Migration fixture',uuidv7(),'1');
+        INSERT INTO host_member(host_id,account_id,role) SELECT id,creator_id,'OWNER' FROM host;
+    """)
+    invoke([DOCKER, "exec", "-i", mongo, "mongosh", "--quiet", "rdi", "--file", "/dev/stdin"],
+        label="MongoDB seed", data=f"""
+        const id = ObjectId('{OLD["id"]}');
+        db.account.insertMany([
+            {{_id:id, name:'{OLD["name"]}', qq:'12345', pwd:'{PWD}', score:123,
+              cloth:{{isSlim:true, skin:'{SKIN}', cape:'{CAPE}'}}}},
+            {{_id:ObjectId('66a000000000000000000002'), name:'MissingMirror', qq:'12346',
+              pwd:'fixture2', cloth:{{cape:'null'}}}}
+        ]);
+        db.host.insertOne({{ownerId:id, members:[{{id}}]}});
+        db.modpack.insertOne({{authorId:id, allowUploaderIds:[id]}});
+        db.receipt.insertOne({{_id:ObjectId('{RECEIPT}'), msg:'注册完成'}});
+    """.encode())
+
+
+def migrate(pg, env):
+    def run(*args, reject=False, expected=b""):
+        report = invoke([MIGRATOR, *args], env=env, label=" ".join(args), reject=reject)
+        check(expected in report, "unexpected migration counts")
+        check(PWD.encode() not in report and env["ACCOUNT_PASSWORD_KEY"].encode() not in report,
+              "migration output contained credentials")
+
+    def snapshot(db):
+        return sql(pg, """
+            SELECT count(*), bool_and(name='OldMirror' AND pwd='old-mirror'),
+                to_regclass('public.account_crypto_meta') IS NULL,
+                to_regclass('public.receipt') IS NULL, to_regclass('public.auth_log') IS NULL,
+                NOT EXISTS(SELECT FROM pg_attribute WHERE attrelid='public.account'::regclass
+                    AND attname='legacy_oid' AND NOT attisdropped),
+                EXISTS(SELECT FROM pg_constraint WHERE conname='account_password_length'),
+                (SELECT owner_id FROM base_world) = (SELECT creator_id FROM host)
+            FROM account
+        """, db=db)
+
+    baseline = snapshot("rdi")
+    check(baseline == "1|t|t|t|t|t|t|t", "baseline mirror")
+    run("audit", expected=b"source=2 target=1 matched=0 source_only=1 target_only=0 changed=1")
+    check(snapshot("rdi") == baseline, "audit changed source schema")
+    backup = invoke([DOCKER, "exec", pg, "pg_dump", "-U", "postgres", "rdi"], label="backup")
+    run("migrate", reject=True)
+    run("migrate", "--apply", reject=True)
+    env["ACCOUNT_WRITES_FROZEN"] = "yes"
+    # Fail after DDL, crypto metadata initialization and an account update.
+    sql(pg, "ALTER TABLE account ADD CONSTRAINT forced_rollback CHECK (name <> 'MissingMirror')")
+    run("migrate", "--apply", reject=True, expected=b"source=2 target=1")
+    check(snapshot("rdi") == baseline, "failed migration leaked changes")
+    sql(pg, "ALTER TABLE account DROP CONSTRAINT forced_rollback")
+    print("audit, freeze guard and transaction rollback passed", flush=True)
+    run("migrate", "--apply", expected=b"source=2 target=2 matched=2")
+    run("verify", expected=b"source=2 target=2 matched=2")
+    run("migrate", "--apply", reject=True, expected=b"upgraded=true")
+    run("verify", expected=b"source=2 target=2 matched=2")
+    original = env["ACCOUNT_PASSWORD_KEY"]
+    env["ACCOUNT_PASSWORD_KEY"] = secrets.token_hex(32)
+    run("verify", reject=True, expected=b"upgraded=true")
+    env["ACCOUNT_PASSWORD_KEY"] = original
+    check(sql(pg, f"""
+        SELECT count(*) FROM account WHERE id='{OLD["uuid"]}' AND legacy_oid='{OLD["id"]}'
+            AND pwd LIKE 'v1:%' AND name='{OLD["name"]}' AND skin='{SKIN}' AND cape='{CAPE}'
+    """) == "1", "migrated identity or ciphertext")
+    for role in ["rdi_dm", "rdi_legacy", "rdi_account"]:
+        check(sql(pg, "SELECT count(id) FROM account", user=role) == "2", "restricted account reads")
+        sql(pg, "SET ROLE rdi_account_owner", user=role, reject=True)
+        for statement in ["UPDATE account SET id=id", "DELETE FROM account"]:
+            sql(pg, statement, user=role, reject=True)
+        if role != "rdi_account":
+            for statement in ["SELECT pwd FROM account", "UPDATE account SET name=name", "SELECT * FROM receipt"]:
+                sql(pg, statement, user=role, reject=True)
+    sql(pg, "CREATE DATABASE restored", db="postgres")
+    invoke([DOCKER, "exec", "-i", pg, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "restored"],
+           label="restore backup", data=backup)
+    check(snapshot("restored") == baseline, "pre-cutover backup restore")
+    print("migration, verification, replay refusal, restricted roles and backup restore passed", flush=True)
+
+
+def public_key(seed):
+    # RFC 8410 PKCS#8 wrapper for a synthetic Ed25519 seed.
+    der = bytes.fromhex("302e020100300506032b657004220420") + seed
+    key = invoke(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                 label="derive public key", data=der)
+    return base64.b64encode(key[-32:]).decode()
+
+
+def exercise(pg, db_port, password, key, work):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    jwt = secrets.token_bytes(32)
+    ticket = secrets.token_bytes(32)
+    (work / "config.toml").write_text(f"""
+        [database]
+        host = "127.0.0.1"
+        port = {db_port}
+        name = "rdi"
+        username = "rdi_dm"
+        password = "{password}"
+        [master]
+        port = {port}
+        data_dir = "./data"
+        [gateway]
+        public_host = "127.0.0.1"
+        port = 15567
+        [auth]
+        gateway_token = "{secrets.token_hex(32)}"
+        ticket_public_keys = ["{public_key(ticket)}"]
+    """)
+    secret_path = work / "secrets.toml"
+    secret_path.write_text(f"""
+        [database]
+        username = "rdi_account"
+        password = "{password}"
+        [auth]
+        password_key = "{key}"
+        access_token_minutes = 60
+        [jwt]
+        kid = "fixture"
+        private_key = "{base64.b64encode(jwt).decode()}"
+        [jwt.public_keys]
+        fixture = "{public_key(jwt)}"
+        [ticket]
+        kid = "fixture-dm"
+        private_key = "{base64.b64encode(ticket).decode()}"
+    """)
+    secret_path.chmod(0o600)
+
+    def call(path, body=None, token=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            client.request("POST" if body else "GET", path, json.dumps(body) if body else None, headers)
+            reply = client.getresponse()
+            check(reply.status == 200, f"HTTP {reply.status} at {path}")
+            result = json.loads(reply.read())
+            if "code" in result:
+                check(result["code"] == 0, f"operation failed at {path}")
+                result = result["data"]
+            return result, reply.getheader("jwt")
+        finally:
+            client.close()
+
+    service = subprocess.Popen([DM, "--config", "config.toml", "--secrets", "secrets.toml"],
+                               cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env={**os.environ, "DM_LOG_DIR": str(work / "logs"), "RUST_LOG": "info"})
+    tokens = []
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            check(service.poll() is None, "dm-master startup failed")
+            try:
+                call("/info")
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.25)
+        else:
+            raise RuntimeError("dm-master startup timeout")
+        login = {"usr": OLD["id"], "pwd": PWD, "loginId": json.loads(
+            (VECTORS / "contract.json").read_text())["login"]["loginId"]}
+        renew = {"uuid": OLD["uuid"], "pwd": PWD, "renew": True}
+        for payload in [login, login, renew]:
+            player, token = call("/player/login", payload)
+            check(token and player["_id"] == OLD["id"] and player["uuid"] == OLD["uuid"]
+                  and "pwd" not in player, "login identity")
+            tokens.append(token)
+        check(sql(pg, "SELECT count(*) FROM auth_log") == "1", "login history deduplication")
+        api, _ = call("/player/dm-ticket", {"aud": "api"}, tokens[-1])
+        tokens.append(api)
+        hosts, _ = call("/hosts", token=api)
+        check(len(hosts) == 1 and hosts[0]["creatorId"] == OLD["uuid"], "existing host ownership")
+        receipt, _ = call("/receipt/" + RECEIPT)
+        check(receipt == "注册完成", "legacy receipt")
+        cloth, _ = call(f"/mc-profile/{OLD['uuid']}/clothes?authlibVer=4")
+        profile, _ = call("/session/minecraft/profile/" + OLD["uuid"].replace("-", ""))
+        textures = json.loads(base64.b64decode(profile["properties"][0]["value"]))["textures"]
+        check(cloth == textures and cloth["SKIN"]["url"] == SKIN and cloth["CAPE"]["url"] == CAPE
+              and cloth["SKIN"]["metadata"]["model"] == "slim", "legacy skin and cape")
+    finally:
+        service.terminate()
+        try:
+            service.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            service.kill()
+            service.wait()
+    for path in (work / "logs").glob("*.log"):
+        contents = path.read_text()
+        check(not any(item in contents for item in [PWD, key, password, *tokens]), "credential disclosure")
+    print("dm-master login, renewal, signed host access, receipt and textures passed", flush=True)
+
+
+def main():
+    check(MIGRATOR.is_file() and DM.is_file(), "build both debug binaries first")
+    password = secrets.token_hex(16)
+    key = secrets.token_hex(32)
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        os.environ["DM_LOG_DIR"] = str(work / "logs")
+        with database("postgres:18", 5432, password) as (pg, pg_port):
+            with database("mongo:8.0", 27017) as (mongo, mongo_port):
+                seed(pg, mongo, pg_port, password)
+                env = {
+                    "ACCOUNT_LEGACY_ROLE": "rdi_legacy",
+                    "ACCOUNT_PASSWORD_KEY": key,
+                    "ACCOUNT_MONGO_URI": f"mongodb://127.0.0.1:{mongo_port}/rdi?directConnection=true",
+                    "ACCOUNT_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{pg_port}/rdi",
+                    "ACCOUNT_DATABASE_NAME": "rdi",
+                }
+                migrate(pg, env)
+            exercise(pg, pg_port, password, key, work)
+    print("isolated rehearsal passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+    except Exception as error:
+        raise SystemExit(f"rehearsal failed: {type(error).__name__}") from None
