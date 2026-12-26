@@ -2,6 +2,8 @@ use super::*;
 use std::{fs as stdfs, io::Read};
 use tempfile::tempdir;
 
+mod interruption;
+
 const ORIGIN: &str = "https://rdi.calebxzhou.cn:15566/";
 
 fn id(number: u128) -> Uuid {

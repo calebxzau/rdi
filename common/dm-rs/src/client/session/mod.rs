@@ -165,6 +165,11 @@ impl ObjectSource for RecoveryPlan<'_> {
 
 fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
     pool.active()?;
+    let registered = pool
+        .registered
+        .lock()
+        .map_err(|_| anyhow::anyhow!("DM registration interrupted"))?;
+    ensure!(registered.is_none(), "cannot recover an active DM world");
     install::ensure_idle(pool)?;
     let paths = pool.paths();
     let manifest = pool.current(true)?.context("missing verified DM cache")?;
@@ -188,6 +193,11 @@ fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
     } else {
         None
     };
+    if let Some(meta) = &meta
+        && meta.last_confirmed == authoritative
+    {
+        super::submit::finish_settled(pool, meta)?;
+    }
     let evidence = Evidence::read(pool)?;
     let mut overlay = None;
     let pending = hosting.join("pending-upload");

@@ -16,7 +16,9 @@ use std::{
 use uuid::Uuid;
 
 mod final_sync;
+mod settlement;
 pub use final_sync::FinalBudget;
+pub(super) use settlement::finish as finish_settled;
 
 #[cfg(test)]
 mod tests;
@@ -98,6 +100,7 @@ fn stage_file(
             && base.sequence.checked_add(1) == Some(target.sequence),
         "invalid DM upload base"
     );
+    settlement::finish(pool, &meta)?;
     let pending = PendingUpload {
         target,
         sha1,
@@ -144,19 +147,6 @@ pub fn save_failed(pool: &WorldPool) -> Result<()> {
     Ok(())
 }
 
-fn cleanup(pool: &WorldPool) -> Result<()> {
-    for path in [retry(pool), body(pool)] {
-        pool.active()?;
-        fs::remove_file(&path)?;
-    }
-    let pending = pool.paths().hosting().join("pending-upload");
-    if fs::checked_dir(&pending)? {
-        std::fs::remove_dir(&pending)?;
-        fs::sync_dir(pool.paths().hosting())?;
-    }
-    Ok(())
-}
-
 fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Version> {
     let pending = meta
         .pending_upload
@@ -187,8 +177,7 @@ fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Versi
             SessionState::Hosting
         };
     }
-    pool.save_session_meta(&meta)?;
-    cleanup(pool)?;
+    settlement::commit(pool, &meta, &pending)?;
     Ok(pending.target)
 }
 
@@ -212,6 +201,7 @@ pub fn registration_base(pool: &WorldPool, authoritative: Version) -> Result<Ver
         current.version()? == authoritative,
         "local DM cache has advanced unexpectedly"
     );
+    settlement::finish(pool, &meta)?;
     Ok(authoritative)
 }
 
@@ -276,6 +266,7 @@ impl<'a> Ready<'a> {
                 latest == self.base,
                 "host version changed without pending upload"
             );
+            settlement::finish(pool, &meta)?;
             return Ok(Reconciled::Confirmed(latest));
         };
         if latest == pending.target {
@@ -306,9 +297,11 @@ impl<'a> Ready<'a> {
         let overlay = archive::verify(pool, &base, pending)?.context("invalid pending DMUP")?;
         if overlay.session != self.session.session && !pending.final_upload {
             let mut next = meta;
-            next.pending_upload = None;
-            pool.save_session_meta(&next)?;
-            cleanup(pool)?;
+            let pending = next
+                .pending_upload
+                .take()
+                .context("missing periodic DMUP")?;
+            settlement::commit(pool, &next, &pending)?;
             return Ok(Reconciled::Recapture);
         }
         let (path, sha1) = if overlay.session == self.session.session {

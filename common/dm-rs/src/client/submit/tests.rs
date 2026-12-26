@@ -6,6 +6,8 @@ use crate::{
 use anyhow::bail;
 use tempfile::tempdir;
 
+mod interruption;
+
 fn id(number: u128) -> Uuid {
     Uuid::from_u128(0x01900000_0000_7000_8000_000000000000 + number)
 }
@@ -30,7 +32,7 @@ fn manifest(sequence: u32, bytes: &[u8]) -> Result<Manifest> {
     })
 }
 
-fn fixture(game: &Path, final_upload: bool) -> Result<(WorldPool, Version, Version, Vec<u8>)> {
+fn unsubmitted(game: &Path) -> Result<(WorldPool, Version, Version, Vec<u8>)> {
     let paths = CachePaths::new(game, "https://rdi.calebxzhou.cn:15566/", id(1), id(2))?;
     let pool = WorldPool::open(paths, || false)?;
     let base = manifest(127, b"old")?;
@@ -40,7 +42,7 @@ fn fixture(game: &Path, final_upload: bool) -> Result<(WorldPool, Version, Versi
     std::fs::create_dir_all(pool.paths().hosting().join("world"))?;
     open(&pool, base.version()?)?;
     let mut bytes = Vec::new();
-    let digest = Envelope::Upload(
+    Envelope::Upload(
         Upload {
             session: id(7),
             player: id(1),
@@ -57,8 +59,19 @@ fn fixture(game: &Path, final_upload: bool) -> Result<(WorldPool, Version, Versi
     .encode(&mut bytes, Some(&base), |_| Ok(b"new".to_vec()))?;
     let path = game.join("candidate.dmup");
     std::fs::write(&path, &bytes)?;
-    stage_file(&pool, &path, target.version()?, digest, final_upload)?;
     Ok((pool, base.version()?, target.version()?, bytes))
+}
+
+fn fixture(game: &Path, final_upload: bool) -> Result<(WorldPool, Version, Version, Vec<u8>)> {
+    let (pool, base, target, bytes) = unsubmitted(game)?;
+    stage_file(
+        &pool,
+        &game.join("candidate.dmup"),
+        target,
+        Sha1::digest(&bytes).into(),
+        final_upload,
+    )?;
+    Ok((pool, base, target, bytes))
 }
 
 fn status(version: Version, sha1: Option<Digest20>) -> Receipt {
