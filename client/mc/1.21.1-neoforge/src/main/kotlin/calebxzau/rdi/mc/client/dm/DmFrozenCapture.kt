@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
+import calebxzau.rdi.mc.client.dm.v3.MAX_ENTRY
 import calebxzau.rdi.mc.client.dm.v3.Manifest
 import calebxzau.rdi.mc.client.dm.v3.groupOf
 import calebxzau.rdi.mc.client.dm.v3.region
@@ -52,8 +53,9 @@ internal fun freezeDmCapture(
         }
         require(Files.isRegularFile(path, NOFOLLOW_LINKS))
         DmWorldDataCapture.rejectWindowsReparsePoint(path)
-        val nbt = file.path == "level.dat" || file.path == "level.dat_old" ||
-            (file.path.endsWith(".dat") && isGzipNbt(path))
+        // The private world copy already strips Data.Player. Match DmWorldBuilder's
+        // .dat classification so level.dat_old retains its sanitized gzip bytes.
+        val nbt = file.path.endsWith(".dat") && isGzipNbt(path, active)
         Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
             batches.file(file.path, nbt, file.bytes, file.sha1, input)
         }
@@ -70,11 +72,25 @@ internal fun freezeDmCapture(
     return batches.seal()
 }
 
-private fun isGzipNbt(path: Path): Boolean = Files.newInputStream(path, NOFOLLOW_LINKS).buffered().use { input ->
-    input.mark(2)
-    if (input.read() != 0x1f || input.read() != 0x8b) return@use false
-    input.reset()
-    GZIPInputStream(input).use { it.read() == 10 }
+private fun isGzipNbt(path: Path, active: () -> Unit): Boolean {
+    Files.newInputStream(path, NOFOLLOW_LINKS).buffered().use { input ->
+        input.mark(2)
+        if (input.read() != 0x1f || input.read() != 0x8b) return false
+        input.reset()
+        GZIPInputStream(input).use { gzip ->
+            if (gzip.read() != 10) return false
+            // Match the builder's expanded-size limit without retaining the decompressed file.
+            val block = ByteArray(64 * 1024)
+            var remaining = MAX_ENTRY
+            while (remaining > 0) {
+                active()
+                val count = gzip.read(block, 0, minOf(remaining, block.size))
+                if (count < 0) return true
+                remaining -= count
+            }
+            return false
+        }
+    }
 }
 
 private fun DmRegionChunkKey.frozenSlot(): DmFrozenBatches.Slot {

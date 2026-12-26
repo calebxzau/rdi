@@ -15,6 +15,9 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.NbtAccounter
+import net.minecraft.nbt.NbtIo
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -106,6 +109,50 @@ class DmFrozenBatchesTest {
             assertEquals(if (initial) 3 else 4, json(seal).getValue("files").jsonArray.size)
             assertEmpty(incoming)
         }
+    }
+
+    @Test
+    fun sanitizedLevelBackupKeepsItsGzipBytesAndBothLevelsExcludeThePlayer() = temporary { root ->
+        val world = Files.createDirectory(root.resolve("world"))
+        val staged = root.resolve("staged")
+        val incoming = Files.createDirectory(root.resolve("incoming"))
+        val levelData = CompoundTag().apply {
+            put("Data", CompoundTag().apply {
+                putString("LevelName", "probe")
+                put("Player", CompoundTag().apply { putInt("XpLevel", 37) })
+            })
+        }
+        val names = listOf("level.dat", "level.dat_old")
+        names.forEach { NbtIo.writeCompressed(levelData, world.resolve(it)) }
+        val before = names.associateWith { Files.readAllBytes(world.resolve(it)) }
+        val dataDir = Files.createDirectory(world.resolve("data"))
+        NbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat"))
+        NbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat_old"))
+        GZIPOutputStream(Files.newOutputStream(dataDir.resolve("opaque.dat"))).use { it.write(42) }
+        val capture = DmWorldDataCapture.capture(
+            world, staged, DmWorldSyncPolicy.EMPTY, deadlineNanos = System.nanoTime() + 10_000_000_000L,
+            cancelled = { false },
+        ).getOrThrow()
+        freezeDmCapture(incoming, operation, null, staged, capture, DmCapturedRegions(), { bytes ->
+            val files = json(bytes).getValue("entries").jsonArray.map { it.jsonObject }
+                .associateBy { it.getValue("path").jsonPrimitive.content }
+            val types = mapOf("level.dat" to "nbt", "level.dat_old" to "raw",
+                "data/mod.dat" to "nbt", "data/mod.dat_old" to "raw", "data/opaque.dat" to "raw")
+            for ((path, type) in types) {
+                val entry = files.getValue(path)
+                assertEquals(type, entry.getValue("type").jsonPrimitive.content)
+                val payload = incoming.resolve(entry.getValue("file").jsonPrimitive.content)
+                assertContentEquals(Files.readAllBytes(staged.resolve(path)), Files.readAllBytes(payload))
+                if (path in names) {
+                    val data = NbtIo.readCompressed(payload, NbtAccounter.create(1024 * 1024L)).getCompound("Data")
+                    assertFalse(data.contains("Player"))
+                    assertEquals("probe", data.getString("LevelName"))
+                    assertContentEquals(before.getValue(path), Files.readAllBytes(world.resolve(path)))
+                }
+            }
+            0
+        })
+        assertEmpty(incoming)
     }
 
     @Test
