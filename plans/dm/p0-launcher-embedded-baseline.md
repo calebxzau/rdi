@@ -12,6 +12,18 @@
 | Linux x64 | 6 | `2b5628a17f5095f91653410642dfbcc6cec41730a142f2aa9fcd2c53518af528` |
 | macOS ARM64 | 6 | `8b4018a3838c5d5f6eeabc38f20dc1b69ac0d3d68ccaafc49add167d5390dacd` |
 
+### 同期旧Core与新服务
+
+使用[旧版探针](tools/live/legacy.py)和临时PG18复测了早于游戏IPC的1.21.1 NeoForge Core。历史文件`previous.jar.zst`的SHA-1为`c42718b49888cc27ee1be76c6686c4be6c5c3b7e`，解压后JAR的SHA-1为`69a41a635a88c4a5dc58e6a4a2eb889af47682b7`。启动器清单没有固定该Core的摘要，无法确认两者配套。
+
+| 本机目录，位于`client/launcher/target/` | 操作和结果 |
+| --- | --- |
+| `old2` | 周期保存后直接调用`mc.stop()`，服务端停在第2版，本机保留托管副本 |
+| `old3` | 游戏内先保存返回标题，再关闭游戏，服务端确认第3版 |
+| `old4` | 使用`dbd0bac3`的压缩代码重建回环服务，建房、周期及返回标题后退出均通过。周期上传14859字节，最终上传6796字节，PG确认第3版 |
+
+上述用例各启动一个真实游戏JVM，使用临时本机签票。未运行6.10.0启动器或旧版访客。复跑方法见[本机测试说明](tools/live/README.md#旧core)。
+
 ### 固定源码基线
 
 | 组件 | 固定源码版本与实测产物 |
