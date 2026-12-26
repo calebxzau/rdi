@@ -1,0 +1,297 @@
+use crate::{api::server::ServerApi, play::room::uuid_of};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{StatusCode, Url};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const REFRESH_AFTER: Duration = Duration::from_secs(15 * 60);
+const USABLE_FOR: Duration = Duration::from_secs(29 * 60);
+
+/// A game keeps the startup account even after another account signs in to the launcher.
+#[derive(Clone)]
+pub(crate) struct Identity {
+    pub account_id: Uuid,
+    pub origin: String,
+    pub(super) server: ServerApi,
+    pub(crate) prefetch_host: Option<Uuid>,
+    tickets: Arc<Tickets>,
+}
+
+// P3–P5 consume the startup account's tickets. Launcher host management uses
+// the same cache and issuance functions with its own signed-in client.
+#[allow(dead_code)]
+impl Identity {
+    pub fn new(server: &ServerApi, uid: &str) -> Result<Self> {
+        ensure!(usable_jwt(server).is_some(), LoginExpired);
+        Ok(Self {
+            account_id: Uuid::parse_str(&uuid_of(uid)?)?,
+            origin: format!("{}/", server.dm_base()?),
+            server: server.at(&server.base()),
+            prefetch_host: None,
+            tickets: Arc::default(),
+        })
+    }
+
+    pub async fn api_ticket(&self) -> Result<String> {
+        self.tickets.api(&self.server).await
+    }
+
+    pub async fn invalidate_api_ticket(&self, rejected: &str) {
+        self.tickets.invalidate(rejected).await;
+    }
+
+    pub async fn tunnel_ticket(&self, host: Uuid) -> Result<String> {
+        issue(&self.server, Audience::Tunnel(host)).await
+    }
+
+    pub async fn join_ticket(&self, host: Uuid) -> Result<String> {
+        issue(&self.server, Audience::Join(host)).await
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Tickets(Mutex<Option<Cached>>);
+
+struct Cached {
+    value: String,
+    issued: Instant,
+}
+
+impl Tickets {
+    pub async fn api(&self, server: &ServerApi) -> Result<String> {
+        let mut cached = self.0.lock().await;
+        if let Some(ticket) = cached
+            .as_ref()
+            .filter(|ticket| ticket.issued.elapsed() < REFRESH_AFTER)
+        {
+            return Ok(ticket.value.clone());
+        }
+
+        let issued = Instant::now();
+        match issue(server, Audience::Api).await {
+            Ok(value) => {
+                *cached = Some(Cached {
+                    value: value.clone(),
+                    issued,
+                });
+                Ok(value)
+            }
+            Err(error) if error.is::<LoginExpired>() => {
+                *cached = None;
+                Err(error)
+            }
+            Err(error) => {
+                let Some(ticket) = cached
+                    .as_ref()
+                    .filter(|ticket| ticket.issued.elapsed() < USABLE_FOR)
+                else {
+                    *cached = None;
+                    return Err(error);
+                };
+                tracing::warn!(%error, "DM票据暂时无法刷新，继续使用现有票据");
+                Ok(ticket.value.clone())
+            }
+        }
+    }
+
+    /// A delayed 401 only invalidates the ticket used by that request.
+    pub async fn invalidate(&self, rejected: &str) {
+        let mut cached = self.0.lock().await;
+        if cached
+            .as_ref()
+            .is_some_and(|ticket| ticket.value == rejected)
+        {
+            *cached = None;
+        }
+    }
+}
+
+enum Audience {
+    Api,
+    Tunnel(Uuid),
+    Join(Uuid),
+}
+
+impl Audience {
+    fn body(self) -> Value {
+        match self {
+            Self::Api => json!({"aud": "api"}),
+            Self::Tunnel(host) => json!({"aud": "tunnel", "room": host}),
+            Self::Join(host) => json!({"aud": "join", "room": host}),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LoginExpired;
+
+impl std::fmt::Display for LoginExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("登录已过期，请重新登录RDI启动器后再试")
+    }
+}
+
+impl std::error::Error for LoginExpired {}
+
+fn usable_jwt(server: &ServerApi) -> Option<&str> {
+    server
+        .jwt()
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && *token != "0")
+}
+
+async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Response {
+        code: i32,
+        msg: Option<String>,
+        data: Option<String>,
+    }
+
+    let jwt = usable_jwt(server).ok_or(LoginExpired)?;
+    let url = Url::parse(&server.api_url("/player/dm-ticket"))?;
+    let response = server
+        .http
+        .post(url.clone())
+        .bearer_auth(jwt)
+        .json(&audience.body())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    ensure!(response.url() == &url, "DM票据签发地址被重定向");
+    let status = response.status();
+    ensure!(status != StatusCode::UNAUTHORIZED, LoginExpired);
+    let body: Response = response
+        .json()
+        .await
+        .with_context(|| format!("账号服务返回HTTP{status}"))?;
+    if status != StatusCode::OK || body.code != 0 {
+        bail!(
+            "{}",
+            body.msg
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or_else(|| format!("账号服务返回HTTP{status}"))
+        );
+    }
+    body.data
+        .filter(|value| !value.trim().is_empty())
+        .context("账号服务没有返回票据")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::server::tests::mock;
+
+    const FIRST: &str = "66a000000000000000000001";
+    const SECOND: &str = "66a000000000000000000002";
+
+    #[tokio::test]
+    async fn concurrent_api_calls_share_a_ticket_from_the_startup_account() {
+        let (server, request) = mock(
+            "200 OK",
+            Some("application/json"),
+            r#"{"code":0,"data":"first"}"#,
+            None,
+        )
+        .await;
+        let identity = Identity::new(&server, FIRST).unwrap();
+        let (other, second_request) = mock(
+            "200 OK",
+            Some("application/json"),
+            r#"{"code":0,"data":"second"}"#,
+            None,
+        )
+        .await;
+        let other = ServerApi::with_token(&other.base(), "second-account-token");
+        let next = Identity::new(&other, SECOND).unwrap();
+        server.switch_base(&other.base());
+
+        let (a, b) = tokio::join!(identity.api_ticket(), identity.api_ticket());
+        assert_eq!(a.unwrap(), "first");
+        assert_eq!(b.unwrap(), "first");
+        assert_eq!(next.api_ticket().await.unwrap(), "second");
+        assert_eq!(identity.origin, "http://127.0.0.1:15566/");
+        assert_ne!(identity.account_id, next.account_id);
+        assert!(
+            request
+                .await
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-token")
+        );
+        assert!(
+            second_request
+                .await
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization: bearer second-account-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_issuer_failure_and_unauthorized_have_different_outcomes() {
+        let tickets = Tickets::default();
+        for (status, age, succeeds) in [
+            ("503 Service Unavailable", REFRESH_AFTER, true),
+            ("503 Service Unavailable", USABLE_FOR, false),
+            ("401 Unauthorized", REFRESH_AFTER, false),
+        ] {
+            *tickets.0.lock().await = Some(Cached {
+                value: "cached".into(),
+                issued: Instant::now() - age,
+            });
+            let (server, request) = mock(status, None, "", None).await;
+            let result = tickets.api(&server).await;
+            request.await.unwrap();
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(tickets.0.lock().await.is_some(), succeeds);
+            if status.starts_with("401") {
+                assert!(result.unwrap_err().is::<LoginExpired>());
+            }
+        }
+
+        *tickets.0.lock().await = Some(Cached {
+            value: "new".into(),
+            issued: Instant::now(),
+        });
+        tickets.invalidate("old").await;
+        assert!(tickets.0.lock().await.is_some());
+        tickets.invalidate("new").await;
+        assert!(tickets.0.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tunnel_and_join_tickets_are_requested_for_their_host_every_time() {
+        let host = Uuid::now_v7();
+        let other_host = Uuid::now_v7();
+        for (aud, host) in [("tunnel", host), ("tunnel", host), ("join", other_host)] {
+            let (server, request) = mock(
+                "200 OK",
+                Some("application/json"),
+                r#"{"code":0,"data":"room-ticket"}"#,
+                None,
+            )
+            .await;
+            let identity = Identity::new(&server, FIRST).unwrap();
+            let ticket = if aud == "tunnel" {
+                identity.tunnel_ticket(host).await
+            } else {
+                identity.join_ticket(host).await
+            };
+            assert_eq!(ticket.unwrap(), "room-ticket");
+            let raw = request.await.unwrap();
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"aud": aud, "room": host})
+            );
+        }
+    }
+}

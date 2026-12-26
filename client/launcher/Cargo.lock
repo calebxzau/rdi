@@ -4513,6 +4513,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
+name = "rapidhash"
+version = "4.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4565,6 +4574,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdi-dm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "flate2",
+ "hex",
+ "libc",
+ "rapidhash",
+ "rdi-anvilrw",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
 name = "rdi-icon-font"
 version = "0.1.0"
 dependencies = [
@@ -4603,6 +4633,7 @@ dependencies = [
  "naga",
  "pollster",
  "rdi-anvilrw",
+ "rdi-dm",
  "rdi-icon-font",
  "rdi-local-proxy",
  "rdi-pixel-art",

@@ -506,13 +506,16 @@ async fn get_status(context: &Context) -> Result<Value> {
         let Ok(link) = context.sessions.connection(id) else { continue };
         let status = link.events().borrow().clone();
         if let Some(state) = status.state {
-            game["game_state"] = state["state"].clone();
-            if state["hosting"] == true && status.responsive && status.ready && link.supports("dm.v1") {
+            if status.responsive && status.ready && link.supports("dm.v1")
+                && let Some(dm) = context.sessions.dm_session(id)
+                && (state["hosting"] == true || dm.attached())
+            {
                 queries.spawn(async move {
-                    let result = super::game::dm_status(&link).await;
+                    let result = super::game::dm_status(&link, &dm).await;
                     (index, result)
                 });
             }
+            game["game_state"] = state["state"].clone();
         }
         if let Some(progress) = status.progress {
             game["shutdown"] = progress;

@@ -40,6 +40,7 @@ pub struct Status {
     pub closed: bool,
     pub progress: Option<Value>,
     pub state: Option<Value>,
+    pub dm: Option<Value>,
 }
 
 type Reply = Result<(Codec, Vec<u8>)>;
@@ -155,6 +156,7 @@ impl Session {
             responsive: true,
             closed: false,
             progress: None,
+            dm: None,
             state: None,
         };
         let session = Self(Arc::new(Shared {
@@ -408,6 +410,9 @@ impl Session {
         let Some(handler) = self.0.handler.clone() else {
             return state.reject(req_id, "METHOD_NOT_FOUND", "Unknown launcher method");
         };
+        if method.starts_with("dm.") && (!self.supports("dm.v1") || (method != "dm.inspect" && !self.supports("dm.session.v1"))) {
+            return state.reject(req_id, "METHOD_NOT_FOUND", "DM method not negotiated");
+        }
         if !self.0.status.borrow().responsive {
             return state.reject(req_id, "BUSY", "Launcher unavailable");
         }
@@ -446,6 +451,14 @@ impl Session {
     }
 
     fn event(&self, codec: Codec, topic: &str, body: &[u8]) -> Result<()> {
+        if topic == "dm.status" {
+            if self.supports("dm.session.v1") && codec == Codec::Json && body.len() <= 8192 {
+                let value: Value = serde_json::from_slice(body)?;
+                ensure!(value.is_object(), "invalid DM status");
+                self.0.status.send_modify(|s| s.dm = Some(value));
+            }
+            return Ok(());
+        }
         if !matches!(
             topic,
             "lifecycle.ready"

@@ -18,6 +18,7 @@ const FEATURES: &[&str] = &[
     "window.v1",
     "screenshot.v1",
     "dm.v1",
+    "dm.session.v1",
 ];
 
 #[derive(Deserialize)]
@@ -196,7 +197,7 @@ async fn handshake(mut stream: TcpStream, registry: Weak<Registry>) -> Result<()
         "invalid IPC Hello"
     );
     let registry = registry.upgrade().context("IPC server closed")?;
-    let mut pid = {
+    let (mut pid, has_handler) = {
         let registry = registry.lock().unwrap();
         let Some(Entry::Expected(expected)) = registry.get(&hello.instance_id) else {
             anyhow::bail!("unknown or already bound IPC instance");
@@ -205,13 +206,14 @@ async fn handshake(mut stream: TcpStream, registry: Weak<Registry>) -> Result<()
             hello.mc_version == expected.mc && hello.loader == expected.loader,
             "IPC game mismatch"
         );
-        expected.pid.subscribe()
+        (expected.pid.subscribe(), expected.handler.is_some())
     };
     let registered = *pid.wait_for(Option::is_some).await?;
     ensure!(registered == Some(hello.pid), "IPC PID mismatch");
     let features: Vec<_> = FEATURES
         .iter()
         .copied()
+        .filter(|feature| *feature != "dm.session.v1" || (has_handler && hello.features.iter().any(|f| f == "dm.v1")))
         .filter(|feature| hello.features.iter().any(|offered| offered == feature))
         .collect();
     ensure!(features.contains(&"lifecycle.v1"), "missing IPC lifecycle support");

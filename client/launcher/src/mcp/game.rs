@@ -10,7 +10,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(super) async fn dm_status(link: &Session) -> Result<Value> {
+pub(super) async fn dm_status(link: &Session, dm: &crate::dm::session::Session) -> Result<Value> {
     let (codec, body) = link
         .call(
             "dm.query",
@@ -21,10 +21,7 @@ pub(super) async fn dm_status(link: &Session) -> Result<Value> {
         .await?;
     ensure!(codec == Codec::Json, "房间状态格式无效");
     let status: Value = serde_json::from_slice(&body)?;
-    ensure!(
-        status["writer"] == "game" && status["layout"] == "1.21.1",
-        "房间存档布局或写入方不符"
-    );
+    dm.validate_status(&status)?;
     Ok(status)
 }
 

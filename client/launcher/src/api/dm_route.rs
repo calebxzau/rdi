@@ -2,7 +2,8 @@
 use super::server::ServerApi;
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -20,8 +21,8 @@ pub(super) struct Routes(Arc<Mutex<Option<(Instant, Route)>>>);
 
 #[derive(Deserialize)]
 struct Entry {
-    master: Master,
-    gateway: Gateway,
+    master: Option<Value>,
+    gateway: Option<Value>,
 }
 #[derive(Deserialize)]
 struct Master {
@@ -42,39 +43,63 @@ impl Route {
             .chain(self.gateway.iter().map(|a| format!("-Drdi.dm.gateway={a}")))
     }
 
-    fn from_entry(entry: Entry) -> Result<Self> {
-        let master = if entry.master.accelerated {
-            let raw = entry.master.url.context("缺少DM加速地址")?;
-            let url = Url::parse(&raw)?;
-            ensure!(
-                url.scheme() == "https"
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.path() == "/"
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.port() != Some(0),
-                "DM加速地址无效"
-            );
-            Some(url.origin().ascii_serialization())
-        } else {
+    fn from_entry(entry: Entry) -> Self {
+        Self {
+            master: decode_endpoint("master", entry.master, Master::endpoint),
+            gateway: decode_endpoint("gateway", entry.gateway, Gateway::endpoint),
+        }
+    }
+}
+
+fn decode_endpoint<T: DeserializeOwned>(service: &str, data: Option<Value>, endpoint: impl FnOnce(T) -> Result<Option<String>>) -> Option<String> {
+    match serde_json::from_value(data?).map_err(anyhow::Error::from).and_then(endpoint) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tracing::warn!(service, %error, "DM加速地址无效，使用直连");
             None
-        };
-        let gateway = if entry.gateway.id != 0 {
-            let addr = entry.gateway.addr;
-            let (host, port) = addr.rsplit_once(':').context("缺少DM网关端口")?;
-            ensure!(
-                reqwest::Url::parse(&format!("tcp://{addr}"))
-                    .is_ok_and(|url| url.host_str() == Some(host) && url.username().is_empty() && url.password().is_none())
-                    && port.parse::<u16>()? > 0,
-                "DM网关地址无效"
-            );
-            Some(addr)
-        } else {
-            None
-        };
-        Ok(Self { master, gateway })
+        }
+    }
+}
+
+impl Master {
+    fn endpoint(self) -> Result<Option<String>> {
+        if !self.accelerated {
+            return Ok(None);
+        }
+        let url = Url::parse(&self.url.context("缺少DM加速地址")?)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.port() != Some(0),
+            "DM加速地址无效"
+        );
+        Ok(Some(url.origin().ascii_serialization()))
+    }
+}
+
+impl Gateway {
+    fn endpoint(self) -> Result<Option<String>> {
+        if self.id == 0 {
+            return Ok(None);
+        }
+        let (host, port) = self.addr.rsplit_once(':').context("缺少DM网关端口")?;
+        let url = Url::parse(&format!("tcp://{}", self.addr))?;
+        ensure!(
+            url.host_str() == Some(host)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().is_empty()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && port.parse::<u16>()? > 0,
+            "DM网关地址无效"
+        );
+        Ok(Some(self.addr))
     }
 }
 
@@ -92,7 +117,7 @@ async fn discover(http: &Client, origin: &str) -> Result<Route> {
     }
     let body: Response = response.error_for_status()?.json().await?;
     ensure!(body.code == 0, "DM选路失败");
-    Route::from_entry(body.data.context("DM选路响应缺少数据")?)
+    Ok(Route::from_entry(body.data.context("DM选路响应缺少数据")?))
 }
 
 impl ServerApi {
@@ -168,8 +193,7 @@ mod tests {
                         "gateway":{"id":id,"addr":"frp-leg.com:32847"}
                     }))
                     .unwrap(),
-                )
-                .unwrap();
+                );
                 assert_eq!(route.master.as_deref(), accelerated.then_some(BOOTSTRAP));
                 assert_eq!(route.gateway.as_deref(), (id != 0).then_some("frp-leg.com:32847"));
                 assert_eq!(route.jvm_args().count(), accelerated as usize + id);
@@ -177,23 +201,23 @@ mod tests {
         }
     }
     #[test]
-    fn dm_rejects_bad_endpoints() {
-        for (url, addr) in [
-            ("http://insecure", "x:80"),
-            ("https://a@b", "x:1"),
-            (BOOTSTRAP, "host:0"),
-            (BOOTSTRAP, "user@host:80"),
+    fn a_bad_endpoint_does_not_disable_the_other_service() {
+        for master in [
+            json!("malformed"),
+            json!({"accelerated": true, "url": "http://insecure"}),
+            json!({"accelerated": true, "url": "https://a@b"}),
         ] {
-            assert!(
-                Route::from_entry(Entry {
-                    master: Master {
-                        accelerated: true,
-                        url: Some(url.into())
-                    },
-                    gateway: Gateway { id: 1, addr: addr.into() }
-                })
-                .is_err()
-            );
+            let route = Route::from_entry(Entry { master: Some(master), gateway: Some(json!({"id": 1, "addr": "x:80"})) });
+            assert_eq!(route.master, None);
+            assert_eq!(route.gateway.as_deref(), Some("x:80"));
+        }
+        for addr in ["host:0", "user@host:80", "host:80/path:90", "host:80?port:90"] {
+            let route = Route::from_entry(Entry {
+                master: Some(json!({"accelerated": true, "url": BOOTSTRAP})),
+                gateway: Some(json!({"id": 1, "addr": addr})),
+            });
+            assert_eq!(route.master.as_deref(), Some(BOOTSTRAP));
+            assert_eq!(route.gateway, None);
         }
     }
 }

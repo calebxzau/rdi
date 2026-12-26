@@ -574,3 +574,107 @@ fn invalid_outbound_packets_are_rejected() {
         assert!(encode(&packet).is_err(), "{packet:?}");
     }
 }
+
+#[tokio::test]
+async fn dm_business_calls_and_status_require_negotiation_and_an_instance_handler()
+-> anyhow::Result<()> {
+    use crate::{
+        api::server::ServerApi,
+        dm::{capabilities, identity::Identity, session::Session as DmSession},
+    };
+    use serde_json::{Value, json};
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../common/dm-client-vectors/session.json"
+    ))?;
+    let api = ServerApi::with_token("http://127.0.0.1:65331", "test-token");
+    for (enabled, offered) in [(false, true), (true, false), (true, true)] {
+        let server = IpcServer::bind().await?;
+        let dm = std::sync::Arc::new(DmSession::new(
+            Identity::new(&api, "66a000000000000000000001")?,
+            capabilities::for_game("1.21.1", "neoforge", true),
+        ));
+        let handler = dm.clone();
+        let receiver = if enabled {
+            server.expect_with_handler("dm", "1.21.1", "neoforge", move |method, codec, body| {
+                let handler = handler.clone();
+                async move {
+                    Ok((
+                        codec,
+                        serde_json::to_vec(&handler.control(&method, &body).await?)?,
+                    ))
+                }
+            })?
+        } else {
+            server.expect("dm", "1.21.1", "neoforge")?
+        };
+        server.set_pid("dm", 42);
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).await?;
+        let mut features = vec!["lifecycle.v1", "dm.v1"];
+        if offered {
+            features.push("dm.session.v1");
+        }
+        write_packet(
+            &mut stream,
+            &Packet::Hello {
+                version: 1,
+                json: json!({
+                    "instanceId":"dm","pid":42,"mcVersion":"1.21.1","loader":"neoforge",
+                    "coreVersion":"core","features":features,
+                })
+                .to_string(),
+            },
+        )
+        .await?;
+        assert!(matches!(receive(&mut stream).await, Packet::Hello { .. }));
+        let link = timeout(LIMIT, receiver).await??;
+        assert_eq!(link.supports("dm.session.v1"), enabled && offered);
+        write_packet(
+            &mut stream,
+            &Packet::RpcReq {
+                req_id: 2,
+                method: "dm.attach".into(),
+                meta: JSON,
+                body: serde_json::to_vec(&fixture["attach"])?,
+            },
+        )
+        .await?;
+        let result = receive(&mut stream).await;
+        if enabled && offered {
+            let Packet::RpcResp { body, .. } = result else {
+                panic!("missing attach reply")
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&body)?, fixture["attached"]);
+        } else {
+            assert!(matches!(result,Packet::RpcErr{code,..} if code=="METHOD_NOT_FOUND"));
+        }
+        let mut status = fixture["attached"].clone();
+        status["hostId"] = fixture["attach"]["hostId"].clone();
+        status["state"] = json!("Connected");
+        status["confirmed"] = json!({"sequence":8});
+        write_packet(
+            &mut stream,
+            &Packet::Event {
+                topic: "dm.status".into(),
+                meta: JSON,
+                body: serde_json::to_vec(&status)?,
+            },
+        )
+        .await?;
+        write_packet(&mut stream, &Packet::Ping { nonce: 4321 }).await?;
+        assert_eq!(receive(&mut stream).await, Packet::Pong { nonce: 4321 });
+        let event = link.events().borrow().dm.clone();
+        if enabled && offered {
+            assert_eq!(event.as_ref(), Some(&status));
+            assert_eq!(
+                dm.describe(&status).as_deref(),
+                Some("正在托管 · 已确认第8版")
+            );
+            dm.control("dm.detach", &serde_json::to_vec(&fixture["detach"])?)
+                .await?;
+            assert!(dm.describe(&status).is_none());
+        } else {
+            assert_eq!(event, None);
+        }
+    }
+    Ok(())
+}

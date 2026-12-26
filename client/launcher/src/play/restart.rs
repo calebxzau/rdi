@@ -45,6 +45,9 @@ where
         if alive {
             stop_and_wait(sessions, id).await?;
         }
+        while sessions.0.lock().unwrap().list.iter().any(|s| s.id == id && s.lifecycle.draining.pending()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         ensure_restart_safe(sessions, id)?;
         start(relaunch).await
     }
@@ -87,7 +90,7 @@ fn ensure_restart_safe(sessions: &Sessions, id: &str) -> Result<()> {
     let inner = sessions.0.lock().unwrap();
     anyhow::ensure!(!inner.closing, "启动器正在关闭，已取消重启");
     let s = inner.list.iter().find(|s| s.id == id).context("找不到这个游戏")?;
-    anyhow::ensure!(!s.alive(), "请等待游戏退出后再试");
+    anyhow::ensure!(!s.occupied(), "请等待游戏和房间存档任务退出后再试");
     anyhow::ensure!(s.lifecycle.restart_safe(), "房间存档同步未确认，请核对存档后手动启动");
     Ok(())
 }

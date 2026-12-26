@@ -1,4 +1,4 @@
-//! Read-only inspection of a sealed, unconfirmed DM upload during recovery.
+//! Instance-bound DM operations. Only local debug visitors may opt into cache downloads.
 //! The caller has no choice of path. The game's existing transaction remains authoritative.
 use crate::{
     content_store::no_symlink_under,
@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Inspect {
+    dm_session_id: Option<uuid::Uuid>,
     operation_id: uuid::Uuid,
     host_id: uuid::Uuid,
     account_id: uuid::Uuid,
@@ -34,6 +35,7 @@ impl Drop for StopOnDrop {
 }
 
 pub(super) async fn handle(
+    dm: Arc<crate::dm::session::Session>,
     root: PathBuf,
     slot: Arc<Semaphore>,
     method: String,
@@ -41,10 +43,26 @@ pub(super) async fn handle(
     body: Vec<u8>,
 ) -> Result<(Codec, Vec<u8>)> {
     ensure!(
-        method == "dm.inspect" && codec == Codec::Json && body.len() <= 8192,
+        codec == Codec::Json && body.len() <= 8192,
         "非法房间查询请求"
     );
+    if method == "dm.prefetch" {
+        return Ok((Codec::Json, serde_json::to_vec(&dm.prefetch(root, &body)?)?));
+    }
+    if method != "dm.inspect" {
+        let result = dm.control(&method, &body).await?;
+        return Ok((Codec::Json, serde_json::to_vec(&result)?));
+    }
     let request: Inspect = serde_json::from_slice(&body)?;
+    dm.verify_identity(request.account_id, &request.origin)?;
+    if let Some(id) = request.dm_session_id {
+        let raw = serde_json::from_slice(&body)?;
+        let result = dm.inspect(id, request.operation_id, request.host_id, raw, move |cancel| {
+            let _permit = slot.try_acquire_owned().context("正在核对本地存档")?;
+            inspect(&root, &request, &cancel)
+        }).await?;
+        return Ok((Codec::Json, serde_json::to_vec(&result)?));
+    }
     let permit = slot.try_acquire_owned().context("正在核对本地存档")?;
     let stop = StopOnDrop(Cancellation::default());
     let cancel = stop.0.clone();
@@ -116,6 +134,7 @@ mod tests {
         std::fs::write(&body, b"frozen").unwrap();
         let cancel = Cancellation::default();
         let mut req = Inspect {
+            dm_session_id: None,
             operation_id: uuid::Uuid::now_v7(),
             host_id: host,
             account_id: account,

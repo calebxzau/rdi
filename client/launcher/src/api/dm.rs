@@ -1,15 +1,13 @@
 use super::Client;
-use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Method, StatusCode};
+use super::server::ServerApi;
+pub(super) use crate::dm::identity::Tickets;
+use anyhow::{Context, Result, bail};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::time::Duration;
 use uuid::Uuid;
-
-#[derive(Default)]
-pub(super) struct Tickets(Mutex<Option<(String, Instant)>>);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum State {
@@ -78,57 +76,35 @@ struct Envelope<T> {
 }
 
 impl Client {
-    async fn dm_ticket(&self, rejected: Option<&str>) -> Result<String> {
-        let mut cached = self.dm_tickets.0.lock().await;
-        if let Some((ticket, issued)) = cached.as_ref() {
-            if Some(ticket.as_str()) != rejected && issued.elapsed() < Duration::from_secs(900) {
-                return Ok(ticket.clone());
-            }
-        }
-        let ticket: String = self.post("/player/dm-ticket", &json!({"aud": "api"})).await?;
-        ensure!(!ticket.is_empty(), "房间服务登录失败");
-        *cached = Some((ticket.clone(), Instant::now()));
-        Ok(ticket)
-    }
-
-    async fn dm_master(&self) -> Result<Option<String>> {
+    async fn dm_endpoints(&self) -> Result<(String, Option<String>)> {
         #[cfg(test)]
         if let Some(base) = &self.test_dm_base {
-            return Ok(Some(base.clone()));
+            return Ok((base.clone(), None));
         }
-        Ok(self.server().dm_route().await?.master)
+        Ok((self.server().dm_base()?, self.server().dm_route().await?.master))
     }
 
     async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
-        let direct = self.server().dm_base()?;
-        let selected = self.dm_master().await?;
+        let server = self.server();
+        let (direct, selected) = self.dm_endpoints().await?;
         let base = selected.as_deref().unwrap_or(&direct);
-        let build = |base: &str| {
+        let build = |base: &str, ticket: &str| {
             let request = self.http.request(method.clone(), format!("{base}{path}")).timeout(Duration::from_secs(10));
-            if let Some(body) = &body { request.json(body) } else { request }
+            let request = if let Some(body) = &body { request.json(body) } else { request };
+            request.bearer_auth(ticket)
         };
-        let ticket = self.dm_ticket(None).await?;
-        let result = build(base).bearer_auth(&ticket).send().await;
-        let unavailable = match &result {
-            Ok(r) => matches!(r.status().as_u16(), 502 | 504),
-            Err(e) => e.is_connect() || e.is_timeout() || e.is_request(),
-        };
-        let (base, response) = if base != direct && unavailable {
-            self.server().dm_master_failed(base).await;
-            // Do not replay a mutation whose outcome is unknown.
-            if method == Method::GET || result.as_ref().is_err_and(|e| e.is_connect()) {
-                (direct.as_str(), build(&direct).bearer_auth(&ticket).send().await?)
-            } else {
-                (base, result?)
+        let mut ticket = self.dm_tickets.api(server).await?;
+        let (base, mut response) = send(server, &method, base, &direct, |base| build(base, &ticket)).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            self.dm_tickets.invalidate(&ticket).await;
+            if method == Method::GET {
+                ticket = self.dm_tickets.api(server).await?;
+                (_, response) = send(server, &method, base, &direct, |base| build(base, &ticket)).await?;
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    self.dm_tickets.invalidate(&ticket).await;
+                }
             }
-        } else {
-            (base, result?)
-        };
-        let response = if response.status() == StatusCode::UNAUTHORIZED {
-            build(base).bearer_auth(self.dm_ticket(Some(&ticket)).await?).send().await?
-        } else {
-            response
-        };
+        }
         let response = response.error_for_status()?.json::<Envelope<T>>().await?;
         if response.code != 0 {
             bail!("{}", response.msg);
@@ -166,5 +142,56 @@ impl Client {
     pub async fn dm_delete(&self, id: Uuid) -> Result<()> {
         self.dm_request::<Value>(Method::DELETE, &format!("/hosts/{id}"), None).await?;
         Ok(())
+    }
+}
+
+async fn send<'a>(
+    server: &ServerApi,
+    method: &Method,
+    base: &'a str,
+    direct: &'a str,
+    build: impl Fn(&str) -> RequestBuilder,
+) -> Result<(&'a str, Response)> {
+    let response = build(base).send().await;
+    let unavailable = match &response {
+        Ok(response) => matches!(response.status(), StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT),
+        Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+    };
+    if base != direct && unavailable {
+        server.dm_master_failed(base).await;
+        // A write may already have reached the service unless the connection failed first.
+        if *method == Method::GET || response.as_ref().is_err_and(reqwest::Error::is_connect) {
+            return Ok((direct, build(direct).send().await?));
+        }
+    }
+    Ok((base, response?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::server::tests::mock;
+
+    #[tokio::test]
+    async fn dm_master_failover_replays_reads_without_replaying_unknown_writes() {
+        for method in [Method::GET, Method::POST] {
+            let (accelerated, first) = mock("504 Gateway Timeout", None, "", None).await;
+            let (direct, second) = mock("200 OK", None, "", None).await;
+            let (accelerated_base, direct_base) = (accelerated.base(), direct.base());
+            let (base, response) = send(&accelerated, &method, &accelerated_base, &direct_base, |base| {
+                accelerated.http.request(method.clone(), format!("{base}/hosts"))
+            }).await.unwrap();
+            assert!(first.await.unwrap().starts_with(&format!("{method} /hosts HTTP/")));
+            if method == Method::GET {
+                assert_eq!(base, direct_base);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(second.await.unwrap().starts_with("GET /hosts HTTP/"));
+            } else {
+                assert_eq!(base, accelerated_base);
+                assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+                assert!(!second.is_finished());
+                second.abort();
+            }
+        }
     }
 }

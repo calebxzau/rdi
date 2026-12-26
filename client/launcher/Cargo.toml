@@ -43,6 +43,7 @@ rdi-local-proxy = { path = "../local-proxy-rs" }
 rdi-session-resume = { path = "../../common/session-resume-rs" }
 # A3: save import (导入存档): strict save reading and player UUID remapping.
 rdi-anvilrw = { path = "../../common/anvilrw-rs" }
+rdi-dm = { path = "../../common/dm-rs", features = ["client"] }
 rdi-pixel-art = { path = "../../common/pixel-art-rs" }
 glam = "=0.34.3"
 half = "=2.7.1"

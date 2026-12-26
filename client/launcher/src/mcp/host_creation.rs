@@ -3,6 +3,7 @@
 use super::tools::{Context, signed_in, string_arg};
 use crate::{
     api::{Client, dm, model::HostBrief},
+    dm::capabilities,
     pack_install::{self, State},
     play::room::{Brief, supported, uuid_of},
     plaza::model::{Detail, Version, visible},
@@ -94,7 +95,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "minecraft": minecraft, "loader": loader
     });
     match (minecraft, loader.as_str()) {
-        ("1.21.1", "neoforge") => {
+        _ if capabilities::for_game(minecraft, &loader, true).host => {
             let state = pack_install::state_in(&context.tasks, &context.versions, &pack_id, version);
             let existing = owned_dm_host(&api.dm_hosts().await?, &uid, &pack_id)?;
             describe_dm(&mut result, state, existing, options);

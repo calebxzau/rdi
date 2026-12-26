@@ -541,15 +541,17 @@ impl RoomsUi {
             if let Ok(id) = uuid::Uuid::parse_str(&host) {
                 let result = async {
                     let (host, members) = tokio::try_join!(api.dm_host(id), api.dm_members(id))?;
-                    let pack = match uuid_object_id(&host.modpack_id.to_string()) {
-                        Some(pack_id) => match api.post::<Vec<crate::play::room::Brief>>("/modpack/infos", &serde_json::json!([pack_id])).await {
-                            Ok(packs) => packs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(&pack_id)),
-                            Err(error) => {
-                                tracing::warn!(%error, "DM房间整合包信息加载失败");
-                                None
-                            }
-                        },
-                        None => None,
+                    anyhow::ensure!(host.id == id, "DM房间编号与请求不符");
+                    let pack = async {
+                        let pack_id = crate::play::room::dm_pack_id(&host)?;
+                        crate::play::room::pack_brief(api.server(), &pack_id).await
+                    }.await;
+                    let pack = match pack {
+                        Ok(pack) => Some(pack),
+                        Err(error) => {
+                            tracing::warn!(%error, "DM房间整合包信息加载失败");
+                            None
+                        }
                     };
                     Ok((host, pack, members))
                 }.await;
@@ -578,6 +580,7 @@ impl RoomsUi {
         let g = rooms(ui);
         let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
         let modpack = uuid_object_id(&host.modpack_id.to_string()).unwrap_or_default();
+        let can_play = pack.as_ref().is_some_and(|pack| crate::dm::capabilities::for_pack(pack).can_play(host.state));
         let previous = g.get_info();
         let same_pack = previous.mid == modpack.as_str() && previous.has_pack_icon;
         g.set_info(RoomInfo {
@@ -585,7 +588,7 @@ impl RoomsUi {
             pack_initial: name_placeholder(pack_name), hid: host.id.to_string().into(), mid: modpack.into(),
             pack_icon: if same_pack { previous.pack_icon } else { Default::default() }, has_pack_icon: same_pack,
             is_dm: true, dm_status: host.state.label().into(), is_owner: host.role == crate::api::dm::Role::Owner,
-            can_view_members: true, can_play: true, needs_name: true, ..Default::default()
+            can_view_members: true, can_play, needs_name: true, ..Default::default()
         });
         if !same_pack && let Some((api, icon)) = self.api.clone().zip(pack.and_then(|pack| pack.icon)) {
             let (epoch, tx) = (self.detail_epoch, self.tx.clone());

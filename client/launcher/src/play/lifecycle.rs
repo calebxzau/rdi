@@ -1,6 +1,8 @@
 //! A shutdown request outlives the RPC acknowledgement. Only the child watcher
 //! releases the version. Timeouts give the player a choice, never permission to kill.
 use super::{GameAi, Sessions, recovery};
+use crate::dm::{capabilities, identity::Identity, session::Session as DmSession};
+use std::sync::Arc;
 use crate::ipc::{IpcServer, Session, wire::Codec};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -10,6 +12,9 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(super) struct Lifecycle {
     pub link: Option<Session>,
+    identity: Option<Identity>,
+    pub dm: Option<Arc<DmSession>>,
+    pub draining: crate::dm::session::Draining,
     pub game_cache: Option<std::sync::Arc<crate::game::Cache>>,
     pub stop: Option<oneshot::Sender<()>>,
     pub forced: bool,
@@ -23,6 +28,23 @@ pub(super) struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub fn dm_detail(&self) -> Option<String> {
+        let dm = self.dm.as_ref()?;
+        let events = self.link.as_ref()?.events();
+        let status = events.borrow();
+        if !status.responsive || status.closed {
+            return None;
+        }
+        dm.describe(status.dm.as_ref()?)
+    }
+
+    pub fn close_dm(&mut self) {
+        self.identity = None;
+        if let Some(dm) = self.dm.take() {
+            self.draining = dm.close();
+        }
+    }
+
     pub fn request(&mut self, now: Instant) {
         // The last world may already have finished saving before the launcher started to close.
         if self.prompt.is_some() {
@@ -112,6 +134,21 @@ impl Lifecycle {
 }
 
 impl Sessions {
+    pub(super) fn bind_dm(&self, id: &str, identity: Identity) -> Result<()> {
+        self.with(|inner| {
+            let game = inner.list.iter_mut().find(|s| s.id == id && s.preparing && !s.stop_requested)
+                .context("启动已取消")?;
+            ensure!(game.lifecycle.identity.is_none() && game.lifecycle.dm.is_none(), "游戏已绑定房间账号");
+            game.lifecycle.identity = Some(identity);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn dm_session(&self, id: &str) -> Option<Arc<DmSession>> {
+        let inner = self.0.lock().unwrap();
+        inner.list.iter().find(|s| s.id == id && s.alive())?.lifecycle.dm.clone()
+    }
+
     pub(super) async fn ipc_args(&self, id: &str, jvm: &mut Vec<String>) -> Result<()> {
         let cell = self.0.lock().unwrap().server.clone();
         let server = cell.get_or_try_init(IpcServer::bind).await?;
@@ -136,11 +173,15 @@ impl Sessions {
                 .context("启动已取消")?;
             let server = inner.server.get().context("游戏通信服务未启动")?;
             let loader = loader.to_ascii_lowercase();
-            let pending = if mc == "1.21.1" && loader == "neoforge" {
+            let pending = if let Some(identity) = s.lifecycle.identity.take() {
+                let local = capabilities::for_game(mc, &loader, true);
+                ensure!(local.join, "当前游戏不支持DM房间");
                 let root = version_dir.to_owned();
-                let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+                let dm = Arc::new(DmSession::new(identity, local));
+                s.lifecycle.dm = Some(dm.clone());
+                let slot = Arc::new(tokio::sync::Semaphore::new(1));
                 server.expect_with_handler(id, mc, &loader, move |method, codec, body| {
-                    super::dm_ipc::handle(root.clone(), slot.clone(), method, codec, body)
+                    super::dm_ipc::handle(dm.clone(), root.clone(), slot.clone(), method, codec, body)
                 })?
             } else {
                 server.expect(id, mc, &loader)?
@@ -196,7 +237,10 @@ impl Sessions {
                         });
                     }
                     if status.closed {
+                        s.lifecycle.close_dm();
                         s.lifecycle.game_cache = None;
+                    } else if let Some(dm) = &s.lifecycle.dm {
+                        dm.set_responsive(status.responsive);
                     }
                     s.ai = if status.closed || !status.responsive {
                         GameAi::Disconnected
@@ -268,7 +312,7 @@ impl Sessions {
     }
 
     pub fn awaiting_games(&self) -> bool {
-        self.0.lock().unwrap().list.iter().any(|s| s.alive())
+        self.0.lock().unwrap().list.iter().any(|s| s.occupied())
     }
 
     pub fn prompt(&self) -> Option<(String, String)> {
@@ -312,6 +356,8 @@ impl Sessions {
             Some("正在同步房间存档…")
         } else if phases().any(|p| p == "saving_world") {
             Some("正在保存世界…")
+        } else if inner.list.iter().any(|s| s.lifecycle.draining.pending()) {
+            Some("正在等待房间存档任务结束…")
         } else if phases().next().is_some() {
             Some("正在等待游戏退出…")
         } else {
@@ -398,4 +444,59 @@ fn a_new_final_sync_invalidates_the_save_prompt() {
     lc.progress(&serde_json::json!({"phase":"saving_world"}), expired);
     assert_eq!(lc.prompt.unwrap(), expired + Duration::from_secs(19));
     assert!(!lc.restart_safe());
+}
+
+#[tokio::test]
+async fn dm_exit_retains_the_version_until_the_blocking_worker_releases_its_lock() -> Result<()> {
+    use crate::api::server::ServerApi;
+    let games = Sessions::default();
+    let id = games.admit("访客", "dm-test", false)?.unwrap();
+    let api = ServerApi::with_token("http://127.0.0.1:65331", "test-token");
+    let dm = Arc::new(DmSession::new(
+        Identity::new(&api, "66a000000000000000000001")?,
+        capabilities::for_game("1.21.1", "neoforge", true),
+    ));
+    games.with(|inner| inner.list[0].lifecycle.dm = Some(dm.clone()));
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../common/dm-client-vectors/session.json"
+    ))?;
+    let request = &fixture["attach"];
+    dm.control("dm.attach", &serde_json::to_vec(request)?)
+        .await?;
+    let binding = serde_json::from_value(request["dmSessionId"].clone())?;
+    let host = serde_json::from_value(request["hostId"].clone())?;
+    let operation = uuid::Uuid::now_v7();
+    dm.set_responsive(false);
+    assert!(
+        dm.inspect(binding, operation, host, Value::Null, |_| panic!("paused"))
+            .await
+            .is_err()
+    );
+    dm.set_responsive(true);
+    let (signal, entered) = oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let worker = tokio::spawn(async move {
+        dm.inspect(binding, operation, host, Value::Null, move |cancel| {
+            signal.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5))?;
+            cancel.check()?;
+            Ok(Value::Null)
+        })
+        .await
+    });
+    entered.await?;
+    games.mark_exited(&id, None);
+    assert!(!games.session_alive(&id));
+    assert!(games.awaiting_games());
+    assert_eq!(games.alive_count("dm-test"), 1);
+    assert!(games.reserve_pack_removal("dm-test").is_err());
+    assert!(games.remove(&id).unwrap_err().to_string().contains("存档任务"));
+    assert!(games.admit("第二个游戏", "dm-test", true).is_err());
+    assert!(games.waiting_text().unwrap().contains("存档任务"));
+    resume.send(())?;
+    assert!(worker.await?.is_err());
+    assert!(!games.awaiting_games());
+    assert_eq!(games.alive_count("dm-test"), 0);
+    assert!(games.reserve_pack_removal("dm-test").is_ok());
+    Ok(())
 }

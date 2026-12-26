@@ -2,6 +2,7 @@
 //! use the same ObjectId, version directory and install tasks as traditional hosts.
 use super::tools::{self, Context, HostId, NOT_SIGNED_IN, bool_arg, string_arg};
 use crate::api::{Client, dm};
+use crate::dm::capabilities;
 use crate::pack_install;
 use crate::play::room::{self, Brief};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -172,7 +173,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
         HostId::Traditional(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
         HostId::Dm(id) => {
             let (host, pack) = dm_pack(&kit.api, id).await?;
-            ensure!(supported(&pack), "当前仅1.21.1 NeoForge整合包支持DM房间");
+            ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
             match pack_install::state(&deps, &pack.id, &host.pack_ver) {
                 pack_install::State::Installed => room::PackCheck::Installed,
                 pack_install::State::Installing(task) => room::PackCheck::Installing(task),
@@ -199,17 +200,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
     Ok(json!({"result": "started", "task_id": task, "modpack": pack.name, "modpack_version": pack.version}))
 }
 
-fn pack_id(host: &dm::Host) -> Result<String> {
-    let id = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).context("房间整合包信息有误")?;
-    pack_install::check_ids(&id, &host.pack_ver)?;
-    Ok(id)
-}
-
-fn supported(pack: &Brief) -> bool {
-    room::supported(pack) == Some(("1.21.1", "neoforge"))
-}
-
-fn dm_summary(host: &dm::Host) -> Value {
+fn dm_summary(host: &dm::Host, pack: Option<&Brief>) -> Value {
     let status = match host.state {
         dm::State::Online => "online",
         dm::State::Leaving => "leaving",
@@ -220,30 +211,24 @@ fn dm_summary(host: &dm::Host) -> Value {
         dm::Role::Owner => "owner",
         dm::Role::Member => "member",
     };
-    // A member can start a DM host when it is offline.
     json!({
         "type": "dm", "host_id": host.id, "name": host.name,
-        "status": status, "role": role, "can_play": matches!(host.state, dm::State::Online | dm::State::Offline),
+        "status": status, "role": role, "can_play": pack.is_some_and(|pack| capabilities::for_pack(pack).can_play(host.state)),
     })
 }
 
 async fn dm_list(api: &Client) -> Result<Value> {
-    let hosts = api.dm_hosts().await?;
-    let mut ids = HashSet::new();
-    let mut rows = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        let mut row = dm_summary(&host);
-        row["member_count"] = json!(host.member_count);
-        row["modpack_version"] = json!(host.pack_ver);
-        match pack_id(&host) {
-            Ok(id) => {
-                row["modpack_id"] = json!(id);
-                ids.insert(id);
+    let hosts = api.dm_hosts().await?.into_iter().map(|host| {
+        let id = match room::dm_pack_id(&host) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                tracing::warn!(host_id = %host.id, %error, "Invalid DM modpack");
+                None
             }
-            Err(error) => tracing::warn!(host_id = %host.id, %error, "Invalid DM modpack"),
-        }
-        rows.push(row);
-    }
+        };
+        (host, id)
+    }).collect::<Vec<_>>();
+    let ids: HashSet<_> = hosts.iter().filter_map(|(_, id)| id.as_ref()).collect();
     let mut packs = HashMap::new();
     if !ids.is_empty() {
         match api.post::<Vec<Brief>>("/modpack/infos", &json!(ids)).await {
@@ -252,14 +237,22 @@ async fn dm_list(api: &Client) -> Result<Value> {
         }
     }
     let mut missing = 0;
-    for row in &mut rows {
-        if let Some(pack) = row["modpack_id"].as_str().and_then(|id| packs.get(id)) {
+    let rows = hosts.into_iter().map(|(host, id)| {
+        let pack = id.as_ref().and_then(|id| packs.get(id));
+        let mut row = dm_summary(&host, pack);
+        row["member_count"] = json!(host.member_count);
+        row["modpack_version"] = json!(host.pack_ver);
+        if let Some(id) = id {
+            row["modpack_id"] = json!(id);
+        }
+        if let Some(pack) = pack {
             row["modpack"] = json!(pack.name);
-            row["supported"] = json!(supported(pack));
+            row["supported"] = json!(capabilities::for_pack(pack).join);
         } else {
             missing += 1;
         }
-    }
+        row
+    }).collect::<Vec<_>>();
     let warnings = if missing > 0 {
         vec![format!("Missing modpack information for {missing} of {} DM hosts.", rows.len())]
     } else {
@@ -271,9 +264,8 @@ async fn dm_list(api: &Client) -> Result<Value> {
 async fn dm_pack(api: &Client, id: Uuid) -> Result<(dm::Host, Brief)> {
     let host = api.dm_host(id).await.context("获取DM房间信息失败")?;
     ensure!(host.id == id, "DM房间编号与请求不符");
-    let pack_id = pack_id(&host)?;
-    let packs: Vec<Brief> = api.post("/modpack/infos", &json!([pack_id])).await.context("获取房间整合包信息失败")?;
-    let pack = packs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(&pack_id)).context("房间整合包不存在")?;
+    let pack_id = room::dm_pack_id(&host)?;
+    let pack = room::pack_brief(api.server(), &pack_id).await?;
     Ok((host, pack))
 }
 
@@ -285,7 +277,7 @@ async fn dm_detail(context: &Context, id: Uuid) -> Result<Value> {
 }
 
 fn dm_detail_value(host: &dm::Host, pack: &Brief, state: pack_install::State) -> Value {
-    let mut detail = dm_summary(host);
+    let mut detail = dm_summary(host, Some(pack));
     let owner = host.role == dm::Role::Owner;
     detail["owner_id"] = json!(host.creator_id);
     detail["permissions"] = json!({
@@ -298,7 +290,7 @@ fn dm_detail_value(host: &dm::Host, pack: &Brief, state: pack_install::State) ->
         "can_leave": !owner,
     });
     detail["modpack"] = json!({"id": pack.id, "name": pack.name, "version": host.pack_ver});
-    detail["supported"] = json!(supported(pack));
+    detail["supported"] = json!(capabilities::for_pack(pack).join);
     detail["modpack_on_this_computer"] = installation(state);
     detail
 }
@@ -346,19 +338,19 @@ mod tests {
     #[test]
     fn dm_pack_uses_object_id_and_rejects_invalid_versions() {
         let mut host = host();
-        assert_eq!(pack_id(&host).unwrap(), "66a000000000000000000002");
+        assert_eq!(room::dm_pack_id(&host).unwrap(), "66a000000000000000000002");
         host.pack_ver = "../other".into();
-        assert!(pack_id(&host).is_err());
+        assert!(room::dm_pack_id(&host).is_err());
         host.pack_ver = "1.0".into();
         host.modpack_id = host.id;
-        assert!(pack_id(&host).is_err());
+        assert!(room::dm_pack_id(&host).is_err());
     }
 
     #[test]
     fn dm_detail_distinguishes_membership_presence_and_installation() {
         let mut host = host();
         let mut pack = Brief {
-            id: pack_id(&host).unwrap(),
+            id: room::dm_pack_id(&host).unwrap(),
             name: "测试整合包".into(),
             mc_ver: "V211".into(),
             modloader: "neoforge".into(),
@@ -391,7 +383,7 @@ mod tests {
     #[test]
     fn partial_lists_keep_accessible_hosts_and_name_the_failed_source() {
         let traditional = json!({"hosts": [{"type": "traditional", "host_id": "66a000000000000000000002"}]});
-        let dm = json!({"hosts": [dm_summary(&host())]});
+        let dm = json!({"hosts": [dm_summary(&host(), None)]});
         let both = combine_lists(Ok(traditional.clone()), Ok(dm.clone())).unwrap();
         assert_eq!(both["status"], "ok");
         let text = render("host_list", &both);

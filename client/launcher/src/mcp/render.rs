@@ -210,8 +210,14 @@ fn game_line(g: &Value) -> String {
     let dm = &g["dm"];
     if let Some(error) = dm["error"].as_str() {
         let _ = write!(line, ", DM query failed ({error})");
-    } else if dm["hosting"] == true {
+    } else if dm["hosting"] == true || dm["dmSessionId"].is_string() {
         let _ = write!(line, ", DM host={} state={} writer={}", s(&dm["hostId"]), s(&dm["state"]), s(&dm["writer"]));
+        if let Some(sequence) = dm["confirmed"]["sequence"].as_u64() {
+            let _ = write!(line, " confirmed={sequence}");
+        }
+        if let Some(reason) = dm["failure"].as_str() {
+            let _ = write!(line, " failure={reason}");
+        }
     }
     if let Some(phase) = g["shutdown"]["phase"].as_str() {
         let _ = write!(line, ", shutdown={phase} sync={}", s(&g["shutdown"]["sync"]));

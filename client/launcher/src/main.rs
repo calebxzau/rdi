@@ -31,6 +31,7 @@ mod room_pages_ui;
 mod save_import_ui;
 mod content_ui;
 mod digests;
+mod dm;
 mod download;
 mod download_policy;
 mod content_store;

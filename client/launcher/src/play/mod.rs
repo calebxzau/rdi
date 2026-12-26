@@ -79,6 +79,10 @@ pub enum GameAi {
 }
 
 impl Session {
+    fn occupied(&self) -> bool {
+        self.alive() || self.lifecycle.draining.pending()
+    }
+
     fn alive(&self) -> bool {
         self.preparing || self.child.is_some()
     }
@@ -91,6 +95,7 @@ pub struct SessionView {
     pub version_id: String,
     pub preparing: bool,
     pub running: bool,
+    pub dm_detail: Option<String>,
     pub exit_message: Option<String>,
     pub ai: GameAi,
     /// It was started in a way that can be repeated, and no restart runs yet.
@@ -204,7 +209,8 @@ impl Sessions {
             inner.packs.check(version_id, None)?;
             ensure!(!inner.leases.iter().any(|e| e.version_id.eq_ignore_ascii_case(version_id)), "请先关闭上次启动的游戏");
             ensure!(
-                !inner.list.iter().any(|s| s.version_id.eq_ignore_ascii_case(version_id) && s.preparing && s.stop_requested),
+                !inner.list.iter().any(|s| s.version_id.eq_ignore_ascii_case(version_id)
+                    && ((s.preparing && s.stop_requested) || s.lifecycle.draining.pending())),
                 "正在停止游戏，请稍后再启动"
             );
             let alive = inner.list.iter().filter(|s| s.version_id == version_id && s.alive()).count();
@@ -294,7 +300,7 @@ impl Sessions {
         if inner
             .list
             .iter()
-            .any(|s| keys.contains(&s.version_id.to_lowercase()) && (s.alive() || s.restarting))
+            .any(|s| keys.contains(&s.version_id.to_lowercase()) && (s.occupied() || s.restarting))
         {
             anyhow::bail!(if matches!(kind, MutationKind::Install) {
                 "整合包正在运行，不能安装"
@@ -556,6 +562,7 @@ impl Sessions {
             s.preparing = false;
             s.lifecycle.refresh();
             if let Some(server) = inner.server.get() { server.forget(id); }
+            s.lifecycle.close_dm();
             s.lifecycle.game_cache = None;
             if let Some(link) = s.lifecycle.link.take() { link.close(); }
             let message = if s.lifecycle.forced && s.child.is_some() { Some("已强制结束".into()) } else { message };
@@ -624,7 +631,7 @@ impl Sessions {
     /// `McPlayStore.aliveCount`, also the running-game guard of installs (`RunningGameGuard`).
     pub fn alive_count(&self, version_id: &str) -> usize {
         let inner = self.0.lock().unwrap();
-        inner.list.iter().filter(|s| s.version_id == version_id && s.alive()).count()
+        inner.list.iter().filter(|s| s.version_id == version_id && s.occupied()).count()
             + inner.leases.iter().filter(|e| e.version_id.eq_ignore_ascii_case(version_id)).count()
     }
 
@@ -640,6 +647,7 @@ impl Sessions {
                 version_id: s.version_id.clone(),
                 preparing: s.preparing,
                 running: s.child.is_some(),
+                dm_detail: s.lifecycle.dm_detail(),
                 exit_message: s.exit_message.clone(),
                 ai: s.ai.clone(),
                 can_restart: s.relaunch.is_some() && !s.restarting,
@@ -711,6 +719,7 @@ impl Sessions {
             let at = inner.list.iter().position(|s| s.id == id).context("找不到这个游戏")?;
             let s = &inner.list[at];
             ensure!(!s.alive() && !s.restarting, "游戏还在运行，请先结束游戏");
+            ensure!(!s.lifecycle.draining.pending(), "房间存档任务还在运行，请稍后再试");
             inner.list.remove(at);
             Ok(())
         })

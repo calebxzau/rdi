@@ -921,7 +921,7 @@ impl App {
                 name: format!("{}.dm", host.name),
                 detail: format!("{pack_name} · {}", host.state.label()),
                 version: host.pack_ver.clone(),
-                playable: true,
+                playable: pack.as_ref().is_some_and(|p| crate::dm::capabilities::for_pack(p).can_play(host.state)),
                 initial: host_placeholder(&host.name, pack_name),
                 art: ArtSource {
                     id: host.id.to_string(),
@@ -1781,7 +1781,7 @@ fn game_row(s: &crate::play::SessionView) -> GameRow {
     } else if s.preparing {
         (0, "启动中".to_owned())
     } else if s.running {
-        (1, format!("运行中 · {}启动", crate::human_time::relative_now(s.started_at)))
+        (1, s.dm_detail.clone().unwrap_or_else(|| format!("运行中 · {}启动", crate::human_time::relative_now(s.started_at))))
     } else {
         (2, s.exit_message.clone().unwrap_or_else(|| "已结束".into()))
     };
