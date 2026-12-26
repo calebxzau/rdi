@@ -2,9 +2,9 @@
 
 **目标**　`server/dm-master`成为唯一的RDI账号JWT和DM票据签发方，独立完成账号认证、资料管理和游戏皮肤查询。老玩家沿用原密码、原游戏UUID和原存档，新玩家从注册起使用UUIDv7。切换后，即使`server/master`停机，已更新的启动器与Core也能登录、重新认证、开DM房间、邀请、进房和加载皮肤。旧版升级所需的公开下载服务另见[第6.4节](#64-旧版升级和公开更新服务)。
 
-**状态**　2026-12-26起草，2026-12-27按账号、登录和旧版升级决策修订。尚未实施，未查验生产数据。优先在Modpack V2正式上线前完成。旧Master仍提供V1整合包、旧房间、更新分发及尚未迁走的服务。本次不迁移整合包、世界文件或整个MongoDB。
+**状态**　2026-12-26起草，2026-12-27按账号、登录和旧版升级决策修订。本地集成实现及验证进度见[验收记录](account-migration-validation.md)。尚未查验或变更生产数据。优先在Modpack V2正式上线前完成。旧Master仍提供V1整合包、旧房间、更新分发及尚未迁走的服务。本次不迁移整合包、世界文件或整个MongoDB。
 
-阅读顺序建议先看[决定与理由](#1-已定方案与理由)和[身份规则](#3-身份表结构与兼容规则)。安排开发看[实施顺序](#8-实施顺序)和[并行分工](#81-并行分工建议)，演练时按[切换和回滚步骤](#9-从mongodb切换到postgresql)及[验收清单](#10-验收清单)逐项核对。
+阅读顺序建议先看[决定与理由](#1-已定方案与理由)和[身份规则](#3-身份表结构与兼容规则)。安排开发看[实施顺序](#8-实施顺序)和[并行分工](#81-实施分工与集成)，演练时按[切换和回滚步骤](#9-从mongodb切换到postgresql)及[验收清单](#10-验收清单)逐项核对。
 
 ## 1. 已定方案与理由
 
@@ -31,11 +31,13 @@
 
 ## 2. 当前依赖与目标边界
 
-### 2.1 已有基础
+### 2.1 迁移前的基线
 
-- [PlayerService](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/PlayerService.kt)从MongoDB的`account`集合读取并验证密码，注册、改密、重置、绑定和衣肤修改写回MongoDB。[JwtService](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/JwtService.kt)使用HS256，`uid`是ObjectId十六进制字符串。[HttpUtils](../server/master/src/main/kotlin/calebxzhou/rdi/master/net/HttpUtils.kt)据此提供`call.uid`。
-- [PostgresServices](../server/master/src/main/kotlin/calebxzau/rdi/server/infra/PostgresServices.kt)启动后和每小时全量扫描，循环重试`account_mirror_pending`。[AccountMirrorService](../server/master/src/main/kotlin/calebxzau/rdi/server/account/AccountMirrorService.kt)与[PgAccountRepo](../server/master/src/main/kotlin/calebxzau/rdi/server/account/PgAccountRepo.kt)按UUID补齐和修正记录。镜像存在延迟，冲突可能积压，单向扫描也不能识别所有仅存在于PostgreSQL的行。**现有镜像能减少搬运量，切换前仍须逐条对账。**
-- [DM签发器](../server/master/src/main/kotlin/calebxzau/rdi/server/service/dmticket/DmTicketIssuer.kt)在旧Master。启动器和Core拿登录JWT调用`POST /player/dm-ticket`。[dm-master](../server/dm-master/src/tickets.rs)目前只验签。单迁JWT会留下签票依赖，单迁签票会留下登录依赖。
+下列行为对应提交`105ed073`。原有签发器、账号镜像和邮件消费者已在集成分支移除。
+
+- [PlayerService](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/PlayerService.kt)从MongoDB的`account`集合读取并验证密码，注册、改密、重置、绑定和衣肤修改写回MongoDB。`JwtService`使用HS256，`uid`是ObjectId十六进制字符串。[HttpUtils](../server/master/src/main/kotlin/calebxzhou/rdi/master/net/HttpUtils.kt)据此提供`call.uid`。
+- [PostgresServices](../server/master/src/main/kotlin/calebxzau/rdi/server/infra/PostgresServices.kt)启动后和每小时全量扫描，循环重试`account_mirror_pending`。`AccountMirrorService`与[PgAccountRepo](../server/master/src/main/kotlin/calebxzau/rdi/server/account/PgAccountRepo.kt)按UUID补齐和修正记录。镜像存在延迟，冲突可能积压，单向扫描也不能识别所有仅存在于PostgreSQL的行。**现有镜像能减少搬运量，切换前仍须逐条对账。**
+- DM签发器在旧Master。启动器和Core拿登录JWT调用`POST /player/dm-ticket`。[dm-master](../server/dm-master/src/tickets.rs)目前只验签。单迁JWT会留下签票依赖，单迁签票会留下登录依赖。
 - [启动器登录](../client/launcher/src/api/server.rs)要求响应带`_id`和`pwd`。[登录后的加载流程](../client/launcher/src/app.rs)把玩家资料和旧房间列表`/host/my`放在同一个失败路径。两处都要改，否则旧Master停机仍会阻断玩家进入主界面。
 
 ### 2.2 切换后的调用关系
@@ -92,7 +94,7 @@ Core ── 公开游戏档案与衣肤查询 ──▶ dm-master
 | `name`、`qq` | `name TEXT UNIQUE NOT NULL`、`qq TEXT UNIQUE NOT NULL` | 保留原值和既有比较规则，QQ保持字符串。空名、格式错误、重复值进入冲突报告 |
 | `pwd` | `pwd TEXT NOT NULL` | 迁移时加密，解密后与来源逐条比对。原`account_password_length`仅适用于明文，切换事务中替换成密文格式检查 |
 | `msid` | `msid UUID UNIQUE`，可空 | 校验非空值的唯一性。不按微软ID自动合并账号 |
-| `cloth.isSlim/skin/cape` | `is_slim/skin/cape` | 沿用[AccountRecord](../server/master/src/main/kotlin/calebxzau/rdi/server/account/AccountRecord.kt)与[RAccount](../common/model/src/main/kotlin/calebxzhou/rdi/common/model/RAccount.kt)的默认衣肤和披风字符串`"null"`处理 |
+| `cloth.isSlim/skin/cape` | `is_slim/skin/cape` | 沿用[迁移解析](../server/account-store/src/source.rs)与[RAccount](../common/model/src/main/kotlin/calebxzhou/rdi/common/model/RAccount.kt)的默认衣肤和披风字符串`"null"`处理 |
 | `score/inviter/allowUploadModpack` | 无 | 已废弃。旧数据反序列化仍须能读，迁移结果和新接口均不带这些字段 |
 
 保留原账号ID直至所有旧引用退役。只有在V1、旧房间、站内信、备份目录、导入协议和历史恢复工具都不再依赖ObjectId之后，才另行评估删除`legacy_oid`。清理MongoDB账号集合不等于解除这些依赖。
@@ -158,7 +160,7 @@ access_token_minutes = 60
 | `POST /player/login` | 保留`usr/pwd`和可选`spec`。合法ObjectId只按ID查，其他先查QQ再查昵称。续登按明确的账号UUID和密码校验，避免改名、换QQ后误登其他账号。无效凭据统一提示 |
 | `POST /player/jwt` | 清点脚本和工具调用方并切换到统一登录。停用旧HS256签发，移除重复登录入口 |
 | `POST /player/register`、`POST /player/bind-ms`、`POST /player/reset-pwd/msa` | 服务器向正版资料服务验证会话并核对所报微软UUID。保留唯一绑定、绑定时的皮肤和披风处理。并发绑定以数据库约束为准 |
-| QQ邮件注册、找回密码、`GET /receipt/{receiptId}` | 迁走[邮件操作处理](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/EmailService.kt)与[回执查询](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/ReceiptService.kt)。保留[启动器邮件协议](../client/launcher/src/account/mail_op.rs)，核验发件人归属和目标QQ。收件任务在任一时刻只有一个消费者。保留在途回执，用稳定邮件标识防重复处理，回执成功必须晚于账号事务提交 |
+| QQ邮件注册、找回密码、`GET /receipt/{receiptId}` | 由[收信和回执模块](../server/dm-master/src/account/mail.rs)处理。保留[启动器邮件协议](../client/launcher/src/account/mail_op.rs)，核验发件人归属和目标QQ。收件任务在任一时刻只有一个消费者。保留在途回执，用稳定邮件标识防重复处理，回执成功必须晚于账号事务提交 |
 | `PUT /player/profile`、`POST/DELETE /player/skin` | 以JWT主体为准。改名、换QQ时复用注册的昵称和QQ格式校验及唯一约束，保留密码长度和衣肤URL校验。变更后刷新本机资料和缓存，改密后更新本机凭据并重新登录 |
 | `/player/{uid}/name`、`/player/{uid}/skin`、`/player/{uid}/info`、`/player/infos`、`/player/unique-skin-list` | 迁移资料与批量查询，旧接口按legacy_oid解析，新增按UUID批量查公开资料的能力。区分查无此人、无权限和数据库不可用 |
 | `/player/by-qq/{qq}`、`/player/msid-match` | 保留[存档导入查询](../server/master/src/main/kotlin/calebxzau/rdi/server/service/player/PlayerLookupService.kt)的鉴权、QQ限流和批量上限。返回匹配所需的玩家双ID和公开字段，不泄露额外账号资料 |
@@ -184,17 +186,17 @@ access_token_minutes = 60
 
 1. dm-master从同一行读取两个ID，签发含固定`iss`、明确`aud`、账号UUID字符串`sub`、`iat/exp`和`uid=legacy_oid`的JWT。受众包含两个Master，各自检查自己的受众。固定类型、算法和可信公钥集合，按配置内的`kid`选公钥。拒绝过期、签名不符、错误用途和主体不一致。客户端提交的身份字段不可覆盖认证主体。参考[RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html#section-3.12)。
 2. 旧Master保留路由的`authenticate("auth-jwt")`名称，改用Ktor自定义`AuthenticationProvider`和JDK的`Signature.getInstance("Ed25519")`验签，参考[DmJoinGate](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)。验签及声明校验都通过后生成`AccountPrincipal(uuid, legacyOid)`。[HttpUtils](../server/master/src/main/kotlin/calebxzhou/rdi/master/net/HttpUtils.kt)的`call.uid`继续返回ObjectId，另提供账号UUID。删除旧HS256签发、验签和共享密钥配置。公钥轮换可短期并存多个可信`kid`，私钥仅在dm-master。用Rust签发、Kotlin验证的固定向量覆盖轮换和错误输入。
-3. 保留[DM票据原始格式](../server/master/src/main/kotlin/calebxzau/rdi/server/service/dmticket/DmTicketIssuer.kt)及`v/kid/aud/sub/name/room/jti/iat/exp`语义。独立于JWT密钥。先将新票据公钥部署到所有验票端，包括[Core内置公钥](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)，再切签发端。旧票据自然过期并过完时钟容差后移除旧公钥。切换时禁用旧账号JWT，启动器主动重新登录。
+3. 保留[DM票据原始格式](../server/dm-master/src/account/keys.rs)及`v/kid/aud/sub/name/room/jti/iat/exp`语义。独立于JWT密钥。先将新票据公钥部署到所有验票端，包括[Core内置公钥](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)，再切签发端。旧票据自然过期并过完时钟容差后移除旧公钥。切换时禁用旧账号JWT，启动器主动重新登录。
 4. **日常改密与切库分开处理。** 切库时两个服务都拒绝原HS256账号JWT。此后改密或重置一经提交，旧密码立即无法登录或续登，已发出的新制JWT继续有效到原`exp`，不延长也不主动吊销。退出只清当前设备的会话。持有效JWT仍可按原权限修改资料和换票。DM票据和已有托管连接有独立的生命周期，不能把60分钟当作所有连接的失效上限。移除成员后进房仍检查实时权限。
 
 ### 5.3 QQ邮件收取与回执
 
 沿用[启动器协议](../client/launcher/src/account/mail_op.rs)。玩家从QQ邮箱主动发送标题为`rdi-opr-<24位回执ID>`的邮件，启动器轮询`GET /receipt/{receiptId}`查看结果。dm-master只收信，不接SMTP，不发验证码或回复邮件。邮件正文沿用原有固定口令及编码，和数据库的`password_key`、JWT私钥各自独立。换数据库密钥不改变邮件协议。
 
-1. Rust端拟用`async-imap`、`tokio-rustls`和`mail-parser`处理IMAP、TLS和MIME，微软资料校验另用`reqwest`。P2先用脱敏的QQ网页端及App版`.eml`样本验证多段邮件、纯文本、HTML、换行、Base64、Quoted-Printable、GBK和GB18030。不能正确解码时明确失败，禁止猜测密码内容。夹具只用合成账号和测试操作码。
+1. Rust端使用`async-imap`、`tokio-rustls`和`mail-parser`处理IMAP、TLS和MIME，微软资料校验另用`reqwest`。P2先用脱敏的QQ网页端及App版`.eml`样本验证多段邮件、纯文本、HTML、换行、Base64、Quoted-Printable、GBK和GB18030。不能正确解码时明确失败，禁止猜测密码内容。夹具只用合成账号和测试操作码。
 2. 仅一名消费者轮询。读取不提前标记已读，校验操作标题、可信的QQ发件来源、发件QQ与目标QQ一致，并仅接受`register`、`resetPwd`。正文能解密不能代替发件人校验。按[IMAP邮件标识规则](https://www.rfc-editor.org/rfc/rfc9051.html#section-2.3.1.1)记录收件邮箱及文件夹、UIDVALIDITY和UID，不能用邮件序号。回执ID另防同一操作重复投递。
 3. 同一PostgreSQL事务内占用回执ID、执行账号写入、记录最终结果，提交后再将邮件标记为已读。沿用“注册完成”“密码重置完成”等[回执文案](../client/launcher/src/account_ui.rs)。确定的业务失败只提交失败回执，不提交部分账号变更。临时故障回滚并重试。标记已读失败后再收到相同邮件，只核对已提交结果并补标已读。检测到两个唯一键指向不同记录时停止该邮件的处理并报告。
-4. [旧收件任务](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/EmailService.kt)在处理前先标记已读，[旧回执](../server/master/src/main/kotlin/calebxzhou/rdi/master/service/ReceiptService.kt)不含IMAP防重键。切库时盘点在途邮件和已读未完成操作，导入仍需查询的结果及防重ID。不能确认是否已执行的改密请求先核对，不自动重放。旧收件任务彻底停止后才启用新任务。
+4. 旧收件任务在处理前先标记已读，旧回执不含IMAP防重键。切库时盘点在途邮件和已读未完成操作，导入仍需查询的结果及防重ID。不能确认是否已执行的改密请求先核对，不自动重放。旧收件任务彻底停止后才启用新任务。
 
 ## 6. 启动器与游戏
 
@@ -230,6 +232,8 @@ access_token_minutes = 60
 - 游戏衣肤查询使用独立的dm-master公开地址。修改[RDI.java](../client/mc/common/src/main/java/calebxzhou/rdi/mc/common/RDI.java)、[1.20.1 Forge的mSkinManager](../client/mc/1.20.1-forge/src/main/java/calebxzhou/rdi/mc/client/mixin/mSkinManager.java)及[1.21.1 NeoForge的RMcSessionService](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzhou/rdi/mc/client/RMcSessionService.kt)，检查其他版本共用的地址生成逻辑。不能只迁路由仍让Core访问旧`IHQ_URL`，也不能全局替换地址破坏旧业务或IPC地址校验。公开查询不附带账号JWT。
 - 主界面使用新登录响应或dm-master资料接口即可就绪。旧房间列表、旧包广场、旧节点选择、头像和通知各自加载。旧服务故障只影响相应界面，保留上次数据并标明不可用，避免将请求失败显示成没有房间。
 - **登录独立和游戏启动独立分开验证。** [enter_dm和prepare_solo](../client/launcher/src/play/room.rs)还取`/modpack/infos`和版本资料，[Core准备](../client/launcher/src/play/core.rs)会读`/update/mc/{slug}/manifest`。旧Master停机演练需覆盖已登录游戏内建房，以及已安装兼容包从启动器重新进房。后者应能从可信、版本匹配的已校验安装记录或独立可用的发布端取得必要资料，保留核心最低版本、文件完整性和房间Mod校验。缺少资料时明确指出依赖并单列阻塞，不得跳过强制更新或把V1新安装算作已脱离旧服务。
+
+本地实现仅在连接失败或超时时复用[DM启动记录](../client/launcher/src/pack_install/dm_cache.rs)。先前在线核验过该来源、包与版本的Mod清单、安装修订和Core发布清单后，才可复用。启动时再次核验安装清单登记、Mod内容、Core摘要和取票能力。服务明确拒绝请求、包或Core变化、来源变化、缺少记录时不能用缓存绕过。首次安装、修复和补齐缺失文件仍依赖发布端。
 
 ### 6.4 旧版升级和公开更新服务
 
@@ -270,7 +274,7 @@ access_token_minutes = 60
 
 ## 8. 实施顺序
 
-各阶段先在本地独立提交和验证。代码可以分批交付，生产账号写入权只切一次。下表的完成条件均待实测。
+各阶段先在本地独立提交和验证。代码可以分批交付，生产账号写入权只切一次。各阶段已执行的测试和待验项目以[验收记录](account-migration-validation.md)为准。
 
 | 阶段 | 交付内容 | 完成条件 |
 |---|---|---|
@@ -282,28 +286,24 @@ access_token_minutes = 60
 | P5　本地整体验收 | 使用与生产相同的权限结构和独立测试数据，走两遍完整迁移。分别演练旧Master停签后旧版升级、旧Master彻底停机时的DM操作，以及断电、网络异常和回滚 | 第10节逐项有记录。给出实测迁移耗时、所需维护窗口、不可用功能和恢复耗时，不能直接预估停机分钟数 |
 | P6　获批切换与观察 | 先准备可回退版本、公钥、配置和配套更新，再按第9节执行。观察期结束后复核清理范围 | 生产操作单独获批。账号写入方唯一，无身份错配和未解释差异。旧库只读保留30天，删除另行确认 |
 
-### 8.1 并行分工建议
+### 8.1 实施分工与集成
 
-建议由1个主Agent统筹，P0确定共享接口后，**6个子Agent并行开发P1～P4**。阶段编号表示交付和验收顺序。各模块可以先用同一组协议样本及本地测试替身开发，集成时再用真实依赖复验。
+最多并行3个子Agent，每个任务单独使用工作树和分支。共同的协议样本保存在[common/account-vectors](../common/account-vectors/README.md)。按以下边界集成。
 
-| 子Agent | 负责范围 | 交付与协作边界 |
-|---|---|---|
-| 1．数据库与迁移 | P1账号表、三张辅助表、角色授权、账号数据访问、服务端密码加解密、离线迁移工具 | 先交付表结构和事务接口给2、3，提供受限角色测试环境给4。负责空库、升级、对账和中断恢复测试 |
-| 2．dm-master账号服务 | P2登录、登录记录、JWT与DM票据、限流、资料、微软验证和Yggdrasil | 负责账号HTTP路由和服务配置接入。提供可在指定事务内注册、改密的业务方法给3，向4、5、6提供签名和响应样本 |
-| 3．QQ收件与回执 | P2 IMAP、MIME、邮件协议、回执查询、防重和旧回执核对 | 独立编写收件模块及测试，使用1的事务接口、2的业务方法。与1约定旧回执导入格式，由1执行导入。只用本地测试邮箱 |
-| 4．旧Master兼容 | P3 Ktor验签、只读账号、旧业务双ID、模板锁、镜像退役、旧登录提示和更新路由 | 负责`server/master/`。先用固定向量验证身份和权限，再与2联调。覆盖旧版匿名更新和受限数据库角色 |
-| 5．启动器账号与界面 | P4本机凭据、登录续登、共享API、旧服务故障隔离、正版会话、缓存、UI及MCP | 负责启动器账号和共享API代码，先交付双ID访问及共享会话接口给6。覆盖明文迁移、跨小时续登和账号切换 |
-| 6．游戏与DM | P4启动器`dm/`、`play/`、游戏IPC、各版本Core、游戏UUID和皮肤地址 | 负责从启动到进房的取票和身份传递。用2的票据样本及5的会话接口验证，覆盖旧Core、断线、重连和最终存档 |
+| 分支 | 范围 |
+|---|---|
+| `account-migration/integration` | 共享协议、账号表与权限、离线迁移工具、Rust存档映射、启动与IPC取票、旧服务停机时的本地安装记录核验、集成验证 |
+| `account-migration/auth` | dm-master账号服务、JWT与短期票据、QQ收信、微软验证、皮肤资料、独立配置、隔离迁移演练 |
+| `account-migration/legacy` | 旧Master兼容、Kotlin存档映射、旧版更新入口、Core的IPC取票和皮肤地址 |
+| `account-migration/launcher` | 启动器账号、data.db、会话续登、路由、界面、MCP和缓存 |
 
-主Agent在P0先更新`common/`共享DTO与测试向量，统一账号仓储、登录响应、续登、票据及IPC接口。并行期负责存档扫描和导入的跨语言映射（`common/anvilrw*`、启动器`save_import/`），统一合并依赖清单、锁文件与模块注册变更。各组在各自模块内编写测试，共用文件由一个负责人合入，接口变化同步到所有调用方。
-
-集成时先验证1、2、3的账号事务和收件防重，再验证2、4的跨语言签发与验签，最后联调5、6及两端服务。主Agent统筹P5，使用隔离的数据目录、端口和数据库，分别记录停签升级、停机DM和迁移回滚。P6生产切换单独获批，由一个执行者按第9节操作，不能并行启动两个收件任务或迁移写入者。
+同一进程只保留一套账号签发与收件任务。服务部署和生产数据变更仍需另行批准。联调只使用本地数据库、测试凭据、独立目录和端口。与Modpack V2的并行工作共用Git对象库，合并时需复核dm-master路由、配置、授权、Cargo锁文件和启动器安装记录的兼容性。
 
 ## 9. 从MongoDB切换到PostgreSQL
 
 ### 9.1 工具和报告
 
-新增独立离线工具，拟名`account-migration`。与[现有dm-master migrate](../server/dm-master/src/main.rs)的DM表迁移分开。MongoDB驱动和来源凭据只供离线工具使用，源端只读，目标端复用dm-master的加解密实现。以下为拟定子命令，尚未实现。
+离线工具[account-migration](../server/account-store/README.md)由迁移角色运行。与[现有dm-master migrate](../server/dm-master/src/main.rs)的DM表迁移分开。MongoDB驱动和来源凭据只供离线工具使用，源端只读，目标端复用dm-master的加解密实现。空库初始化使用同一工具，显式设置`ACCOUNT_EMPTY_SOURCE=yes`，任何已存在的目标账号均会阻止初始化。
 
 **只保留三步。** 预检不写库。维护窗口内冻结全部账号写入，重新读取完整来源，在单个PostgreSQL事务中完成变更及提交前校验。提交后独立复核。无需持久化中间账号副本、增量合并或维护批次状态机。事务只覆盖PostgreSQL，MongoDB与邮箱的一致性依赖冻结写入、停收件和最终核对。
 
@@ -370,7 +370,7 @@ access_token_minutes = 60
 ### 10.2 测试入口和证据
 
 - 在各Rust crate目录执行`cargo test`，覆盖`server/dm-config`、`server/dm-master`、`server/dm-gateway`、`common/anvilrw-rs`及迁移工具。按[dm-master测试说明](../server/dm-master/README.md)将`DATABASE_URL`指向可创建测试库的隔离本地实例，再执行`cargo test -- --include-ignored`。核对实际执行数量及受限角色测试。
-- [Master构建脚本](../server/master/build.gradle.kts)禁用了通用`test`。在`server/master`通过Windows PowerShell和本模块wrapper执行适用的`accountMirrorTest`、`dmTicketTest`、`hostRouteAuthTest`、`hostMemberTest`、`baseWorldTest`、`hostWorldImportTest`及`launcherUpdateTest`等专项任务。基于[LauncherMigrationTest](../server/master/src/test/kotlin/calebxzhou/rdi/master/service/LauncherMigrationTest.kt)补停签升级用例，新增账号合同用例必须被任务选中。[镜像恢复测试](../server/master/src/test/kotlin/calebxzau/rdi/master/account/AccountMirrorRecoveryTest.kt)需要本地MongoDB及`RDI_MIRROR_TEST_PORT`、`RDI_MIRROR_TEST_PASSWORD`，跳过须标明。涉及服务端整合包逻辑时按[Master规则](../server/master/AGENTS.md)执行`./gradlew.bat modpackServiceTest --no-daemon -x :net:compileTestKotlin`。
+- [Master构建脚本](../server/master/build.gradle.kts)禁用了通用`test`。在`server/master`通过Windows PowerShell和本模块wrapper执行适用的`accountCompatibilityTest`、`hostRouteAuthTest`、`hostMemberTest`、`baseWorldTest`、`hostWorldImportTest`及`launcherUpdateTest`等专项任务。基于[LauncherMigrationTest](../server/master/src/test/kotlin/calebxzhou/rdi/master/service/LauncherMigrationTest.kt)补停签升级用例，新增账号合同用例必须被任务选中。旧镜像任务已移除，改用[隔离迁移演练](../server/account-store/tests/README.md)验证旧数据、故障回滚和备份恢复。涉及服务端整合包逻辑时按[Master规则](../server/master/AGENTS.md)执行`./gradlew.bat modpackServiceTest --no-daemon -x :net:compileTestKotlin`。
 - 在`client/launcher`用Windows Cargo运行测试和构建，检查Linux及macOS构建和凭据存储。按[启动器规则](../client/launcher/AGENTS.md)用Slint UI MCP验证多账号、重登和升级提示。各受影响Core模块用本模块的Windows Gradle wrapper验证，覆盖实际支持的版本，另测新旧Core能力不匹配。
 - 每次演练记录源码版本、二进制、账号结构版本、数据库版本、账号数量、差异分类、耗时、故障注入结果及脱敏日志。分别列出静态检查、编译、专项测试、数据库集成、桌面与双客户端实测。构建成功不能替代运行验收。未测试、跳过和外部依赖阻塞单列。
 
