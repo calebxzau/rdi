@@ -1,7 +1,7 @@
 # DM服务部署（dm-master + dm-gateway）
 
 用于DM房间（rdi7）的封闭测试，目前只在局域网内测试，服务装在rdi6上。两个程序都是Linux x86_64静态二进制。
-启动器使用主站的主机和HTTP/HTTPS协议，DM端口为15566。维护时在主站配置`[dmTicket]`下设置`listEnabled = false`，主站重新加载配置后，玩家重新登录即可暂停DM房间列表自动刷新。默认值为`true`，手动操作仍可用。
+启动器默认直连HTTPS端口15566登录和取票。维护时可在dm-master独享配置的`[auth]`下设置`list_enabled = false`，重启dm-master后，玩家重新登录即可暂停DM房间列表自动刷新。默认值为`true`，手动操作仍可用。
 
 ## 首次安装接收端
 
@@ -14,11 +14,11 @@ sudo setfacl -m u:rdi-deploy:rwx /opt/rdi/dm
 
 ## PostgreSQL 18权限
 
-主站先在同一库完成Flyway迁移并创建`public.account`。老账号继续在MongoDB维护。为DM准备专用LOGIN角色`rdi_dm`，确保它能连接目标库，默认搜索路径指向`public`。使用其他角色名时同步修改SQL和配置。两个进程都能读取此凭据，避免使用超级用户或继承主站权限。
+主站先在同一库完成Flyway迁移并创建`public.account`。冻结账号写入后按[离线迁移说明](../account-store/README.md)将MongoDB账号及旧回执迁入PostgreSQL。为DM准备专用LOGIN角色`rdi_dm`，确保它能连接目标库，默认搜索路径指向`public`。使用其他角色名时同步修改SQL和配置。两个进程都能读取此凭据，避免使用超级用户或继承主站权限。
 
 由数据库管理员在目标库执行[grant-startup.sql](grant-startup.sql)。脚本授予`public`的USAGE和CREATE、`account(id)`的REFERENCES，以及`account`中`id`、`name`、`qq`、`skin`、`is_slim`的SELECT。旧版`grant-runtime.sql`只提供运行权限，启动自动迁移还需要建表和变更表结构的权限。
 
-已有库由管理员先核对`host`、`host_member`、`host_mods`、`host_cleanup`、`sync_chunk`和`_sqlx_migrations`的所有者。对已有且归属其他角色的DM表逐个执行`ALTER TABLE public.<表名> OWNER TO rdi_dm`。保留主站的`account`所有权。授权脚本发现DM表所有者不符或账号表权限过宽时会报错并回滚。
+已有库由管理员先核对`host`、`host_member`、`host_mods`、`host_cleanup`、`sync_chunk`和`_sqlx_migrations`的所有者。对已有且归属其他角色的DM表逐个执行`ALTER TABLE public.<表名> OWNER TO rdi_dm`。账号迁移工具会把`account`及辅助表交给独立的NOLOGIN角色。旧Master和DM业务角色不能拥有或写入账号表。授权脚本发现DM表所有者不符或账号表权限过宽时会报错并回滚。
 
 每次dm-master监听端口前都会校验历史并执行未应用的SQLx迁移。迁移失败时进程退出，先核对日志、目标库及权限。需要提前迁移时可单独设置环境变量`DM_MIGRATION_URL`并运行`./dm-master migrate`，使用同一DM角色。连接URL中的特殊字符需百分号编码。
 
@@ -40,10 +40,17 @@ ORDER BY created_at;
 两个服务默认读取工作目录的`config.toml`，也可传`--config PATH`。相对路径基于工作目录。旧版升级时将`dm.env`和原来的服务参数迁入配置文件。以本次发布的[配置模板](config.example.toml)核对字段，未知字段会导致启动失败。
 
 1. 将`/opt/rdi/dm/config.toml`设为600并确保服务账号可读。在`database`中填写主机、端口、库名、上述账号和原始密码。
-2. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与主站`[dmTicket]`私钥及游戏客户端公钥匹配。
+2. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与dm-master独享配置的`[ticket]`私钥及游戏客户端公钥匹配。
 3. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。模板使用15566提供HTTP或HTTPS，15567供房主和访客共用。检查玩家能访问的网关地址和TCP端口，确保两服务端口互异。
 4. 确保`master.data_dir`指向原存档目录且服务账号可写。核对上传、世界、日志增量、房间数量和同步区块上限。模板的`max_upload_mib`为256，省略时为512。用`/info`核对实际生效的存档限制。
 5. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径。同机部署省略`gateway.master_url`，启用TLS后网关默认连接`http://127.0.0.1:15568`。此端口固定绑定回环地址，只接受带令牌的网关接口，请保持端口空闲。异机部署可显式设置证书匹配的HTTPS地址。省略TLS段时仅监听原HTTP端口。
+
+### 账号服务
+
+1. 按[独享配置示例](secrets.example.toml)在网关不可读的位置创建文件，权限0600。仅dm-master可读，避免和共享配置一起分发。数据库名、主机和端口来自共享配置，账号池使用独立的`rdi_account`。填写与离线工具一致的`auth.password_key`，公开示例值不提供保密性。
+2. 按[签名密钥说明](../dm-master/README.md#account-service)分别准备JWT与短期票据密钥。旧Master的`[jwt.publicKeys]`只接收JWT公钥及其kid。先发布验证公钥再换签发密钥，保留仍在有效期内的旧公钥。
+3. 暂停收信时删除整个`[imap]`段。启用前确认收件端只允许经过验证的QQ发件人进入指定文件夹，核对旧邮件处理进度，再设置`trusted_qq_inbox = true`。服务仅收信。模板里的未验证邮箱配置会导致启动失败。
+4. 通过`--secrets`显式启用账号路由。省略该参数仅启动DM业务，`/info`成功无法证明登录可用。生产必须启用直连HTTPS，无TLS时账号接口仅接受回环连接。账号库迁移与DM启动时的SQLx迁移分别执行。
 
 ## DM独立选路
 
@@ -85,9 +92,11 @@ ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 dm-status
 
 发布脚本通过`rdi-deploy@rdi6`暂存并按顺序校验`dm-master`、`dm-gateway`、`start-dm-master.sh`、`start-dm-gateway.sh`的SHA1。接收端保存整组旧文件，逐个替换`/opt/rdi/dm/`中的四个文件，再回读校验。重复发布相同内容保留原备份。`dm-status`的`disk`行显示磁盘SHA1，`dm-previous verified`表示上一组文件校验通过。由管理员在服务管理器中单独核对进程状态。
 
-确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh`。确认迁移成功且`/info`正常后再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。
+确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`，将示例路径替换为实际路径。确认迁移成功、公开档案可查且`/info`正常后再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。
 
 ## 中断恢复与回滚
+
+账号切换另按[账号回滚步骤](../../plans/account-migration.md#94-回滚与清理)操作。开放账号写入后不能回退至只支持MongoDB账号的旧程序、重启镜像同步或用旧备份覆盖新库。下述文件回退只能用于兼容当前账号结构与签发协议的程序。
 
 - `dm-first interrupted`表示首次安装中断，使用同一组产物重试`release.sh`。首发前没有可供回滚的版本。
 - `dm-pending verified`表示更新或回滚中断。执行`dm-rollback`恢复中断前的完整版本，再检查`dm-status`。
@@ -104,7 +113,6 @@ ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 dm-status
 
 - 请求`/info`，核对返回的`publicHost`与`tunnelPort`。
 - 核对`logs/`中两个进程的日志，确认网关心跳正常。
-- 主站在MongoDB的`account_mirror_pending`中保存待同步账号ID、版本和到期时间。正常每2秒处理最多100条，失败的记录延迟60秒，连接失败15秒后重试。启动及每小时从MongoDB全量核对并修复缺失或过期的账号。检查主站日志中`Account mirror full scan`的统计，冲突按账号ID及字段排查。PG中多出的账号不会自动删除。
-- 同步有延迟。恢复后在邀请好友前确认队列已消化，尤其注意更换QQ和账号冲突。
+- 在隔离环境验证旧账号登录、续登、票据访问原房间，以及旧Master公钥验签。确认没有遗留账号镜像和旧收件进程。生产环境按获批的切换流程单独核验。
 
 从每房间独立端口的版本升级时，一起更新网关、启动脚本和1.21.1客户端core。访客通过房间ID加入，防火墙只需为网关放行一个TCP端口。
