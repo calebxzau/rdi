@@ -548,7 +548,14 @@ async fn shutdown_cancels_a_truncated_registration_reply() {
         .await
         .unwrap()
         .unwrap();
-    assert_eof(&mut control).await;
+    // The incomplete reply can still be unread at cancellation. Closing that
+    // socket may send RST. The normal relay tests still require FIN.
+    let read = timeout(WAIT, control.read(&mut [0])).await.unwrap();
+    match read {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("unexpected read after cancelling registration: {other:?}"),
+    }
     assert!(matches!(*status.borrow_and_update(), TunnelStatus::Stopped));
 }
 
