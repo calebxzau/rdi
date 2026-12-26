@@ -37,16 +37,33 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
     if hosts.is_empty() {
         return Ok(Vec::new());
     }
-    let ids: HashSet<_> = hosts.iter().filter_map(|host| crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string())).collect();
-    let packs: Vec<crate::play::room::Brief> = api.post("/modpack/infos", &serde_json::json!(ids)).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "DM房间整合包信息加载失败");
+    let ids: HashSet<_> = hosts.iter().filter_map(|host| match host.revision() {
+        Ok(None) => crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()),
+        _ => None,
+    }).collect();
+    let packs: Vec<crate::play::room::Brief> = if ids.is_empty() {
         Vec::new()
-    });
+    } else {
+        api.post("/modpack/infos", &serde_json::json!(ids)).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "DM房间整合包信息加载失败");
+            Vec::new()
+        })
+    };
     let packs: HashMap<_, _> = packs.into_iter().map(|pack| (pack.id.to_ascii_lowercase(), pack)).collect();
-    Ok(hosts.into_iter().map(|host| {
-        let pack = crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned());
-        (host, pack)
-    }).collect())
+    let mut result = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let pack = match host.revision() {
+            Ok(Some(revision)) => crate::rooms_ui::v2_room_pack(api, &host, revision).await
+                .map_err(|error| tracing::warn!(%error, "DM房间整合包信息加载失败")).ok(),
+            Ok(None) => crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned()),
+            Err(error) => {
+                tracing::warn!(%error, "DM房间修订信息无效");
+                None
+            }
+        };
+        result.push((host, pack));
+    }
+    Ok(result)
 }
 
 struct Loaded {
@@ -419,7 +436,7 @@ impl App {
         }
         // J5 D5: look for Java 25 once, in the background, as the updater does.
         crate::java_runtime::start(&runtime);
-        let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), pack_ui.borrow().tasks());
+        let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), &pack_ui);
         let login_ui = crate::login::LoginUi::wire(ui, runtime.clone(), config.server.clone());
         let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
         let room_pages =
@@ -920,7 +937,7 @@ impl App {
                 latest: String::new(),
                 name: format!("{}.dm", host.name),
                 detail: format!("{pack_name} · {}", host.state.label()),
-                version: host.pack_ver.clone(),
+                version: crate::rooms_ui::dm_version(host),
                 playable: pack.as_ref().is_some_and(|p| crate::dm::capabilities::for_pack(p).can_play(host.state)),
                 initial: host_placeholder(&host.name, pack_name),
                 art: ArtSource {

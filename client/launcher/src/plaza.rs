@@ -30,6 +30,7 @@ pub(crate) mod author;
 mod author_ui;
 pub(crate) mod edit;
 pub(crate) mod model;
+pub(crate) mod v2;
 mod upload_guide;
 
 use model::{BaseWorld, Detail, PAGE_SIZE, Page, Version, can_manage, next_offset, pack_id, visible, visible_versions};
@@ -199,6 +200,9 @@ fn source_url(source: Option<&str>) -> Option<reqwest::Url> {
 
 enum Reply {
     Page(u64, usize, Result<Page>),
+    V2Page(u64, Result<crate::modpack_v2::catalog::Page>),
+    V2Detail(u64, Result<(String, Vec<crate::modpack_v2::catalog::Version>)>),
+    V2Revision(u64, Result<rdi_modpack::InstallManifest>),
     Detail(u64, Result<Detail>),
     Icon(u64, usize, image::RgbaImage),
     Cards(u64, HashMap<String, mod_cards::Card>),
@@ -287,6 +291,8 @@ pub struct Plaza {
     detail_id: String,
     detail: Option<Detail>,
     tasks: crate::tasks::Manager,
+    pack_ui: std::rc::Weak<RefCell<crate::packs::PackUi>>,
+    v2: v2::Browser,
     /// The version page's (name, built) for the install button.
     shown_version: Option<(String, bool)>,
     install_checked: std::time::Instant,
@@ -309,7 +315,8 @@ pub struct Plaza {
 }
 
 impl Plaza {
-    pub fn wire(ui: &AppWindow, runtime: Handle, tasks: crate::tasks::Manager) -> Rc<RefCell<Self>> {
+    pub fn wire(ui: &AppWindow, runtime: Handle, pack_ui: &Rc<RefCell<crate::packs::PackUi>>) -> Rc<RefCell<Self>> {
+        let tasks = pack_ui.borrow().tasks();
         let (tx, rx) = mpsc::channel();
         let cards = Rc::new(VecModel::default());
         ui.set_plaza_cards(cards.clone().into());
@@ -337,6 +344,8 @@ impl Plaza {
             detail_id: String::new(),
             detail: None,
             tasks,
+            pack_ui: Rc::downgrade(pack_ui),
+            v2: Default::default(),
             shown_version: None,
             install_checked: std::time::Instant::now(),
             version_mods: Vec::new(),
@@ -382,6 +391,7 @@ impl Plaza {
         abort(&mut self.detail_job);
         self.detail = None;
         self.detail_id.clear();
+        self.v2 = Default::default();
         self.shown_version = None;
         self.version_epoch += 1;
         self.version_mods.clear();
@@ -429,6 +439,8 @@ impl Plaza {
         }
         self.cards.clear();
         self.ids.clear();
+        self.v2.cards.clear();
+        self.v2.next = None;
     }
 
     fn restart_search(&mut self, ui: &AppWindow) {
@@ -450,6 +462,18 @@ impl Plaza {
         };
         ui.set_plaza_loading(true);
         ui.set_plaza_error("".into());
+        if self.filters.v2 {
+            let epoch = self.search_epoch;
+            let tx = self.tx.clone();
+            let keyword = self.keyword.clone();
+            let scope = if self.filters.mine { "mine" } else { "listed" };
+            let before = self.v2.next;
+            self.search_job = Some(self.runtime.spawn(async move {
+                let result = crate::modpack_v2::catalog::list(&api, scope, &keyword, before, PAGE_SIZE as u32).await;
+                let _ = tx.send(Reply::V2Page(epoch, result));
+            }));
+            return;
+        }
         let query = query(&self.keyword, &self.filters, offset);
         let epoch = self.search_epoch;
         let tx = self.tx.clone();
@@ -479,6 +503,11 @@ impl Plaza {
         self.detail_epoch += 1;
         abort(&mut self.detail_job);
         self.detail = None;
+        self.v2.versions.clear();
+        self.v2.selected = None;
+        self.shown_version = None;
+        self.version_epoch += 1;
+        self.show_tools(ui, false);
         ui.set_plaza_pack(PlazaPack::default());
         ui.set_plaza_versions(Default::default());
         ui.set_plaza_detail_error("".into());
@@ -488,6 +517,15 @@ impl Plaza {
             return;
         };
         ui.set_plaza_detail_loading(true);
+        if let Some(id) = v2::pack_id(&self.detail_id) {
+            let epoch = self.detail_epoch;
+            let tx = self.tx.clone();
+            self.detail_job = Some(self.runtime.spawn(async move {
+                let result = v2::detail(&api, id).await;
+                let _ = tx.send(Reply::V2Detail(epoch, result));
+            }));
+            return;
+        }
         let path = format!("/modpack/{}/detail", self.detail_id);
         let epoch = self.detail_epoch;
         let tx = self.tx.clone();
@@ -506,7 +544,7 @@ impl Plaza {
             "search" | "filter" | "clear" if ui.get_pack_screen() == 3 => {
                 if action == "clear" {
                     ui.set_plaza_query("".into());
-                    ui.set_plaza_filters(PlazaFilters::default());
+                    ui.set_plaza_filters(PlazaFilters { v2: self.filters.v2, ..Default::default() });
                 }
                 if action != "filter" {
                     self.keyword = ui.get_plaza_query().trim().to_owned();
@@ -521,17 +559,31 @@ impl Plaza {
             "installed" if ui.get_pack_screen() == 0 => {
                 if let Some((id, _)) = local_packs::remote_name(value) {
                     self.show_detail(&ui, id);
+                } else if local_packs::v2_main(value) {
+                    let dir = local_packs::versions_dir().join(value);
+                    match crate::modpack_v2::install::installed(&dir) {
+                        Ok(Some(m)) => self.show_detail(&ui, m.revision.modpack_id.to_string()),
+                        Ok(None) => ui.set_action_error("整合包未安装".into()),
+                        Err(e) => ui.set_action_error(e.to_string().into()),
+                    }
                 }
             }
             // U4c1: the pack card on a room's details page.
-            "pack" if pack_id(value) => self.show_detail(&ui, value.to_owned()),
+            "pack" if pack_id(value) || v2::pack_id(value).is_some() => self.show_detail(&ui, value.to_owned()),
             // Pass the selected release to the AI assistant unchanged.
+            "create-room" if ui.get_pack_screen() == 5 && self.v2.selected.is_some() => {
+                ui.invoke_notify("请打开单人存档或创建新世界，再从游戏内的DM菜单创建房间".into());
+            }
             "create-room" if ui.get_pack_screen() == 5 => {
                 if let Some((name, true)) = self.shown_version.as_ref() {
                     crate::mcp_ui::request_host(&ui, &self.detail_id, name);
                 }
             }
             "retry-detail" if ui.get_pack_screen() == 4 => self.request_detail(&ui),
+            "retry-detail" if ui.get_pack_screen() == 5 && v2::pack_id(&self.detail_id).is_some() => {
+                let name = ui.get_plaza_version().name;
+                self.request_v2_revision(&ui, &name);
+            }
             // The author's tools on the pack page (`ModpackInfoScreen`).
             "info-edit" if ui.get_pack_screen() == 4 && self.tools.author => self.open_info(&ui),
             "pack-delete" if ui.get_pack_screen() == 4 && self.tools.author => self.ask(&ui, Confirm::DeletePack),
@@ -570,6 +622,7 @@ impl Plaza {
                     ui.set_plaza_base_world(base_world_text(version.base_world.as_ref(), ui.get_plaza_base_world_manage()).into());
                 }
             }
+            "version" if ui.get_pack_screen() == 4 && v2::pack_id(&self.detail_id).is_some() => self.request_v2_revision(&ui, value),
             "version" if ui.get_pack_screen() == 4 => self.show_version(&ui, value, true),
             // The managers' tools on the version page.
             "mod-click" if ui.get_pack_screen() == 5 && self.manage.manager => {
@@ -595,6 +648,11 @@ impl Plaza {
             "version-rebuild" if ui.get_pack_screen() == 5 && self.manage.manager => self.ask(&ui, Confirm::Rebuild),
             "mods-search" if ui.get_pack_screen() == 5 => self.render_mods(&ui),
             "copied" if ui.get_pack_screen() == 4 => ui.invoke_notify(format!("已复制{value}").into()),
+            "install" if ui.get_pack_screen() == 5 && self.v2.selected.is_some() => {
+                if let Err(error) = self.install_v2(&ui) {
+                    ui.set_action_error(error.to_string().into());
+                }
+            }
             "install" if ui.get_pack_screen() == 5 => {
                 let Some(((name, true), detail)) = self.shown_version.clone().zip(self.detail.as_ref())
                 else {
@@ -853,6 +911,7 @@ impl Plaza {
             categories: categories(&detail.categories).into(),
             has_source: source_url(detail.source_url.as_deref()).is_some(),
             can_upload: detail.can_upload_version,
+            modern: false,
         });
         ui.set_plaza_versions(VecModel::from_slice(&versions));
         self.detail = Some(detail);
@@ -870,6 +929,13 @@ impl Plaza {
     /// Only offer a repair when starting new repairs is enabled.
     fn update_install(&mut self, ui: &AppWindow) {
         self.install_checked = std::time::Instant::now();
+        if let Some(manifest) = self.v2.selected.as_ref() {
+            let value = self.v2_install_state(manifest);
+            if value != ui.get_plaza_install() {
+                ui.set_plaza_install(value);
+            }
+            return;
+        }
         let value = match &self.shown_version {
             Some((name, true)) => match self.install_state(name) {
                 crate::pack_install::State::Missing => 1,
@@ -1275,6 +1341,29 @@ impl Plaza {
         }
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
+                Reply::V2Page(epoch, result) if epoch == self.search_epoch => {
+                    self.search_job = None;
+                    ui.set_plaza_loading(false);
+                    match result {
+                        Ok(page) => self.show_v2_page(&ui, page),
+                        Err(error) => ui.set_plaza_error(format!("加载整合包失败：{error}").into()),
+                    }
+                }
+                Reply::V2Detail(epoch, result) if epoch == self.detail_epoch => {
+                    self.detail_job = None;
+                    ui.set_plaza_detail_loading(false);
+                    match result {
+                        Ok((name, versions)) => self.show_v2_detail(&ui, name, versions),
+                        Err(error) => ui.set_plaza_detail_error(format!("加载整合包详情失败：{error}").into()),
+                    }
+                }
+                Reply::V2Revision(epoch, result) if epoch == self.version_epoch => {
+                    self.detail_job = None;
+                    ui.set_plaza_detail_loading(false);
+                    if let Err(error) = result.and_then(|m| self.show_v2_revision(&ui, m)) {
+                        ui.set_plaza_detail_error(format!("加载修订失败：{error}").into());
+                    }
+                }
                 Reply::Page(epoch, offset, result) if epoch == self.search_epoch => {
                     self.search_job = None;
                     ui.set_plaza_loading(false);
@@ -1416,6 +1505,7 @@ mod tests {
             &PlazaFilters {
                 sort: 2,
                 mine: true,
+                v2: false,
             },
             60,
         );

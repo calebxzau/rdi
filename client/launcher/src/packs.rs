@@ -698,7 +698,7 @@ impl PackUi {
             return;
         };
         ui.set_pack_selected_id(id.into());
-        ui.set_pack_has_detail(local_packs::remote_name(id).is_some());
+        ui.set_pack_has_detail(local_packs::remote_name(id).is_some() || local_packs::v2_main(id));
         ui.set_pack_name(name.into());
         ui.set_options_title(options_title(id, name, version).into());
         if right {
@@ -974,6 +974,10 @@ impl PackUi {
                     // 创建多人房间 uses the exact installed version.
                     "4" => {
                         let id = ui.get_pack_selected_id();
+                        if local_packs::v2_main(&id) {
+                            ui.invoke_notify("请打开单人存档或创建新世界，再从游戏内的DM菜单创建房间".into());
+                            return;
+                        }
                         let Some((pack_id, version)) = local_packs::remote_name(&id) else {
                             return;
                         };

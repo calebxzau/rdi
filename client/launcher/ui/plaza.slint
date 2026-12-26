@@ -8,7 +8,7 @@ import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint
 import { PlayerHead } from "components/player_head.slint";
 import { Theme } from "theme.slint";
 
-export struct PlazaFilters { sort: int, mine: bool }
+export struct PlazaFilters { sort: int, mine: bool, v2: bool }
 export struct PlazaCard {
     // tags: category names (at most three); updated: relative time such as 4天前; play-count: 119次.
     id: string, name: string, intro: string, tags: [string], updated: string, play-count: string,
@@ -16,7 +16,7 @@ export struct PlazaCard {
 }
 // code: the short Minecraft version and loader tag (`mc21n`), for players who need not know them.
 // can-upload: the server lets this player upload a new version (`canUploadVersion`).
-export struct PlazaPack { id: string, name: string, minecraft: string, author: string, intro: string, code: string, categories: string, has-source: bool, can-upload: bool }
+export struct PlazaPack { id: string, name: string, minecraft: string, author: string, intro: string, code: string, categories: string, has-source: bool, can-upload: bool, modern: bool }
 // state: 0 可用, 1 构建中, 2 构建失败, 3 等待构建 (src/plaza.rs `status_state`).
 export struct PlazaVersion { name: string, status: string, state: int, available: bool, metadata: string }
 // One mod in 批量编辑: its raw fields; side is the wire name (CLIENT, SERVER, BOTH, UNKNOWN).
@@ -212,6 +212,18 @@ export component ModpackPlaza inherits Rectangle {
             }
             // One height and shape for every control: white pills with a thin outline, like the search field.
             VerticalLayout { alignment: center;
+                GlassButton {
+                    label: root.filters.v2 ? "新版整合包" : "经典整合包";
+                    hint: "切换整合包来源";
+                    clicked => {
+                        root.filters.v2 = !root.filters.v2;
+                        root.filters.sort = 0;
+                        root.sort-open = false;
+                        root.action("filter", "");
+                    }
+                }
+            }
+            VerticalLayout { alignment: center; visible: !root.filters.v2;
                 sort-button := GlassButton { glyph: "\u{f0dc}"; label: root.sorts[root.filters.sort]; checked: root.sort-open;
                     background: self.checked ? #446c49 : self.pressed ? #446c4960 : self.hovered ? #ffffff : #ffffffb8;
                     border-width: self.focused ? 2px : 1px; border-color: self.focused ? #446c49 : #b9c0b6;
@@ -223,10 +235,10 @@ export component ModpackPlaza inherits Rectangle {
                     border-width: self.focused ? 2px : 1px; border-color: self.focused ? #446c49 : #b9c0b6;
                     clicked => { root.filters.mine = !root.filters.mine; root.action("filter", ""); } }
             }
-            TextField { width: 260px; hint: "搜索包名或简介"; leading-glyph: "\u{f002}"; reserve-error: false; text <=> root.keyword;
+            TextField { width: 260px; hint: root.filters.v2 ? "搜索包名" : "搜索包名或简介"; leading-glyph: "\u{f002}"; reserve-error: false; text <=> root.keyword;
                 accepted => { root.action("search", ""); }
             }
-            if root.base-worlds: VerticalLayout { alignment: center;
+            if root.base-worlds && !root.filters.v2: VerticalLayout { alignment: center;
                 CircleIconButton { glyph: "\u{f279}"; accessible-label: "地图模板"; clicked => { root.action("base-worlds", ""); }
                     hint: "地图模板"; }
             }
@@ -287,8 +299,8 @@ export component ModpackPlaza inherits Rectangle {
             x: grid.x; y: grid.y; width: grid.width; height: grid.height; label: "没有找到符合条件的整合包";
         }
         // The sort choices under the sort button; a click anywhere else closes them.
-        if root.sort-open: TouchArea { x: 0px; y: 0px; width: root.width; height: root.height; clicked => { root.sort-open = false; } }
-        if root.sort-open: Rectangle {
+        if root.sort-open && !root.filters.v2: TouchArea { x: 0px; y: 0px; width: root.width; height: root.height; clicked => { root.sort-open = false; } }
+        if root.sort-open && !root.filters.v2: Rectangle {
             x: sort-button.absolute-position.x - root.absolute-position.x;
             y: sort-button.absolute-position.y - root.absolute-position.y + sort-button.height + 6px;
             width: max(sort-button.width, 140px); height: sort-items.preferred-height;
@@ -452,9 +464,9 @@ export component ModpackDetails inherits Rectangle {
                 version-head := VerticalLayout { x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 10px; padding-bottom: 12px;
                     HorizontalLayout { spacing: 6px; alignment: start; height: 28px;
                         Text { text: root.uploaded; color: #526050; font-size: 14px; vertical-alignment: center; }
-                        Text { text: " by"; color: #526050; font-size: 14px; vertical-alignment: center; }
-                        VerticalLayout { alignment: center; PlayerHead { width: 22px; height: 22px; source: root.uploader-head; } }
-                        Text { text: root.uploader-name; color: Theme.ink; font-size: 14px; vertical-alignment: center; }
+                        if !root.pack.modern: Text { text: " by"; color: #526050; font-size: 14px; vertical-alignment: center; }
+                        if !root.pack.modern: VerticalLayout { alignment: center; PlayerHead { width: 22px; height: 22px; source: root.uploader-head; } }
+                        if !root.pack.modern: Text { text: root.uploader-name; color: Theme.ink; font-size: 14px; vertical-alignment: center; }
                     }
                     if root.base-world != "" && !root.base-world-manage: Text { text: root.base-world; color: #526050; font-size: 14px; }
                     if root.base-world-manage: HorizontalLayout { spacing: 10px; height: 40px;
