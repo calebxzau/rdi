@@ -14,6 +14,10 @@ database account. Any migration error aborts startup. Add new numbered SQL
 files under `migrations/` and rebuild. Keep applied files unchanged.
 World files stay under `master.data_dir`.
 
+Modpack V2 stores managed files under `modpack.data_dir` (default `./modpack`).
+See the [integration guide](../../plans/modpack-v2-execution.md) for the upload
+eligibility view, storage settings, backup coordination and recovery checks.
+
 Logs go to the console and to `logs/dm-master.<date>.log` in the working
 directory: one file per UTC day, 14 kept. `DM_LOG_DIR` changes the directory and
 `RUST_LOG` the level (default `info`).
