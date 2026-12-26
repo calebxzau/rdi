@@ -1,6 +1,10 @@
 # DM在RDI启动器进程内运行的实施计划
 
-已选定启动器内嵌Rust库、共享Kotlin Bridge和分版本游戏适配层。启动器与游戏使用[RDI本机通信协议](../rdi-ipc.md)。本文记录后续实现范围。启动器6.10.0继续使用现有NeoForge客户端的DM实现，不依赖新crate或本机通信协议。
+已选定启动器内嵌Rust库、共享Kotlin Bridge和分版本游戏适配层。启动器与游戏使用[RDI本机通信协议](../rdi-ipc.md)。6.10.0原有DM路径继续由NeoForge客户端执行。下文以`d64ef6c6`的源码为实施起点，发布状态另行核对。
+
+**建议1个主agent负责集成，常态并行4个subagent。** 首轮分别做共享协议、启动器入口与身份、游戏Bridge、旧版基线。第二轮可加第5个subagent提前开发隧道。分工见[第5节](#5-实施顺序与subagent分工)，具体任务与验收见[第6节](#6-分步实施与验收)。
+
+**当前进度（2026-12-26，源码核对）**　通用IPC v1、进程保护、退出进度、`dm.query`和`dm.inspect`已接入。[IPC实施记录](../rdi-ipc.md#7-分阶段实施路线与验收清单)中的三个测试JVM模拟了最终回执，真实房主关闭、超时和崩溃重开仍待验证。当前[游戏端](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmIpc.kt)报告`writer=game`，[启动器](../../client/launcher/src/play/dm_ipc.rs)仅核对冻结包。`common/dm-rs/`和`client/launcher/src/dm/`尚未建立。
 
 ## 1. 目标与约束
 
@@ -8,7 +12,7 @@
 
 - 首要约束是公网流量。保留DMPT补丁链、DMWD跨条目压缩、对象去重、缺失条目批量补齐、区块缓存、pcache及挂机暂停。继续按标记区块和玩家周围3×3保留集采集，保持同步区块归属及配额语义。
 - 服务端维持[存档协议v3](../dm-world-prefetch-and-delta-sync-v3.md)及[网关DMG2](../../server/dm-gateway/README.md)。保留可与已发布客户端互通的测试。初期不变更数据库、锚点策略、票据格式和网络地址。
-- 跨MC版本复用客户端业务逻辑。P0～P6先完成1.21.1 NeoForge解耦，后续按第5节逐个适配新版本。同一房间仍要求兼容的MC版本、Loader和整合包。本计划不含跨版本联机、存档升级或降级、自动圈定建筑区块及P2P。
+- 跨MC版本复用客户端业务逻辑。P0～P6先完成1.21.1 NeoForge解耦，后续按[版本适配顺序](#后续版本适配顺序)逐个接入。同一房间仍要求兼容的MC版本、Loader和整合包。本计划不含跨版本联机、存档升级或降级、自动圈定建筑区块及P2P。
 - 重点测量游戏堆峰值、GC停顿、接管延迟及两进程总内存。采集仍在游戏内，先记录基线再判断收益。
 - 玩家可通过现有启动器界面、命令和Agent了解同步状态。保存、租约判断、恢复校验和取消由确定性代码执行，禁止自动替玩家选择损坏的本地副本。
 
@@ -20,13 +24,13 @@
 | --- | --- | --- |
 | `common/dm-rs/src/wire/` | Version、Manifest、Delta、对象标识、编解码、流式校验、补丁和补缺协商 | `server/dm-master/src/v3/{binary,manifest,stream,sync}.rs` |
 | `common/dm-rs/src/client/` | 客户端DM会话、预下载、接管申请与续租、取消、恢复流程、同步区块请求、缓存、磁盘事务、存档还原、传输、重试及隧道 | 迁移NeoForge的`dm/v3/`、`DmWorldCache`、`DmWorldSession`、`DmHttpClient`、`DmHostTunnel`，拆出`DmParticipantSession`、`DmTakeoverService`和`DmWorldCheckpointService`中的业务流程 |
-| 启动器通用IPC层 | 进程绑定、单次连接、握手、通信状态、能力协商及退出协调 | 接入`mc_launch/mod.rs`、`play/mod.rs`、`play/recovery.rs`、`closing.rs`和`update_ui.rs` |
+| 启动器通用IPC层 | 进程绑定、单次连接、握手、通信状态、能力协商及退出协调 | 复用`src/ipc/`和`play/lifecycle.rs`，补充DM任务对关闭、重启和版本占用的约束 |
 | `client/launcher/src/dm/` | 绑定DM会话、身份和票据提供器、DM能力判断、状态展示及最终保存协调 | 接入通用IPC层、`play/room.rs`、UI及MCP |
-| 共享Kotlin Bridge | 复用通用Java IPC客户端，处理DM业务编解码、任务回调、状态通知和版本适配接口 | 各版本Core共用，隔离Minecraft和Loader类型 |
+| 共享Kotlin Bridge | 复用通用Java IPC客户端，处理DM业务编解码、任务回调、状态通知和版本适配接口 | 在`mc/common/2021/src/client/kotlin/calebxzau/rdi/mc/`下新增`dm/`，由[GameIpc.kt](../../mc/common/2021/src/client/kotlin/calebxzau/rdi/mc/ipc/GameIpc.kt)接线，Bridge隔离Minecraft和Loader类型 |
 | 各版本Mod适配层 | 世界锁、注册表指纹采集、登录握手及入服校验、保留集、原版保存屏障、同tick采集与NBT冻结、界面与命令、打开世界、发布集成服务器、区块网络缓存和挂机检测 | 以NeoForge的`DmSaveHealthTracker`、`DmTickCapture`、`DmCheckpointKeepSet`及相关Mixin为首个实现 |
 | `server/dm-master/` | 路由、Mod指纹与创建业务、鉴权、PG回执、服务端对象池、journal、GC及锚点调度 | 保留`storage.rs`、`distribution.rs`及依赖服务端模型的`Creation`，使用共享协议类型 |
 
-先移动共享类型和测试样本，再改调用方。服务端可以先通过原`v3`模块重导出，避免无关重命名。将新路径加入启动器发布输入检查、相关CI缓存键和服务端构建上下文，更新使用方的Cargo.lock。独立运行共享库测试，确保仅协议配置不会引入客户端网络及UI依赖。
+先移动共享类型和测试，再改调用方。服务端先通过原`v3`模块重导出，避免无关重命名。独立运行共享库测试，确保仅协议配置不会引入客户端网络及UI依赖。
 
 ### 2.1 多版本边界
 
@@ -40,7 +44,7 @@ MC版本、Loader、存档布局、IPC版本和DM存档协议版本分别管理�
 | 玩家、进度、统计 | `playerdata/`、`advancements/`、`stats/` | `players/data/`、`players/advancements/`、`players/stats/` |
 | `level.dat`中的单人玩家身份 | `Data.Player` | `singleplayer_uuid`引用玩家文件 |
 
-现有[v3清单](../../server/dm-master/src/v3/manifest.rs)可表达`dimensions/<namespace>/<path>`。26.1适配时仍需用真实存档验证单人玩家身份、离线玩家位置、世界数据文件和换主后的背包归属。后续MC版本逐版确认布局。
+现有[v3清单](../../common/dm-rs/src/wire/manifest.rs)可表达`dimensions/<namespace>/<path>`。26.1适配时仍需用真实存档验证单人玩家身份、离线玩家位置、世界数据文件和换主后的背包归属。后续MC版本逐版确认布局。
 
 ## 3. 启动器与游戏之间的契约
 
@@ -52,7 +56,7 @@ MC版本、Loader、存档布局、IPC版本和DM存档协议版本分别管理�
 
 | 操作组（拟定） | 输入与完成条件 |
 | --- | --- |
-| `Attach / Query / Cancel` | 在现有IPC连接上绑定DM会话，查询挂起事务，按操作ID取消。可多次查询，无重复副作用 |
+| `Attach / Query / Operation / Cancel` | 在现有IPC连接上绑定DM会话。启动器查询游戏状态，游戏按操作ID查询或取消启动器任务。可多次查询，无重复副作用 |
 | `Prefetch / PrepareTakeover` | 带候选身份和缓存版本，返回已验证版本或待确认的恢复选项，接管成功后给出受控世界路径 |
 | `Create / BeginCheckpoint / Seal / Submit` | 提交冻结批次，封存后返回可恢复标识，服务端确认后独立返回已确认版本 |
 | `WorldOpened / StartTunnel / Leave / Detach` | 世界打开及Mod校验成功后交付本机端口，网关确认注册后方可接客，最终保存处理完才解绑DM会话 |
@@ -68,9 +72,9 @@ MC版本、Loader、存档布局、IPC版本和DM存档协议版本分别管理�
 
 ### 4.2 建房、周期保存与退出
 
-1. 建房由Mod确认整合包及存档，Rust持久化原始DMIN和UUIDv7创建请求ID。结果未知时使用原请求重试，收到永久hostId和首版回执后再转入托管。
-2. 延续60秒周期与挂机暂停。Mod执行原版保存屏障、临时槽位检查、保留集健康检查及一致性采集。持续阻塞30秒时保留点名提醒。采集失败不能提交半份快照。
-3. Rust以最后确认版本生成DMUP，先同步写入并原子替换上传体，再持久化`session-meta.json`里的待提交记录。复用相同会话原始字节重试，回执丢失先查`/status`。匹配序号、cycle和manifest摘要，按当前协议核对上传摘要。确认后发布本地清单、更新元数据，最后清理暂存。
+1. 建房由Mod确认整合包及存档，Rust持久化原始DMIN和UUIDv7创建请求ID。结果未知时使用原请求重试。收到永久hostId和首版回执后，核对最新版本与托管资格再打开世界。
+2. 沿用[现有保存周期](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldSyncTiming.kt)，默认60秒，根据停顿在60～300秒间调整，挂机时暂停。Mod执行原版保存屏障、临时槽位检查、保留集健康检查及一致性采集。持续阻塞30秒时保留点名提醒。采集失败不能提交半份快照。
+3. Rust以最后确认版本生成DMUP，先同步写入并原子替换上传体，再持久化`session-meta.json`里的待提交记录。复用相同会话原始字节重试。回执丢失且网关会话有效时先查`/status`。重注册前通过`getHost`核对注册基准，[服务端要求活跃会话](../../server/dm-master/src/http/worlds.rs)，收到`Ready`后才可查`/status`和补交。匹配序号、cycle和manifest摘要，按当前协议核对上传摘要。确认后发布本地清单、更新元数据，最后清理暂存。
 4. 换会话时沿用`DmWorldSession`的规则。已确认目标直接结算，原基准仍有效才允许重新封装最终上传，旧周期任务可重新采集。服务端已前进到其他版本时停止写入并保留现场。严禁仅凭序号相同推进基准。
 5. 退出进入Leaving，停止新任务并让位给最终保存。复用NeoForge提交`5ca6ab9c`的[游戏窗口关闭和保存退出路径](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmClientEvents.kt)。重复退出只执行一次最终同步。本地世界保存结束、`ServerStoppedEvent`进入`runFinal`时开始20秒预算。迁移后沿用此起点，以单调时钟扣减并传递剩余时长，重试不重置。确认成功才标记Clean，失败或回执未知分别保留FinalSaveFailed或FinalUploadTimedOut及相应证据。
 6. 启动器普通关闭、更新重启、结束或重启游戏共用`lifecycle.shutdown`，按`lifecycle.shutdown_progress`区分本地保存、最终同步和结果。游戏自行关闭也上报进度。结合[IPC退出协调](../rdi-ipc.md#42-退出协调与进程保护)调整强杀路径、重新启动等待和关闭标记。启动器保持界面和同步任务可用，在通用后台任务3秒关闭步骤前等待DM结算。超时后允许继续等待或显式强制结束并提示回档风险。收到退出请求、进程退出或连接断开均不得视为同步成功。
@@ -82,21 +86,122 @@ MC版本、Loader、存档布局、IPC版本和DM存档协议版本分别管理�
 - 游戏崩溃后停止隧道和预下载，只处理已封存的事务。未完成冻结不得作为最终存档。启动器和游戏同时崩溃时从持久化记录恢复，先判定可恢复性再清理磁盘。
 - 隧道延续DMG2、每访客独立连接、重同步、半关闭和终态拒绝规则。注册等待和503采用退避，失去资格后不得自动覆盖新房主。测量沿用24小时上行缓存、真实传输更新和无记录时512KiB探测，下载仅取实际传输速率。
 
-## 5. 分批交付与回退
+## 5. 实施顺序与subagent分工
 
-| 批次 | 交付内容 | 放行条件 |
+P0～P6表示交付顺序。主agent先按5.1固定基线版本和首批接口，再按下表分派。各subagent用固定样本或模拟实现独立开发，主agent合并后接入真实依赖，按第6节验收。表中人数只计subagent。
+
+| 轮次 | 人数 | A 协议与磁盘事务 | B 启动器入口与网络 | C 游戏与Bridge | D 测量与存档转换 | E 隧道 |
+| --- | ---: | --- | --- | --- | --- | --- |
+| 1 同时启动P0、P1、P2 | 4 | P1提取v3并接回dm-master | P2a能力、入口、票据、选路 | P2b共享Bridge和只读接入 | P0固定旧版基线及重放数据 | — |
+| 2 P3与P5a | 4～5 | P3a对象池、锁、恢复 | P3b传输、候选、接管 | P3c访客与开世界适配 | P3d还原和独立校验 | P5a可提前做协议与回环测试 |
+| 3 P4 | 4 | P4a创建与上传事务 | P4b写请求与同步区块 | P4c采集、建房和退出 | P4d批次校验与封装 | — |
+| 4 P5联调 | 3 | 回执与换会话故障测试 | — | P5b端口、登录与游戏状态 | — | P5a收尾并联调真实网关 |
+| 5 P6验收 | 3 | 恢复、旧版互通与回退 | 平台、启动器与MCP回归 | — | 三端换主、9人压力和流量对照 | — |
+
+**只用4个subagent时**，B完成P4b后接手P5a，第四轮由A、B、C执行。若只有3个subagent，保留A、B、C，主agent承担D的基线、互通和验收工作，A在P3a后做P3d、P4a前做P4d，B仍负责P5a。第五轮验收通过后再由C单独清理旧代码。
+
+### 5.1 主agent先确定的接口
+
+1. **把基线和开发目录分开。** 记录启动器、Core、dm-master、dm-gateway的提交、构建参数和产物摘要。D在固定的旧版副本上跑P0。另准备可与新服务互通的已发布客户端，分别记录版本。禁止在基准存档原件上做故障试验。
+2. **固定DM业务消息。** 建议在`common/dm-v3-vectors/`旁另建`common/dm-client-vectors/`存放跨端JSON、磁盘目录和冻结批次样本。沿用IPC v1帧和`dm.v1`只读方法，单独协商新增操作。约定游戏→启动器的`dm.attach`、`dm.operation`、`dm.cancel`、`dm.detach`和第3节各业务请求，保留启动器→游戏的`dm.query`。明确错误、重试、过期会话和终态的双端预期。
+3. **分清标识。** 每次进入房间分配`dmSessionId`，从单机建房时允许尚无`hostId`。把会话绑定到本次启动的`instanceId`、账号、固定origin和实例目录。每项操作使用`operationId`，重发同一内容查原结果，同ID换内容拒绝。候选`candidateId`、租约`claimId`、网关`sessionId`和创建`createRequestId`各有用途。新增UUID用v7。跨重启按创建请求或挂起上传记录核查，不能靠内存中的操作表去重。
+4. **在对应轮次开始前固定数据交接。** P3约定只读对象源、已校验的清单与版本、接管资格、恢复选项和受控开档路径。P4约定基准槽位、冻结批次、封存凭据及上传回执。P5a只依赖版本、票据提供器、注册基准查询和隧道事件接口。主agent先提供可编译的接口声明，配上成功和失败样本各一份，再分派实现。
+
+### 5.2 独占文件和合并责任
+
+下文Rust业务目录相对`common/dm-rs/src/client/`，启动器目录相对`client/launcher/src/`，游戏类名指NeoForge 1.21.1对应源码。每人同时负责自己模块的测试。
+
+| 负责人 | 独占改动范围 |
+| --- | --- |
+| 主agent | 共享接口和跨端样本索引，各crate入口、`common/dm-rs/src/client/mod.rs`、启动器`dm/mod.rs`、Cargo依赖与锁文件、Gradle源码集、CI及发布输入。启动器`dm/session`、`play/{dm_ipc,lifecycle,mod,restart,recovery}.rs`、`app.rs`、`closing.rs`、`update_ui.rs`与会话开关 |
+| A | `common/dm-rs/src/wire/`、dm-master的`src/v3/mod.rs`、调用方和测试，随后独占`cache/`、`session/`、`create/`、`submit/`。只有这一组代码能发布本地清单、替换托管目录和更新`session-meta.json` |
+| B | 启动器`dm/{capabilities,identity}.rs`、`api/{dm,dm_route}.rs`、`play/room.rs`、`rooms_ui.rs`、`mcp/{host_creation,hosts,game,tools}.rs`，Rust库`remote/`、`transfer/`、`takeover/`、`sync_chunks/` |
+| C | 共享Kotlin Bridge、`GameIpc.kt`、NeoForge的`dm/`和`syncchunk/`适配器。游戏侧只由C修改`DmHostService`、`DmWorldCheckpointService`及对应事件 |
+| D | 独立基准脚本、离线重放与验收记录，`layout/`、`materialize/`、`staging/`、`builder/`。只向私有目录写候选产物，交A发布 |
+| E | `tunnel/`和DMG2回环测试。通过接口索取票据与注册基准，不能自行更新存档或修改游戏适配器 |
+
+主agent统一接入依赖并更新锁文件，A先交协议类型，随后接dm-master，启动器再启用`client`。并行构建用独立工作目录或目标目录，同一份Gradle输出、PG库、端口和游戏实例只交给一组测试使用。每轮交回改动清单、确切测试命令与结果、失败样本位置及未测项。按P批次独立提交，提交说明用英文，避开已有无关改动。
+
+### 5.3 哪些步骤必须串行
+
+| 先完成 | 才能执行 | 此前可以做 |
 | --- | --- | --- |
-| P0 基线 | 固定测试世界、Mod列表、账号、网络条件、现有版本与故障样本，记录冷启动、热缓存和连续换主数据 | 同一输入可复跑，分开记录公网、IPC和磁盘字节 |
-| P1 协议库 | 提取共享协议，接入dm-master，保留Kotlin参考实现 | [双端向量](../../common/dm-v3-vectors/README.md)交叉解码通过，服务端回归及本地PG18集成测试通过，旧客户端可连 |
-| P2 会话与通道 | 接入通用IPC与共享Kotlin Bridge，统一能力表，完成连接引导、握手、取消、只读查询和关闭协调 | 多开隔离、旧会话迟到回调、心跳暂停后恢复、异常断连、两种窗口关闭与崩溃重开测试通过，实际写入仍由原客户端承担 |
-| P3 下载与还原 | 先离线回放现有流，以`WorldLayout`验证还原。按会话迁移预下载、接管申请、续租与恢复流程，交回Mod打开世界 | 清单、对象及解压后的区块等价，实机可打开，断流可续传，无双写或重复下载 |
-| P4 创建与上传 | 交接冻结批次，迁移创建、周期和最终保存，接入回执恢复 | 每个持久化边界注入中断，重试不重复建房、重复提交或回档。旧客户端能恢复兼容的挂起记录 |
-| P5 隧道 | 迁移网关连接、测速与重注册，Mod保留发布端口、游戏登录检查和UI | 网关重启、短断网、拒绝注册、退出及换主均可按预期收敛 |
-| P6 灰度与清理 | 按会话协商启用，先开发实例再熟人房间，确认稳定后清理已替代的Kotlin实现 | 启动器与Core同步更新，协议不匹配明确拒绝，三平台验证完成，回退演练通过 |
+| P1共享类型和P2消息样本 | P3接入真实缓存、HTTP和游戏 | P0、P1、P2可在不同副本并行，P2用固定JSON测，不依赖完整客户端库 |
+| P0基线、P1互通、P2只读联调 | P3在本地实例启用Rust预下载 | 先做离线重放。预下载试验会话关闭竞选，禁用同一会话的Kotlin预下载 |
+| P3锁、挂起记录读取、还原和开档验证 | P4用真实存档测试建房、周期及最终保存 | 按已定的批次样本编写采集端和封装端。P3接管只在隔离副本验证到开档，禁止自动注册接客 |
+| P4创建、上传、最终保存及重注册核账通过 | P5切换真实房主隧道 | P5a可用模拟注册基准和本地网关开发。P4测试继续用Kotlin隧道，存档事务统一交Rust |
+| P5断线、退出、换主全部通过 | P6扩大启用范围，最后清理旧实现 | 先准备平台构建、回退样本与实机脚本 |
 
-每批独立提交，记录启用能力、依赖版本、失败样本和结果。回退先停用新会话能力，再等待活动会话安全结束。存在未知事务先用能识别它的版本核查，不删除缓存和本地世界。保留旧读取器及固定向量直到覆盖所有受支持的升级路径。
+**主agent按以下顺序联调。** 每步保留可独立复跑的测试，便于定位首次出现差异的环节。
 
-### 5.1 后续版本适配顺序
+1. P3先用A的对象池和D的还原器重放固定样本，再接B的真实下载与租约，最后由C打开游戏世界。访客预下载与接管开档分两次试验，分别设置权限。
+2. P4先让D用固定批次生成DMIN和DMUP，由A持久化并模拟丢回执。再接B的本地服务请求，最后换成C的真实采集。按建房、周期保存、最终保存、断线重注册的顺序跑通。
+3. P5保持同一份世界和故障脚本，只替换隧道。对比P4与P5的注册基准、回执、最终清单和访客重进结果。
+
+## 6. 分步实施与验收
+
+### P0　建立可复跑基线
+
+- [ ] **D** 复用[已有实机记录](p0e-v3-validation.md)的测量方法，准备带Create的固定世界、Mod和注册表指纹、账号、网络限速、操作序列和复位脚本。保留脱敏的冷启动DMWD、连续DMPT、缺项补齐、DMIN、DMUP及对应清单和磁盘状态。旧记录只覆盖双客户端的3次换主。
+- [ ] **D** 在本地服务跑冷缓存、热缓存、少量缺失、断流、换主、挂机和退出。分别记录同步请求、隧道转发、回环IPC、暂存读写、峰值空间和第7节性能指标。用本地服务收发量估算公网字节，标明统计层级。分段记录旧连接结束到新房主注册、注册到访客重进的耗时。重置后复跑，核对清单和对象集合。合成流和真实游戏数据分别标注。
+
+### P1　提取共享协议
+
+- [ ] **A** 将[服务端v3](../../server/dm-master/src/v3/)的`binary/manifest/stream/sync`及纯协议测试移到`wire/`。保留服务端`Creation`、`storage`、`distribution`和`reader_does_not_recreate_deleted_host`等存储测试。按使用点开放帧压缩、补丁上限错误、`Envelope::read_header/encode_with_frames`、`Entries::keys`等必要接口。保留原v3重导出并逐一编译调用方。
+- [ ] **主agent** 把新crate加入[发布输入](../../client/launcher/tools/release/config.py)的`INPUTS`、[平台CI](../../.github/workflows/launcher-platforms.yml)的`push.paths`，新增独立库测试，核对相关缓存键。服务端[现有构建脚本](../../server/dm-deploy/build-linux.ps1)直接从crate构建，验证路径依赖能交叉编译。按第7节运行两种feature配置和隔离PG18回归。
+- [ ] **A与D** 双向读取[已有固定向量](../../common/dm-v3-vectors/README.md)，各自独立导出到临时目录，更新迁移后的测试入口说明。用旧客户端对新dm-master跑建房、下载、上传、查回执和接管。不得通过重新生成两端期望值来消除差异。
+
+### P2　补齐DM业务会话，游戏继续写入
+
+- [ ] **P2a · B** 建能力表。统一启动、安装、建房、列表与详情的判断，主agent接入首页和`expect_ipc`。把[mcp/game.rs](../../client/launcher/src/mcp/game.rs)对固定写入方和布局的断言改为核对协商结果。UI与MCP展示同一会话的阶段、最后确认版本及失败原因。回归无Core、仅加入、1.20.1传统房间、未知布局和握手失败。
+- [ ] **P2a · B** 复用[选路](../../client/launcher/src/api/dm_route.rs)和[现有API票据](../../client/launcher/src/api/dm.rs)。按启动账号提供`api/tunnel/join`，后两者绑定房间。对齐Kotlin的刷新、暂时离线和401失效处理。Master和网关分别回退，保留规范origin。验证切换登录账号不会串用票据，结果未知的写请求不随线路切换盲重放。
+- [ ] **P2b · C** 用共享Bridge封装DM消息和异步结果，由`DmIpc`提供与游戏命令一致的状态，保留游戏端离线锁和玩家选择。游戏主线程只处理世界与UI。验证返回标题后复用连接、重复进入同一房间、单机中途建房、旧会话回调和ESC取消。
+- [ ] **主agent** 扩展[现有处理入口](../../client/launcher/src/play/lifecycle.rs)，将`dm.inspect`与新请求分派到当前实例。`GameIpc.callDm`现有10秒超时只约束单次RPC。耗时任务由会话监督，短请求返回已接收，`dm.operation`读取进度或终态。IPC取消和断连可能中止处理请求的任务，须另行确认业务任务释放写权。用模拟写任务测取消竞态、迟到回复和任务异常。
+- [ ] **主agent与C** 先跑IPC互操作，再用本地真实房主分别点游戏X、保存退出和启动器X，测重复退出、长暂停恢复、仅断IPC、继续等待、强制结束及崩溃重开。制造真实挂起包验证`dm.inspect`不改盘。此轮Rust不得写DM存档。
+
+### P3　先离线还原，再验证接管
+
+- [ ] **P3a · A** 对照[DmWorldCache](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldCache.kt)和`v3/ObjectStore.kt`，实现旧目录读取、暂存、补缺、发布、修复和清理。用Kotlin产出的路径样本验证`SHA1(DataOutputStream.writeUTF(origin))`，包含两字节长度前缀。只兼容`DmWorldSession.readFrom`已允许的旧备用域名到主域映射。
+- [ ] **P3a · A** 按顺序获取`cache/<env>/<account>/<hostId>/lock`和`locks/<hostId>/lock`，同时限制进程内并发。验证Rust和Java双向互斥，Unix可参考[现有文件锁](../../common/anvilrw-rs/src/snapshot.rs)。读旧元数据与挂起包，区分已确认、可恢复、已损坏和他人接管。玩家决定前释放锁，决定后重验。模拟不同账号共用游戏目录、同大小损坏对象、空间不足和清理撞上活动世界。
+- [ ] **P3b · B** 实现`/sync`、`/entries`和流式校验。对P0数据逐个重放Current、DMWD、DMPT链及清单补缺，测410、断流、损坏字典、成员资格失效和取消。整条数据流校验通过后才允许发布清单。对照请求日志核对续传只补缺失或校验失败的对象。
+- [ ] **P3b · B** 迁移`DmParticipantSession`的候选上报和`DmTakeoverService`的申请、续租、释放、落选重进。游戏提供启动耗时、最大堆、处理器数与注册表指纹。下载只用真实样本，上行沿用24小时缓存及缺失时单次探测。预下载和上报各有一个执行方，测试换主时先撤销预下载并等锁，失去资格不得继续开档。
+- [ ] **P3c · C** 适配`DmJoinScreen`、`DmParticipantSession`、`DmTakeoverService`和`DmRecoveryScreen`。保留Mod差异确认、玩家决定、世界锁及主线程开档。分别覆盖手动接管、断线竞选、落选、ESC、玩家选择期间版本变化。P3试开档时阻止`DmHostService.autoStartIfAssociated`自动托管。
+- [ ] **P3d · D** 按[Materialize.kt](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/v3/Materialize.kt)从空目录写出世界。[anvilrw-rs的rewrite](../../common/anvilrw-rs/src/region.rs)需要已有源文件。覆盖负坐标、槽位0/1023、自定义维度、region/entities/poi、压缩类型8和占用至少256扇区时的外置`.mcc`。核对`level.dat`和`level.dat_old`都已去掉`Data.Player`，用独立读取器比较解压后内容，再进游戏验证背包、离线玩家和方块实体。
+- [ ] **主agent** 依次验收离线回放、仅访客预下载、隔离接管开档。每步核对权威版本、清单、对象集合和传输量。作为对照的Kotlin路径只读另一份副本，禁止两个客户端实现共用同一个可写目录。
+
+### P4　建房、周期保存与最终保存
+
+- [ ] **P4a · A** 按[DmWorldSession](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldSession.kt)实现创建记录、挂起上传、确认、重新封装和崩溃重开。创建前持久化账号、origin、请求ID、原始DMIN及摘要。原`create-*`的`upload.started`只保护现场。重试同一请求可返回首版回执，打开前另查当前权威版本和离线资格，禁止用首版覆盖已前进的房间。
+- [ ] **P4b · B** 实现`POST /hosts`、`/upload`、`/status`、离开通知和同步区块读写。区分成功、永久拒绝、可重试错误和结果未知，由A的事务逻辑裁定是否重发。沿用`expectedRevision`、`ownerId`和房间总配额，超时先重读列表。验证重复添加、满额、非所有者删除和换会话迟到回复。上传至少512KiB且持续至少100ms才更新测速缓存。
+- [ ] **P4c · C** 按`DmHostCreationService`区分建房的完整本机副本与只含保留集的公网初始快照。保留原单人世界。在`SyncChunkService`替换`DmSyncChunkSessionController.Transport`，接入`DmCapturedRegions`、`DmTickCapture`和`DmWorldCheckpointService`，从Rust获取已确认的槽位，交付同tick冻结结果和保留集。保留`prepareFinal`与`runFinal`的时序。回执确认后才更新`DmConfirmedColumns`。
+- [ ] **P4d · D** 每个批次携带操作ID、序号、文件或槽位清单、长度和摘要。逐批校验、确认释放，封存时核对批数和完整文件列表。槽位明确区分写入、删除和沿用，缺批不得推断删除。保留未变槽位时间戳，按[DmWorldBuilder](../../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmWorldBuilder.kt)在`REUSE_BASE`前逐字节比对新内容和基准对象。DMUP只允许基准序号加一。验证同键异内容、旧基准、越界路径、链接和半写批次均不能封存。
+- [ ] **主agent与C** 让Kotlin隧道每次注册前向Rust请求`registrationBase`，只回传当前尝试的`Ready/Retry/Terminal`。Rust成为试验会话唯一存档写入方，Kotlin停用原对象池、上传和清理任务。先结算旧挂起上传，基准已变则废弃依赖旧槽位的周期采集并重采。
+- [ ] **主agent** 扩展`awaiting_games`、重启判断和版本占用。游戏退出后，已封存但未结算的任务仍由启动器管理。确认成功或将失败、未知状态持久化后，启动器须等写权限收回再进入3秒通用收尾。游戏停止阶段不依赖普通入站RPC回调。实测本地保存超过15秒后另起20秒预算、两端同时退出、超时后强制结束及恢复。
+
+**P4合并后按下表逐点中断并重启。** 每例记录故障前后权威版本、挂起记录、可打开的本地副本、实际提交次数和释放锁的时间。
+
+| 中断或竞态 | 恢复后的判定 |
+| --- | --- |
+| 创建请求已发、首版回执丢失，或回执已收而本地副本尚未安装 | 原ID和原始字节核查，只生成一个房间。房间已前进时保全本机副本 |
+| 冻结只完成一半，或DMUP已落盘而元数据尚未替换 | 不提交不完整采集，不把孤立文件当作有效挂起记录，保留最后确认版本 |
+| 挂起记录已落盘、服务端未收到，或已经提交但响应丢失 | 有效会话查回执。同基准按原字节重试，目标已确认只结算一次，其他版本停止写入 |
+| 本地清单已发布但元数据未更新，或元数据已更新尚未清理 | 重开后清单与记录一致，清理可重复，不删除唯一救援副本 |
+| 网关换会话、续租失败或他人先接管 | 新会话确认原基准有效才可重新封装最终包，周期包允许重采。旧会话回调无效 |
+| 游戏、启动器或两者同时退出 | 区分`Clean`、`FinalSaveFailed`、`FinalUploadTimedOut`。用旧客户端读兼容挂起包，用新客户端读旧包，两边均不得自动选择损坏副本 |
+
+### P5　替换隧道
+
+- [ ] **P5a · E或接手的B** 对照`DmProtocol.kt`、`DmHostTunnel.kt`和[网关协议](../../server/dm-gateway/README.md)固定DMG2角色1/2/3的帧样本。实现控制连接、每访客独立转发、半关闭、背压及失败清理。每次注册取新票据，首次注册成功后不再携带`claimId`。用回环端点验证短读、控制连接断开、503退避、拒票、版本过期和迟到的`Ready`。
+- [ ] **P5b · C与主agent** 游戏打开世界并通过Mod校验、发布本机端口后，向Rust交付端口。仅当前`Ready`允许接客并绑定同步区块与上传。断线暂停二者，重连按新`sessionId`重绑。游戏保留登录握手、一次性加入票据交付、成员校验和UI。退出期间停止接收新访客，保留结算所需的网关会话。
+- [ ] **A、C与隧道负责人** 对本地真实网关测重启、短断网、主线路与加速线路切换、注册被拒、离开与接管并发。核对旧连接全部释放，旧房主失去资格后不能覆盖新房主。新会话只开一个隧道，复测P4中与换会话有关的全部故障。
+
+### P6　分批启用和回退
+
+- [ ] **A、B、D** 分别提交恢复与互通、平台与入口、实机与性能报告。每份标明提交、Core与启动器版本、启用能力、输入样本及未测范围。主agent按第7节复核。先启用本地开发实例，实测通过后再安排熟人房间。生产变更须另获所有者明确批准。
+- [ ] **主agent** 演练关闭新会话能力、等待旧会话结束、核查未知事务、切回旧版并重开世界。版本不能识别挂起记录时先用原写入版本核账。禁止删除缓存、覆盖本地世界或在活动会话中途切换执行方。
+- [ ] **主agent与C** 在启动器和Core同步更新、回退演练及三平台验证通过后，单独清理已替代的Kotlin业务代码和临时隧道适配。保留兼容读取器、固定向量、采集及游戏适配层，逐项核对`DmHttpClient`和`DmWorldCache`剩余调用。
+
+### 后续版本适配顺序
 
 1. 1.21.1 NeoForge作为首个完整实现，固定协议样本、采集结果和实机验收场景。
 2. 1.20.1 Forge验证共享Bridge及Rust业务逻辑的复用，确认传统房间仍可正常创建和加入。
@@ -105,7 +210,21 @@ MC版本、Loader、存档布局、IPC版本和DM存档协议版本分别管理�
 
 每个组合独立验收。可先开放加入。托管和接管须分别通过对应的采集、最终保存、恢复及换主测试后才能启用。
 
-## 6. 验收清单
+## 7. 验证命令与最终验收
+
+以下是实施时要执行的命令。各行均从对应模块目录运行，先由主agent更新相关锁文件。WSL下启动器使用Windows Cargo，Gradle使用Windows的`gradlew.bat`，均通过`pwsh.exe -NoProfile`调用。
+
+| 目录 | 验证命令 | 核对内容 |
+| --- | --- | --- |
+| `common/dm-rs`（P1新增） | `cargo test --locked`、`cargo test --locked --features client`、`cargo tree --locked -e normal --no-default-features` | 两种配置独立通过，默认依赖树无客户端网络、Slint、SQLx和Axum |
+| `server/dm-master` | `cargo test --locked`，再按[数据库测试说明](../../server/dm-master/README.md#tests)设置隔离本机PG18的`DATABASE_URL`，运行`cargo test --locked -- --include-ignored` | 检查数据库用例确实执行，单列回执、权限和服务端存储结果 |
+| `server/dm-gateway` | `cargo check --locked`、`cargo test --locked` | 配合P5的真实网关联调 |
+| `client/launcher` | `cargo test --locked --bin start dm`、`cargo test --locked --bin start ipc::`、`cargo test --locked --bin start` | 先跑相关测试，再做完整回归。另跑[跨进程与关停测试](../../common/ipc-vectors/README.md#双端互操作)的两个ignored命令 |
+| `client/mc/1.21.1-neoforge` | `.\gradlew.bat :c-mc-common:ipcTest :test --tests 'calebxzau.rdi.mc.client.dm.*' --tests 'calebxzau.rdi.mc.client.syncchunk.*' --tests '*RSyncChunksPayloadTest'`，合并后运行`.\gradlew.bat :test --rerun :packCore` | 核对JUnit XML实际测试数，覆盖v3向量、缓存、恢复、采集、同步区块与隧道。验证打包后的Core可加载 |
+
+启动器界面使用`cargo preview-run`配合`slint-ui` MCP。Linux和macOS先用`cargo-zigbuild`检查，缺少工具链的构建用GitHub Actions补齐。把编译、自动测试、模拟JVM和真实游戏结果分开记录。实机测试使用本地Master、dm-master、dm-gateway及隔离游戏目录。
+
+### 最终验收清单
 
 - [ ] 独立crate的默认配置与客户端配置分别运行Cargo测试。运行dm-master、dm-gateway回归，以及隔离PG18集成测试。启动器从模块目录使用Windows Cargo，NeoForge通过Windows Gradle运行DM和同步区块测试，Linux及macOS检查构建和本机通信。
 - [ ] 未压缩规范数据逐字节相同。压缩流允许编码差异，双向解码、目标清单、对象集合及内容必须相同。对比冷缓存、缺少少量对象、连续锚点、超过32MiB补丁、挂机及重复登录的公网字节，逐项解释任何增加。
