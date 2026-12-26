@@ -194,7 +194,9 @@ impl Prepared {
     ) -> Result<Self> {
         let scratch = Scratch::new(root)?;
         let incoming = ObjectStore::open(&scratch.0)?;
-        let pool = ObjectStore::open(root)?;
+        // Initial uploads only own their scratch directory. The shared staging
+        // root has no object pool and must never be treated as a base.
+        let pool = ObjectStore::reader(root);
         let file = BufReader::new(fs::File::open(path)?);
         let envelope = Envelope::decode_frames(
             file,
@@ -202,7 +204,7 @@ impl Prepared {
             base.map(|r| &r.manifest),
             |k| pool.get(k),
             |k, raw, frame| {
-                if pool.exists(k)? {
+                if base.is_some() && pool.exists(k)? {
                     k.1.verify(raw, Some(&pool.get(k)?))
                 } else {
                     incoming.put(k, raw, frame)

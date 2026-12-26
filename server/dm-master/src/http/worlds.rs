@@ -198,8 +198,7 @@ async fn create_received(
     let stage = state.store.staging_path().to_owned();
     let limit = state.config.world_checkpoint.max_world_bytes;
     let task = tokio::task::spawn_blocking(move || -> Result<_> {
-        let scratch = Scratch::new(&stage)?;
-        let prepared = Prepared::decode(&scratch.0, host, temp.path(), StreamType::Initial, None)?;
+        let prepared = Prepared::decode(&stage, host, temp.path(), StreamType::Initial, None)?;
         validate_size(&prepared, limit)?;
         let Envelope::Initial { meta, .. } = &prepared.envelope else {
             unreachable!()
@@ -218,10 +217,10 @@ async fn create_received(
         input.seek(SeekFrom::End(-20))?;
         let mut sha = [0u8; 20];
         input.read_exact(&mut sha)?;
-        Ok((scratch, meta, prepared, sha))
+        Ok((meta, prepared, sha))
     })
     .await;
-    let (_scratch, meta, prepared, sha) = match task {
+    let (meta, prepared, sha) = match task {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return invalid(e),
         Err(e) => return recovering(e),

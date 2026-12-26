@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -55,16 +55,27 @@ fn rename_replace(source: &Path, destination: &Path, replace: bool) -> Result<()
         use windows_sys::Win32::Storage::FileSystem::{
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         };
-        let source: Vec<u16> = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let destination: Vec<u16> = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        // std::fs handles long paths internally, but MoveFileExW receives the
+        // exact strings passed here. Resolve the parent, since the destination
+        // may not exist and the final filename must not be dereferenced.
+        let wide = |path: &Path| -> Result<Vec<u16>> {
+            let parent = path.parent().context("missing DM file parent")?;
+            let name = path.file_name().context("missing DM file name")?;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Ok(parent
+                .canonicalize()?
+                .join(name)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect())
+        };
+        let source = wide(source)?;
+        let destination = wide(destination)?;
         let mut flags = MOVEFILE_WRITE_THROUGH;
         if replace {
             flags |= MOVEFILE_REPLACE_EXISTING;
@@ -84,7 +95,7 @@ fn rename_replace(source: &Path, destination: &Path, replace: bool) -> Result<()
 pub fn sync_parent(_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        File::open(_path)?.sync_all()?;
+        fs::File::open(_path)?.sync_all()?;
     }
     Ok(())
 }
@@ -149,6 +160,24 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn publishes_long_paths_without_requiring_a_verbatim_prefix() -> Result<()> {
+        let directory = tempdir()?;
+        let from = directory.path().join("a".repeat(150)).join("b".repeat(130));
+        let to = directory.path().join("c".repeat(150)).join("d".repeat(130));
+        fs::create_dir_all(&from)?;
+        fs::create_dir_all(&to)?;
+        let staged = from.join("snapshot.bin");
+        atomic_write(&staged, b"before")?;
+        atomic_write(&staged, b"after")?;
+        let final_path = to.join("manifest.bin");
+        publish_file(&staged, &final_path)?;
+        assert_eq!(fs::read(final_path)?, b"after");
+        assert!(!staged.exists());
+        Ok(())
     }
 
     #[test]
