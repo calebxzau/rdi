@@ -5,6 +5,7 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,6 +22,8 @@ pub(crate) struct Identity {
     pub origin: String,
     pub(super) server: ServerApi,
     pub(crate) prefetch_host: Option<Uuid>,
+    pub(crate) managed: bool,
+    pub(super) managed_root: Option<PathBuf>,
     tickets: Arc<Tickets>,
 }
 
@@ -35,12 +38,14 @@ impl Identity {
             origin: format!("{}/", server.dm_base()?),
             server: server.at(&server.base()),
             prefetch_host: None,
+            managed: false,
+            managed_root: None,
             tickets: Arc::default(),
         })
     }
 
     pub async fn api_ticket(&self) -> Result<String> {
-        if self.prefetch_host.is_some() {
+        if self.prefetch_host.is_some() || self.managed {
             return self.bound_api_ticket().await;
         }
         self.tickets.api(&self.server).await

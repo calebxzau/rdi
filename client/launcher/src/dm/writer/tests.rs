@@ -1,0 +1,99 @@
+use super::*;
+use crate::{api::server::ServerApi, dm::prefetch::tests::account, test_dir::TestDir};
+use rdi_dm::wire::{Manifest, Records};
+
+fn identity() -> Identity {
+    let origin = "http://127.0.0.1:15566/";
+    let mut identity = account(&ServerApi::with_token(origin, "login"));
+    identity.origin = origin.to_owned();
+    identity.managed = true;
+    identity
+}
+
+#[test]
+fn writer_requires_managed_identity_before_opening_a_cache() {
+    let root = TestDir::new("dm-writer-unmanaged");
+    let mut identity = identity();
+    identity.managed = false;
+    let mut writer = Writer::default();
+    let host = Uuid::now_v7();
+    assert!(
+        writer
+            .registration(&identity, &root, host, &Cancellation::default())
+            .is_err()
+    );
+    assert!(!root.join("rdi").exists());
+    assert!(!writer.uncertain());
+}
+
+#[test]
+fn stale_callbacks_and_cross_account_ready_do_not_change_the_active_binding() -> Result<()> {
+    fn sendable<T: Send>() {}
+    sendable::<Writer>();
+    let root = TestDir::new("dm-writer-session");
+    let identity = identity();
+    let host = Uuid::now_v7();
+    let session = Session {
+        account: identity.account_id,
+        host,
+        session: Uuid::now_v7(),
+    };
+    let base = Manifest {
+        host,
+        sequence: 1,
+        cycle: Uuid::now_v7(),
+        records: Records::default(),
+    }
+    .version()?;
+    let mut writer = Writer::default();
+    let stop = Cancellation::default();
+    assert!(writer.ready(&identity, &root, session, &stop).is_err());
+    writer.registration = Some(Registration {
+        paths: paths(&identity, &root, host)?,
+        base,
+        session: None,
+    });
+    let mut other = identity.clone();
+    other.account_id = Uuid::now_v7();
+    assert!(writer.ready(&other, &root, session, &stop).is_err());
+    let old = Session {
+        session: Uuid::now_v7(),
+        ..session
+    };
+    writer.registration.as_mut().unwrap().session = Some(session);
+    writer.disconnected(old);
+    assert_eq!(writer.registration.as_ref().unwrap().session, Some(session));
+    writer.disconnected(session);
+    assert!(writer.registration.is_none());
+    assert!(!root.join("rdi").exists());
+    Ok(())
+}
+
+#[test]
+fn failures_remain_visible_to_restart_even_after_disconnection() -> Result<()> {
+    let root = TestDir::new("dm-writer-failure");
+    let identity = identity();
+    let host = Uuid::now_v7();
+    let paths = paths(&identity, &root, host)?;
+    let stop = Cancellation::default();
+    let mut writer = Writer::default();
+    let pool = pool(paths.clone(), &stop)?;
+    let manifest = Manifest {
+        host,
+        sequence: 1,
+        cycle: Uuid::now_v7(),
+        records: Records::default(),
+    };
+    pool.publish(&manifest)?;
+    std::fs::create_dir_all(paths.hosting().join("world"))?;
+    submit::open(&pool, manifest.version()?)?;
+    drop(pool);
+    writer.save_failed(&identity, &root, host, &stop)?;
+    assert!(writer.uncertain());
+    let reopened = WorldPool::open(paths, || false)?;
+    assert_eq!(
+        reopened.read_session_meta()?.unwrap().state,
+        SessionState::FinalSaveFailed
+    );
+    Ok(())
+}

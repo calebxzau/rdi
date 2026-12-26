@@ -859,7 +859,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(room) = &p.room {
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
-    jvm.retain(|a| !a.starts_with("-Drdi.dm.master=") && !a.starts_with("-Drdi.dm.gateway=") && !a.starts_with("-Drdi.dm.prefetch="));
+    jvm.retain(|a| !a.starts_with("-Drdi.dm.master=") && !a.starts_with("-Drdi.dm.gateway=") && !a.starts_with("-Drdi.dm.prefetch=") && !a.starts_with("-Drdi.dm.writer="));
     jvm.push(dm_jvm_arg(&deps.install.server)?);
     let signed_in = deps.install.server.jwt().is_some_and(|jwt| !matches!(jwt.trim(), "" | "0"));
     let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
@@ -867,10 +867,13 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let mut dm_identity = None;
     if dm {
         let mut identity = Identity::new(&deps.install.server, &deps.uid)?;
+        identity.configure_managed(&p.version_dir)?;
         if let Some((host, _)) = &p.dm_host {
             identity.configure_visitor(*host, &p.version_dir)?;
         }
-        if identity.prefetch_host.is_some() {
+        if identity.managed {
+            jvm.push("-Drdi.dm.writer=launcher".into());
+        } else if identity.prefetch_host.is_some() {
             jvm.push("-Drdi.dm.prefetch=rust".into());
         } else {
             jvm.extend(deps.install.server.dm_route().await?.jvm_args());

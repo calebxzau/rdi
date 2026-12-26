@@ -114,6 +114,9 @@ impl Lifecycle {
     }
 
     pub fn restart_safe(&self) -> bool {
+        if self.draining.pending() || self.draining.uncertain() {
+            return false;
+        }
         match self.outcome.as_deref() {
             Some("confirmed") => true,
             Some("not_applicable") | None => !self.hosting,
@@ -123,6 +126,7 @@ impl Lifecycle {
 
     pub fn exit_message(&self, message: Option<String>) -> Option<String> {
         let note = match self.outcome.as_deref() {
+            _ if self.draining.uncertain() => "房间存档同步未确认，请保留本地世界",
             Some("confirmed") => "房间存档同步完成",
             Some("failed") => "房间存档同步失败，请保留本地世界",
             _ if !self.restart_safe() => "房间存档同步未确认，请保留本地世界",

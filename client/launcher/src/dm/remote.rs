@@ -1,15 +1,19 @@
 //! Single-attempt DM transport for explicitly selected, isolated local services.
 //! Call only from a supervised blocking worker on the launcher's Tokio runtime.
-use super::identity::Identity;
+use super::{election::loopback_environment, identity::Identity};
 use anyhow::{Context, Result, ensure};
 use hyper::body::{Body as HttpBody, Bytes, Frame};
-use rdi_dm::client::remote::{Auth, Body, Failure, Method, Request, Response, Session, Transport};
+use rdi_dm::client::{
+    cache::CachePaths,
+    remote::{Auth, Body, Failure, Method, Request, Response, Session, Transport},
+    takeover::record_upload,
+};
 use reqwest::{Client, StatusCode, Url, header};
 use std::{
     io::{self, Read},
     pin::Pin,
     task::{Context as TaskContext, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 
@@ -20,6 +24,7 @@ pub(crate) struct Http {
     identity: Identity,
     origin: Url,
     session: Option<Session>,
+    upload: Option<(u64, Duration)>,
 }
 
 fn local_origin(value: &str) -> Result<Url> {
@@ -44,6 +49,8 @@ impl Http {
         selected_origin: &str,
         session: Option<Session>,
     ) -> Result<Self> {
+        ensure!(identity.managed || cfg!(test), "本机托管试验未启用");
+        ensure!(identity.prefetch_host.is_none(), "访客实例不能提交存档");
         let origin = local_origin(selected_origin)?;
         ensure!(
             identity.origin == selected_origin,
@@ -68,6 +75,7 @@ impl Http {
             identity,
             origin,
             session,
+            upload: None,
         })
     }
 
@@ -195,9 +203,16 @@ impl Transport for Http {
         request: Request<'_>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Response, Failure> {
+        self.upload = None;
         check().map_err(invalid)?;
         self.validate(&request).map_err(invalid)?;
-        Handle::current().block_on(async {
+        let measurement = match &request.body {
+            Body::Binary { len, .. } if request.upload_sha1.is_some() && self.identity.managed => {
+                Some((*len, Instant::now()))
+            }
+            _ => None,
+        };
+        let response = Handle::current().block_on(async {
             let operation = self.exchange(request, check);
             tokio::pin!(operation);
             loop {
@@ -206,7 +221,36 @@ impl Transport for Http {
                     _ = tokio::time::sleep(Duration::from_millis(50)) => check().map_err(Failure::Unknown)?,
                 }
             }
-        })
+        })?;
+        if response.status == 200 && response.body["code"] == 0 {
+            self.upload = measurement.map(|(len, started)| (len, started.elapsed()));
+        }
+        Ok(response)
+    }
+
+    fn upload_confirmed(&mut self, session: Session, bytes: u64, check: &dyn Fn() -> Result<()>) {
+        let Some((sent, elapsed)) = self.upload.take() else {
+            return;
+        };
+        let Some(root) = self.identity.managed_root.as_ref() else {
+            return;
+        };
+        if self.session != Some(session) || sent != bytes {
+            return;
+        }
+        let result = CachePaths::new(root, &self.identity.origin, session.account, session.host)
+            .and_then(|paths| {
+                record_upload(
+                    &paths,
+                    &loopback_environment(&self.origin),
+                    bytes,
+                    elapsed,
+                    check,
+                )
+            });
+        if let Err(error) = result {
+            tracing::warn!(%error, "本机房间测速缓存更新失败");
+        }
     }
 }
 

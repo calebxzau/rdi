@@ -1,5 +1,4 @@
-//! Instance-bound DM operations. Only local debug visitors may opt into cache downloads.
-//! The caller has no choice of path. The game's existing transaction remains authoritative.
+//! Instance-bound DM operations. The game never supplies a local path.
 use crate::{ipc::wire::Codec, tasks::Cancellation};
 use anyhow::{Context, Result, ensure};
 use rdi_dm::{client::cache::CachePaths, wire::Version};
@@ -42,6 +41,16 @@ pub(super) async fn handle(
         codec == Codec::Json && body.len() <= 8192,
         "非法房间查询请求"
     );
+    if dm.managed()
+        && !matches!(
+            method.as_str(),
+            "dm.attach" | "dm.detach" | "dm.operation" | "dm.cancel"
+        )
+    {
+        ensure!(method != "dm.inspect", "启动器托管时不能核验游戏端上传");
+        let result = dm.submit(root, method, &body)?;
+        return Ok((Codec::Json, serde_json::to_vec(&result)?));
+    }
     if method == "dm.prefetch" {
         return Ok((Codec::Json, serde_json::to_vec(&dm.prefetch(root, &body)?)?));
     }

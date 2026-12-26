@@ -45,6 +45,30 @@ fn loopback(url: &str) -> bool {
 }
 
 impl Identity {
+    pub(crate) fn configure_managed(&mut self, game: &Path) -> Result<()> {
+        if cfg!(debug_assertions)
+            && let Some(path) = std::env::var_os("RDI_DM_MANAGED_GAME_DIR")
+        {
+            self.select_managed(game, Path::new(&path))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn select_managed(&mut self, game: &Path, selected: &Path) -> Result<()> {
+        ensure!(cfg!(debug_assertions), "启动器托管仅限本机调试实例");
+        if !selected.is_absolute() || selected.canonicalize()? != game.canonicalize()? {
+            return Ok(());
+        }
+        ensure!(
+            self.prefetch_host.is_none(),
+            "访客预下载与启动器托管不能同时启用"
+        );
+        self.configure_local_http()?;
+        self.managed_root = Some(game.canonicalize()?);
+        self.managed = true;
+        Ok(())
+    }
+
     pub(crate) fn configure_visitor(&mut self, host: Uuid, game: &Path) -> Result<()> {
         if cfg!(debug_assertions)
             && let Some(path) = std::env::var_os("RDI_DM_PREFETCH_GAME_DIR")
@@ -58,6 +82,7 @@ impl Identity {
         if !selected.is_absolute() || selected.canonicalize()? != game.canonicalize()? {
             return Ok(());
         }
+        ensure!(!self.managed, "启动器托管与访客预下载不能同时启用");
         self.configure_local_http()?;
         self.prefetch_host = Some(host);
         Ok(())
@@ -78,10 +103,9 @@ impl Identity {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn configure_election(&mut self, host: Uuid) -> Result<()> {
         ensure!(
-            self.prefetch_host.is_none() && !host.is_nil(),
+            self.prefetch_host.is_none() && !host.is_nil() && (self.managed || cfg!(test)),
             "接管试验需要独立的本机测试实例"
         );
         self.configure_local_http()
@@ -95,7 +119,7 @@ pub(super) fn download(
     stop: Cancellation,
 ) -> Result<Value> {
     ensure!(
-        identity.prefetch_host == Some(req.host_id),
+        identity.prefetch_host == Some(req.host_id) || identity.managed,
         "未启用此房间的访客预下载"
     );
     let paths = CachePaths::new(root, &identity.origin, identity.account_id, req.host_id)?;
@@ -105,6 +129,7 @@ pub(super) fn download(
         identity,
         host: req.host_id,
         stop,
+        lost: None,
     };
     let sample = transfer::sync(&pool, &mut http, req.candidate_id, Mode::Prefetch)?;
     if let Some(error) = sample.cleanup_error {
@@ -136,33 +161,46 @@ pub(super) fn wait<T>(
     })
 }
 
-struct Download {
+pub(super) struct Download {
     identity: Identity,
     host: Uuid,
     stop: Cancellation,
+    lost: Option<Cancellation>,
+}
+
+impl Download {
+    pub(super) fn for_takeover(
+        mut identity: Identity,
+        host: Uuid,
+        stop: Cancellation,
+        lost: Option<Cancellation>,
+    ) -> Result<Self> {
+        identity.configure_election(host)?;
+        Ok(Self {
+            identity,
+            host,
+            stop,
+            lost,
+        })
+    }
 }
 
 #[cfg(test)]
 pub(super) fn takeover(
-    mut identity: Identity,
+    identity: Identity,
     root: &Path,
     host: Uuid,
     candidate: Uuid,
     stop: Cancellation,
 ) -> Result<rdi_dm::wire::Version> {
-    identity.configure_election(host)?;
     ensure!(
         candidate.get_version_num() == 7 && candidate.get_variant() == uuid::Variant::RFC4122,
         "接管候选编号无效"
     );
+    let mut http = Download::for_takeover(identity.clone(), host, stop.clone(), None)?;
     let paths = CachePaths::new(root, &identity.origin, identity.account_id, host)?;
     let cancel = stop.clone();
     let pool = WorldPool::open(paths, move || cancel.cancelled())?;
-    let mut http = Download {
-        identity,
-        host,
-        stop,
-    };
     let sample = transfer::sync(&pool, &mut http, candidate, Mode::Takeover)?;
     if let Some(error) = sample.cleanup_error {
         tracing::warn!(%error, "房间缓存已确认，清理待重试");
@@ -183,7 +221,7 @@ impl Transport for Download {
         check()?;
         ensure!(self.host == host, "房间已切换");
         let url = Url::parse(&self.identity.origin)?.join(&endpoint.path(host))?;
-        let response = wait(&|| self.stop.check(), async {
+        let response = wait(&|| active(&self.stop, &self.lost), async {
             // Both v3 endpoints read state. A 401 can be retried once with a fresh ticket.
             for attempt in 0..=1 {
                 let ticket = self.identity.bound_api_ticket().await.map_err(|error| {
@@ -249,6 +287,7 @@ impl Transport for Download {
         Ok(Body {
             response,
             stop: self.stop.clone(),
+            lost: self.lost.clone(),
             pending: Bytes::new(),
         })
     }
@@ -262,10 +301,20 @@ fn unauthorized(reason: &str) -> Failure {
     }
 }
 
-struct Body {
+pub(super) struct Body {
     response: Response,
     stop: Cancellation,
+    lost: Option<Cancellation>,
     pending: Bytes,
+}
+
+fn active(stop: &Cancellation, lost: &Option<Cancellation>) -> Result<()> {
+    stop.check()?;
+    ensure!(
+        !lost.as_ref().is_some_and(Cancellation::cancelled),
+        "接管资格已失效"
+    );
+    Ok(())
 }
 
 impl Read for Body {
@@ -274,7 +323,7 @@ impl Read for Body {
             return Ok(0);
         }
         while self.pending.is_empty() {
-            let chunk = wait(&|| self.stop.check(), async {
+            let chunk = wait(&|| active(&self.stop, &self.lost), async {
                 Ok(tokio::time::timeout(Duration::from_secs(30), self.response.chunk()).await??)
             })
             .map_err(io::Error::other)?;
@@ -448,6 +497,7 @@ pub(super) mod tests {
                 identity,
                 host,
                 stop: Cancellation::default(),
+                lost: None,
             };
             for expected in ["Unauthorized", "LoginExpired"] {
                 let error = http
@@ -480,6 +530,7 @@ pub(super) mod tests {
                 identity,
                 host,
                 stop,
+                lost: None,
             };
             assert!(http.post(host, Endpoint::Sync, &[1], &|| Ok(())).is_err());
         });

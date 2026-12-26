@@ -169,7 +169,10 @@ async fn dm_remote_streams_frozen_upload_and_reads_receipt_without_auth_leak() -
         let path = format!("/hosts/{}", session.host);
         let headers = [
             ("X-DM-Session", session.session.to_string()),
-            ("X-DM-Upload-Sha1", format!("{:x}", sha1::Sha1::digest(&frozen))),
+            (
+                "X-DM-Upload-Sha1",
+                format!("{:x}", sha1::Sha1::digest(&frozen)),
+            ),
             ("Content-Type", "application/octet-stream".into()),
         ];
         let (socket, body) = receive(
@@ -217,6 +220,106 @@ async fn dm_remote_streams_frozen_upload_and_reads_receipt_without_auth_leak() -
             }
         );
         remote::leaving(&mut http, session, &|| Ok(()))?;
+        Ok(())
+    });
+    timeout(Duration::from_secs(10), worker).await???;
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn dm_remote_records_only_a_confirmed_upload_in_the_candidate_cache() -> Result<()> {
+    use crate::{dm::election::Election, test_dir::TestDir};
+    use rdi_dm::client::takeover::Transport as _;
+    let (listener, mut identity, session) = setup().await?;
+    let root = TestDir::new("dm-remote-speed");
+    identity.select_managed(&root, &root)?;
+    let environment = Election::new(identity.clone(), session.host)?.environment();
+    let mut http = Http::new(identity.clone(), &identity.origin, Some(session))?;
+    let paths = CachePaths::new(&root, &identity.origin, session.account, session.host)?;
+    let pool = rdi_dm::client::cache::WorldPool::open(paths.clone(), || false)?;
+    let cache = paths
+        .dm()
+        .join(format!("upload-speed-{}.json", session.account));
+    let raw = vec![0x42; 512 * 1024];
+    let base = Manifest {
+        host: session.host,
+        sequence: 1,
+        cycle: Uuid::now_v7(),
+        records: Records::default(),
+    };
+    let mut target = Manifest {
+        sequence: 2,
+        cycle: Uuid::now_v7(),
+        ..base.clone()
+    };
+    target
+        .records
+        .files
+        .insert("data.bin".into(), File::Raw(Object::of(&raw)?));
+    let version = target.version()?;
+    let delta = Delta {
+        host: session.host,
+        base: base.version()?,
+        target: version,
+        records: target.records,
+    };
+    let upload = Upload {
+        player: session.account,
+        session: session.session,
+        captured_at: 20,
+        mods: vec![],
+    };
+    let mut bytes = vec![];
+    let sha1 =
+        Envelope::Upload(upload, delta).encode(&mut bytes, Some(&base), |_| Ok(raw.clone()))?;
+    let frozen = bytes.clone();
+    let server = tokio::spawn(async move {
+        let path = format!("POST /hosts/{}/world-checkpoint/upload", session.host);
+        let headers = [
+            ("X-DM-Session", session.session.to_string()),
+            (
+                "X-DM-Upload-Sha1",
+                format!("{:x}", sha1::Sha1::digest(&frozen)),
+            ),
+        ];
+        let wrong = rdi_dm::wire::Version {
+            cycle: Uuid::now_v7(),
+            ..version
+        };
+        for receipt in [wrong, version] {
+            let (socket, received) = receive(&listener, &path, &headers).await?;
+            assert_eq!(received, frozen);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            reply(socket, "200 OK", json!({"code":0,"data":receipt})).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let len = bytes.len() as u64;
+        let send = |http: &mut Http| {
+            remote::upload(
+                http,
+                session,
+                &mut bytes.as_slice(),
+                len,
+                sha1,
+                version,
+                &|| Ok(()),
+            )
+        };
+        assert!(matches!(send(&mut http), Err(Failure::Unknown(_))));
+        assert!(!cache.exists());
+        assert_eq!(send(&mut http)?, version);
+        let sample: Value = serde_json::from_slice(&std::fs::read(cache)?)?;
+        assert_eq!(sample["environment"], json!(environment));
+        assert!(
+            sample["bytesPerSecond"]
+                .as_u64()
+                .is_some_and(|speed| speed > 0 && speed <= len * 10)
+        );
+        drop(pool);
         Ok(())
     });
     timeout(Duration::from_secs(10), worker).await???;

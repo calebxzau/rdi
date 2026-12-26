@@ -1,5 +1,6 @@
-//! Isolated loopback adapter for the Rust takeover integration tests.
+//! Isolated loopback adapter for local Rust takeover trials.
 use super::{identity::Identity, prefetch};
+#[cfg(test)]
 use crate::tasks::Cancellation;
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use anyhow::{Context, Result, ensure};
@@ -9,10 +10,17 @@ use rdi_dm::{
 };
 use reqwest::{StatusCode, Url, header};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::path::Path;
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_REPLY: usize = 64 * 1024;
+
+pub(super) fn loopback_environment(origin: &Url) -> String {
+    format!("{:x}", Sha256::digest(format!("{origin}\nloopback")))
+}
 
 pub(crate) struct Election {
     identity: Identity,
@@ -50,15 +58,12 @@ impl Election {
         self.read_version(check, true)
     }
 
+    #[cfg(test)]
     pub(crate) async fn tunnel_ticket(&self) -> Result<String> {
         self.identity.tunnel_ticket(self.host).await
     }
 
-    fn read_version(
-        &mut self,
-        check: &dyn Fn() -> Result<()>,
-        owner_only: bool,
-    ) -> Result<Version> {
+    pub(super) fn host_info(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Value> {
         let reply = self.send(
             Request {
                 method: Method::Get,
@@ -72,6 +77,15 @@ impl Election {
         ensure!(reply["code"] == 0, "无法获取房间权威版本");
         let data = &reply["data"];
         ensure!(data["id"] == self.host.to_string(), "DM房间编号与请求不符");
+        Ok(data.clone())
+    }
+
+    fn read_version(
+        &mut self,
+        check: &dyn Fn() -> Result<()>,
+        owner_only: bool,
+    ) -> Result<Version> {
+        let data = self.host_info(check)?;
         if owner_only {
             ensure!(
                 data["lastHostId"] == self.identity.account_id.to_string(),
@@ -195,11 +209,14 @@ impl Transport for Election {
     }
 
     fn environment(&self) -> Option<String> {
-        // Loopback throughput is not a measurement of the player's network.
-        None
+        // Keep local trial measurements separate from real network samples.
+        self.identity
+            .managed
+            .then(|| loopback_environment(&self.origin))
     }
 }
 
+#[cfg(test)]
 pub(crate) fn download(
     identity: Identity,
     root: &Path,
