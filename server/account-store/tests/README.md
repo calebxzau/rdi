@@ -24,5 +24,13 @@ existing host access, a legacy receipt and game textures over loopback HTTP.
 The harness checks that login retries and renewal leave one login record.
 
 Temporary databases, files and logs are removed during teardown. The smoke test
-requires the default debug binary paths. It uses no external mail or Microsoft
+accepts absolute binary paths in `RDI_MIGRATOR_BIN` and `RDI_DM_BIN` to reuse isolated build outputs. It uses no external mail or Microsoft
 session and does not exercise a live game client.
+
+For the optional launcher check, build the Windows launcher test executable with
+`cargo test --locked --bin start --no-run` and set `RDI_ACCOUNT_LAUNCHER_TEST`
+to its absolute path as seen from WSL. The harness passes only the ephemeral
+loopback port via WSLENV. The test imports a synthetic JSON account into a
+temporary SQLite database, signs in to the real service, advances the renewal
+deadline, checks the host list and both IDs, and requests API, join and tunnel
+tickets through the launcher's DM session handler. It does not start Minecraft.

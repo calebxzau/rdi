@@ -19,8 +19,8 @@ SERVER = STORE.parent
 MASTER = SERVER / "dm-master"
 VECTORS = SERVER.parent / "common/account-vectors"
 DOCKER = shutil.which("docker.exe") or "docker"
-MIGRATOR = STORE / "target/debug/account-migration"
-DM = MASTER / "target/debug/dm-master"
+MIGRATOR = Path(os.environ.get("RDI_MIGRATOR_BIN", STORE / "target/debug/account-migration"))
+DM = Path(os.environ.get("RDI_DM_BIN", MASTER / "target/debug/dm-master"))
 OLD = json.loads((VECTORS / "contract.json").read_text())["identities"][0]
 SKIN = "https://example.test/skin"
 CAPE = "https://example.test/cape"
@@ -143,7 +143,9 @@ def migrate(pg, env):
     check(snapshot("rdi") == baseline, "failed migration leaked changes")
     sql(pg, "ALTER TABLE account DROP CONSTRAINT forced_rollback")
     print("audit, freeze guard and transaction rollback passed", flush=True)
+    started = time.monotonic()
     run("migrate", "--apply", expected=b"source=2 target=2 matched=2")
+    print(f"apply including validation (2 accounts) {time.monotonic() - started:.3f}s", flush=True)
     run("verify", expected=b"source=2 target=2 matched=2")
     run("migrate", "--apply", reject=True, expected=b"upgraded=true")
     run("verify", expected=b"source=2 target=2 matched=2")
@@ -163,10 +165,12 @@ def migrate(pg, env):
         if role != "rdi_account":
             for statement in ["SELECT pwd FROM account", "UPDATE account SET name=name", "SELECT * FROM receipt"]:
                 sql(pg, statement, user=role, reject=True)
+    started = time.monotonic()
     sql(pg, "CREATE DATABASE restored", db="postgres")
     invoke([DOCKER, "exec", "-i", pg, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "restored"],
            label="restore backup", data=backup)
     check(snapshot("restored") == baseline, "pre-cutover backup restore")
+    print(f"restore including database creation and check {time.monotonic() - started:.3f}s", flush=True)
     print("migration, verification, replay refusal, restricted roles and backup restore passed", flush=True)
 
 
@@ -272,6 +276,16 @@ def exercise(pg, db_port, password, key, work):
         textures = json.loads(base64.b64decode(profile["properties"][0]["value"]))["textures"]
         check(cloth == textures and cloth["SKIN"]["url"] == SKIN and cloth["CAPE"]["url"] == CAPE
               and cloth["SKIN"]["metadata"]["model"] == "slim", "legacy skin and cape")
+        if launcher := os.environ.get("RDI_ACCOUNT_LAUNCHER_TEST"):
+            env = {**os.environ, "RDI_REHEARSAL_PORT": str(port)}
+            env["WSLENV"] = "RDI_REHEARSAL_PORT/w"
+            result = subprocess.run(
+                [launcher, "--ignored", "--exact", "api::server::auth::tests::migrated_launcher_without_legacy_master"],
+                env=env, capture_output=True, timeout=100, cwd=work,
+            )
+            check(result.returncode == 0 and b"1 passed" in result.stdout, "launcher rehearsal failed")
+            check(sql(pg, "SELECT count(*) FROM auth_log") == "2", "launcher renewal wrote a login record")
+            print("launcher import, login, refresh, host list, UUID lookup and three game ticket audiences passed", flush=True)
     finally:
         service.terminate()
         try:

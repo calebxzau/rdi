@@ -55,9 +55,12 @@ pub(crate) async fn configure(
     host: Option<Uuid>,
     jvm: &mut Vec<String>,
 ) -> Result<&'static str> {
-    ensure!(tokio::task::spawn_blocking(move || compatible(&core))
-        .await?.context("无法读取RDI核心DM能力")?,
-        "当前RDI核心不支持启动器取票，请更新游戏核心");
+    ensure!(
+        tokio::task::spawn_blocking(move || compatible(&core))
+            .await?
+            .context("无法读取RDI核心DM能力")?,
+        "当前RDI核心不支持启动器取票，请更新游戏核心"
+    );
     let rollback = std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin");
     if !rollback {
         identity.configure_managed(game)?;
@@ -149,7 +152,11 @@ mod tests {
     fn only_a_declared_core_supports_the_combined_backend() -> Result<()> {
         let dir = TestDir::new("core-capabilities");
         let path = dir.join("core.jar");
-        for value in [None, Some("launcherWriter+launcherTunnel+service"), Some(CAPABILITIES)] {
+        for value in [
+            None,
+            Some("launcherWriter+launcherTunnel+service"),
+            Some(CAPABILITIES),
+        ] {
             let mut jar = ZipWriter::new(File::create(&path)?);
             if let Some(value) = value {
                 jar.start_file(MARKER, SimpleFileOptions::default())?;

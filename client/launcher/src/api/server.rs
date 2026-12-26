@@ -14,6 +14,9 @@ pub struct ServerApi {
     base: Base,
     auth: std::sync::Arc<auth::Auth>,
     dm_origin: String,
+    // The local game fixture runs a separate per-player ticket stub.
+    #[cfg(test)]
+    pub(crate) test_game_origin: Option<String>,
     dm_list_enabled: bool,
     pub(super) dm_routes: super::dm_route::Routes,
 }
@@ -177,6 +180,8 @@ impl ServerApi {
             base: primary.into(),
             auth: Default::default(),
             dm_origin,
+            #[cfg(test)]
+            test_game_origin: None,
             dm_list_enabled: true,
             dm_routes: Default::default(),
         })
@@ -206,6 +211,7 @@ impl ServerApi {
             base: base.to_owned().into(),
             auth: Default::default(),
             dm_origin: url.origin().ascii_serialization(),
+            test_game_origin: None,
             dm_list_enabled: true,
             dm_routes: Default::default(),
         };
@@ -224,6 +230,10 @@ impl ServerApi {
     }
     /// DM storage and local world identity must survive game node switches.
     pub fn dm_base(&self) -> Result<String> {
+        #[cfg(test)]
+        if let Some(origin) = &self.test_game_origin {
+            return Ok(origin.clone());
+        }
         Ok(self.dm_origin.clone())
     }
     /// The authentication service sets this flag at login for the current session.

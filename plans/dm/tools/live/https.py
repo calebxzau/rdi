@@ -65,7 +65,7 @@ def test(options):
 
         def do_POST(self):
             nonlocal api_ticket
-            if (self.path != "/api/player/dm-ticket" or self.server.server_port != port
+            if (self.path != "/player/dm-ticket" or self.server.server_port != 15566
                     or self.headers.get("Authorization") != "Bearer test-login"):
                 return self.send_error(403)
             claims = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

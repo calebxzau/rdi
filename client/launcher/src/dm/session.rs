@@ -538,7 +538,10 @@ impl Session {
             Ok(state.current.as_ref().map(|b| b.request.dm_session_id))
         };
         let binding = check()?;
-        let result = self.identity.game_ticket(&request.aud, request.host_id).await;
+        let result = self
+            .identity
+            .game_ticket(&request.aud, request.host_id)
+            .await;
         ensure!(binding == check()?, "取票期间房间已切换");
         match result {
             Ok(ticket) => Ok(json!({"ticket":ticket})),
@@ -857,15 +860,26 @@ mod tests {
         let payload = json!({"accountId":uuid,"origin":account.origin,"aud":"api"});
         let dm = Session::new(account, capabilities::for_game("1.21.1", "neoforge", true));
         for (key, wrong) in [
-            ("accountId",json!(Uuid::now_v7())), ("origin",json!("https://example.invalid/")),
-            ("hostId",json!(Uuid::now_v7())), ("aud",json!("join")), ("jwt",json!("forbidden"))
+            ("accountId", json!(Uuid::now_v7())),
+            ("origin", json!("https://example.invalid/")),
+            ("hostId", json!(Uuid::now_v7())),
+            ("aud", json!("join")),
+            ("jwt", json!("forbidden")),
         ] {
             let mut bad = payload.clone();
             bad[key] = wrong;
             assert!(call(&dm, "dm.ticket", &bad).await.is_err());
         }
-        assert_eq!(call(&dm,"dm.ticket",&payload).await?, json!({"ticket":value}));
-        assert!(request.await?.to_lowercase().contains("authorization: bearer fake-token"));
+        assert_eq!(
+            call(&dm, "dm.ticket", &payload).await?,
+            json!({"ticket":value})
+        );
+        assert!(
+            request
+                .await?
+                .to_lowercase()
+                .contains("authorization: bearer fake-token")
+        );
         dm.close();
         assert!(call(&dm, "dm.ticket", &payload).await.is_err());
         Ok(())

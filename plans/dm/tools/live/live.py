@@ -64,7 +64,7 @@ def build_services(root):
     # The normal binaries bind all interfaces. Only private source copies are patched.
     source = root / "source"
     modules = (
-        "server/dm-master", "server/dm-gateway", "server/dm-config", "server/proxy-rs",
+        "server/account-store", "server/dm-master", "server/dm-gateway", "server/dm-config", "server/proxy-rs",
         "common/dm-rs", "common/anvilrw-rs", "common/session-resume-rs",
     )
     for module in modules:
@@ -187,7 +187,7 @@ def players(case):
     return {**ROLES, **{f"guest{i}": (f"GuestProbe{i}", str(12345678 + i)) for i in range(2, count)}}
 
 
-def game_config(root, role, account, origin, ticket_port, public_key, players_by_role, tls_issuer=None):
+def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key, players_by_role, tls_issuer=None):
     game = root / role
     game.mkdir()
     player, qq = players_by_role["guest" if role == "takeover" else role]
@@ -200,8 +200,6 @@ def game_config(root, role, account, origin, ticket_port, public_key, players_by
     }).encode()).decode()
     args = (root / "program.txt").read_text().splitlines()
     args.extend(["--username", player, "--uuid", account, "--accessToken", "0", "--userType", "legacy"])
-    if tls_issuer:
-        args[args.index("--accessToken") + 1] = "local-test-only"
     (game / "program.txt").write_text("\n".join(args) + "\n", encoding="utf-8")
     pressure = len(players_by_role) == 9
     if pressure:
@@ -221,11 +219,11 @@ def game_config(root, role, account, origin, ticket_port, public_key, players_by
         "@" + str(root / "classpath.txt"), "@" + str(root / "vm.txt"),
         "-Dfml.modFolders=rdi%%" + str(root / "core") + ";rdi%%" + str(root / "classes"),
         "-Drdi.play=" + play, "-Drdi.debug=true", "-Drdi.dev.window=background",
-        "-Dprobe.role=" + role, "-Drdi.dm.server=" + origin, "-Drdi.dm.devJwt=local-test-only",
+        "-Dprobe.role=" + role, "-Drdi.dm.server=" + origin,
         "-Drdi.dm.ticketPublicKey=" + public_key, "-Drdi.dm.pack=" + pack, "@program.txt",
     ]
     if tls_issuer:
-        jvm = [arg for arg in jvm if not arg.startswith(("-Drdi.dm.devJwt=", "-Drdi.dm.ticketPublicKey="))]
+        jvm = [arg for arg in jvm if not arg.startswith("-Drdi.dm.ticketPublicKey=")]
         jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
         jvm.insert(-1, "-Djavax.net.ssl.trustStorePassword=isolated")
         jvm.insert(-1, "-Dhttp.nonProxyHosts=127.0.0.1|127.0.0.2|localhost")
@@ -261,7 +259,8 @@ def game_config(root, role, account, origin, ticket_port, public_key, players_by
         jvm.insert(-1, "-Dprobe.measure=true")
         jvm.insert(-1, "-XX:StartFlightRecording=settings=" + str(root / "metrics.jfc") + ",dumponexit=true")
     config = {"program": "java.exe", "args": jvm, "cwd": str(game), "accountId": account,
-              "qq": qq, "origin": origin, "ticketUrl": ticket_base + "/player/dm-ticket"}
+              "legacyOid": legacy_oid, "qq": qq, "origin": origin,
+              "ticketUrl": ticket_base + "/player/dm-ticket"}
     (root / (role + ".json")).write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
@@ -528,6 +527,14 @@ def run(options):
             account[role] = str(player_id)
     else:
         require(options.replay is None, "--replay is only for the writer case")
+    # Replay fixtures above use synthetic historical identities. In the two-player
+    # takeover, give the guest a UUIDv7 and an independent ObjectId from the contract.
+    if case == "rust-takeover":
+        players_by_id = json.loads((REPO / "common/account-vectors/contract.json").read_text())["identities"]
+        account = {role: row["uuid"] for role, row in zip(roles, players_by_id, strict=True)}
+        legacy = {row["uuid"]: row["id"] for row in players_by_id}
+    else:
+        legacy = {player_id: uuid.UUID(player_id).hex[:24] for player_id in account.values()}
     name = "dm-live-" + uuid.uuid4().hex[:12]
     password = secrets.token_hex(16)
     processes = []
@@ -616,7 +623,7 @@ ticket_public_keys=['{key}']
                     and meter is None and not (root / "rollback-core").exists(), "TLS supports single-host scenarios")
             origin, tls_issuer = listeners.enter_context(services(root, master, int(ports[0]), openssl))
         for role, number in zip(roles, ports):
-            game_config(root, role, account[role], origin, int(number), key, roles, tls_issuer)
+            game_config(root, role, account[role], legacy[account[role]], origin, int(number), key, roles, tls_issuer)
         if len(roles) > 2:
             (root / "expected-players").write_text("\n".join(
                 f"{player_id} {10 + index}" for index, player_id in enumerate(account.values())))
@@ -627,7 +634,7 @@ ticket_public_keys=['{key}']
                 "players": account, "worldSeed": 53531, "realClients": len(roles), "simulatedClients": 0
             }, indent=2))
         if case in ("takeover", "writer"):
-            game_config(root, "takeover", account["guest"], origin, int(ports[1]), key, roles)
+            game_config(root, "takeover", account["guest"], legacy[account["guest"]], origin, int(ports[1]), key, roles)
         print("local services ready", root, flush=True)
         env = isolated_environment(root)
         if case == "payload":

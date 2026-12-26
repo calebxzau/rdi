@@ -301,7 +301,7 @@ impl ServerApi {
 
     pub async fn authorize(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
         let url = request.try_clone().context("请求不可重用")?.build()?.url().origin().ascii_serialization();
-        ensure!(url == self.dm_origin || url == self.primary || url == self.base(), "认证地址不受信任");
+        ensure!(url == self.dm_origin || url == self.primary || url == super::direct_origin(&self.base())?, "认证地址不受信任");
         let jwt = self.current_jwt().await?;
         Ok(request.bearer_auth(jwt))
     }
@@ -332,6 +332,60 @@ mod tests {
 
     fn make_due(api: &ServerApi) {
         api.auth.token.write().unwrap().as_mut().unwrap().deadline = Instant::now()+RENEW_BEFORE;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires server/account-store/tests/rehearse.py"]
+    async fn migrated_launcher_without_legacy_master() -> Result<()> {
+        use crate::dm::{capabilities, identity::Identity, session::Session as Game};
+        let port: std::num::NonZeroU16 = std::env::var("RDI_REHEARSAL_PORT")?.parse()?;
+        let origin = format!("http://127.0.0.1:{port}");
+        let mut server = ServerApi::with_token("http://127.0.0.1:1", "unused").with_dm_origin(&origin);
+        let id = "66a000000000000000000001";
+        let uuid: Uuid = "66a00000-0000-0000-0000-000100000000".parse()?;
+        let dir = TestDir::new("migration-launcher");
+        let database = crate::data_db::path(&dir);
+        crate::data_db::initialize(&database)?;
+        let store = Store { database, environment: origin.clone() };
+        let path = dir.join("local_credentials.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"loginInfos":{
+            (id): {"qq":"12345", "name":"Old_1", "pwd":" testonly ", "lastLoggedTime":1}
+        }}))?)?;
+        store.import_legacy(&path)?;
+        let account = store.saved(id)?;
+        let session = server.login_saved(id, &account, None).await?;
+        server.save_to(store.clone(), &session, &account.pwd)?;
+        let client = crate::api::Client::connect(server.clone(), session).await?;
+        assert!(store.saved(id)?.confirmed);
+        assert_eq!(client.account_uuid()?, uuid);
+        let dm = Game::new(Identity::new(&server)?, capabilities::for_game("1.21.1", "neoforge", true));
+        make_due(&server);
+        let (hosts, ids) = tokio::join!(client.dm_hosts(), client.player_ids([uuid, Uuid::now_v7()]));
+        let hosts = hosts?;
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].creator_id, uuid);
+        assert_eq!(ids?.get(&uuid).map(String::as_str), Some(id));
+        assert!(server.auth.token.read().unwrap().as_ref().unwrap().remaining() > RENEW_BEFORE);
+        for aud in ["api", "join", "tunnel"] {
+            let req = json!({"aud":aud, "accountId":uuid, "origin":format!("{origin}/"),
+                "hostId":(aud != "api").then_some(hosts[0].id)});
+            let reply = dm.control("dm.ticket", &serde_json::to_vec(&req)?).await?;
+            assert!(reply["ticket"].as_str().is_some_and(|s| s.split('.').count() == 2));
+            assert!(reply.get("jwt").is_none());
+        }
+        server.logout();
+        assert!(client.account_uuid().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alternate_master_normalizes_the_default_https_port() -> Result<()> {
+        let api = ServerApi::with_token(super::super::PRIMARY, "fixture");
+        api.switch_base("https://bkrdi.calebxzhou.cn:443");
+        let request = api.authorize(api.http.get(api.api_url("/host/my"))).await?.build()?;
+        assert!(request.headers().contains_key("Authorization"));
+        assert!(api.authorize(api.http.get("https://bkrdi.calebxzhou.cn:444/host/my")).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

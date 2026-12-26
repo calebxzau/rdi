@@ -227,16 +227,29 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
 
     let url = Url::parse(&server.api_url("/player/dm-ticket"))?;
     let payload = audience.body();
-    let send = |token: String| server.http.post(url.clone()).bearer_auth(token)
-        .json(&payload).timeout(Duration::from_secs(10)).send();
+    let send = |token: String| {
+        server
+            .http
+            .post(url.clone())
+            .bearer_auth(token)
+            .json(&payload)
+            .timeout(Duration::from_secs(10))
+            .send()
+    };
     let jwt = server.current_jwt().await.map_err(|_| LoginExpired)?;
     ensure!(!jwt.trim().is_empty() && jwt != "0", LoginExpired);
     let mut response = send(jwt.clone()).await?;
     if response.status() == StatusCode::UNAUTHORIZED {
-        server.renew_after_401(&jwt).await.map_err(|_| LoginExpired)?;
+        server
+            .renew_after_401(&jwt)
+            .await
+            .map_err(|_| LoginExpired)?;
         response = send(server.current_jwt().await.map_err(|_| LoginExpired)?).await?;
     }
-    ensure!(!response.status().is_redirection(), "DM票据签发地址被重定向");
+    ensure!(
+        !response.status().is_redirection(),
+        "DM票据签发地址被重定向"
+    );
     ensure!(response.url() == &url, "DM票据签发地址被重定向");
     let status = response.status();
     ensure!(status != StatusCode::UNAUTHORIZED, LoginExpired);
@@ -286,7 +299,8 @@ mod tests {
         .await;
         let uuid = Uuid::parse_str("01a2ce8b-d541-7345-8abc-5f23ac19105f").unwrap();
         let other = ServerApi::with_token(&other.base(), "second-account-token")
-            .with_dm_origin(&other.base()).with_identity(SECOND, uuid);
+            .with_dm_origin(&other.base())
+            .with_identity(SECOND, uuid);
         let next = Identity::new(&other).unwrap();
         server.switch_base(&other.base());
 
