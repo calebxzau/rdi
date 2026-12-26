@@ -78,10 +78,10 @@ object DmHostCreationService {
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
         if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
-        runCatching { DmIpc.validateLauncher(config) }.onFailure { return Result.failure(it) }
+        val ipc = runCatching { DmIpc.enter(minecraft.user.profileId, config, null, DmIpc.Phase.Creating) }
+            .getOrElse { return Result.failure(it) }
         // Opening the pause screen itself triggers an autosave before the explicit flush.
         DmStrictCaptureGuard.begin(server)
-        val ipc = DmIpc.enter(minecraft.user.profileId, config, null, DmIpc.Phase.Creating)
         val next = Job(minecraft, server, root, config, name, pack, DmHostCreationScreen(), mods, ipc)
         job = next
         DmHostCreationScreen.update("正在准备", 0f, true, null)

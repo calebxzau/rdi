@@ -76,7 +76,7 @@ internal class DmJoinScreen(
             return
         }
         try {
-            DmIpc.validateLauncher(config)
+            DmIpc.validateEntry(Minecraft.getInstance().user.profileId, config)
             DmPrefetchMode.validate(config, id)
         } catch (error: IllegalArgumentException) {
             message = Component.literal(error.message ?: "房间服务配置无效")
@@ -97,7 +97,10 @@ internal class DmJoinScreen(
                 } else {
                     client.getHost(id).getOrThrow()
                 }
-                require(host.id == id) { "房间编号不符" }
+                val network = DmIpc.network
+                val serviceEndpoint = if (network == DmNetwork.Service) {
+                    network.endpoint(client.info().getOrThrow(), config)
+                } else null
                 val gamePort = host.joinPort()
                 if (gamePort == null) {
                     if (DmPrefetchMode.requested) {
@@ -126,14 +129,9 @@ internal class DmJoinScreen(
                     return@runCatching null
                 }
                 update(token, "正在连接房间…")
-                val joinTicket = DmTickets.joinTicket(id).getOrThrow()
-                val latestInfo = client.info().getOrThrow()
-                val publicHost = latestInfo.publicHost ?: config.baseUri.host
-                val direct = DmEndpoint.parse("${formatHost(publicHost)}:${latestInfo.tunnelPort}").getOrThrow()
-                if (DmPrefetchMode.requested || DmIpc.launcherWriter) {
-                    require(direct.host == "127.0.0.1" || direct.host == "::1") { "本机测试仅允许连接本机房间" }
-                }
+                val direct = serviceEndpoint ?: network.endpoint(client.info().getOrThrow(), config)
                 val endpoint = config.gateway?.reachableOr(direct) ?: direct
+                val joinTicket = DmTickets.joinTicket(id).getOrThrow()
                 JoinTarget(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,
                     endpoint.gameAddress(gamePort), joinTicket, null,
@@ -265,11 +263,6 @@ internal class DmJoinScreen(
 
     companion object {
         private val logger = LoggerFactory.getLogger(DmJoinScreen::class.java)
-        private fun formatHost(value: String): String = when {
-            value.startsWith("[") && value.endsWith("]") -> value
-            value.contains(':') -> "[$value]"
-            else -> value
-        }
     }
 }
 

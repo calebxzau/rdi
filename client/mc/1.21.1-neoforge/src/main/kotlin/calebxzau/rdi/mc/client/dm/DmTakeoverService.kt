@@ -155,7 +155,15 @@ object DmTakeoverService {
         if (DmPrefetchMode.requested) return
         cancel()
         val candidateId = UUID.fromString(kotlin.uuid.Uuid.generateV7().toString())
-        val current = newFlow(DmParticipantSession.Participant(hostId, config, candidateId), parent)
+        val current = runCatching {
+            newFlow(DmParticipantSession.Participant(hostId, config, candidateId), parent)
+        }.getOrElse { error ->
+            logger.warn("Cannot start DM takeover for {}", hostId, error)
+            Minecraft.getInstance().setScreen(DisconnectedScreen(
+                parent, Component.literal("接管失败"), Component.literal(error.message ?: "无法开始DM会话"),
+            ))
+            return
+        }
         flow = current
         title = DmAutoOpenService.launch?.takeIf { it.id == hostId }?.label ?: OFFLINE_TITLE
         status = "房间还没开放，正在为你打开…"

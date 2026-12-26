@@ -20,6 +20,10 @@ internal object DmIpc {
     private val bridge = DmBridge(GameIpc::callDm) { message, error -> logger.warn(message, error) }
     val launcherWriter = System.getProperty("rdi.dm.writer") == "launcher"
     val launcherTunnel = launcherWriter && System.getProperty("rdi.dm.tunnel") == "launcher"
+    private val networkMode = System.getProperty("rdi.dm.managedNetwork")
+    val network by lazy {
+        DmNetwork.select(networkMode, launcherWriter, launcherTunnel, DmPrefetchMode.requested)
+    }
     private val capabilities = when {
         launcherTunnel -> DmBridge.TUNNEL_CAPABILITIES
         launcherWriter -> DmBridge.WRITER_CAPABILITIES
@@ -46,12 +50,17 @@ internal object DmIpc {
 
     fun hosting() = DmHostService.hosting()
 
-    fun validateLauncher(config: DmConfig) {
-        if (!launcherWriter) return
-        require(!DmPrefetchMode.requested && config.master == null && config.gateway == null &&
-            config.baseUri.rawPath == "/") { "启动器写入试验要求本机直连" }
-        DmPrefetchMode.requireLocal(config.baseUri)
-        DmPrefetchMode.requireLocal(URI(RDI.IHQ_URL))
+    private fun validateLauncher(config: DmConfig) {
+        network.validate(config, URI(RDI.IHQ_URL))
+    }
+
+    @Synchronized
+    fun validateEntry(account: UUID, config: DmConfig) {
+        validateLauncher(config)
+        if (network == DmNetwork.Service) {
+            require(account == RDI.PLAYER_ID) { "当前玩家与启动账号不符" }
+            require(scope == null) { "上一DM会话尚未结束" }
+        }
     }
 
     /** Runs only on a worker; no caller may substitute a local write on failure. */
@@ -86,7 +95,7 @@ internal object DmIpc {
 
     @Synchronized
     fun enter(account: UUID, config: DmConfig, host: UUID?, phase: Phase): DmBridge.Session {
-        validateLauncher(config)
+        validateEntry(account, config)
         return bridge.enter(identity(account, config.baseUri.normalize().toString(), host)).also {
             scope = Scope(it, phase, host)
         }

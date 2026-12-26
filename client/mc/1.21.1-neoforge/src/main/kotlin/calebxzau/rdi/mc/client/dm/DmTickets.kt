@@ -10,6 +10,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.Base64
 import java.util.UUID
 
 /** What a ticket may be used for; the RDI master signs this into the ticket. */
@@ -53,10 +54,12 @@ class DmTicketClient(
             ticket
         }.recoverCatching { error ->
             // Still valid for a while, and the RDI master may be back before it runs out.
-            if (current != null && error !is DmLoginExpiredException && nanoTime() - current.fetchedAt < API_USABLE_NANOS) {
+            if (current != null && error !is DmLoginExpiredException && error !is IllegalArgumentException &&
+                nanoTime() - current.fetchedAt < API_USABLE_NANOS) {
                 logger.warn("Cannot refresh the DM ticket; keeping the current one", error)
                 current.ticket
             } else {
+                cached = null
                 throw error
             }
         }
@@ -80,6 +83,7 @@ class DmTicketClient(
 
 internal fun parseTicketResponse(status: Int, body: String): Result<String> = runCatching {
     if (status == 401) throw DmLoginExpiredException()
+    if (status in 300..399) throw IllegalArgumentException("DM票据签发地址被重定向")
     val json = runCatching { JsonParser.parseString(body).asJsonObject }
         .getOrElse { throw IllegalStateException("账号服务返回HTTP$status", it) }
     if (status != 200 || json.get("code")?.asInt != 0) {
@@ -92,26 +96,46 @@ internal fun parseTicketResponse(status: Int, body: String): Result<String> = ru
 object DmTickets : DmTicketSource by DmTicketClient(::fetchTicket)
 
 private val ticketHttp: HttpClient by lazy {
-    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
+    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+        .followRedirects(HttpClient.Redirect.NEVER).build()
+}
+
+/** Bind a ticket to this launch before sending it. The receiving service verifies the signature. */
+internal fun validateTicket(ticket: String, account: UUID, audience: DmTicketAudience, room: UUID?) {
+    val parts = ticket.split('.')
+    require(ticket.length <= DmJoinTicketVerifier.MAX_TICKET_CHARS && parts.size == 2 &&
+        parts.all { it.isNotEmpty() }) { "DM票据格式无效" }
+    val claims = JsonParser.parseString(Base64.getUrlDecoder().decode(parts[0]).decodeToString()).asJsonObject
+    require(claims["v"]?.asString == "1" && claims["aud"]?.asString == audience.wireName &&
+        claims["room"]?.takeUnless { it.isJsonNull }?.asString == room?.toString()) { "DM票据用途或房间不符" }
+    require(claims["sub"]?.asString == account.toString()) { "DM票据与启动账号不符" }
+}
+
+internal fun ticketEndpoint(network: DmNetwork, origin: URI): URI {
+    network.validateIssuer(origin)
+    return URI("${origin.toString().trimEnd('/')}/player/dm-ticket")
 }
 
 private fun fetchTicket(audience: DmTicketAudience, room: UUID?): Result<String> = runCatching {
     // Development clients have no launcher to get a token from.
-    val token = System.getProperty("rdi.dm.devJwt")?.takeIf { RDI.DEBUG }
-        ?: Minecraft.getInstance().user.accessToken
+    val user = Minecraft.getInstance().user
+    val network = DmIpc.network
+    val endpoint = ticketEndpoint(network, URI(RDI.IHQ_URL))
+    val token = System.getProperty("rdi.dm.devJwt")?.takeIf { RDI.DEBUG && network != DmNetwork.Service }
+        ?: user.accessToken
     if (token.isBlank() || token == "0") throw DmLoginExpiredException()
     val form = buildString {
         append("aud=").append(audience.wireName)
         room?.let { append("&room=").append(URLEncoder.encode(it.toString(), Charsets.UTF_8)) }
     }
-    val origin = URI(RDI.IHQ_URL)
-    if (DmPrefetchMode.requested || DmIpc.launcherWriter) DmPrefetchMode.requireLocal(origin)
-    val request = HttpRequest.newBuilder(URI("${origin.toString().trimEnd('/')}/player/dm-ticket"))
+    val request = HttpRequest.newBuilder(endpoint)
         .timeout(Duration.ofSeconds(10))
         .header("Authorization", "Bearer $token")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .POST(HttpRequest.BodyPublishers.ofString(form))
         .build()
     val response = ticketHttp.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
-    parseTicketResponse(response.statusCode(), response.body()).getOrThrow()
+    parseTicketResponse(response.statusCode(), response.body()).getOrThrow().also {
+        if (network == DmNetwork.Service) validateTicket(it, user.profileId, audience, room)
+    }
 }

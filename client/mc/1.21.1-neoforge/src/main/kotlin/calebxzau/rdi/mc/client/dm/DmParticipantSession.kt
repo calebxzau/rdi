@@ -138,7 +138,12 @@ object DmParticipantSession {
             }
         }
         val account = minecraft.user.profileId
-        val ipc = DmIpc.enter(account, joining.config, joining.hostId, DmIpc.Phase.Guest)
+        val ipc = runCatching { DmIpc.enter(account, joining.config, joining.hostId, DmIpc.Phase.Guest) }
+            .getOrElse { error ->
+                logger.warn("Cannot start DM session for {}", joining.hostId, error)
+                connection.disconnect(Component.literal(error.message ?: "无法开始DM会话"))
+                return
+            }
         val session = Session(participant, minecraft, connection, account, ipc)
         active = session
         try {

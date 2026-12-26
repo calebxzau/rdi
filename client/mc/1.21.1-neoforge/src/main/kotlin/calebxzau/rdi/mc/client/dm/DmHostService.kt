@@ -172,10 +172,7 @@ object DmHostService {
     private fun connect(minecraft: Minecraft, hosting: Hosting, client: DmHttpClient) {
         val info = client.info().getOrThrow()
         check(info.worldCheckpointApiVersion == 3) { "房间存档同步版本不匹配" }
-        val publicHost = info.publicHost ?: hosting.config.baseUri.host
-        val endpoint = DmEndpoint.parse("${formatHost(publicHost)}:${info.tunnelPort}")
-            .getOrElse { error -> throw IllegalArgumentException("房间地址无效：${error.message}", error) }
-        if (DmIpc.launcherWriter) require(endpoint.host in setOf("127.0.0.1", "::1")) { "试验仅支持本机网关" }
+        val endpoint = DmIpc.network.endpoint(info, hosting.config)
         onClient(minecraft, hosting) {
             check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
             info.serverTimeSeconds?.let(DmJoinGate::syncClock)
@@ -489,12 +486,6 @@ object DmHostService {
             style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, value))
                 .withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint)))
         }
-
-    private fun formatHost(value: String): String = when {
-        value.startsWith("[") && value.endsWith("]") -> value
-        value.contains(':') -> "[$value]"
-        else -> value
-    }
 
     private fun sendMessage(minecraft: Minecraft, message: String) = sendMessage(minecraft, Component.literal(message))
 

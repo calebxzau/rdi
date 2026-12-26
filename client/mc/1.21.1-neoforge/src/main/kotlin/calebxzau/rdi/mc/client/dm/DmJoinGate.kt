@@ -166,7 +166,9 @@ object DmJoinGate {
         (server as? IntegratedServer)?.let(DmHostService::joinSession)?.sessionId
 
     private fun loadKeys(): List<PublicKey> {
-        val developmentKey = System.getProperty("rdi.dm.ticketPublicKey")?.takeIf { RDI.DEBUG }
+        val developmentKey = System.getProperty("rdi.dm.ticketPublicKey")?.takeIf {
+            RDI.DEBUG && DmIpc.network != DmNetwork.Service
+        }
         val keys = (BUILT_IN_KEYS + listOfNotNull(developmentKey)).mapNotNull { encoded ->
             DmJoinTicketVerifier.publicKey(encoded)
                 .onFailure { error -> logger.error("Ignoring an invalid DM ticket key", error) }

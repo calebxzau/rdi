@@ -52,6 +52,18 @@ class DmTicketClientTest {
     }
 
     @Test
+    fun aRedirectOrMismatchedTicketCannotReuseThePreviousLogin() {
+        client.apiTicket().getOrThrow()
+        now += 20 * minute
+        answer = { parseTicketResponse(302, "") }
+        assertIs<IllegalArgumentException>(client.apiTicket().exceptionOrNull())
+        answer = { Result.failure(IllegalArgumentException("DM票据与启动账号不符")) }
+        assertIs<IllegalArgumentException>(client.apiTicket().exceptionOrNull())
+        answer = { Result.failure(java.io.IOException("offline")) }
+        assertIs<java.io.IOException>(client.apiTicket().exceptionOrNull())
+    }
+
+    @Test
     fun aRefusedTicketIsNotUsedAgain() {
         client.apiTicket().getOrThrow()
         client.invalidateApiTicket()

@@ -88,6 +88,10 @@ class DmHttpClient(
     private val tickets: DmTicketSource = DmTickets,
     private val cancelled: () -> Boolean = { false },
 ) {
+    init {
+        DmIpc.network.validateTransport(config)
+    }
+
     private fun checkActive() {
         if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("DM请求已取消")
     }
@@ -101,7 +105,14 @@ class DmHttpClient(
         )
     }
 
-    fun getHost(id: UUID): Result<DmHostInfo> = runCatching { playerRequest("hosts/$id") }.mapCatching { getJson(it).getOrThrow() }.mapCatching(::hostInfo)
+    fun getHost(id: UUID): Result<DmHostInfo> = runCatching {
+        val host = hostInfo(getJson(playerRequest("hosts/$id")).getOrThrow())
+        require(host.id == id) { "房间编号不符" }
+        if (DmIpc.network == DmNetwork.Service) {
+            DmPackContext.fromSystemProperty().getOrThrow().validateHost(host)
+        }
+        host
+    }
 
     /** The room's full mod fingerprint, or null for a room that has not recorded one. */
     fun getHostMods(id: UUID): Result<DmRoomMods?> = runCatching { playerRequest("hosts/$id/mods") }.mapCatching { getJson(it).getOrThrow() }.mapCatching { data ->
@@ -554,7 +565,8 @@ class DmHttpClient(
     private companion object {
         val logger = org.slf4j.LoggerFactory.getLogger(DmHttpClient::class.java)
         // Credentials and endpoints belong to each request, only the transport is shared.
-        val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
+        val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NEVER).build()
         const val SPEED_TEST_UPLOAD_BYTES = 512 * 1024
     }
 }

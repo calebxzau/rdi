@@ -6,6 +6,11 @@ import java.util.Base64
 import java.util.UUID
 
 data class DmPackContext(val modpackId: UUID, val modpackName: String, val packVer: String) {
+    internal fun validateHost(host: DmHostInfo) {
+        require(host.modpackId == modpackId && host.packVer == packVer) { "房间整合包或版本不一致" }
+        host.version()
+    }
+
     companion object {
         private val logger = LoggerFactory.getLogger(DmPackContext::class.java)
 

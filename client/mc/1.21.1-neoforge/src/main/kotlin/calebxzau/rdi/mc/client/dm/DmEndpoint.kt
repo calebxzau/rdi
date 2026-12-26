@@ -1,6 +1,8 @@
 package calebxzau.rdi.mc.client.dm
 
 import com.google.common.net.HostAndPort
+import com.google.common.net.InetAddresses
+import com.google.common.net.InternetDomainName
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -22,9 +24,8 @@ data class DmEndpoint private constructor(
             val host = parsed.host
             require(host.isNotEmpty()) { "网关主机不能为空" }
             val bracketed = text.startsWith("[")
-            if (host.contains(':') && !bracketed) {
-                require(false) { "IPv6网关地址必须使用方括号" }
-            }
+            require(bracketed == host.contains(':')) { "IPv6网关地址必须使用方括号" }
+            require(InetAddresses.isInetAddress(host) || InternetDomainName.isValid(host)) { "网关主机无效" }
             DmEndpoint(host, port, if (host.contains(':')) "[${host}]" else host)
         }
     }

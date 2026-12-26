@@ -84,7 +84,9 @@ data class DmConfig(
             require(uri.userInfo == null) { "DM服务器地址不能包含用户信息" }
             require(!uri.host.isNullOrBlank()) { "DM服务器地址缺少主机名" }
             require(uri.query == null && uri.fragment == null) { "DM服务器地址不能包含查询参数或片段" }
-            val path = uri.path.ifEmpty { "/" }.let { if (it.endsWith('/')) it else "$it/" }
+            require(uri.port == -1 || uri.port in 1..65535) { "DM服务器端口无效" }
+            require(!uri.rawPath.startsWith("//")) { "DM服务器路径无效" }
+            val path = uri.rawPath.ifEmpty { "/" }.let { if (it.endsWith('/')) it else "$it/" }
             val accelerated = master?.let {
                 val url = URI(it)
                 require(url.scheme == "https" && !url.host.isNullOrBlank() && url.rawUserInfo == null &&
