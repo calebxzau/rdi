@@ -3,18 +3,17 @@ package calebxzhou.rdi.mc.client
 import calebxzau.rdi.mc.client.dm.DmAutoOpenService
 import calebxzau.rdi.mc.client.dm.DmIpc
 import calebxzau.rdi.mc.ipc.GameIpc
+import calebxzau.mc.common2021.mcp.GameSnapshots
 import calebxzau.rdi.mc.client.dm.DmUi
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.media.MediaLibrary
-import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
 import calebxzhou.rdi.mc.client.mcpimpl211.McpGameImpl
-import calebxzhou.rdi.mc.client.mcpimpl211.Search
+import calebxzhou.rdi.mc.client.mcpimpl211.RecipeProcessIndex
 import calebxzhou.rdi.mc.client.rcmd.RcmdClientBridge211
 import calebxzau.rdi.mc.client.preview.ItemPreviewExporter
 import calebxzhou.rdi.mc.common.RDI
 import calebxzhou.rdi.mc.rcmd.RcmdClientCommands
 import com.google.common.net.HostAndPort
-import net.minecraft.ChatFormatting
 import net.minecraft.commands.Commands
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.components.Button
@@ -23,7 +22,6 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.multiplayer.resolver.ServerAddress
-import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener
 import net.neoforged.api.distmarker.Dist
@@ -36,6 +34,7 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent
 import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent
 import net.neoforged.neoforge.client.event.RenderFrameEvent
+import net.neoforged.neoforge.event.TagsUpdatedEvent
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -84,9 +83,15 @@ class RDIMain {
         @JvmStatic
         fun onResourceReload(event: RegisterClientReloadListenersEvent) {
             event.registerReloadListener(ResourceManagerReloadListener {
-                Search.refreshResourceIndex()
+                GameSnapshots.invalidate()
             })
         }
+        @SubscribeEvent
+        @JvmStatic
+        fun onTagsUpdated(event: TagsUpdatedEvent) {
+            GameSnapshots.invalidate()
+        }
+
         @SubscribeEvent
         @JvmStatic
         fun onClientSetup(event: FMLClientSetupEvent) {
@@ -102,19 +107,6 @@ class RDIMain {
         @JvmStatic
         fun registerClientCommands(event: RegisterClientCommandsEvent) {
             val rdi = Commands.literal("rdi")
-                .then(Commands.literal("mcp").executes { context ->
-                    val port = StandardMcpServer.port
-                    if (port == null) {
-                        context.source.sendFailure(Component.literal("游戏MCP服务未启动"))
-                        return@executes 0
-                    }
-                    val url = StandardMcpServer.url(port)
-                    context.source.sendSuccess({
-                        Component.literal("点击复制游戏MCP地址").withStyle(ChatFormatting.UNDERLINE)
-                            .withStyle { it.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, url)) }
-                    }, false)
-                    1
-                })
                 .then(Commands.literal("preview")
                     .then(Commands.literal("export").executes { context ->
                         ItemPreviewExporter.forceExport()
@@ -150,6 +142,7 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientJoinServer(event: ClientPlayerNetworkEvent.LoggingIn) {
+            GameSnapshots.invalidate()
             ItemPreviewExporter.onWorldEntered()
 
             Minecraft.getInstance().gui.apply {
@@ -162,6 +155,9 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientLeaveServer(event: ClientPlayerNetworkEvent.LoggingOut) {
+            McpGameImpl.disconnect()
+            RecipeProcessIndex.clear()
+            GameSnapshots.invalidate()
             ItemPreviewExporter.onWorldLeft()
         }
     }

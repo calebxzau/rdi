@@ -1,7 +1,6 @@
 package calebxzhou.rdi.mc.client.mcpimpl
 
 import calebxzhou.rdi.mc.common2.mcp.McpBlockError
-import calebxzhou.rdi.mc.common2.mcp.McpError
 import calebxzhou.rdi.mc.common2.mcp.McpNoPlayerError
 import calebxzhou.rdi.mc.common2.mcp.model.*
 import calebxzau.mc.common2021.mc
@@ -11,8 +10,6 @@ import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.chunk.LevelChunk
-import java.util.concurrent.ExecutionException
-import java.util.function.Supplier
 import kotlin.runCatching
 
 object BlockMcpImpl {
@@ -20,25 +17,9 @@ object BlockMcpImpl {
     private const val BLOCK_FIND_LIMIT_PER_ID = 128
     private const val BLOCK_FETCH_BOX_LIMIT = 256 * 256 * 256
 
-    fun find(req: BlockFindQ): Result<BlockFindP> = runCatching {
-        mc.submit(Supplier { scanBlocks(req) }).get()
-    }.recoverCatching { e ->
-        val cause = (e as? ExecutionException)?.cause
-        if (cause is McpError) {
-            throw cause
-        }
-        throw e
-    }
+    fun find(req: BlockFindQ): Result<BlockFindP> = runCatching { scanBlocks(req) }
 
-    fun fetchBox(req: BlockFetchBoxQ): Result<BlockFetchBoxP> = runCatching {
-        mc.submit(Supplier { scanBox(req) }).get()
-    }.recoverCatching { e ->
-        val cause = (e as? ExecutionException)?.cause
-        if (cause is McpError) {
-            throw cause
-        }
-        throw e
-    }
+    fun fetchBox(req: BlockFetchBoxQ): Result<BlockFetchBoxP> = runCatching { scanBox(req) }
 
     private fun scanBlocks(req: BlockFindQ): BlockFindP {
         val ids = req.ids.map(String::trim).filter(String::isNotBlank).distinct()
@@ -112,13 +93,18 @@ object BlockMcpImpl {
         val maxX = maxOf(req.from.x, req.to.x)
         val maxY = maxOf(req.from.y, req.to.y)
         val maxZ = maxOf(req.from.z, req.to.z)
+        val dimensions = listOf(
+            maxX.toLong() - minX + 1,
+            maxY.toLong() - minY + 1,
+            maxZ.toLong() - minZ + 1,
+        )
+        if (dimensions.any { it > BLOCK_FETCH_BOX_LIMIT } ||
+            dimensions[0] * dimensions[1] > BLOCK_FETCH_BOX_LIMIT / dimensions[2]
+        ) throw McpBlockError("block fetch box max $BLOCK_FETCH_BOX_LIMIT blocks")
         val sizeX = maxX - minX + 1
         val sizeY = maxY - minY + 1
         val sizeZ = maxZ - minZ + 1
         val total = sizeX * sizeY * sizeZ
-        if (total > BLOCK_FETCH_BOX_LIMIT) {
-            throw McpBlockError("block fetch box max $BLOCK_FETCH_BOX_LIMIT blocks current $total")
-        }
         if (minY < level.minBuildHeight || maxY >= level.maxBuildHeight) {
             throw McpBlockError("block fetch box y must be ${level.minBuildHeight}..${level.maxBuildHeight - 1}")
         }

@@ -1,23 +1,16 @@
 package calebxzau.mc.common2021.mcp
 
 import calebxzhou.rdi.mc.common2.mcp.McpBadArgsError
-import calebxzhou.rdi.mc.common2.mcp.McpError
 import calebxzhou.rdi.mc.common2.mcp.McpNoPlayerError
 import calebxzhou.rdi.mc.common2.mcp.model.CommandQ
 import calebxzhou.rdi.mc.common2.mcp.model.CommandResult
 import net.minecraft.client.Minecraft
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
-import java.util.function.Supplier
 
 /**
  * Runs a command for the MCP command tool the same way the chat screen does: client commands run
  * locally, everything else goes to the server. Chat shown during the wait is returned as output.
  */
 object McpCommandControl {
-    private const val TIMEOUT_SECONDS = 10L
-
     /** Same limit the chat screen trims input to. */
     private const val MAX_INPUT_LENGTH = 256
 
@@ -49,13 +42,5 @@ object McpCommandControl {
         return command
     }
 
-    private fun <T> onClient(action: () -> T): Result<T> = runCatching {
-        try {
-            Minecraft.getInstance().submit(Supplier { action() }).get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        } catch (_: TimeoutException) {
-            throw McpError("the game did not respond in time")
-        } catch (error: ExecutionException) {
-            throw error.cause ?: error
-        }
-    }
+    private fun <T> onClient(action: () -> T): Result<T> = runCatching { onGameThread(action) }
 }

@@ -17,15 +17,7 @@ data class ScreenWidget(
     val focused: Boolean = false,
     /** Edit box text, checkbox state, or similar current value. */
     val value: String? = null,
-) {
-    override fun toString() = buildString {
-        append("#$id $type \"$text\" at $x,$y ${width}x$height")
-        value?.let { append(" value=\"$it\"") }
-        if (!active) append(" inactive")
-        if (!visible) append(" hidden")
-        if (focused) append(" focused")
-    }
-}
+)
 
 @Serializable
 data class ScreenSnapshot(
@@ -39,48 +31,27 @@ data class ScreenSnapshot(
     /** Screenshot pixels divided by this give GUI coordinates. */
     val guiScale: Double,
     val widgets: List<ScreenWidget>,
-) {
-    override fun toString() = buildString {
-        appendLine("version $version")
-        if (screen == null) {
-            appendLine("no screen open (in world or loading); screen_key Escape opens the pause menu")
-        } else {
-            appendLine("screen $screen \"$title\"")
-        }
-        appendLine("gui ${guiWidth}x$guiHeight scale $guiScale")
-        widgets.forEach { appendLine(it) }
-    }.trimEnd()
-}
+)
 
 @Serializable
 data class ScreenClickQ(
-    @McpParam("Screen version from the latest screen_read.")
     val version: Long,
-    @McpParam("Widget id from the latest screen_read.", minimum = 0)
     val widget: Int,
-    @McpParam("Mouse button: 0 left, 1 right, 2 middle.", minimum = 0, maximum = 2)
     val button: Int = 0,
 )
 
 @Serializable
 data class ScreenClickAtQ(
-    @McpParam("GUI-scaled x coordinate (screenshot pixel x divided by guiScale).")
     val x: Double,
-    @McpParam("GUI-scaled y coordinate (screenshot pixel y divided by guiScale).")
     val y: Double,
-    @McpParam("Mouse button: 0 left, 1 right, 2 middle.", minimum = 0, maximum = 2)
     val button: Int = 0,
 )
 
 @Serializable
 data class ScreenTypeQ(
-    @McpParam("Screen version from the latest screen_read.")
     val version: Long,
-    @McpParam("Edit box widget id from the latest screen_read.", minimum = 0)
     val widget: Int,
-    @McpParam("Text to type.")
     val text: String,
-    @McpParam("Clear the edit box before typing.")
     val replace: Boolean = true,
 )
 
@@ -103,16 +74,12 @@ enum class ScreenKey(val glfwCode: Int) {
 
 @Serializable
 data class ScreenKeyQ(
-    @McpParam("Key to press and release on the open screen.")
     val key: ScreenKey,
 )
 
 @Serializable
 data class ScreenScrollQ(
-    @McpParam("GUI-scaled x coordinate to scroll at, e.g. the center of a list.")
     val x: Double,
-    @McpParam("GUI-scaled y coordinate to scroll at.")
     val y: Double,
-    @McpParam("Scroll amount: positive scrolls up, negative scrolls down.")
     val amount: Double,
 )

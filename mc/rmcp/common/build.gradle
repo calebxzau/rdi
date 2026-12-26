@@ -35,9 +35,7 @@ sourceSets.named('main') {
 }
 dependencies{
     //implementation("de.brudaswen.kotlinx.serialization:kotlinx-serialization-csv:3.2.1")
-    implementation 'io.fusionauth:java-http:1.4.0'
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    implementation("io.heapy.kotaml:kotaml:0.108.0")
 }
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'

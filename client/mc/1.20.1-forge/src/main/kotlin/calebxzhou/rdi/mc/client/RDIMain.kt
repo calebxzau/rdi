@@ -2,6 +2,7 @@ package calebxzhou.rdi.mc.client
 
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.mc.ipc.GameIpc
+import calebxzau.mc.common2021.mcp.GameSnapshots
 import calebxzau.mc.common2021.RdiBatchChannel
 import calebxzau.mc.common2021.RdiPacketRefChannel
 import calebxzau.mc.common2021.RdiZstdStreamChannel
@@ -15,18 +16,17 @@ import calebxzau.rdi.mc.v20.forge.idle.IdleChannel
 import calebxzhou.rdi.mc.client.network.RClientPacketRefs
 import calebxzhou.rdi.mc.client.network.RClientZstdStream
 import calebxzau.rdi.mc.v20.client.GlobalPlayerListState
-import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
 import calebxzhou.rdi.mc.client.mcpimpl.McpGameImpl
+import calebxzhou.rdi.mc.client.mcpimpl.RecipeProcessIndex
 import calebxzhou.rdi.mc.client.mcpimpl.McpNetwork
-import calebxzhou.rdi.mc.common.RDI
-import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.components.Button
-import net.minecraft.client.player.LocalPlayer
-import net.minecraft.network.chat.ClickEvent
-import net.minecraft.network.chat.Component
 import net.minecraftforge.api.distmarker.Dist
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent
+import net.minecraftforge.client.event.RegisterClientReloadListenersEvent
+import net.minecraftforge.event.TagsUpdatedEvent
+import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext
 import net.minecraftforge.event.TickEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.fml.common.Mod
@@ -52,6 +52,9 @@ class RDIMain {
         calebxzau.rdi.mc.client.syncchunk.SyncChunkForgeClient.register()
         calebxzau.rdi.mc.client.syncchunk.SyncChunkIntegratedForge.register()
         McpNetwork.register()
+        FMLJavaModLoadingContext.get().modEventBus.addListener { event: RegisterClientReloadListenersEvent ->
+            event.registerReloadListener(ResourceManagerReloadListener { GameSnapshots.invalidate() })
+        }
         GameIpc.start(McpGameImpl, "forge")
         LogManager.getLogger("rdi").info("❄❄❄❄❄❄❄❄RDI客户端核心模块已加载❄❄❄❄❄❄❄❄")
     }
@@ -72,6 +75,7 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientJoinServer(event: ClientPlayerNetworkEvent.LoggingIn) {
+            GameSnapshots.invalidate()
             GlobalPlayerListState.beginSession(event.connection)
             RClientBatching.onJoin(event.connection)
             RClientPacketRefs.onJoin(event.connection)
@@ -82,7 +86,6 @@ class RDIMain {
                 "${RDI.HOST_NAME}\n${RDI.GAME_IP}",
             )
             RdiChunkCacheClient.sendManifestAndReady() */
-            StandardMcpServer.port?.let { port -> sendMcpUrlMessage(event.player, port) }
         }
 
         @SubscribeEvent
@@ -97,6 +100,9 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientLeaveServer(event: ClientPlayerNetworkEvent.LoggingOut) {
+            McpGameImpl.disconnect()
+            RecipeProcessIndex.clear()
+            GameSnapshots.invalidate()
             RClientIdle.reset()
             calebxzau.rdi.mc.client.l2.RClientL2Names.clear()
             GlobalPlayerListState.endSession(event.connection)
@@ -107,15 +113,10 @@ class RDIMain {
             RdiChunkCacheClient.close() */
         }
 
-        private fun sendMcpUrlMessage(player: LocalPlayer, port: Int) {
-            val url = StandardMcpServer.url(port)
-            player.displayClientMessage(
-                Component.literal("点此复制AI MCP URL").withStyle(ChatFormatting.UNDERLINE)
-                    .withStyle { style ->
-                        style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, url))
-                    },
-                false,
-            )
+        @SubscribeEvent
+        @JvmStatic
+        fun onTagsUpdated(event: TagsUpdatedEvent) {
+            GameSnapshots.invalidate()
         }
     }
 }

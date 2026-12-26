@@ -7,10 +7,10 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 data class QuestOfChapterQ(
-    @McpParam("Chapter id from the chapter list response.")
     val id: String,
 )
 
+@Serializable
 data class QuestChapter(
     val id: String,
     val title: String,
@@ -20,6 +20,7 @@ data class QuestChapter(
     val questCount: Int,
     val completedQuestCount: Int
 )
+@Serializable
 data class Quest(
     val id: String,
     val title: String,
@@ -36,19 +37,19 @@ data class Quest(
     val rewards: List<Reward>
 ) {
 
-    
+    @Serializable
     data class State(
         val completed: Boolean,
     )
 
-    
+    @Serializable
     data class Rules(
         val dependencyRequirement: String,
         val optional: Boolean,
         val repeatable: Boolean,
     )
 
-    
+    @Serializable
     data class Dependency(
         val id: String,
         val type: String,
@@ -57,7 +58,7 @@ data class Quest(
         val completed: Boolean
     )
 
-    
+    @Serializable
     data class Task(
         val id: String,
         val type: String,
@@ -65,7 +66,7 @@ data class Quest(
         val completed: Boolean,
     )
 
-    
+    @Serializable
     data class Reward(
         val id: String,
         val type: String,

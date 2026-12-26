@@ -337,19 +337,6 @@ dependencies {
     implementation(project(":rmcp-client"))
     additionalRuntimeClasspath(project(":rmcp-client"))
 
-    // 以下备用配置仅供Mod编译和本地Gradle运行。
-/*
-    compileOnly "io.heapy.kotaml:kotaml-jvm:0.108.0"
-    compileOnly "com.squareup.okio:okio-jvm:3.17.0"
-    compileOnly "it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1"
-    compileOnly "net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0"
-    compileOnly "io.fusionauth:java-http:1.4.0"
-    additionalRuntimeClasspath "io.heapy.kotaml:kotaml-jvm:0.108.0"
-    additionalRuntimeClasspath "com.squareup.okio:okio-jvm:3.17.0"
-    additionalRuntimeClasspath "it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1"
-    additionalRuntimeClasspath "net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0"
-    additionalRuntimeClasspath "io.fusionauth:java-http:1.4.0"
-*/
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     additionalRuntimeClasspath("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
@@ -365,18 +352,10 @@ dependencies {
     modImplementation("mezz.jei:jei-1.20.1-forge:15.20.0.132")
 
 
-    //lalangmine
-    implementation(jarJar("io.heapy.kotaml:kotaml-jvm:0.108.0"))
     implementation(project(":rmcp-common"))
     additionalRuntimeClasspath(project(":rmcp-common"))
     implementation(project(":rmcp-client"))
     additionalRuntimeClasspath(project(":rmcp-client"))
-    jarJar("com.squareup.okio:okio-jvm:3.17.0")
-    jarJar("it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1")
-    jarJar("net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0")
-    shaded('io.fusionauth:java-http:1.4.0') {
-        transitive = false
-    }
 
     add('architecturyApi', 'dev.architectury:architectury-forge:9.1.12')
     //>>>Modrinth Mods<<<

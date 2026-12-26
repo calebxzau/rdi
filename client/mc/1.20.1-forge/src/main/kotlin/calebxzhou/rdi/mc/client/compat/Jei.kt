@@ -1,5 +1,6 @@
 package calebxzhou.rdi.mc.client.compat
 
+import calebxzhou.rdi.mc.client.mcpimpl.RecipeProcessIndex
 import mezz.jei.api.IModPlugin
 import mezz.jei.api.JeiPlugin
 import mezz.jei.api.runtime.IJeiRuntime
@@ -39,6 +40,7 @@ object RJeiRuntimeStore {
 
     fun clear() {
         state = State(generation = state.generation + 1)
+        RecipeProcessIndex.clear()
         calebxzau.rdi.mc.client.preview.ItemPreviewExporter.onJeiRuntimeChanged()
     }
 

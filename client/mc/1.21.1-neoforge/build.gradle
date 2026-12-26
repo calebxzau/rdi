@@ -268,6 +268,7 @@ sourceSets.named('main') {
 
 sourceSets.named('test') {
     resources.srcDir '../../../common/dm-v3-vectors'
+    resources.srcDir '../../../common/game-api/vectors'
     kotlin.srcDir '../../../mc/common/registry-compat/src/21Test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/test/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/21Test/kotlin'
@@ -308,29 +309,9 @@ dependencies {
     additionalRuntimeClasspath project(':rmcp-common')
     implementation project(':rmcp-client')
     additionalRuntimeClasspath project(':rmcp-client')
-    /* RMCP运行库暂时继续由MinecraftMod使用Jar-in-Jar提供。
-    compileOnly "io.heapy.kotaml:kotaml-jvm:0.108.0"
-    compileOnly "com.squareup.okio:okio-jvm:3.17.0"
-    compileOnly "it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1"
-    compileOnly "net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0"
-    compileOnly "io.fusionauth:java-http:1.4.0"
-    additionalRuntimeClasspath "io.heapy.kotaml:kotaml-jvm:0.108.0"
-    additionalRuntimeClasspath "com.squareup.okio:okio-jvm:3.17.0"
-    additionalRuntimeClasspath "it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1"
-    additionalRuntimeClasspath "net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0"
-    additionalRuntimeClasspath "io.fusionauth:java-http:1.4.0"
-    */
     // DM v3 entry hashes
     implementation(jarJar("com.dynatrace.hash4j:hash4j:0.31.0"))
     additionalRuntimeClasspath "com.dynatrace.hash4j:hash4j:0.31.0"
-    //lalangmine
-    implementation(jarJar("io.heapy.kotaml:kotaml-jvm:0.108.0"))
-    jarJar("com.squareup.okio:okio-jvm:3.17.0")
-    jarJar("it.krzeminski:snakeyaml-engine-kmp-jvm:4.0.1")
-    jarJar("net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0")
-    shaded('io.fusionauth:java-http:1.4.0') {
-        transitive = false
-    }
 
     additionalRuntimeClasspath("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 

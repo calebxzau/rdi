@@ -3,8 +3,6 @@ package calebxzau.rdi.mc.ipc
 import calebxzau.mc.common2021.RdiWindow
 import calebxzau.mc.common2021.readWindowIcon
 import calebxzhou.rdi.mc.client.mcp.McpGameInterface
-import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpProtocol
-import calebxzhou.rdi.mc.client.mcp.standard.StandardMcpServer
 import calebxzau.rdi.mc.ipc.IpcClient.Reply
 import calebxzau.rdi.mc.ipc.IpcMeta.Codec
 import kotlinx.serialization.json.Json
@@ -31,6 +29,7 @@ object GameIpc {
     private var hosting: () -> Boolean = { false }
     @Volatile private var client: IpcClient? = null
     @Volatile private var finalReceipt: CompletableFuture<Void>? = null
+    @Volatile private var operations: Set<String> = emptySet()
     @Volatile private var loaded = false
     private var readySent = false
     private var lastState: String? = null
@@ -42,16 +41,10 @@ object GameIpc {
         hosting: () -> Boolean = { false },
         query: ((String) -> String)? = null,
     ) {
-        val port = System.getProperty("rdi.ipc.port")
-        if (port == null || java.lang.Boolean.getBoolean("rdi.mcp.http")) {
-            StandardMcpServer.start(game, null)
-                .onSuccess { logger.info("AI MCP URL: {}", StandardMcpServer.url(it)) }
-                .onFailure { logger.error("启动游戏MCP服务失败", it) }
-        }
-        if (port == null) return
+        if (System.getProperty("rdi.ipc.port") == null) return
         this.hosting = hosting
         val version = game.gameVersion()
-        val offered = mutableSetOf("lifecycle.v1", "mcp.v1", "window.v1", "screenshot.v1")
+        val offered = mutableSetOf("lifecycle.v1", "game.v1", "window.v1", "screenshot.v1")
         if (query != null) offered.add("dm.v1")
         val hello = buildJsonObject {
             put("instanceId", System.getProperty("rdi.ipc.instance"))
@@ -71,6 +64,7 @@ object GameIpc {
                 logger.error("连接启动器失败", error)
                 notifyPlayer("与启动器的连接失败")
             } else {
+                operations = handler.operations
                 client = connection
                 if ("lifecycle.v1" in connection.features()) {
                     connection.emit("lifecycle.state", Codec.JSON, state("loading", false))
@@ -101,8 +95,10 @@ object GameIpc {
         val connection = client ?: return
         if (!loaded || stopping.get() || "lifecycle.v1" !in connection.features()) return
         if (!readySent) {
-            val mcp = "mcp.v1" in connection.features()
-            readySent = connection.emit("lifecycle.ready", Codec.JSON, """{"mcp":$mcp}""".encodeToByteArray())
+            val body = buildJsonObject {
+                putJsonArray("operations") { operations.forEach { add(JsonPrimitive(it)) } }
+            }
+            readySent = connection.emit("lifecycle.ready", Codec.JSON, body.toString().encodeToByteArray())
             if (!readySent) return
         }
         val mc = Minecraft.getInstance()
@@ -174,10 +170,12 @@ object GameIpc {
     }
 
     private class GameHandler(
-        private val game: McpGameInterface,
+        game: McpGameInterface,
         private val query: ((String) -> String)?,
     ) : IpcClient.Handler {
         @Volatile var features: Set<String> = emptySet()
+        private val gameApi = GameOperations(game)
+        val operations get() = gameApi.available(features)
         private val unresponsive = AtomicBoolean()
 
         override fun onHealth(health: IpcClient.Health) {
@@ -203,7 +201,8 @@ object GameIpc {
         override fun onRequest(request: Packet.RpcReq): CompletableFuture<Reply> {
             val method = request.method
             val feature = "${method.substringBefore('.')}.v1"
-            if (feature !in features) {
+            val gameMethod = method in operations
+            if (!gameMethod && feature !in features) {
                 return completed(Reply.Error("METHOD_NOT_FOUND", method))
             }
             if (method != "lifecycle.shutdown" && (!loaded || stopping.get())) {
@@ -212,16 +211,11 @@ object GameIpc {
             val expected = if (method == "window.set_icon") Codec.JSON_BIN else Codec.JSON
             if (request.meta.codec != expected) return completed(Reply.Error("UNSUPPORTED_CODEC", method))
             val body = request.body
+            if (gameMethod) return gameApi.request(method, body)
             return when (method) {
                 "lifecycle.shutdown" -> {
                     stopGame()
                     completed(accepted())
-                }
-                "mcp.call" -> completed(json(StandardMcpProtocol.handleJsonRpc(body.decodeToString(), game) ?: "{}"))
-                "screenshot.capture" -> {
-                    val png = game.screenshotPngData().getOrThrow()
-                    val result = IpcMeta.joinJsonBin("""{"mimeType":"image/png"}""", png)
-                    completed(Reply.Success(Codec.JSON_BIN, result))
                 }
                 "window.set_title" -> {
                     val title = (Json.parseToJsonElement(body.decodeToString()).jsonObject["title"] as? JsonPrimitive)

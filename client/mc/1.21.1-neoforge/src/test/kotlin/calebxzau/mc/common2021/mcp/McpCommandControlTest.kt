@@ -2,7 +2,6 @@ package calebxzau.mc.common2021.mcp
 
 import calebxzhou.rdi.mc.common2.mcp.McpBadArgsError
 import calebxzhou.rdi.mc.common2.mcp.model.CommandQ
-import calebxzhou.rdi.mc.common2.mcp.model.CommandResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -44,14 +43,5 @@ class McpCommandControlTest {
 
         assertFalse(McpChatCapture.isRecording())
         assertEquals(listOf("first", "second"), recording.lines())
-    }
-
-    @Test
-    fun resultTextListsMessagesOrExplainsSilence() {
-        assertEquals(
-            "ran /time query day\nchat messages received (may include unrelated chat):\nThe time is 1000",
-            CommandResult("time query day", listOf("The time is 1000")).toString(),
-        )
-        assertTrue(CommandResult("help", emptyList()).toString().startsWith("ran /help\nno chat messages received"))
     }
 }

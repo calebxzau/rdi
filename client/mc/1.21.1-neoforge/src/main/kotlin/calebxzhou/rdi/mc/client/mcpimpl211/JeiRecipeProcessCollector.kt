@@ -40,16 +40,17 @@ object JeiRecipeProcessCollector {
     private const val MAX_TAG_EXAMPLES = 3
     private val SHAPE_SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
-    fun collect(runtime: IJeiRuntime): List<RecipeProcess> {
+    fun collect(runtime: IJeiRuntime, includeHidden: Boolean): List<RecipeProcess> {
         val focusGroup = runtime.jeiHelpers.focusFactory.emptyFocusGroup
         val categories = runtime.recipeManager
             .createRecipeCategoryLookup()
+            .apply { if (includeHidden) includeHidden() }
             .get()
             .toList()
         return categories
             .filter { it.isProcessCategory() }
-            .flatMap { category -> collectCategory(runtime, category, focusGroup) }
-            .distinctBy { process -> process.signature() }
+            .flatMap { category -> collectCategory(runtime, category, focusGroup, includeHidden) }
+            .distinct()
     }
 
     private fun IRecipeCategory<*>.isProcessCategory(): Boolean {
@@ -62,17 +63,21 @@ object JeiRecipeProcessCollector {
         runtime: IJeiRuntime,
         category: IRecipeCategory<*>,
         focusGroup: IFocusGroup,
+        includeHidden: Boolean,
     ): List<RecipeProcess> {
-        return collectTypedCategory(runtime, category as IRecipeCategory<Any>, focusGroup)
+        return collectTypedCategory(runtime, category as IRecipeCategory<Any>, focusGroup, includeHidden)
     }
 
     private fun <T : Any> collectTypedCategory(
         runtime: IJeiRuntime,
         category: IRecipeCategory<T>,
         focusGroup: IFocusGroup,
+        includeHidden: Boolean,
     ): List<RecipeProcess> {
         val recipeType = category.recipeType
-        val recipes = runtime.recipeManager.createRecipeLookup(recipeType).get().toList()
+        val recipes = runtime.recipeManager.createRecipeLookup(recipeType)
+            .apply { if (includeHidden) includeHidden() }
+            .get().toList()
         return recipes.mapIndexedNotNull { index, recipe ->
             runCatching {
                 recipeProcess(category, recipe, index, focusGroup)
@@ -136,7 +141,7 @@ object JeiRecipeProcessCollector {
     }
 
     private fun shapedRecipeShape(recipe: ShapedRecipe): RecipeShape {
-        val signatureToSymbol = LinkedHashMap<String, String>()
+        val symbols = LinkedHashMap<RecipeIngredient, String>()
         val key = LinkedHashMap<String, RecipeIngredient>()
         val pattern = mutableListOf<String>()
         for (y in 0 until recipe.height) {
@@ -148,8 +153,7 @@ object JeiRecipeProcessCollector {
                     continue
                 }
                 val recipeIngredient = ingredient.recipeIngredient()
-                val signature = recipeIngredient.toString()
-                val symbol = signatureToSymbol.getOrPut(signature) { symbolFor(signatureToSymbol.size) }
+                val symbol = symbols.getOrPut(recipeIngredient) { symbolFor(symbols.size) }
                 key.putIfAbsent(symbol, recipeIngredient)
                 row.append(symbol)
             }
@@ -170,7 +174,7 @@ object JeiRecipeProcessCollector {
         val xs = slots.mapNotNull { it.x }.distinct().sorted()
         val ys = slots.mapNotNull { it.y }.distinct().sorted()
         val slotByPosition = slots.associateBy { it.x to it.y }
-        val signatureToSymbol = LinkedHashMap<String, String>()
+        val symbols = LinkedHashMap<RecipeIngredient, String>()
         val key = LinkedHashMap<String, RecipeIngredient>()
         val pattern = ys.map { y ->
             buildString {
@@ -179,8 +183,7 @@ object JeiRecipeProcessCollector {
                     if (ingredient == null) {
                         append(' ')
                     } else {
-                        val signature = ingredient.toString()
-                        val symbol = signatureToSymbol.getOrPut(signature) { symbolFor(signatureToSymbol.size) }
+                        val symbol = symbols.getOrPut(ingredient) { symbolFor(symbols.size) }
                         key.putIfAbsent(symbol, ingredient)
                         append(symbol)
                     }
@@ -315,7 +318,7 @@ object JeiRecipeProcessCollector {
         } + fluids
     }
 
-    private fun recipeStack(stack: ItemStack): RecipeStack? {
+    fun recipeStack(stack: ItemStack): RecipeStack? {
         if (stack.isEmpty) return null
         return RecipeStack(
             itemId = stack.item.resId.toString(),
@@ -336,16 +339,6 @@ object JeiRecipeProcessCollector {
 
     private fun symbolFor(index: Int): String {
         return if (index < SHAPE_SYMBOLS.length) SHAPE_SYMBOLS[index].toString() else "I$index"
-    }
-
-    private fun RecipeProcess.signature(): String {
-        return listOf(
-            type,
-            recipeId,
-            outputs.joinToString("|"),
-            fluidOutputs.joinToString("|"),
-            inputs.joinToString("|"),
-        ).joinToString(" ")
     }
 
     private data class CapturedSlot(

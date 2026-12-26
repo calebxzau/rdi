@@ -15,14 +15,4 @@ data class PlayerInfo(
     val maxHealth: Float,
     val food: Int,
     val gameMode: String,
-) {
-    override fun toString() = buildString {
-        appendLine("name $name")
-        appendLine("uuid $uuid")
-        appendLine("dim $dim")
-        appendLine("pos ${pos.x} ${pos.y} ${pos.z} yaw=${pos.yaw} pitch=${pos.pitch} chunk=${pos.chunkX},${pos.chunkZ} sectionY=${pos.sectionY}")
-        appendLine("health $health/$maxHealth")
-        appendLine("food $food")
-        append("gameMode $gameMode")
-    }
-}
+)

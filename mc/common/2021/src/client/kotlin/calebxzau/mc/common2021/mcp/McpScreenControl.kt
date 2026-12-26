@@ -26,9 +26,6 @@ import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.FormattedText
 import net.minecraft.network.chat.contents.TranslatableContents
 import java.util.Optional
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
-import java.util.function.Supplier
 
 /** The parts of screen control whose Minecraft API differs between 1.20.1 and 1.21.1. */
 interface McpScreenPlatform {
@@ -227,17 +224,5 @@ class McpScreenControl(private val platform: McpScreenPlatform) {
         else -> widget.javaClass.simpleName.ifEmpty { "Widget" }
     }
 
-    private fun <T> onClient(action: () -> T): Result<T> = runCatching {
-        try {
-            Minecraft.getInstance().submit(Supplier { action() }).get(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        } catch (_: TimeoutException) {
-            throw McpError("the game did not respond in time")
-        } catch (error: java.util.concurrent.ExecutionException) {
-            throw error.cause ?: error
-        }
-    }
-
-    private companion object {
-        const val TIMEOUT_SECONDS = 10L
-    }
+    private fun <T> onClient(action: () -> T): Result<T> = runCatching { onGameThread(action) }
 }
