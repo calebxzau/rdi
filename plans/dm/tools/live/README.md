@@ -1,6 +1,6 @@
 # 本机DM实机测试
 
-从仓库根目录用Windows PowerShell 7运行。需要JDK 25、Python 3.13、Windows Cargo、已缓存的NeoForge 21.1.250和Create 6.0.10依赖，以及本机Docker镜像`postgres:18`。每次测试新建工作目录。测试使用临时账号和签票程序、独立PG18、本机dm-master与dm-gateway。启动器用Windows debug测试程序运行真实的进程守卫、会话、IPC和退出流程，未启动Slint界面。
+从仓库根目录用Windows PowerShell 7运行。需要JDK 25、Python 3.13、Windows Cargo、已缓存的NeoForge 21.1.265和Create 6.0.10依赖，以及本机Docker镜像`postgres:18`。每次测试新建工作目录。测试使用临时账号和签票程序、独立PG18、本机dm-master与dm-gateway。启动器用Windows debug测试程序运行真实的进程守卫、会话、IPC和退出流程，未启动Slint界面。
 
 ## 构建和导出运行时依赖
 
@@ -33,7 +33,37 @@ try {
 $caseArgs = @('--ignored', '--exact', 'play::tests::dm_live::managed_neoforge_dm', '--nocapture')
 ```
 
-导出脚本读取实际Mod和NeoForge运行库以及`client2LegacyClasspath.txt`的依赖版本。实测与原开发环境的130个JAR路径集合一致。准备工具过滤共享构建目录和Core内嵌依赖，把探针加入私有Core副本。要验证打包版本，在NeoForge目录执行`.\gradlew.bat :packCore`并将上面的`$core`改为`build/core-release/rdi-core-1.21.1-neoforge.jar`的绝对路径。
+导出脚本读取实际Mod和NeoForge运行库以及`client2LegacyClasspath.txt`的依赖版本。准备时核对类路径及运行参数与客户端当前的`neo_version`一致。准备工具过滤共享构建目录和Core内嵌依赖，把探针加入私有Core副本。要验证打包版本，在NeoForge目录执行`.\gradlew.bat :packCore`并将上面的`$core`改为`build/core-release/rdi-core-1.21.1-neoforge.jar`的绝对路径。
+
+## P7和P8默认路径
+
+在下面的`rust-host`、`rust-title`、`rust-fault-restart`或`rust-rotation`用例中，准备和运行前同时设置`$env:RDI_DM_LIVE_DEFAULT = '1'`和`$env:RDI_DM_LIVE_TUNNEL = '1'`。前者让测试启动器走实际Core标记选择逻辑，后者告诉探针预期的隧道归属。工具保留原始JAR供启动器读取，在解包副本安装游戏探针，并清除旧的写入、预下载和后端环境变量。传入旧版回退JAR时也实际检查它的标记。普通用例不设置`RDI_DM_LIVE_DEFAULT`即可复现此前的显式选择。
+
+以下命令使用带标记的`$core`、同一测试程序和OpenSSL 3。工具在`127.0.0.2:15566`和同一回环地址的随机端口启动两个临时HTTPS服务。每次新建CA，只有该测试进程信任。检查签票API前缀、两条加速线路、房间读取、504后直连、规范存档地址和`RDI_DM_BACKEND=kotlin`。票据使用合成声明，服务端签名验收由真实游戏用例覆盖。
+
+```powershell
+python.exe -B plans/dm/tools/live/https.py --test $test --core $core --openssl 'C:\Program Files\Git\usr\bin\openssl.exe'
+if ($LASTEXITCODE) { throw "HTTPS test failed" }
+```
+
+在隔离的单房主用例中还可以让真实游戏使用HTTPS。启动器测试程序和游戏只信任本次生成的CA。测试工具在本机转发TLS至临时签票服务及dm-master，dm-gateway使用原TCP协议。游戏从启动账号读取测试访问令牌，移除开发JWT和测试公钥。该模式支持`rust-host`和`rust-title`，只验证房主和手动重开。多人测试使用默认回环HTTP与测试公钥。
+
+```powershell
+$env:RDI_DM_LIVE_DEFAULT = '1'
+$env:RDI_DM_LIVE_TUNNEL = '1'
+$env:RDI_DM_LIVE_CASE = 'rust-title'
+$env:RDI_DM_LIVE_MANUAL_REJOIN = '1'
+$env:RDI_DM_LIVE_TLS_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe'
+$work = Join-Path $base 'tls-title'
+try {
+    python.exe -B $tool prepare --workspace $work --core $core --classpath $classpath --services $services
+    if ($LASTEXITCODE) { throw "Preparation failed" }
+    python.exe -B $tool run --workspace $work -- $test @caseArgs
+    if ($LASTEXITCODE) { throw "HTTPS host failed" }
+} finally {
+    Remove-Item Env:RDI_DM_LIVE_TLS_OPENSSL,Env:RDI_DM_LIVE_MANUAL_REJOIN,Env:RDI_DM_LIVE_DEFAULT,Env:RDI_DM_LIVE_TUNNEL,Env:RDI_DM_LIVE_CASE
+}
+```
 
 ## 真实房主、访客和接管开档
 

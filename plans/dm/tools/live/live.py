@@ -1,6 +1,7 @@
 """Isolated Windows integration fixture. Preparation compiles probes only."""
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -55,7 +56,7 @@ def read_classpath(path, embedded):
             continue
         entries.append(item.resolve(strict=True).as_posix())
     require(any("create-6." in entry for entry in entries), "missing Create dependency")
-    require(any("neoforge-21.1.250.jar" in entry for entry in entries), "missing NeoForge 21.1.250")
+    require(any(Path(entry).name.startswith("neoforge-21.1.") for entry in entries), "missing NeoForge")
     return entries
 
 
@@ -99,6 +100,8 @@ def prepare(options):
         require(os.environ.get("RDI_DM_LIVE_CASE") == "rust-fault-restart", "marker race needs gateway restart")
     root.mkdir(parents=True, exist_ok=False)
     core = root / "core"
+    if os.environ.get("RDI_DM_LIVE_DEFAULT") == "1":
+        shutil.copyfile(options.core, root / "core.jar")
     with zipfile.ZipFile(options.core) as archive:
         require("META-INF/neoforge.mods.toml" in archive.namelist(), "missing Core metadata")
         require("calebxzau/rdi/mc/client/dm/DmHostCreationService.class" in archive.namelist(), "missing DM host service")
@@ -118,9 +121,15 @@ def prepare(options):
         "injectors": {"defaultRequire": 1},
     }))
     cp = [core.as_posix(), *read_classpath(options.classpath, embedded)]
+    properties = (MODDEV.parents[1] / "gradle.properties").read_text().splitlines()
+    version = next(line.split("=", 1)[1].strip() for line in properties if line.startswith("neo_version="))
+    require(any(Path(item).name == f"neoforge-{version}.jar" for item in cp),
+            f"re-export the NeoForge {version} client2 classpath")
     rollback = os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
     if rollback:
         legacy = root / "rollback-core"
+        if os.environ.get("RDI_DM_LIVE_DEFAULT") == "1":
+            shutil.copyfile(rollback, root / "rollback-core.jar")
         with zipfile.ZipFile(rollback) as archive:
             require("calebxzau/rdi/mc/client/dm/DmHostService.class" in archive.namelist(), "missing legacy DM host")
             archive.extractall(legacy)
@@ -151,6 +160,7 @@ def prepare(options):
     vm.append("-DlegacyClassPath.file=" + (root / "legacy.txt").as_posix())
     (root / "vm.txt").write_text("\n".join(vm) + "\n", encoding="utf-8")
     args = (MODDEV / "client2RunProgramArgs.txt").read_text().splitlines()
+    require(args[args.index("--fml.neoForgeVersion") + 1] == version, "re-run prepareClient2Run")
     require(args[args.index("--gameDir") + 1] == ".", "game directory must be relative")
     require(not any(arg.startswith(("--quickPlay", "--accessToken", "--username", "--uuid")) for arg in args),
             "unexpected login or quick-play option")
@@ -163,7 +173,7 @@ def prepare(options):
     for service in SERVICES:
         path = (services / (service + ".exe")).resolve(strict=True)
         binaries[service] = {"path": str(path), "sha256": sha256(path)}
-    metadata = {"coreSha256": sha256(options.core), "services": binaries, "capture": options.capture,
+    metadata = {"neoForge": version, "coreSha256": sha256(options.core), "services": binaries, "capture": options.capture,
                 "inspect": options.inspect}
     (root / "prepared.json").write_text(json.dumps(metadata, indent=2))
     print("prepared", root, "core SHA256", metadata["coreSha256"])
@@ -177,11 +187,11 @@ def players(case):
     return {**ROLES, **{f"guest{i}": (f"GuestProbe{i}", str(12345678 + i)) for i in range(2, count)}}
 
 
-def game_config(root, role, account, origin, ticket_port, public_key, players_by_role):
+def game_config(root, role, account, origin, ticket_port, public_key, players_by_role, tls_issuer=None):
     game = root / role
     game.mkdir()
     player, qq = players_by_role["guest" if role == "takeover" else role]
-    ticket_base = f"http://127.0.0.1:{ticket_port}"
+    ticket_base = tls_issuer or f"http://127.0.0.1:{ticket_port}"
     context = f"{ticket_base}\n127.0.0.1:1\nLocal\n1\n{account}\n{player}"
     play = base64.b64encode(context.encode()).decode()
     pack = base64.b64encode(json.dumps({
@@ -190,6 +200,8 @@ def game_config(root, role, account, origin, ticket_port, public_key, players_by
     }).encode()).decode()
     args = (root / "program.txt").read_text().splitlines()
     args.extend(["--username", player, "--uuid", account, "--accessToken", "0", "--userType", "legacy"])
+    if tls_issuer:
+        args[args.index("--accessToken") + 1] = "local-test-only"
     (game / "program.txt").write_text("\n".join(args) + "\n", encoding="utf-8")
     pressure = len(players_by_role) == 9
     if pressure:
@@ -212,6 +224,11 @@ def game_config(root, role, account, origin, ticket_port, public_key, players_by
         "-Dprobe.role=" + role, "-Drdi.dm.server=" + origin, "-Drdi.dm.devJwt=local-test-only",
         "-Drdi.dm.ticketPublicKey=" + public_key, "-Drdi.dm.pack=" + pack, "@program.txt",
     ]
+    if tls_issuer:
+        jvm = [arg for arg in jvm if not arg.startswith(("-Drdi.dm.devJwt=", "-Drdi.dm.ticketPublicKey="))]
+        jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
+        jvm.insert(-1, "-Djavax.net.ssl.trustStorePassword=isolated")
+        jvm.insert(-1, "-Dhttp.nonProxyHosts=127.0.0.1|127.0.0.2|localhost")
     if role == "host" and (root / "classes/ipcprobe/mixin/CaptureProbe.class").is_file():
         jvm.insert(-1, "-Dprobe.capture=true")
     if role == "host" and (root / "classes/ipcprobe/mixin/InspectProbe.class").is_file():
@@ -258,7 +275,11 @@ def isolated_environment(root):
                  "CLASSPATH", "POSTGRES_PASSWORD", "DATABASE_URL"):
         env.pop(name, None)
     env["RDI_DM_LIVE_DIR"] = str(root)
-    env["RDI_DM_PREFETCH_GAME_DIR"] = str(root / "guest")
+    if env.get("RDI_DM_LIVE_DEFAULT") == "1":
+        for key in ("RDI_DM_PREFETCH_GAME_DIR", "RDI_DM_MANAGED_GAME_DIR", "RDI_DM_TUNNEL", "RDI_DM_BACKEND"):
+            env.pop(key, None)
+    else:
+        env["RDI_DM_PREFETCH_GAME_DIR"] = str(root / "guest")
     return env
 
 
@@ -520,6 +541,7 @@ def run(options):
         return subprocess.run(["docker.exe", "exec", name, "pg_isready", "-U", "postgres", "-d", "rdi",
                                "-h", "127.0.0.1"], capture_output=True).returncode == 0
     started = False
+    listeners = ExitStack()
     try:
         command("docker.exe", "run", "--rm", "--detach", "--name", name, "--pull=never",
                 "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB=rdi", "-p", "127.0.0.1::5432",
@@ -587,8 +609,14 @@ ticket_public_keys=['{key}']
                     "jdk.SocketRead#threshold=0ms", "jdk.SocketWrite#threshold=0ms")
             meter = Traffic(root, master, int(os.environ.get("RDI_DM_LIVE_BYTES_PER_SEC", "0")))
         origin = f"http://127.0.0.1:{meter.port if meter else master}/"
+        tls_issuer = None
+        if openssl := os.environ.get("RDI_DM_LIVE_TLS_OPENSSL"):
+            from local_tls import services
+            require(os.environ.get("RDI_DM_LIVE_DEFAULT") == "1" and case in ("rust-title", "rust-host")
+                    and meter is None and not (root / "rollback-core").exists(), "TLS supports single-host scenarios")
+            origin, tls_issuer = listeners.enter_context(services(root, master, int(ports[0]), openssl))
         for role, number in zip(roles, ports):
-            game_config(root, role, account[role], origin, int(number), key, roles)
+            game_config(root, role, account[role], origin, int(number), key, roles, tls_issuer)
         if len(roles) > 2:
             (root / "expected-players").write_text("\n".join(
                 f"{player_id} {10 + index}" for index, player_id in enumerate(account.values())))
@@ -727,6 +755,7 @@ ticket_public_keys=['{key}']
         return result.returncode
     finally:
         try:
+            listeners.close()
             if meter:
                 meter.stop()
         finally:

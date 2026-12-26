@@ -44,7 +44,11 @@ impl Instance {
         ensure!(config.cwd.canonicalize()?.starts_with(root.canonicalize()?));
         for address in [&config.ticket_url, &config.origin] {
             let url = reqwest::Url::parse(address)?;
-            ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+            if config.origin == "https://127.0.0.2:15566/" {
+                ensure!(url.scheme() == "https" && url.host_str() == Some("127.0.0.2"));
+            } else {
+                ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+            }
         }
         Ok(config)
     }
@@ -55,10 +59,19 @@ impl Instance {
             .strip_suffix("/player/dm-ticket")
             .context("ticket URL")?;
         let mut server = ServerApi::with_token(base, "local-test-only");
-        server.http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        server.http = if self.origin.starts_with("https://") {
+            let ca = self
+                .cwd
+                .parent()
+                .context("missing workspace")?
+                .join("ca.pem");
+            crate::dm::launch::loopback_tls_client(&fs::read(ca)?)?
+        } else {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?
+        };
         let uid = self.account_id.simple().to_string();
         ensure!(uid.ends_with("00000000"));
         let mut client = Client::for_test(server, &uid[..24], "LocalProbe");
@@ -79,7 +92,30 @@ impl Instance {
         let rollback = label == "rollback";
         let managed =
             !rollback && env::var("RDI_DM_LIVE_CASE").is_ok_and(|case| case.starts_with("rust-"));
-        if managed {
+        if env::var("RDI_DM_LIVE_DEFAULT").as_deref() == Ok("1") {
+            let root = self.cwd.parent().context("missing live workspace")?;
+            let core = root.join(if rollback {
+                "rollback-core.jar"
+            } else {
+                "core.jar"
+            });
+            let backend =
+                crate::dm::launch::configure(&mut identity, &self.cwd, core, visitor, &mut command)
+                    .await?;
+            ensure!(identity.managed == managed && identity.launcher_tunnel == managed);
+            if self.origin.starts_with("https://") {
+                ensure!(
+                    command
+                        .iter()
+                        .any(|a| a == "-Drdi.dm.managedNetwork=service")
+                );
+                crate::dm::launch::bind_loopback_tls(&mut identity, &self.cwd)?;
+            }
+            println!(
+                "{label} selected {backend} from installed Core for {}",
+                self.origin
+            );
+        } else if managed {
             identity.select_managed(&self.cwd, &self.cwd)?;
             ensure!(identity.managed);
             command.push("-Drdi.dm.writer=launcher".into());

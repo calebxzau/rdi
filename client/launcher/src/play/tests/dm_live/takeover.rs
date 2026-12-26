@@ -23,6 +23,9 @@ pub(super) async fn rejoin(
     let account = game.account()?;
     let mut identity = Identity::new(account.server(), &account.uid()?)?;
     identity.origin.clone_from(&game.origin);
+    if game.origin.starts_with("https://") {
+        crate::dm::launch::bind_loopback_tls(&mut identity, &game.cwd)?;
+    }
     let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;
     let meta = WorldPool::open(paths, || false)?
         .read_session_meta()?
