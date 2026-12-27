@@ -467,11 +467,19 @@ mod tests {
         pack.modloader = "forge".into();
         let owner = dm_detail_value(&host, &pack, pack_install::State::Installed, false);
         assert_eq!(owner["status"], "leaving");
-        assert_eq!(owner["can_play"], false);
-        assert_eq!(owner["permissions"]["can_play"], false);
+        assert_eq!(owner["can_play"], true);
+        assert_eq!(owner["permissions"]["can_play"], true);
         assert_eq!(owner["permissions"]["can_remove_members"], true);
         assert_eq!(owner["permissions"]["can_leave"], false);
-        assert_eq!(owner["supported"], false);
+        assert_eq!(owner["supported"], true);
+        pack.modloader = "Fabric".into();
+        let fabric = dm_detail_value(&host, &pack, pack_install::State::Installed, false);
+        assert_eq!(fabric["can_play"], true);
+        pack.mc_ver = "V071".into();
+        pack.modloader = "forge".into();
+        let unsupported = dm_detail_value(&host, &pack, pack_install::State::Installed, false);
+        assert_eq!(unsupported["can_play"], false);
+        assert_eq!(unsupported["supported"], false);
         assert_eq!(owner["modpack_on_this_computer"]["state"], "installed");
     }
 

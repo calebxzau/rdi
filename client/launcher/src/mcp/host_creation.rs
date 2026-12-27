@@ -102,8 +102,10 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "modpack_id": pack_id, "modpack": detail.name, "version": version,
         "minecraft": minecraft, "loader": loader
     });
+    let dm = capabilities::for_game(minecraft, &loader, true);
     match (host_type, minecraft, loader.as_str()) {
-        ("dm", ..) if capabilities::for_game(minecraft, &loader, true).host => {
+        ("dm", ..) if dm.host => {
+            crate::dm::launch::check_backend(dm)?;
             let state = pack_install::state_in(&context.tasks, &context.versions, &pack_id, version);
             let existing = owned_dm_host(&api.dm_hosts().await?, api.account_uuid()?, &pack_id)?;
             describe_dm(&mut result, state, existing, options);
@@ -487,15 +489,17 @@ mod tests {
     #[tokio::test]
     async fn dm_lookup_failure_and_unsupported_runtime_cannot_fall_back_to_cloud_creation() {
         for (mc, loader, host_type) in [
-            ("V211", "neoforge", "dm"), ("V201", "forge", "dm"),
-            ("V071", "forge", "cloud"), ("V211", "forge", "cloud"),
+            ("V211", "neoforge", "dm"), ("V201", "forge", "dm"), ("V201", "Fabric", "dm"),
+            ("V071", "forge", "dm"), ("V071", "forge", "cloud"), ("V211", "forge", "cloud"),
         ] {
             let (context, server) = context(detail(mc, loader, Value::Null), json!([]));
             let args = json!({"modpack_id":PACK, "version":"1.0", "host_type":host_type, "friend_qqs":["10001"]});
             assert!(run(&context, "host_create", &args).await.is_err());
             let hits = server.hits.lock().unwrap();
             assert!(!hits.iter().any(|path| path == "/host/v2"));
-            assert_eq!(hits.iter().any(|path| path == "/player/dm-ticket"), mc == "V211" && loader == "neoforge");
+            let rollback = std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin");
+            let lookup = host_type == "dm" && (mc == "V211" || (mc == "V201" && !rollback));
+            assert_eq!(hits.iter().any(|path| path == "/player/dm-ticket"), lookup);
         }
     }
 

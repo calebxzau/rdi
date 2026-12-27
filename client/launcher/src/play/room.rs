@@ -630,6 +630,7 @@ fn check_dm_play(pack: &Brief, host: &Host) -> Result<()> {
     let capabilities = capabilities::for_pack(pack);
     ensure!(capabilities.join, "该整合包的游戏版本或加载器不支持DM房间");
     ensure!(capabilities.can_play(host.state), "房主离线，当前游戏不支持接管DM房间");
+    crate::dm::launch::check_backend(capabilities)?;
     Ok(())
 }
 
@@ -695,11 +696,20 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
                 let root = versions.join(&request.version_id);
                 let source = dm_cache::source(&server)?;
                 let (id, version) = (pack_id.clone(), version_name.clone());
-                tokio::task::spawn_blocking(move || -> Result<_> {
+                let cached = tokio::task::spawn_blocking(move || -> Result<_> {
                     let (_, installed) = dm_cache::lookup(&versions, &source, &id, &version)?;
                     dm_cache::verify_mods(&root, &installed)?;
                     Ok(installed.launch_mods)
-                }).await??
+                }).await?;
+                match cached {
+                    Ok(mods) => mods,
+                    Err(cache_error) if dm_host.is_none() => {
+                        tracing::warn!(%cache_error, "未能使用DM启动记录，检查单机历史版本");
+                        crate::pack_install::retired_solo_mods(&deps.install, &pack_id, &version_name)
+                            .await.with_context(|| format!("获取整合包版本信息失败，{error}"))?
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Err(error) if dm_host.is_none() => {
                 crate::pack_install::retired_solo_mods(&deps.install, &pack_id, &version_name)
@@ -963,25 +973,31 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         jvm.push(format!("-Drdi.host.id={}", room.id));
     }
     crate::dm::launch::clear_overrides(&mut jvm, &deps.install.server)?;
-    jvm.push(dm_jvm_arg(&deps.install.server)?);
     let signed_in = deps.install.server.account_uuid().is_ok();
-    let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
+    let local = capabilities::for_game(p.mc_version, p.loader, true);
+    let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && local.join;
     ensure!(p.dm_host.is_none() || dm, "加入房间需要已登录的账号和支持DM的游戏");
     let mut dm_identity = None;
     if dm {
         let mut identity = Identity::new(&deps.install.server)?;
-        let backend = crate::dm::launch::configure(
-            &mut identity, &p.version_dir, mods_dir.join(rdi_update_format::core::FILE),
-            p.dm_host.as_ref().map(|(host, _)| *host), &mut jvm,
+        let host = p.dm_host.as_ref().map(|(id, _)| *id);
+        let mut args = vec![dm_jvm_arg(&deps.install.server)?];
+        let backend = crate::dm::launch::configure_for_game(
+            local, &mut identity, &p.version_dir, mods_dir.join(rdi_update_format::core::FILE), host, &mut args,
         ).await?;
-        sessions.append(session, format!("[RDI] DM联机模式为{backend}"));
-        dm_identity = Some(identity);
-        let context = dm_context(&p.pack, &p.version_name, p.pinned)?;
-        let context = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&context)?);
-        jvm.push(format!("-Drdi.dm.pack={context}"));
-    }
-    if let Some((host, _)) = &p.dm_host {
-        jvm.push(format!("-Drdi.dm.open={host}"));
+        if let Some(backend) = backend {
+            let context = dm_context(&p.pack, &p.version_name, p.pinned)?;
+            let context = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&context)?);
+            args.push(format!("-Drdi.dm.pack={context}"));
+            if let Some(host) = host {
+                args.push(format!("-Drdi.dm.open={host}"));
+            }
+            sessions.append(session, format!("[RDI] DM联机模式为{backend}"));
+            dm_identity = Some(identity);
+            jvm.extend(args);
+        } else {
+            sessions.append(session, "[RDI] 此次单机游戏未启用DM联机");
+        }
     }
     if stopped() {
         return Ok(());

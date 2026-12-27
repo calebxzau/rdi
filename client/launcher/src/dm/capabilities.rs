@@ -12,6 +12,10 @@ pub(crate) struct Capabilities {
 }
 
 impl Capabilities {
+    pub fn requires_launcher(self) -> bool {
+        self.layout == Some("1.20.1")
+    }
+
     pub fn can_play(self, state: State) -> bool {
         match state {
             State::Offline => self.takeover,
@@ -22,33 +26,19 @@ impl Capabilities {
 }
 
 pub(crate) fn for_game(mc: &str, loader: &str, with_core: bool) -> Capabilities {
-    // The isolated live harness exercises new Core builds before a loader is
-    // offered to players. Never infer support from arbitrary installed mods.
-    #[cfg(test)]
-    if mc == "1.20.1"
-        && with_core
-        && ["forge", "fabric"]
-            .iter()
-            .any(|id| loader.eq_ignore_ascii_case(id))
-        && std::env::var_os("RDI_DM_LIVE_DIR").is_some()
-        && std::env::var("RDI_DM_LIVE_DEFAULT").as_deref() == Ok("1")
-    {
-        return Capabilities {
-            join: true,
-            host: true,
-            takeover: true,
-            layout: Some("1.20.1"),
-        };
+    if !with_core {
+        return Capabilities::default();
     }
-    if with_core && mc == "1.21.1" && loader.eq_ignore_ascii_case("neoforge") {
-        Capabilities {
-            join: true,
-            host: true,
-            takeover: true,
-            layout: Some("1.21.1"),
-        }
-    } else {
-        Capabilities::default()
+    let layout = match (mc, loader.to_ascii_lowercase().as_str()) {
+        ("1.20.1", "forge" | "fabric") => "1.20.1",
+        ("1.21.1", "neoforge") => "1.21.1",
+        _ => return Capabilities::default(),
+    };
+    Capabilities {
+        join: true,
+        host: true,
+        takeover: true,
+        layout: Some(layout),
     }
 }
 
@@ -68,11 +58,20 @@ mod tests {
         let supported = for_game("1.21.1", "NeoForge", true);
         assert!(supported.join && supported.host && supported.takeover);
         assert_eq!(supported.layout, Some("1.21.1"));
+        assert!(!supported.requires_launcher());
+        for loader in ["Forge", "forge", "Fabric", "fabric"] {
+            let supported = for_game("1.20.1", loader, true);
+            assert!(supported.join && supported.host && supported.takeover);
+            assert_eq!(supported.layout, Some("1.20.1"));
+            assert!(supported.requires_launcher());
+            assert_eq!(for_game("1.20.1", loader, false), Capabilities::default());
+        }
         for (mc, loader, core) in [
             ("1.21.1", "NeoForge", false),
             ("1.21.1", "Fabric", true),
-            ("1.20.1", "Forge", true),
-            ("1.20.1", "Fabric", true),
+            ("1.20.1", "NeoForge", true),
+            ("1.21.1", "Forge", true),
+            ("1.7.10", "forge", true),
             ("26.1", "NeoForge", true),
         ] {
             assert_eq!(for_game(mc, loader, core), Capabilities::default());

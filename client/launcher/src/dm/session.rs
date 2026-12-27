@@ -392,6 +392,10 @@ impl Session {
             );
             return Ok(active.negotiated.clone());
         }
+        ensure!(
+            !self.local.requires_launcher() || (self.managed() && self.identity.launcher_tunnel),
+            "Minecraft 1.20.1的DM房间需要启动器管理存档和隧道"
+        );
         let offered = |name| request.capabilities.iter().any(|op| op == name);
         let same_layout = self.local.layout == Some(request.layout.as_str());
         let mut ops = Vec::new();
@@ -1053,6 +1057,22 @@ mod tests {
         let mut attach = sample()["attach"].clone();
         attach["capabilities"] = json!(["join", "host", "takeover", "launcherWriter"]);
         (dm, attach)
+    }
+
+    #[tokio::test]
+    async fn minecraft_1201_rejects_game_writer_and_partial_launcher_modes() {
+        for loader in ["forge", "Fabric"] {
+            let mut dm = session();
+            Arc::get_mut(&mut dm).unwrap().local = capabilities::for_game("1.20.1", loader, true);
+            let mut offer = sample()["attach"].clone();
+            offer["layout"] = json!("1.20.1");
+            assert!(call(&dm, "dm.attach", &offer).await.is_err());
+            assert!(!dm.attached());
+            Arc::get_mut(&mut dm).unwrap().identity.managed = true;
+            offer["capabilities"] = json!(["join", "host", "takeover", "launcherWriter"]);
+            assert!(call(&dm, "dm.attach", &offer).await.is_err());
+            assert!(!dm.attached());
+        }
     }
 
     #[tokio::test]
