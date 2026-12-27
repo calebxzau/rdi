@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-migration = ["dep:mongodb", "dep:tokio", "dep:futures-util"]
+migration = ["dep:mongodb", "dep:tokio", "dep:futures-util", "dep:serde", "dep:toml"]
 
 [[bin]]
 name = "account-migration"
@@ -21,5 +21,7 @@ serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "json"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 mongodb = { version = "3", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+toml = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["macros","rt-multi-thread"], optional = true }

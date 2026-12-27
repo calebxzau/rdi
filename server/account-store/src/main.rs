@@ -1,5 +1,6 @@
 //! Offline migration. The operator freezes all source writes before --apply.
 //! Never print driver errors: PostgreSQL error details can include complete rows.
+mod config;
 mod source;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,11 +11,24 @@ use sqlx::{Connection, PgConnection, Row};
 use std::{
     collections::{HashMap, HashSet},
     env,
+    io::{self, Write},
+    path::Path,
 };
 use uuid::Uuid;
 
+const USAGE: &str = "用法  account-migration [--config 文件路径] <命令>
+默认读取程序同目录的 migration.toml。请先核对源库和目标库并备份。
+
+  check-config     只检查配置格式，不连接数据库
+  audit            只读预检账号、回执、引用和角色
+  migrate --apply  停写后执行，按提示输入目标PG库名，确认后只写PostgreSQL
+  verify           开放新写入前只读复核
+
+MongoDB原记录会保留。提交结果不明时先用 audit 检查，不能重复导入。";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    CheckConfig,
     Audit,
     Apply,
     Verify,
@@ -26,10 +40,11 @@ fn action(args: &[String]) -> Result<Action> {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["check-config"] => Ok(Action::CheckConfig),
         ["audit"] => Ok(Action::Audit),
         ["migrate", "--apply"] => Ok(Action::Apply),
         ["verify"] => Ok(Action::Verify),
-        _ => bail!("usage: account-migration audit | migrate --apply | verify"),
+        _ => bail!("{USAGE}"),
     }
 }
 
@@ -53,17 +68,22 @@ impl Roles {
             dm: name("ACCOUNT_DM_ROLE", "rdi_dm"),
             owner: name("ACCOUNT_OWNER_ROLE", "rdi_account_owner"),
         };
+        roles.validate()?;
+        Ok(roles)
+    }
+
+    fn validate(&self) -> Result<()> {
         let mut unique = HashSet::new();
-        for r in roles.all() {
+        for r in self.all() {
             ensure!(
                 !r.is_empty()
                     && r.len() <= 63
                     && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && unique.insert(r),
-                "invalid or duplicate role"
+                "请核对 legacy_role、dm_role 和 owner_role，三者须不同且只能包含字母、数字和下划线"
             );
         }
-        Ok(roles)
+        Ok(())
     }
     fn all(&self) -> [&str; 3] {
         [&self.legacy, &self.dm, &self.owner]
@@ -76,18 +96,44 @@ impl Roles {
         script
     }
 
-    async fn check(&self, c: &mut PgConnection, final_state: bool) -> Result<()> {
+    async fn check(
+        &self,
+        c: &mut PgConnection,
+        final_state: bool,
+        missing_owner: Option<Action>,
+    ) -> Result<()> {
         for role in self.all() {
-            let (login, admin): (bool, bool) = sqlx::query_as(
+            let attrs: Option<(bool, bool)> = sqlx::query_as(
                 "SELECT rolcanlogin, rolsuper OR rolcreaterole OR rolbypassrls FROM pg_roles WHERE rolname=$1",
             )
             .bind(role)
             .fetch_optional(&mut *c)
-            .await?
-            .with_context(|| format!("missing role {role}"))?;
+            .await?;
+            let Some((login, admin)) = attrs else {
+                ensure!(
+                    !final_state && role == self.owner && missing_owner.is_some(),
+                    "PG角色 {role} 不存在，请核对角色名或先准备该角色"
+                );
+                let can_create: bool = sqlx::query_scalar(
+                    "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname=current_user",
+                )
+                .fetch_one(&mut *c)
+                .await?;
+                ensure!(can_create, "请由PG管理员预先创建NOLOGIN表主 {role}");
+                if missing_owner == Some(Action::Apply) {
+                    // Role names have already passed the same allowlist as finalize.sql.
+                    sqlx::query(&format!(r#"CREATE ROLE "{role}" NOLOGIN"#))
+                        .execute(&mut *c)
+                        .await?;
+                    println!("已在迁移事务内创建NOLOGIN表主 {role}");
+                } else {
+                    println!("正式迁移时将创建NOLOGIN表主 {role}");
+                }
+                continue;
+            };
             ensure!(
                 !admin && login == (role != self.owner),
-                "invalid role attributes for {role}"
+                "PG角色 {role} 权限不符，两个服务应使用普通LOGIN角色，表主应为NOLOGIN，管理员只用于迁移连接"
             );
             if role == self.owner {
                 continue;
@@ -98,8 +144,8 @@ impl Roles {
                 &self.dm
             };
             let inherits: bool = sqlx::query_scalar(
-                "SELECT pg_has_role($1::name,$2::name,'MEMBER')
-                     OR pg_has_role($1::name,$3::name,'MEMBER')",
+                "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname IN ($2::name,$3::name)
+                    AND pg_has_role($1::name,oid,'MEMBER'))",
             )
             .bind(role)
             .bind(&self.owner)
@@ -309,32 +355,74 @@ async fn upsert(c: &mut PgConnection, a: &Account, key: &PasswordCipher) -> Resu
     Ok(())
 }
 
-async fn run() -> Result<()> {
-    let action = action(&env::args().skip(1).collect::<Vec<_>>())?;
-    if action == Action::Apply {
+fn confirm_apply(settings: &config::Settings) -> Result<()> {
+    if !settings.from_file {
         ensure!(
             required("ACCOUNT_WRITES_FROZEN")? == "yes",
             "freeze source, mirror and inbox first"
         );
+        return Ok(());
     }
-    let roles = Roles::load()?;
-    let secret = required("ACCOUNT_PASSWORD_KEY")?;
-    let db = if env::var("ACCOUNT_EMPTY_SOURCE").as_deref() == Ok("yes") {
-        ensure!(
-            env::var_os("ACCOUNT_MONGO_URI").is_none(),
-            "unset ACCOUNT_MONGO_URI for empty initialization"
+    eprintln!("请确认已完成备份、暂停账号写入和收信，并停止旧镜像同步。");
+    eprint!(
+        "确认写入 PostgreSQL {}:{}/{}，请输入目标库名，直接回车取消 > ",
+        settings.pg.get_host(),
+        settings.pg.get_port(),
+        settings.database
+    );
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    ensure!(
+        answer.trim_end_matches(['\r', '\n']) == settings.database,
+        "未确认目标库，迁移已取消"
+    );
+    Ok(())
+}
+
+async fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [help] if help == "-h" || help == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (path, args) = match args.as_slice() {
+        [flag, path, tail @ ..] if flag == "--config" => (Some(Path::new(path)), tail),
+        args => (None, args),
+    };
+    let action = action(args)?;
+    let settings = config::Settings::load(path).await?;
+    if action == Action::CheckConfig {
+        println!("配置格式检查通过，尚未连接数据库。请运行 audit 核对数据库和权限。");
+        return Ok(());
+    }
+    if settings.from_file
+        && let Some(mongo) = &settings.mongo
+    {
+        println!(
+            "源 MongoDB {}/{}  →  目标 PostgreSQL {}:{}/{}",
+            mongo.hosts[0],
+            mongo.default_database.as_deref().unwrap_or_default(),
+            settings.pg.get_host(),
+            settings.pg.get_port(),
+            settings.database
         );
-        None
-    } else {
-        Some(
-            Client::with_uri_str(required("ACCOUNT_MONGO_URI")?)
-                .await
+    }
+    if action == Action::Apply {
+        confirm_apply(&settings)?;
+    }
+    let roles = settings.roles;
+    let secret = settings.password_key;
+    let db = settings
+        .mongo
+        .map(|options| -> Result<_> {
+            Client::with_options(options)
                 .context("invalid MongoDB configuration")?
                 .default_database()
-                .context("set database name in ACCOUNT_MONGO_URI")?,
-        )
-    };
-    let mut pg = PgConnection::connect(&required("ACCOUNT_DATABASE_URL")?)
+                .context("missing MongoDB database name")
+        })
+        .transpose()?;
+    let mut pg = PgConnection::connect_with(&settings.pg)
         .await
         .context("PostgreSQL connection failed")?;
     let mut tx = pg.begin().await?;
@@ -357,10 +445,7 @@ async fn run() -> Result<()> {
     let name: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&mut *tx)
         .await?;
-    ensure!(
-        name == required("ACCOUNT_DATABASE_NAME")?,
-        "unexpected PostgreSQL database"
-    );
+    ensure!(name == settings.database, "unexpected PostgreSQL database");
     let migrated = upgraded(&mut tx).await?;
     println!(
         "mongo={} postgres={name} upgraded={migrated} read_only={}",
@@ -375,7 +460,9 @@ async fn run() -> Result<()> {
         action != Action::Verify || migrated,
         "target not yet upgraded"
     );
-    roles.check(&mut tx, migrated).await?;
+    roles
+        .check(&mut tx, migrated, settings.create_owner.then_some(action))
+        .await?;
     let source = match &db {
         Some(db) => Snapshot::read(db)
             .await
@@ -406,7 +493,7 @@ async fn run() -> Result<()> {
             .execute(&mut *tx)
             .await
             .context("account grants failed")?;
-        roles.check(&mut tx, true).await?;
+        roles.check(&mut tx, true, None).await?;
         let check = PasswordCipher::load_on(&mut tx, &secret).await?;
         compare(&mut tx, &source, Some(&check)).await?;
         if let Some(db) = &db {
@@ -419,6 +506,13 @@ async fn run() -> Result<()> {
     tx.commit()
         .await
         .context("commit result uncertain; check schema and verify before retry")?;
+    match action {
+        Action::Audit if migrated => println!("目标库已升级，请核实切换状态，勿重复迁移。"),
+        Action::Audit => println!("预检通过。请核对库名及差异，备份并停写后再迁移。"),
+        Action::Apply => println!("PG迁移已提交。请保持停写并立即执行 verify。"),
+        Action::Verify => println!("复核通过，账号和回执均与冻结来源匹配。"),
+        Action::CheckConfig => unreachable!(),
+    }
     Ok(())
 }
 
@@ -428,12 +522,20 @@ async fn main() -> std::process::ExitCode {
     if let Err(e) = run().await {
         // Avoid leaking database-provided row values, URIs or query arguments.
         if let Some(sqlx::Error::Database(db)) = e.downcast_ref::<sqlx::Error>() {
+            let code = db.code();
+            let hint = match code.as_deref() {
+                Some("28P01" | "28000") => "请核对PG用户名、密码及登录权限",
+                Some("3D000") => "请核对PG目标库名",
+                Some("42501") => "请检查PG迁移用户的授权和表所有权",
+                Some("42P01") => "请检查目标库是否已建立账号镜像表",
+                _ => "请核对PG连接、表结构及权限",
+            };
             eprintln!(
-                "database operation failed SQLSTATE={}",
-                db.code().unwrap_or_default()
+                "PostgreSQL操作失败，SQLSTATE={}。{hint}",
+                code.as_deref().unwrap_or("unknown")
             );
         } else if e.is::<mongodb::error::Error>() {
-            eprintln!("MongoDB operation failed");
+            eprintln!("MongoDB操作失败，请核对地址、源库名、账号、密码、auth_source和读取权限");
         } else if e.is::<sqlx::Error>() {
             eprintln!("PostgreSQL operation failed");
         } else {

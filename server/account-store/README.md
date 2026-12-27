@@ -2,6 +2,12 @@
 
 本目录的库由dm-master和离线工具共用。只有启用`migration`特性才会编译MongoDB客户端。服务启动只读取密钥元数据，不能创建盐、运行导入或恢复旧密码。详细切换顺序见[迁移计划](../../plans/account-migration.md)。
 
+## 使用预编译程序和TOML
+
+参见[随包操作说明](QUICKSTART.md)。将[配置模板](migration.example.toml)保存到可执行文件旁，命名为`migration.toml`。发布包已经放好该文件。填入原始密码，工具直接使用驱动的连接选项，无需拼接或编码URL。
+
+默认按可执行文件位置查找配置，与当前工作目录无关。也可运行`./account-migration --config /path/to/migration.toml audit`。显式路径读取失败或文件内容有误时停止。TOML模式忽略`ACCOUNT_*`变量，正式写入前需要输入目标PG库名确认已停写。只有省略`--config`、程序旁没有配置且设置了`ACCOUNT_DATABASE_URL`时才使用下面的环境变量模式。
+
 ## 准备
 
 先备份MongoDB、PostgreSQL和独立保管的密钥配置。在隔离环境验证可恢复。只对预期的目标数据库操作。现有库保留Flyway历史，不能重跑V1。空库先用旧Master的Flyway建立基础表，单独演练也可加载[V1](../master/src/main/resources/db/migration/V1__create_account_schema.sql)。不要让单独加载V1的测试库接入自动执行Flyway的服务。
@@ -10,7 +16,9 @@ dm-master的房间和账号业务共用一个LOGIN角色（默认`rdi_dm`）和�
 
 先按[启动授权](../dm-deploy/grant-startup.sql)准备DM业务表权限。账号读写权限由[离线迁移事务](finalize.sql)授予。迁移工具和dm-master启用账号服务时共用[权限检查](check-dm-role.sql)。迁移连接需具备锁表、DDL、转移所有权、授权及读取所有账号外键引用表的权限。不要把迁移连接交给常驻进程。
 
-通过受限的运行环境传入以下变量，不把连接串和口令写入命令行、仓库或日志。
+## 兼容原环境变量方式
+
+通过受限的运行环境传入以下变量，不把连接串和口令写入命令行、仓库或日志。此模式需预先创建NOLOGIN表主。
 
 |变量|用途|
 |---|---|
@@ -22,7 +30,7 @@ dm-master的房间和账号业务共用一个LOGIN角色（默认`rdi_dm`）和�
 |`ACCOUNT_WRITES_FROZEN`|只在已停账号写入、旧镜像、收件任务和相关业务，并核实来源不再变化后为apply设为`yes`|
 |`ACCOUNT_EMPTY_SOURCE`|仅初始化空库时设为`yes`并取消`ACCOUNT_MONGO_URI`。任何目标账号均会阻断初始化。核验空库时保持相同设置|
 
-## 顺序与恢复
+## 从源码构建及使用环境变量迁移
 
 在本目录运行。以下命令分阶段执行，先检查预检报告，再冻结来源并设置冻结标志。
 
