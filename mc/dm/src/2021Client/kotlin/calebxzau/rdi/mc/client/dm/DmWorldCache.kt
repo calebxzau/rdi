@@ -3,8 +3,6 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.*
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
@@ -209,12 +207,12 @@ internal class DmWorldCache(
                 (total + missing <= 2L shl 30 && used + missing <= 512L shl 20))
         fun removeLevelPlayer(worldRoot: Path): Result<Unit> = runCatching {
             for (file in listOf("level.dat", "level.dat_old").map(worldRoot::resolve).filter(Files::isRegularFile)) {
-                val tag = NbtIo.readCompressed(file, NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES))
+                val tag = DmNbtIo.readCompressed(file, DmWorldDataCapture.MAX_LEVEL_DATA_BYTES)
                 val data = tag.get("Data")
                 require(data is CompoundTag) { "${file.fileName}的Data不是NBT复合标签" }
                 if (data.contains("Player")) {
                     data.remove("Player")
-                    NbtIo.writeCompressed(tag, file)
+                    DmNbtIo.writeCompressed(tag, file)
                 }
             }
         }

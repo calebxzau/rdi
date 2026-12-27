@@ -1,7 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
 import net.minecraft.nbt.NbtIo
 import java.io.OutputStream
 import java.io.File
@@ -437,10 +436,7 @@ object DmWorldDataCapture {
         digest: MessageDigest,
         limits: DmWorldSnapshotLimits?,
     ): Long {
-        val tag = NbtIo.readCompressed(
-            source,
-            NbtAccounter.create(minOf(MAX_LEVEL_DATA_BYTES, limits?.maxNbtBytes ?: MAX_LEVEL_DATA_BYTES)),
-        )
+        val tag = DmNbtIo.readCompressed(source, minOf(MAX_LEVEL_DATA_BYTES, limits?.maxNbtBytes ?: MAX_LEVEL_DATA_BYTES))
         val data = tag.get("Data")
         require(data is CompoundTag) { "${source.fileName}的Data不是NBT复合标签" }
         data.remove("Player")

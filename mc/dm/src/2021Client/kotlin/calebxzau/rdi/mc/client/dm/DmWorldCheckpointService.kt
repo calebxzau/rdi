@@ -3,19 +3,17 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.dm.v3.*
-import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkService
 import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.client.Minecraft
-import net.minecraft.client.gui.components.toasts.SystemToast
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
+import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.storage.LevelResource
-import net.neoforged.neoforge.event.tick.ServerTickEvent
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
@@ -246,7 +244,7 @@ object DmWorldCheckpointService {
             // Let the previous upload settle before building the final archive.
             while ((current.running != null || current.recovering) && System.nanoTime() < deadline) Thread.sleep(50)
             check(current.running == null && !current.recovering) { "上次同步尚未完成" }
-            val saveTasks = AccessorIOUtilities.`rdi$getSaveDataTasks`()
+            val saveTasks = DmSaveTasks.pending(owner)
             val keep = current.finalKeep
             val result = current.session.health.finalResult(saveTasks, deadline, keep)
             check(result == FinalSaveResult.Success) { "最终保存失败，保留上次同步的世界 ($result)" }
@@ -275,14 +273,10 @@ object DmWorldCheckpointService {
             }.onFailure { logger.warn("Cannot mark failed DM save", it) }
             logger.error("The final DM checkpoint for {} failed", current.hostId, error)
             DmIpc.failure(current.ipc, error.message ?: "最终存档同步失败")
-            val client = Minecraft.getInstance()
-            client.execute {
-                SystemToast.add(
-                    client.toasts, SystemToast.SystemToastId.WORLD_ACCESS_FAILURE,
-                    Component.literal("房间退出存档同步未确认"),
-                    Component.literal("请保留本地世界，重新开房前核对存档进度"),
-                )
-            }
+            showDmWorldSaveFailure(
+                Component.literal("房间退出存档同步未确认"),
+                Component.literal("请保留本地世界，重新开房前核对存档进度"),
+            )
         } finally {
             DmIpc.progress("finished", outcome)
             stop(owner)
@@ -325,9 +319,9 @@ object DmWorldCheckpointService {
         return keep
     }
 
-    fun onServerTickPost(event: ServerTickEvent.Post) {
+    fun onServerTickPost(server: MinecraftServer) {
         val current = binding ?: return
-        if (current.paused || event.server !== current.owner || current.owner.isStopped || current.session.health.stopping) return
+        if (current.paused || server !== current.owner || current.owner.isStopped || current.session.health.stopping) return
         val prep = current.preparation
         if (current.invalidateTerrain.getAndSet(false)) prep?.cache?.clear()
         if (current.running != null || current.recovering) return

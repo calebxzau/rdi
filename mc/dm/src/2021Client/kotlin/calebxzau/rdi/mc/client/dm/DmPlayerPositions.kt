@@ -2,8 +2,6 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import net.minecraft.nbt.Tag
 import net.minecraft.server.level.ServerPlayer
 import org.slf4j.LoggerFactory
@@ -24,7 +22,7 @@ class DmPlayerPositions {
         Files.list(directory).use { files ->
             files.filter { it.fileName.toString().endsWith(".dat") }.forEach { file ->
                 val id = runCatching { UUID.fromString(file.fileName.toString().removeSuffix(".dat")) }.getOrNull() ?: return@forEach
-                runCatching { NbtIo.readCompressed(file, NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES)) }
+                runCatching { DmNbtIo.readCompressed(file, DmWorldDataCapture.MAX_LEVEL_DATA_BYTES) }
                     .onSuccess { tag -> chunkOf(tag)?.let { chunks.putIfAbsent(id, it); loaded++ } }
                     .onFailure { error -> logger.warn("Failed to read the position of DM player {}", id, error) }
             }
