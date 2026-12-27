@@ -154,6 +154,25 @@ fn patches_cover_distinct_contents_beyond_three_releases() {
 }
 
 #[test]
+fn corrupt_parallel_base_leaves_no_candidate_or_partial_patch() -> Result<()> {
+    let dir = TempDir::new("bad-base");
+    let mirror = dir.0.join("launcher");
+    for n in 0..3 {
+        publish(&package(&dir.0, &format!("6.8.{n}"), launcher(n), b"catalog"), &mirror, KEEP_VERSIONS)?;
+    }
+    let base = sha1_hex(&launcher(1));
+    std::fs::write(mirror.join(BLOBS_DIR).join(format!("{base}.zst")), b"broken")?;
+    let pkg = package(&dir.0, "6.8.3", launcher(3), b"catalog");
+    let before = snapshot(&dir.0);
+    let out = dir.0.join("prepared");
+    let err = prepare(&pkg, &pack::verify(&pkg)?, &mirror, &out, Platform::WindowsX64, "6.8.3").unwrap_err();
+    assert!(format!("{err:#}").contains(&base));
+    assert!(!out.exists());
+    assert_eq!(snapshot(&dir.0), before);
+    Ok(())
+}
+
+#[test]
 fn retention_archives_old_versions_and_unreferenced_files() {
     let dir = TempDir::new("retain");
     let mirror = dir.0.join("launcher");

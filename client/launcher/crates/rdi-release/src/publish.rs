@@ -12,6 +12,7 @@
 //! Every file is written to a temporary name and renamed; `latest.txt` comes last, so a mirror
 //! synced halfway never offers a release whose files are missing. Nothing is ever deleted.
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use rdi_update_format::{
     HashingWriter, INSTALLED_PATH, Installed, InstalledFile, MANIFEST_SCHEMA, Manifest, ManifestFile, PATCH_BASES,
     PATCH_KEEP_RATIO, Patch, Platform, compare_versions, decode_blob, decode_patch, encode_blob, encode_patch, is_sha1,
@@ -189,42 +190,55 @@ fn make_patches(
             }
         }
     }
-    let limit = (zst_size as f64 * PATCH_KEEP_RATIO) as u64;
+    // Each encoder holds a decoded base and its own level-19 zstd workspace.
+    // The target is shared, and deduplication above gives each job a distinct output path.
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(bases.len());
+    let make = |base: &str| make_patch(mirror, out, file, target, zst_size, base);
+    let outcomes: Vec<PatchOutcome> = if workers > 1 {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+        pool.install(|| bases.par_iter().copied().map(make).collect::<Result<Vec<_>>>())?
+    } else {
+        bases.iter().copied().map(make).collect::<Result<_>>()?
+    };
+
+    // Preserve newest-first order regardless of which worker finished first.
     let mut patches = vec![];
-    for base in bases {
-        let mut note = |outcome| notes.push(PatchNote { path: file.path.clone(), from: base.to_owned(), outcome });
-        let rel = PathBuf::from(PATCHES_DIR).join(format!("{base}-{}.zst", file.sha1));
-        let path = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
-        if path.is_file() {
-            let size = std::fs::metadata(&path)?.len();
-            if size < limit {
-                patches.push(Patch { from: base.to_owned(), size });
-                note(PatchOutcome::Reused(size));
-            } else {
-                note(PatchOutcome::TooLarge { patch: size, blob: zst_size });
-            }
-            continue;
+    for (base, outcome) in bases.into_iter().zip(outcomes) {
+        if let PatchOutcome::Made(size) | PatchOutcome::Reused(size) = outcome {
+            patches.push(Patch { from: base.to_owned(), size });
         }
-        let base_blob = mirror.join(BLOBS_DIR).join(format!("{base}.zst"));
-        if !base_blob.is_file() {
-            note(PatchOutcome::BaseMissing);
-            continue;
-        }
-        let mut base_bytes = Vec::new();
-        decode_blob(File::open(&base_blob)?, &mut base_bytes).with_context(|| format!("解压{}失败", base_blob.display()))?;
-        ensure!(sha1_hex(&base_bytes) == base, "{}的内容与文件名不符", base_blob.display());
-        let patch = encode_patch(&base_bytes, target, Vec::new())?;
-        let size = patch.len() as u64;
-        if size >= limit {
-            note(PatchOutcome::TooLarge { patch: size, blob: zst_size });
-            continue;
-        }
-        // The candidate check decodes every patch, including reused ones.
-        write_atomic(&path, |out| out.write_all(&patch))?;
-        patches.push(Patch { from: base.to_owned(), size });
-        note(PatchOutcome::Made(size));
+        notes.push(PatchNote { path: file.path.clone(), from: base.to_owned(), outcome });
     }
     Ok(patches)
+}
+
+fn make_patch(mirror: &Path, out: &Path, file: &InstalledFile, target: &[u8], zst_size: u64, base: &str) -> Result<PatchOutcome> {
+    let limit = (zst_size as f64 * PATCH_KEEP_RATIO) as u64;
+    let rel = PathBuf::from(PATCHES_DIR).join(format!("{base}-{}.zst", file.sha1));
+    let path = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
+    if path.is_file() {
+        let size = std::fs::metadata(&path)?.len();
+        return Ok(if size < limit {
+            PatchOutcome::Reused(size)
+        } else {
+            PatchOutcome::TooLarge { patch: size, blob: zst_size }
+        });
+    }
+    let base_blob = mirror.join(BLOBS_DIR).join(format!("{base}.zst"));
+    if !base_blob.is_file() {
+        return Ok(PatchOutcome::BaseMissing);
+    }
+    let mut base_bytes = Vec::new();
+    decode_blob(File::open(&base_blob)?, &mut base_bytes).with_context(|| format!("解压{}失败", base_blob.display()))?;
+    ensure!(sha1_hex(&base_bytes) == base, "{}的内容与文件名不符", base_blob.display());
+    let patch = encode_patch(&base_bytes, target, Vec::new())?;
+    let size = patch.len() as u64;
+    if size >= limit {
+        return Ok(PatchOutcome::TooLarge { patch: size, blob: zst_size });
+    }
+    // The candidate check decodes every patch, including reused ones.
+    write_atomic(&path, |out| out.write_all(&patch))?;
+    Ok(PatchOutcome::Made(size))
 }
 
 /// Every `<version>.json` of a platform folder, newest first.

@@ -4717,6 +4717,7 @@ name = "rdi-release"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rayon",
  "rdi-update-format",
  "serde",
  "serde_json",
