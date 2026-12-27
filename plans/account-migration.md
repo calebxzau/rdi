@@ -11,7 +11,7 @@
 | 决定 | 原因和代价 |
 |---|---|
 | 在Rust的dm-master内设账号和认证模块，PostgreSQL的`public.account`为唯一账号主表 | DM已有数据库、账号外键、HTTPS和玩家路由。复用同一服务可消除旧Master对登录和签票的依赖，少维护一个进程。切换后PostgreSQL故障会影响登录 |
-| dm-master的房间与账号业务共用一个PostgreSQL登录角色和连接池 | 两个模块在同一进程，按当前规模只维护一份数据库凭据。房间模块也具有账号读写权限，旧Master继续使用独立的受限身份 |
+| 旧Master、dm-master和迁移工具共用现有PG账号`rdi` | 沿用小型部署中的账号、原库和表所有权，减少切换步骤。旧Master在应用层只读，运行时由dm-master写账号并签发JWT |
 | 老账号保留ObjectId末尾补零得到的UUID，新账号生成UUIDv7和同一秒的ObjectId | 游戏按UUID读取玩家数据。重发老UUID会把老玩家识别成新角色。新账号遵循项目UUIDv7约定，旧业务还能用ObjectId |
 | 映射存到`account.id`和`account.legacy_oid` | 一个账号只有一对永久ID。同一行写入、两列唯一，按任一ID都能查到另一端，避免另建映射表和双写 |
 | 舍弃`score`、`inviter`、`allowUploadModpack` | 三个字段已废弃。不迁移、不参与鉴权。沿用目前各业务的实际上传资格、作者及协作者规则 |
@@ -26,9 +26,9 @@
 | 启动器与Core配套更新，保留匿名更新通道和旧登录升级提示 | 旧客户端依赖登录响应回传密码和ObjectId推算UUID。玩家须能在无法登录时更新，旧Master无需继续签发JWT |
 | QQ邮件只收不发，dm-master接管回执。皮肤查询和写入一起迁移 | 沿用玩家主动发信、启动器查询结果的流程。旧Master停机时仍能注册、找回密码和显示游戏衣肤 |
 | 离线工具采用`audit → migrate --apply → verify` | 小规模系统优先在维护窗口内冻结写入、单事务切换。省去暂存表及断点恢复逻辑，实际耗时以本地演练为准 |
-| 切换后MongoDB旧账号集合只读保留30天，届时另行确认清理 | 留出核对和恢复时间。30天到期只触发复核，不自动删除。旧库从切换开始就会落后 |
+| 原地只读保留MongoDB旧账号和回执，不设删除期限 | 保留切换时的原始资料，便于历史核对。切换后的注册、改密和新回执只写PostgreSQL，MongoDB不再反映当前账号状态 |
 
-以下路由和字段名称、工具入口、密钥文件组织及分阶段发布方式为实施建议。实现时保持上述行为，接口变动同步更新调用方和测试向量。QQ回执的可查询期限暂按30天设计，与已确定的90天登录记录保留期及30天MongoDB只读观察期分别管理。
+以下路由和字段名称、工具入口、密钥文件组织及分阶段发布方式为实施建议。实现时保持上述行为，接口变动同步更新调用方和测试向量。PostgreSQL中QQ回执结果可查询30天，新登录记录保留90天。这两个期限都不适用于MongoDB旧数据。
 
 ## 2. 当前依赖与目标边界
 
@@ -98,7 +98,7 @@ Core ── 公开游戏档案与衣肤查询 ──▶ dm-master
 | `cloth.isSlim/skin/cape` | `is_slim/skin/cape` | 沿用[迁移解析](../server/account-store/src/source.rs)与[RAccount](../common/model/src/main/kotlin/calebxzhou/rdi/common/model/RAccount.kt)的默认衣肤和披风字符串`"null"`处理 |
 | `score/inviter/allowUploadModpack` | 无 | 已废弃。旧数据反序列化仍须能读，迁移结果和新接口均不带这些字段 |
 
-保留原账号ID直至所有旧引用退役。只有在V1、旧房间、站内信、备份目录、导入协议和历史恢复工具都不再依赖ObjectId之后，才另行评估删除`legacy_oid`。清理MongoDB账号集合不等于解除这些依赖。
+保留原账号ID直至所有旧引用退役。只有在V1、旧房间、站内信、备份目录、导入协议和历史恢复工具都不再依赖ObjectId之后，才另行评估删除`legacy_oid`。
 
 ### 3.3 PostgreSQL辅助表
 
@@ -116,7 +116,7 @@ Core ── 公开游戏档案与衣肤查询 ──▶ dm-master
 
 ### 4.1 服务端
 
-以下示例属于dm-master独享的`secrets.toml`。沿用现有[配置](../server/dm-deploy/config.example.toml)的`[auth]`命名，网关不接收数据库口令或账号密钥。这里的加密仅适用于服务端PostgreSQL的`account.pwd`。本机SQLite按[第6.1节](#61-本地账号迁移)明文保存。
+以下字段合并到[config.toml](../server/dm-deploy/config.example.toml)已有的`[auth]`段。这里的加密仅适用于服务端PostgreSQL的`account.pwd`。本机SQLite按[第6.1节](#61-本地账号迁移)明文保存。
 
 ```toml
 [auth]
@@ -133,20 +133,20 @@ access_token_minutes = 60
 
 ### 4.2 权限及迁移归属
 
-- **dm-master复用`rdi_dm`和同一连接池。** [启动授权脚本](../server/dm-deploy/grant-startup.sql)只授予DM建表、外键和资料查询所需权限。切换前不能读取旧镜像的密码。切换时[迁移事务](../server/account-store/finalize.sql)给同一角色授予账号查询、注册、可变字段更新、回执处理、登录记录写入和过期清理权限，对密钥元数据只读。运行角色不得改写两个ID、删除账号或变更账号表结构。迁移复核和启用账号服务时执行[同一权限检查](../server/account-store/check-dm-role.sql)。启用收件时另用相同凭据保持一条会话锁连接，避免锁返回连接池。
-- **所有权独立。** 迁移时检查实际表主，由具备权限的迁移角色执行`ALTER TABLE public.account OWNER TO rdi_account_owner`，辅助表同属该独立角色。运行角色不得为超级用户或能切换到所有者。[PostgreSQL所有者可重新授予权限](https://www.postgresql.org/docs/18/ddl-priv.html)，因此还需核查角色继承、`PUBLIC`、表级和列级授权，并用各运行身份实测。
-- **旧Master只读账号。** [PgAccountRepo](../server/master/src/main/kotlin/calebxzau/rdi/server/account/PgAccountRepo.kt)停止全列查询，按业务读取公开资料、双ID和绑定状态。QQ查找限于有权限的入口。保留其他业务表原有权限，不能通过镜像或辅助表读写密码。
-- **数据库配置只填一次。** dm-master从[主配置](../server/dm-deploy/config.example.toml)的`[database]`读取连接信息。[secrets.toml](../server/dm-deploy/secrets.example.toml)仅配置账号参数、密码密钥、JWT与DM票据密钥及可选IMAP凭据，删除旧的`[database]`段。[dm-config](../server/dm-config/src/lib.rs)允许网关使用省略整个`[database]`段的配置副本。按[部署说明](../server/dm-deploy/README.md)限制两个dm-master文件仅其服务身份可读，网关单独读取`gateway.toml`。
+- **默认沿用`rdi`。** 旧Master、dm-master和离线工具连接同一个已有PG库，账号表保持原所有权。工具在事务内创建辅助表、落实[数据约束](../server/account-store/finalize.sql)并补建缺失的[Modpack V2上传资格视图](../server/dm-deploy/shared-startup.sql)。不创建角色，不修改已有授权。迁移复核和dm-master启动时检查[运行所需的访问能力](../server/account-store/check-dm-role.sql)及密码密钥。房间与账号共用一个连接池，收件任务用相同凭据保持一条会话锁连接。
+- **旧Master在业务代码中只读账号。** [PgAccountRepo](../server/master/src/main/kotlin/calebxzau/rdi/server/account/PgAccountRepo.kt)只查询业务需要的资料、双ID和绑定状态。QQ查找限于有权限的入口。共用账号无法通过PG权限限制旧进程，切换前必须停掉旧账号写入、镜像和收件进程并阻止自动重启。只有dm-master执行签发和账号写入。
+- **保留原分角色部署。** 两个服务登录名不同时，沿用[分角色启动授权](../server/dm-deploy/grant-startup.sql)及[离线授权](../server/account-store/split-grants.sql)。独立NOLOGIN角色持有账号表和辅助表，旧Master只能读非密码列，dm-master不得改写两个ID、删除账号或修改密钥元数据。
+- **同机共用一份配置。** dm-master始终启动账号服务，从[config.toml](../server/dm-deploy/config.example.toml)读取数据库连接、密码密钥、JWT和DM票据密钥及可选IMAP凭据。启动前检查配置和密码校验记录，避免房间接口正常但登录路由缺失。网关同机时能读取该文件，按[部署说明](../server/dm-deploy/README.md)限制文件权限，异机部署时移除账号和数据库凭据。
 - [旧Master的Flyway](../server/master/src/main/kotlin/calebxzhou/rdi/master/infra/postgres/DatabaseProvider.kt)和[DM的SQLx](../server/dm-master/src/db.rs)都会自动迁移。保留已应用的历史和校验值。建议把账号表后续变更集中到显式执行、带版本记录的账号迁移步骤，由表所有者执行。旧Flyway停止演进账号表，继续维护它拥有的其他表。不要让常规启动触发账户主库切换、扫描MongoDB或重加密。
 - 现有库从Flyway建好的账号表升级。全新DM独立库先用同一账号基线和增量脚本初始化最终结构，再执行依赖`account(id)`的DM迁移。需要与旧Master共存的新库先应用其Flyway历史，不能二次建表。更新SQLx测试中仅加载V1和插入明文`testonly`的夹具。两种安装路径的最终字段、约束、索引、权限要一致。
 
 ### 4.3 预设存档并发控制
 
-[BaseWorldService.create](../server/master/src/main/kotlin/calebxzau/rdi/server/service/baseworld/BaseWorldService.kt)在生成地图及上传已有地图两条路径都调用`accounts.lock(ownerId)`。当前实现对账号行使用`SELECT … FOR UPDATE`，[需要该表至少一列的UPDATE权限](https://www.postgresql.org/docs/18/sql-select.html)。撤权之前把两条路径统一改成以下顺序。
+[BaseWorldService.create](../server/master/src/main/kotlin/calebxzau/rdi/server/service/baseworld/BaseWorldService.kt)在生成地图及上传已有地图两条路径都调用`accounts.lock(ownerId)`。旧实现对账号行使用`SELECT … FOR UPDATE`，[需要该表至少一列的UPDATE权限](https://www.postgresql.org/docs/18/sql-select.html)。两种部署都按以下顺序操作。
 
 1. 在创建地图模板的同一数据库事务里，先执行`SELECT pg_advisory_xact_lock(hashtextextended('baseworld:creator:' || $1::uuid::text, 0))`，参数为真实账号UUID。用固定前缀区分[DM建房锁](../server/dm-master/src/db.rs)的键，所有模板创建者都走同一套取锁逻辑。[事务级咨询锁](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS)随事务结束释放。
 2. 取得锁后用独立查询确认账号存在，再计数、检查普通玩家最多3个模板的限制并插入。保留现有管理员例外和失败后的目录清理。不得为取锁重新授予账号写权限。
-3. 以旧Master真实受限角色并发测试两种创建方式，确认同一普通玩家已有2个模板时最多再成功创建1个，其他玩家可以独立创建。测试回滚后可继续创建。
+3. 以旧Master实际登录账号并发测试两种创建方式，确认同一普通玩家已有2个模板时最多再成功创建1个，其他玩家可以独立创建。测试回滚后可继续创建。
 
 ## 5. 账号接口和签票
 
@@ -186,7 +186,7 @@ access_token_minutes = 60
 | 网关管理凭据、`X-DM-Session` | 保留现有独立校验 | 仅管理或已注册的托管会话，不可登录、改资料或发布整合包 |
 
 1. dm-master从同一行读取两个ID，签发含固定`iss`、明确`aud`、账号UUID字符串`sub`、`iat/exp`和`uid=legacy_oid`的JWT。受众包含两个Master，各自检查自己的受众。固定类型、算法和可信公钥集合，按配置内的`kid`选公钥。拒绝过期、签名不符、错误用途和主体不一致。客户端提交的身份字段不可覆盖认证主体。参考[RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html#section-3.12)。
-2. 旧Master保留路由的`authenticate("auth-jwt")`名称，改用Ktor自定义`AuthenticationProvider`和JDK的`Signature.getInstance("Ed25519")`验签，参考[DmJoinGate](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)。验签及声明校验都通过后生成`AccountPrincipal(uuid, legacyOid)`。[HttpUtils](../server/master/src/main/kotlin/calebxzhou/rdi/master/net/HttpUtils.kt)的`call.uid`继续返回ObjectId，另提供账号UUID。删除旧HS256签发、验签和共享密钥配置。公钥轮换可短期并存多个可信`kid`，私钥仅在dm-master。用Rust签发、Kotlin验证的固定向量覆盖轮换和错误输入。
+2. 旧Master保留路由的`authenticate("auth-jwt")`名称，改用Ktor自定义`AuthenticationProvider`和JDK的`Signature.getInstance("Ed25519")`验签，参考[DmJoinGate](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)。验签及声明校验都通过后生成`AccountPrincipal(uuid, legacyOid)`。[HttpUtils](../server/master/src/main/kotlin/calebxzhou/rdi/master/net/HttpUtils.kt)的`call.uid`继续返回ObjectId，另提供账号UUID。删除旧HS256签发、验签和共享密钥配置。公钥轮换可短期并存多个可信`kid`。旧Master只接收公钥，签发私钥保存在DM配置中。用Rust签发、Kotlin验证的固定向量覆盖轮换和错误输入。
 3. 保留[DM票据原始格式](../server/dm-master/src/account/keys.rs)及`v/kid/aud/sub/name/room/jti/iat/exp`语义。独立于JWT密钥。先将新票据公钥部署到所有验票端，包括[Core内置公钥](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/dm/DmJoinGate.kt)，再切签发端。旧票据自然过期并过完时钟容差后移除旧公钥。切换时禁用旧账号JWT，启动器主动重新登录。
 4. **日常改密与切库分开处理。** 切库时两个服务都拒绝原HS256账号JWT。此后改密或重置一经提交，旧密码立即无法登录或续登，已发出的新制JWT继续有效到原`exp`，不延长也不主动吊销。退出只清当前设备的会话。持有效JWT仍可按原权限修改资料和换票。DM票据和已有托管连接有独立的生命周期，不能把60分钟当作所有连接的失效上限。移除成员后进房仍检查实时权限。
 
@@ -195,7 +195,7 @@ access_token_minutes = 60
 沿用[启动器协议](../client/launcher/src/account/mail_op.rs)。玩家从QQ邮箱主动发送标题为`rdi-opr-<24位回执ID>`的邮件，启动器轮询`GET /receipt/{receiptId}`查看结果。dm-master只收信，不接SMTP，不发验证码或回复邮件。邮件正文沿用原有固定口令及编码，和数据库的`password_key`、JWT私钥各自独立。换数据库密钥不改变邮件协议。
 
 1. Rust端使用`async-imap`、`tokio-rustls`和`mail-parser`处理IMAP、TLS和MIME，微软资料校验另用`reqwest`。P2先用脱敏的QQ网页端及App版`.eml`样本验证多段邮件、纯文本、HTML、换行、Base64、Quoted-Printable、GBK和GB18030。不能正确解码时明确失败，禁止猜测密码内容。夹具只用合成账号和测试操作码。
-2. 仅一名消费者轮询。读取不提前标记已读，校验操作标题、可信的QQ发件来源、发件QQ与目标QQ一致，并仅接受`register`、`resetPwd`。正文能解密不能代替发件人校验。按[IMAP邮件标识规则](https://www.rfc-editor.org/rfc/rfc9051.html#section-2.3.1.1)记录收件邮箱及文件夹、UIDVALIDITY和UID，不能用邮件序号。回执ID另防同一操作重复投递。
+2. 仅一名消费者轮询。读取不提前标记已读，发件人身份认证交给邮箱服务商。dm-master校验操作标题、唯一的QQ邮箱发件地址、存在时的`Return-Path`与发件地址一致、发件QQ与目标QQ一致，并仅接受`register`、`resetPwd`。正文能解密不能代替发件人校验。按[IMAP邮件标识规则](https://www.rfc-editor.org/rfc/rfc9051.html#section-2.3.1.1)记录收件邮箱及文件夹、UIDVALIDITY和UID，不能用邮件序号。回执ID另防同一操作重复投递。
 3. 同一PostgreSQL事务内占用回执ID、执行账号写入、记录最终结果，提交后再将邮件标记为已读。沿用“注册完成”“密码重置完成”等[回执文案](../client/launcher/src/account_ui.rs)。确定的业务失败只提交失败回执，不提交部分账号变更。临时故障回滚并重试。标记已读失败后再收到相同邮件，只核对已提交结果并补标已读。检测到两个唯一键指向不同记录时停止该邮件的处理并报告。
 4. 旧收件任务在处理前先标记已读，旧回执不含IMAP防重键。切库时盘点在途邮件和已读未完成操作，导入仍需查询的结果及防重ID。不能确认是否已执行的改密请求先核对，不自动重放。旧收件任务彻底停止后才启用新任务。
 
@@ -280,12 +280,12 @@ access_token_minutes = 60
 | 阶段 | 交付内容 | 完成条件 |
 |---|---|---|
 | P0　冻结兼容合同 | 梳理所有账号读写、旧JWT使用者、隐式ID换算和凭据落盘点。先在common定义双ID资料、错误和测试向量，记录旧版样本及预期结果 | 同一批老账号向量在Kotlin与Rust往返一致。明确每个调用点需要哪种ID，列出真实版本和受影响的外部脚本 |
-| P1　迁移工具和数据库 | 实现主表升级、三张辅助表、服务端密钥校验、权限拆分及第9节三步工具。现有镜像保留到维护窗口 | 本地旧库升级与空库初始化均成功。中断后能识别事务结果。冲突场景不覆盖其他玩家 |
-| P2　dm-master账号服务 | 完成登录与90天记录、JWT与DM票据签发、注册、重置、绑定、资料、Yggdrasil、QQ收信与回执。补齐协议样本、独享配置和部署文档 | 无旧Master和MongoDB即可完成账号生命周期。历史DM票据样本及新签票据通过兼容性测试。dm-master验证新JWT并拒绝旧HS256，提供跨语言验签样本 |
+| P1　迁移工具和数据库 | 实现主表升级、三张辅助表、服务端密钥校验、共用与分角色部署及第9节三步工具。现有镜像保留到维护窗口 | 本地旧库升级与空库初始化均成功。中断后能识别事务结果。冲突场景不覆盖其他玩家 |
+| P2　dm-master账号服务 | 完成登录与90天记录、JWT与DM票据签发、注册、重置、绑定、资料、Yggdrasil、QQ收信与回执。补齐协议样本、单文件配置和部署文档 | 无旧Master和MongoDB即可完成账号生命周期。历史DM票据样本及新签票据通过兼容性测试。dm-master验证新JWT并拒绝旧HS256，提供跨语言验签样本 |
 | P3　兼容旧业务 | 旧Master只验签、只读账号，替换地图模板行锁，关闭镜像及旧账号写入。保留升级提示、匿名更新和崩溃报告。处理第7节服务端调用点 | Kotlin能验证P2签发的JWT，拒绝旧HS256，旧端不能签发账号JWT或DM票据。新老账号样本通过V1、旧房间、备份、导入、预设存档及站内信接口测试。禁用镜像不影响恢复任务 |
 | P4　启动器、IPC和Core | 本机账号明文迁入`data.db`，接入共享会话，完成双ID、缓存和MCP调整。游戏通过IPC取票，直连新皮肤接口，检查启动器与Core兼容性 | 多账号、升级、跨小时运行、进房和退出实测通过。不兼容的版本明确提示更新。关闭旧Master后已兼容的启动器仍能登录 |
 | P5　本地整体验收 | 使用与生产相同的权限结构和独立测试数据，走两遍完整迁移。分别演练旧Master停签后旧版升级、旧Master彻底停机时的DM操作，以及断电、网络异常和回滚 | 第10节逐项有记录。给出实测迁移耗时、所需维护窗口、不可用功能和恢复耗时，不能直接预估停机分钟数 |
-| P6　获批切换与观察 | 先准备可回退版本、公钥、配置和配套更新，再按第9节执行。观察期结束后复核清理范围 | 生产操作单独获批。账号写入方唯一，无身份错配和未解释差异。旧库只读保留30天，删除另行确认 |
+| P6　获批切换与观察 | 先准备可回退版本、公钥、配置和配套更新，再按第9节执行。切换后复核旧账号和回执保持只读 | 生产操作单独获批。账号写入方唯一，无身份错配和未解释差异。MongoDB旧数据原地保留 |
 
 ### 8.1 实施分工与集成
 
@@ -294,7 +294,7 @@ access_token_minutes = 60
 | 分支 | 范围 |
 |---|---|
 | `account-migration/integration` | 共享协议、账号表与权限、离线迁移工具、Rust存档映射、启动与IPC取票、旧服务停机时的本地安装记录核验、集成验证 |
-| `account-migration/auth` | dm-master账号服务、JWT与短期票据、QQ收信、微软验证、皮肤资料、独立配置、隔离迁移演练 |
+| `account-migration/auth` | dm-master账号服务、JWT与短期票据、QQ收信、微软验证、皮肤资料、单文件配置、隔离迁移演练 |
 | `account-migration/legacy` | 旧Master兼容、Kotlin存档映射、旧版更新入口、Core的IPC取票和皮肤地址 |
 | `account-migration/launcher` | 启动器账号、data.db、会话续登、路由、界面、MCP和缓存 |
 
@@ -304,7 +304,7 @@ access_token_minutes = 60
 
 ### 9.1 工具和报告
 
-离线工具[account-migration](../server/account-store/README.md)由迁移角色运行。与[现有dm-master migrate](../server/dm-master/src/main.rs)的DM表迁移分开。MongoDB驱动和来源凭据只供离线工具使用，源端只读，目标端复用dm-master的加解密实现。空库初始化使用同一工具，显式设置`ACCOUNT_EMPTY_SOURCE=yes`，任何已存在的目标账号均会阻止初始化。
+离线工具[account-migration](../server/account-store/README.md)默认沿用原PG账号和库名。与[现有dm-master migrate](../server/dm-master/src/main.rs)的DM表迁移分开。MongoDB驱动和来源凭据只供离线工具使用，源端只读，目标端复用dm-master的加解密实现。空库初始化使用同一工具，显式设置`ACCOUNT_EMPTY_SOURCE=yes`，任何已存在的目标账号均会阻止初始化。
 
 **只保留三步。** 预检不写库。维护窗口内冻结全部账号写入，重新读取完整来源，在单个PostgreSQL事务中完成变更及提交前校验。提交后独立复核。无需持久化中间账号副本、增量合并或维护批次状态机。事务只覆盖PostgreSQL，MongoDB与邮箱的一致性依赖冻结写入、停收件和最终核对。
 
@@ -328,11 +328,11 @@ access_token_minutes = 60
 1. **备齐配套版本。** 核实两个Master、网关、启动器、Core及回退包的版本和公钥兼容矩阵。预先备好第6.4节的公开更新文件和旧登录提示，停签前核对匿名下载和哈希。在维护结束前不开放新认证。安排活跃游戏完成保存和退出，记录未完成的上传、邮件和托管会话。切换前再次备份账号相关数据及配置。
 2. **冻结旧写入。** 暂停注册、登录、旧JWT及DM票据签发、改名、换QQ、改密、重置、绑定、衣肤修改、邮件消费及其他账号管理任务，等待在途请求完成。旧登录校验也会入镜像队列，不能只封注册和改密。按第5.3节确认旧消费者已停、在途邮件有记录。保留匿名更新服务。
 3. **完成最后同步。** 等待镜像队列重试完成，强制全量扫描，检查冲突和失败明细。停掉全部旧镜像写入者并阻止自动重启。记录最后一次成功写入，保留冻结快照和原权限清单。重跑`audit`，再次完整核对来源、映射、字段、引用和回执。残留任务、在途写入、未解释差异或备份不可恢复均阻止提交。
-4. **执行`migrate --apply`。** 确认冻结持续有效，取得专用迁移锁后再次核对目标结构版本。在同一PostgreSQL事务中建立辅助表及密钥校验记录，导入需保留的回执，新增并填充`legacy_oid`，替换明文长度约束，按原UUID更新或插入资料和密文。落实唯一、非空、格式约束、表所有权和授权，写入`account_crypto_meta.schema_version`。提交前逐行核对两个ID、资料、解密结果、回执和既有外键引用，任一失败全部回滚。不得把混有明文与密文的表开放给运行服务。
-5. **执行只读`verify`。** 保持账号写入和收信关闭，对照冻结快照确认映射、字段、密码及回执无未解释差异。检查密钥校验、受限角色、旧签发入口关闭和匿名更新可达性。若提交时断线，重连后先核实原事务已经结束，再查结构版本、字段、约束和校验记录。已提交就复核，确认回滚且仍冻结才允许重跑，结果不明则停在维护状态。
-6. **开放新服务。** 确认旧Master没有签发密钥、账号写权限或镜像启动入口。检查启动器、Core及旧更新入口版本一致，启用dm-master认证和唯一账号写入口，恢复单一邮件消费者。旧版明确提示更新。记录开放时刻与首次新写入，监控登录错误、票据失败、映射缺失、邮件积压、旧接口调用和DM进房失败。仅观察已授权的实际流量，生产不建测试账号或房间。
+4. **执行`migrate --apply`。** 确认冻结持续有效，取得专用迁移锁后再次核对目标结构版本。在同一PostgreSQL事务中建立辅助表及密钥校验记录，导入需保留的回执，新增并填充`legacy_oid`，替换明文长度约束，按原UUID更新或插入资料和密文。落实唯一、非空和格式约束，仅分角色部署调整表所有权和授权，写入`account_crypto_meta.schema_version`。提交前逐行核对两个ID、资料、解密结果、回执和既有外键引用，任一失败全部回滚。不得把混有明文与密文的表开放给运行服务。
+5. **执行只读`verify`。** 保持账号写入和收信关闭，对照冻结快照确认映射、字段、密码及回执无未解释差异。检查密钥校验、服务账号可用性、旧签发入口关闭和匿名更新可达性。若提交时断线，重连后先核实原事务已经结束，再查结构版本、字段、约束和校验记录。已提交就复核，确认回滚且仍冻结才允许重跑，结果不明则停在维护状态。
+6. **开放新服务。** 确认旧Master没有签发密钥、账号写入逻辑或镜像启动入口。检查启动器、Core及旧更新入口版本一致，启用dm-master认证和唯一账号写入口，恢复单一邮件消费者。旧版明确提示更新。记录开放时刻与首次新写入，监控登录错误、票据失败、映射缺失、邮件积压、旧接口调用和DM进房失败。仅观察已授权的实际流量，生产不建测试账号或房间。
 
-### 9.4 回滚与清理
+### 9.4 回滚与旧数据保留
 
 | 故障发生时间 | 处理 |
 |---|---|
@@ -341,7 +341,7 @@ access_token_minutes = 60
 | 已开放新写入，包括登录记录、注册、改密、邮件处理 | 立即冻结相关写入，保留PostgreSQL现状和回执，优先切回能读取双ID及密文的兼容版本或向前修复。**禁止直接重启旧镜像或把过期MongoDB当主库。** 旧代码按ObjectId补零会为新玩家生成错误UUID。若必须逆迁，先独立设计、演练并获批能保留新UUID和全部变更的恢复方案 |
 | 启动器已迁移data.db | 回退包须能读取新凭据格式。没有兼容读取能力时允许重新输入密码，不将密码明文写回JSON，不回退整个data.db |
 
-切换日起保留MongoDB的旧账号集合只读30天，关闭队列消费者并核查无新增任务。满30天确认没有账号读取、镜像写入或恢复依赖，完成恢复抽检，列出旧账号集合、旧队列、明文备份及其保留规则，单独请求清理确认。旧包、房间、历史消息和其他共用数据继续保留。
+切换后将MongoDB的`account`、`receipt`原地只读保留，不安排到期删除。历史登录日志、旧队列和其他集合均不随迁移清理。关闭旧队列消费者并核查无新增任务。核对是否有针对旧账号和回执的TTL索引或外部清理任务，避免在服务停用后继续清除记录。旧账号及备份仍含原密码，限制其读取与导出。旧Master仍需访问MongoDB中的旧包、房间和历史消息等业务数据，按集合保留相应权限。
 
 ## 10. 验收清单
 
@@ -363,10 +363,10 @@ access_token_minutes = 60
 | 启动器本地迁移 | 用合成账号验证`data.db`明文密码与原输入逐字节相同，服务端`account.pwd`仍为密文。覆盖多账号JSON、禁用自动登录、重复导入、事务前后中断、密码失效、写盘和清理失败。旧文件只在核验通过后移除，不再写回。退出保留密码且不自动登录，移除只删对应本机账号 |
 | 旧版升级 | 本地旧Master停签后，用无JWT和过期JWT验证匿名文件及哈希，旧登录能显示升级提示。覆盖Compose 5.17.1、6.7.15和旧Slint，检查410回退、本机替换`start.exe`、重开、补运行库、导入账号并向dm-master登录。另测覆盖安装、旧Core被阻止和更新端离线。缺少历史发行包时单列未实测版本 |
 | ID与缓存 | 新老玩家交叉执行MCP建房、查人、加人及按两类ID移除成员，校验头像、地图模板归属、正版会话读取与退出清理。新玩家与同秒注册的其他账号不能串用缓存 |
-| 权限与地图模板 | 验证旧Master无法读取密码或写账号，`rdi_dm`切换后可登录、注册及改资料。两者均不能修改任一ID、删号、修改密钥元数据或取得表主权限。验证两条模板创建路径混合并发、3个上限、管理员例外、事务回滚和恢复任务 |
+| 权限与地图模板 | 共用账号时验证不创建角色或转移表所有权，旧Master业务只读，dm-master可登录、注册及改资料。分角色时另检查旧Master不能读密码、两个服务不能修改任一ID、删号或修改密钥元数据。验证两条模板创建路径混合并发、3个上限、管理员例外、事务回滚和恢复任务 |
 | 旧业务回归 | 新旧玩家交叉创建房间、邀请、查询在线玩家、查看皮肤、聊天、读写备份、导入存档、管理成员。已有V1包继续上传新版本、管理协作者和开房。未授权者仍被拒绝 |
 | 旧Master离线 | 本地停止旧Master，验证已更新启动器冷启动进入主界面、登录、签票、续登、查看DM、邀请、游戏内建房及进房。清空衣肤缓存后验证新老UUID、按名称查询、两种authlib格式、皮肤和披风。单列已安装包从启动器重新进房的结果，记录旧包资料和Core发布端请求。允许旧业务明确显示不可用 |
-| 故障与恢复 | 确认`audit`与`verify`只读，测试并发迁移、重复执行、提交断线和源库冻结失败。PostgreSQL不可用时不接受旧库密码。旧镜像误启动不能写入。分别在提交前、提交后开放前、开放新写入后中断并演练恢复。新注册玩家UUID、最新密码和邮件结果均须保留 |
+| 故障与恢复 | 确认`audit`与`verify`只读，测试并发迁移、重复执行、提交断线和源库冻结失败。PostgreSQL不可用时不接受旧库密码。旧镜像已停用且不会自动重启。分别在提交前、提交后开放前、开放新写入后中断并演练恢复。新注册玩家UUID、最新密码和邮件结果均须保留 |
 
 ### 10.2 测试入口和证据
 

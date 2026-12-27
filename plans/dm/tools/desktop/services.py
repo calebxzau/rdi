@@ -96,14 +96,13 @@ def local_services(root, prepared, account):
         live.wait_until(lambda: subprocess.run(["docker.exe", "exec", name, "pg_isready", "-U", "postgres",
                                                "-d", "rdi", "-h", "127.0.0.1"], capture_output=True).returncode == 0,
                         processes)
-        sql(live.ACCOUNT_SQL.read_text() + f"""
-INSERT INTO account(id,name,pwd,qq,skin) VALUES
-('{account}','LocalProbe','isolated','10001','http://127.0.0.1:1/skin');
-""")
         processes.append(live.start(root, "signer", ["java.exe", "-cp", "classes", "LocalTickets",
                                                    account, str(uuid.uuid4())]))
         live.wait_until(ready.exists, processes)
         port, _, key = ready.read_text().splitlines()
+        auth = live.initialize_accounts(metadata, pg_port, password, [
+            (str(account), secrets.token_hex(12), "LocalProbe", "10001")
+        ], key)
         gateway = live.port()
         config.write_text(f"""[database]
 host='127.0.0.1'
@@ -117,9 +116,7 @@ data_dir='./storage'
 [gateway]
 public_host='127.0.0.1'
 port={gateway}
-[auth]
-gateway_token='{secrets.token_hex(32)}'
-ticket_public_keys=['{key}']
+{auth}
 """)
         for service, number in zip(live.SERVICES, (15566, gateway)):
             process = live.start(root, service, [metadata["services"][service]["path"], "--config", str(config)])

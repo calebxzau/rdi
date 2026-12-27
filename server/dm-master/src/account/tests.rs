@@ -103,20 +103,64 @@ fn registration_validation_matches_kotlin() {
     assert!(cloth.validate().is_err());
 }
 
+fn settings() -> dm_config::Settings {
+    let input = include_str!("../../../dm-deploy/config.example.toml")
+        .replace("password = ''", "password = 'test'")
+        .replace("gateway_token = ''", "gateway_token = 'test'");
+    let mut settings = dm_config::Settings::parse(&input).unwrap();
+    let ticket = SigningKey::from_bytes(&[9; 32]);
+    settings.auth.ticket_public_keys = vec![STANDARD.encode(ticket.verifying_key().to_bytes())];
+    settings.jwt.as_mut().unwrap().private_key = STANDARD.encode([7; 32]);
+    settings.ticket.as_mut().unwrap().private_key = STANDARD.encode(ticket.to_bytes());
+    settings
+}
+
 #[test]
-fn secrets_are_private_and_reject_unknown_fields() {
-    use std::io::Write;
-    let input = include_str!("../../../dm-deploy/secrets.example.toml")
-        .split("[imap]")
-        .next()
-        .unwrap();
-    let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(input.as_bytes()).unwrap();
-    assert!(Secrets::load(file.path()).is_ok());
-    file.write_all(b"\n[database]\nusername = 'extra'\npassword = 'private value'")
-        .unwrap();
-    let error = Secrets::load(file.path()).err().unwrap();
-    assert!(!error.to_string().contains("private value"));
+fn single_config_requires_both_signers_and_one_hour_tokens() {
+    let mut s = settings();
+    s.jwt = None;
+    assert!(AccountConfig::from_settings(s).is_err());
+    let mut s = settings();
+    s.ticket = None;
+    assert!(AccountConfig::from_settings(s).is_err());
+    let mut s = settings();
+    s.auth.access_token_minutes = 30;
+    assert!(AccountConfig::from_settings(s).is_err());
+    let mut s = settings();
+    s.jwt.as_mut().unwrap().private_key = STANDARD.encode([9; 32]);
+    assert!(AccountConfig::from_settings(s).is_err());
+    let mut s = settings();
+    s.jwt.as_mut().unwrap().public_keys.insert(
+        "account-1".into(),
+        STANDARD.encode(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes()),
+    );
+    assert!(AccountConfig::from_settings(s).is_err());
+    let mut s = settings();
+    s.ticket.as_mut().unwrap().private_key = STANDARD.encode([8; 32]);
+    assert!(AccountConfig::from_settings(s).is_err());
+}
+
+#[test]
+fn kotlin_ticket_key_and_automatic_jwt_public_key() {
+    let mut s = settings();
+    // RFC 8410 PKCS#8 v1, as exported by the old Java signer.
+    let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
+    der.extend_from_slice(&[9; 32]);
+    s.ticket.as_mut().unwrap().private_key = STANDARD.encode(der);
+    s.auth.password_key = None;
+    let (_, accounts) = AccountConfig::from_settings(s).unwrap();
+    assert_eq!(accounts.password_key, "__rdi__");
+    assert_eq!(
+        accounts.jwt_public_key(),
+        format!(
+            "[jwt.publicKeys]\n\"account-1\" = \"{}\"",
+            STANDARD.encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes())
+        )
+    );
+    let id = Uuid::now_v7();
+    let oid = "66a000000000000000000001";
+    let (token, _) = accounts.keys.login(id, oid, 42);
+    assert_eq!(accounts.keys.verify(&token, 43), Some((id, oid.into())));
 }
 
 pub(super) async fn service(pool: PgPool) -> Accounts {
@@ -474,10 +518,13 @@ async fn restricted_roles(pool: PgPool) {
         "CREATE ROLE {owner}; CREATE ROLE {legacy} LOGIN PASSWORD 'test'; CREATE ROLE {dm} LOGIN PASSWORD 'test';"
     );
     sqlx::raw_sql(&create).execute(&pool).await.unwrap();
-    let grants = include_str!("../../../account-store/finalize.sql")
-        .replace("@owner@", &owner)
-        .replace("@legacy@", &legacy)
-        .replace("@dm@", &dm);
+    let grants = concat!(
+        include_str!("../../../account-store/finalize.sql"),
+        include_str!("../../../account-store/split-grants.sql"),
+    )
+    .replace("@owner@", &owner)
+    .replace("@legacy@", &legacy)
+    .replace("@dm@", &dm);
     sqlx::raw_sql(&grants).execute(&pool).await.unwrap();
     let options = pool.connect_options().as_ref().clone().password("test");
     let dm_pool = PgPool::connect_with(options.clone().username(&dm))
@@ -519,48 +566,20 @@ async fn restricted_roles(pool: PgPool) {
         assert!(sqlx::query(statement).execute(&dm_pool).await.is_err());
     }
     let login = contract()["login"].clone();
-    let mut keys = crate::tickets::TicketKeys::default();
-    let ticket = SigningKey::from_bytes(&[9; 32]);
-    keys.add(ticket.verifying_key());
+    let mut settings = settings();
+    settings.auth.password_key = Some("test".into());
+    let (mut config, accounts) = AccountConfig::from_settings(settings).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let config = crate::config::Config {
-        data_dir: dir.path().into(),
-        modpack: dm_config::Modpack {
-            data_dir: dir.path().join("modpack"),
-            ..Default::default()
-        },
-        database: Some(dm_pool.connect_options().as_ref().clone()),
-        ticket_keys: keys,
-        ..Default::default()
-    };
+    config.data_dir = dir.path().into();
+    config.modpack.data_dir = dir.path().join("modpack");
+    config.database = Some(dm_pool.connect_options().as_ref().clone());
     sqlx::raw_sql(&format!("GRANT CREATE ON SCHEMA public TO {dm}"))
         .execute(&pool)
         .await
         .unwrap();
-    let mut state = AppState::new(config).await.unwrap();
-    let secrets = tempfile::NamedTempFile::new().unwrap();
-    let input = format!(
-        r#"
-        [auth]
-        password_key = "test"
-        access_token_minutes = 60
-        [jwt]
-        kid = "test-1"
-        private_key = "{}"
-        [jwt.public_keys]
-        test-1 = "{}"
-        [ticket]
-        kid = "dm-1"
-        private_key = "{}"
-    "#,
-        STANDARD.encode([7; 32]),
-        STANDARD.encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()),
-        STANDARD.encode(ticket.to_bytes())
-    );
-    std::fs::write(secrets.path(), input).unwrap();
-    state.enable_accounts(secrets.path()).await.unwrap();
+    let state = AppState::new(config).await.unwrap();
     let gateway = crate::http::gateway_router(state.clone());
-    let app = crate::http::router(state.clone());
+    let app = crate::http::router(state.clone(), accounts).await.unwrap();
     let req = Request::post("/player/login").body(Body::empty()).unwrap();
     assert_eq!(
         gateway.oneshot(req).await.unwrap().status(),
@@ -580,9 +599,18 @@ async fn restricted_roles(pool: PgPool) {
         call(&app, "POST", "/player/login", login, "").await.0,
         StatusCode::OK
     );
-    state.accounts.as_ref().unwrap().pool.close().await;
-    assert!(
-        state.repo.pool().is_closed(),
+    state.repo.pool().close().await;
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/player/login",
+            contract()["login"].clone(),
+            ""
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE,
         "hosts and accounts must share one pool"
     );
     for (grant, revoke) in [

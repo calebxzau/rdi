@@ -1,7 +1,7 @@
 # DM服务部署（dm-master + dm-gateway）
 
 用于DM房间（rdi7）的封闭测试，目前只在局域网内测试，服务装在rdi6上。两个程序都是Linux x86_64静态二进制。
-启动器默认直连HTTPS端口15566登录和取票。维护时可在dm-master独享配置的`[auth]`下设置`list_enabled = false`，重启dm-master后，玩家重新登录即可暂停DM房间列表自动刷新。默认值为`true`，手动操作仍可用。
+启动器默认直连HTTPS端口15566登录和取票。维护时可在`config.toml`的`[auth]`下设置`list_enabled = false`，重启dm-master后，玩家重新登录即可暂停DM房间列表自动刷新。默认值为`true`，手动操作仍可用。
 
 ## 首次安装接收端
 
@@ -14,7 +14,11 @@ sudo setfacl -m u:rdi-deploy:rwx /opt/rdi/dm
 
 ## PostgreSQL 18权限
 
-主站先在同一库完成Flyway迁移并创建`public.account`。dm-master的房间和账号业务共用一个LOGIN角色`rdi_dm`及同一个连接池。确保它能连接目标库，默认搜索路径指向`public`。使用其他角色名时同步修改SQL、配置和迁移工具的`ACCOUNT_DM_ROLE`。旧Master继续使用自己的登录角色，两者不能互为成员。
+主站先在同一库完成Flyway迁移并创建`public.account`。默认沿用两个Master现有的`rdi`登录账号和原库名。房间和账号共用一个连接池。核对默认搜索路径指向`public`。
+
+**共用账号**时直接按[离线迁移说明](../account-store/QUICKSTART.md)执行。工具在同一事务内补建缺失的Modpack V2上传资格视图，保留已有授权和表所有权。若先启用Modpack V2，可提前用`rdi`执行[shared-startup.sql](shared-startup.sql)。无需执行分角色授权脚本。旧Master在应用层只读账号，确保旧的账号镜像进程不会重启。
+
+**仅分角色部署**需要以下步骤。旧Master与dm-master分别使用独立的登录角色，两者不能互为成员。若DM角色名不同于`rdi_dm`，同步修改授权脚本、配置和迁移工具中的角色名。
 
 1. 由管理员核对已有DM表的所有者。对归属其他角色的`host`、`host_member`、`host_mods`、`host_cleanup`、`sync_chunk`和`_sqlx_migrations`逐个执行`ALTER TABLE public.<表名> OWNER TO rdi_dm`。
 2. 在目标库执行[grant-startup.sql](grant-startup.sql)，授予`public`的USAGE和CREATE、`account(id)`的REFERENCES及房间所需的资料列读取权限。迁移前该角色不能读取密码或写账号。脚本可在切换后重跑，不会授予账号写权限。
@@ -39,18 +43,34 @@ ORDER BY created_at;
 
 两个服务默认读取工作目录的`config.toml`，也可传`--config PATH`。相对路径基于工作目录。旧版升级时将`dm.env`和原来的服务参数迁入配置文件。以本次发布的[配置模板](config.example.toml)核对字段，未知字段会导致启动失败。
 
-1. 在dm-master专用的`config.toml`的`[database]`中填写主机、端口、库名、上述账号和原始密码。为网关准备省略整个`[database]`段的`gateway.toml`，其他设置保持一致。配置权限设为0600，分别归对应服务身份所有。使用独立系统用户或等效隔离，避免网关读到数据库凭据。
-2. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与dm-master独享配置的`[ticket]`私钥及游戏客户端公钥匹配。
+1. 两个程序同机部署时共用一份`config.toml`，执行`chmod 600 config.toml`并限制服务目录访问。在`[database]`中填写主机、端口、库名、账号和原始密码。网关进程可读取同一文件，只使用网关所需的配置。若网关部署到另一台机器，给它的副本应省略`[database]`、`[jwt]`、`[ticket]`、`[imap]`和`auth.password_key`。
+2. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与`[ticket]`私钥及游戏客户端公钥匹配。
 3. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。模板使用15566提供HTTP或HTTPS，15567供房主和访客共用。检查玩家能访问的网关地址和TCP端口，确保两服务端口互异。
 4. 确保`master.data_dir`指向原存档目录且服务账号可写。核对上传、世界、日志增量、房间数量和同步区块上限。模板的`max_upload_mib`为256，省略时为512。用`/info`核对实际生效的存档限制。
 5. 公网HTTPS启用`[tls]`，填写`cert`和`key`的PEM文件路径。同机部署省略`gateway.master_url`，启用TLS后网关默认连接`http://127.0.0.1:15568`。此端口固定绑定回环地址，只接受带令牌的网关接口，请保持端口空闲。异机部署可显式设置证书匹配的HTTPS地址。省略TLS段时仅监听原HTTP端口。
 
 ### 账号服务
 
-1. 按[独享配置示例](secrets.example.toml)在网关不可读的位置创建文件，权限0600。从旧版`secrets.toml`移除整个`[database]`段，保留该段会导致校验失败。填写与离线工具一致的`auth.password_key`，公开示例值不提供保密性。
-2. 按[签名密钥说明](../dm-master/README.md#account-service)分别准备JWT与短期票据密钥。旧Master的`[jwt.publicKeys]`只接收JWT公钥及其kid。先发布验证公钥再换签发密钥，保留仍在有效期内的旧公钥。
-3. 暂停收信时删除整个`[imap]`段。启用前确认收件端只允许经过验证的QQ发件人进入指定文件夹，核对旧邮件处理进度，再设置`trusted_qq_inbox = true`。服务仅收信。模板里的未验证邮箱配置会导致启动失败。
-4. 通过`--secrets`显式启用账号路由。省略该参数仅启动DM业务，`/info`成功无法证明登录可用。生产必须启用直连HTTPS，无TLS时账号接口仅接受回环连接。账号库迁移与DM启动时的SQLx迁移分别执行。
+账号服务随dm-master启动。请先备份两端原配置，再对照[单文件模板](config.example.toml)合并以下字段。保留现有数据库、网关、存档和TLS设置，同名配置段只写一次。
+
+1. 在已有`[auth]`中补上`password_key`，必须与离线迁移工具的`[account].password_key`一致。默认值为`__rdi__`。登录JWT固定有效60分钟。`list_enabled`仅控制启动器自动刷新房间列表。
+2. 将旧Master的`[dmTicket]`下的`keyId`和`privateKey`分别原样复制到DM的`[ticket]`下的`kid`和`private_key`。旧版Base64编码的PKCS#8私钥可直接使用，公钥沿用`auth.ticket_public_keys`。
+3. 在`[jwt]`配置独立的`kid`和`private_key`。首次生成时在服务器私密终端执行一次`openssl rand -base64 32`，将输出填入`private_key`。已有JWT私钥时保留原值。执行`./dm-master jwt-public-key`，将输出的整段`[jwt.publicKeys]`写入旧Master配置。此命令只检查配置、输出公钥，不连接数据库。轮换时保留仍有效的旧公钥，详见[签名密钥说明](../dm-master/README.md#account-service)。
+4. 需要QQ收信时，先停止旧收件进程并核对在途邮件。将原`[email.imap]`改为顶层`[imap]`，保留`host`、`port`、`username`、`password`、`folder`及下表中需要自定义的时间参数。省略整段可暂停收信。固定使用`imap.qq.com:993`直连TLS，按`rdi-opr-`前缀筛选未读邮件，账号和回执事务提交后标记已读。
+5. 确认票据和收信设置已备份并完成转移，再从旧Master配置移除旧`[jwt]`下的`secret`、`[dmTicket]`、`[email]`及其子段，保留新公钥。旧字段会导致新版拒绝启动。
+6. 正常启动缺少签名密钥、密钥不匹配或账号库未完成迁移时，dm-master会在监听前退出。生产使用直连HTTPS，无TLS时账号接口仅接受回环连接。账号库迁移与DM启动时的SQLx迁移分别执行。
+
+### QQ收信时间参数
+
+以下三个字段均放在`[imap]`下，名称与旧Master一致，取值为正整数。可单独省略，已有五字段配置可继续使用。同机部署先更新两个DM程序，再添加新字段，重启后生效。
+
+| 字段 | 默认值 | 作用 |
+|---|---:|---|
+| `connectionTimeoutMillis` | 10000毫秒 | 域名解析、TCP连接和TLS握手共用的超时 |
+| `timeoutMillis` | 10000毫秒 | 每次网络读写等待的超时。有进展后重新计时，处理邮件和数据库事务不占用该时限 |
+| `pollIntervalSeconds` | 5秒 | 每轮收信结束到下一轮开始的间隔，失败时也等待同样时长 |
+
+每轮收信没有固定总时限。超时后断开本轮连接，下一轮重新查询未读邮件，已提交的回执用于防重。
 
 ## DM独立选路
 
@@ -77,7 +97,7 @@ provinces = ["广西"]
 peak_hour_only = false
 ```
 
-两个程序使用同一配置格式。启用新字段前一起更新dm-master和dm-gateway，旧配置可以继续直连。修改规则后重启dm-master，若改变网关监听或上报设置还需重启网关。回滚到旧二进制前同步恢复旧配置。启动器缓存选路结果60秒，缓存过期后查询失败则走直连。游戏在启动时接收选定线路，已建立的游戏连接不会随配置变更迁移。
+两个程序使用同一配置格式。启用新字段前一起更新dm-master和dm-gateway，保留原直连设置并补齐账号配置。修改规则后重启dm-master，若改变网关监听或上报设置还需重启网关。回滚到旧二进制前同步恢复旧配置。启动器缓存选路结果60秒，缓存过期后查询失败则走直连。游戏在启动时接收选定线路，已建立的游戏连接不会随配置变更迁移。
 
 ## 维护窗口与发布
 
@@ -92,11 +112,11 @@ ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 dm-status
 
 发布脚本通过`rdi-deploy@rdi6`暂存并按顺序校验`dm-master`、`dm-gateway`、`start-dm-master.sh`、`start-dm-gateway.sh`的SHA1。接收端保存整组旧文件，逐个替换`/opt/rdi/dm/`中的四个文件，再回读校验。重复发布相同内容保留原备份。`dm-status`的`disk`行显示磁盘SHA1，`dm-previous verified`表示上一组文件校验通过。由管理员在服务管理器中单独核对进程状态。
 
-确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`，将示例路径替换为实际路径。确认迁移成功、公开档案可查且`/info`正常后再启动`./start-dm-gateway.sh --config gateway.toml`。MCSManager也可直接运行两个程序。
+确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh`。确认迁移成功、公开档案可查且`/info`正常后再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。
 
 ## 中断恢复与回滚
 
-账号切换另按[账号回滚步骤](../../plans/account-migration.md#94-回滚与清理)操作。开放账号写入后不能回退至只支持MongoDB账号的旧程序、重启镜像同步或用旧备份覆盖新库。下述文件回退只能用于兼容当前账号结构与签发协议的程序。
+账号切换另按[账号回滚步骤](../../plans/account-migration.md#94-回滚与旧数据保留)操作。开放账号写入后不能回退至只支持MongoDB账号的旧程序、重启镜像同步或用旧备份覆盖新库。下述文件回退只能用于兼容当前账号结构与签发协议的程序。
 
 - `dm-first interrupted`表示首次安装中断，使用同一组产物重试`release.sh`。首发前没有可供回滚的版本。
 - `dm-pending verified`表示更新或回滚中断。执行`dm-rollback`恢复中断前的完整版本，再检查`dm-status`。

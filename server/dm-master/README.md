@@ -28,35 +28,48 @@ per-player limit. The limit must be greater than zero.
 ## Account service
 
 Apply and verify the offline [account migration](../../plans/account-migration.md)
-before enabling account routes. Hosts and accounts share the PostgreSQL login
-from `config.toml` and the same SQLx pool. SQLx startup migrations handle DM tables.
-The offline migration grants the login access to encrypted passwords and account
-writes. Account startup checks the effective grants and verifies the password
-key against the database canary. Give the gateway a configuration without the
-`[database]` section.
+before starting dm-master. Normal startup always serves accounts and hosts
+using the same PostgreSQL login and SQLx pool. SQLx migrations handle DM tables.
+The default shared `rdi` login preserves existing ownership and grants. Separate
+service logins retain the restricted grants workflow. Startup validates database
+access and the password key against the database canary before listening.
 
-Create a private file based on [secrets.example.toml](../dm-deploy/secrets.example.toml).
-Give the dm-master service identity exclusive read access (Unix mode 0600).
-Remove any old `[database]` section from this file. Use the same password key
-as the importer. For each of `jwt` and `ticket`, generate a separate Ed25519 seed and
-set `private_key` to standard Base64 of its raw 32 bytes. Publish the corresponding
-raw public keys in standard Base64 before changing signers. The JWT key must
-appear under its `kid` in `jwt.public_keys` and in the legacy Master verifier.
-The ticket key must appear in `auth.ticket_public_keys` and all game ticket
-verifiers. Keep still-trusted keys during rotation.
+Use a single [config.toml](../dm-deploy/config.example.toml) for both local
+services. Restrict its permissions to the service account (Unix mode 0600).
+Add `password_key` to the existing `[auth]` table using the value from the
+importer. Never replace that key independently of the stored data.
 
-Start the service with `./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`.
-Without `--secrets`, dm-master serves the existing DM endpoints only. With it,
-the direct HTTPS listener serves the account and public game profile APIs.
-Plain HTTP account requests require a loopback TCP peer. The local gateway
-listener serves gateway routes only.
+* Set `[ticket]` fields `kid` and `private_key` from the Kotlin Master's
+  `dmTicket.keyId` and `dmTicket.privateKey`. Both standard Base64 PKCS#8 DER
+  and raw 32-byte Ed25519 seeds work. Keep the matching public key in
+  `auth.ticket_public_keys` and in the game clients.
+* For a new `[jwt]` key, run `openssl rand -base64 32` once in a private
+  terminal. Set `private_key` to that value and choose a distinct `kid`.
+  Run `./dm-master jwt-public-key` in the same directory to print the legacy
+  Master's `[jwt.publicKeys]` table. This checks both signing keys without
+  connecting to PostgreSQL. Only the public key goes to the legacy Master.
+  The current public key is derived automatically. Use `[jwt.public_keys]`
+  for old verification keys during rotation, keeping them on both services
+  until their tokens expire.
+
+Run `./start-dm-master.sh` and then `./start-dm-gateway.sh`. Missing or
+inconsistent keys abort startup. The direct HTTPS listener serves account and
+public game profile APIs. Plain HTTP account requests require a loopback TCP
+peer. The local gateway listener serves gateway routes only.
 
 For QQ collection, stop the previous consumer and reconcile in-flight mail
-before enabling `[imap]`. The folder must be restricted at delivery to
-authenticated QQ senders. Verify this with the receiving provider before
-setting `trusted_qq_inbox = true`. The receiver checks the single QQ From
-address, any Return-Path and the operation's QQ. IMAP authenticates the
-mailbox, so an arbitrary message header cannot establish sender ownership.
+before enabling `[imap]`. Configure `host`, `port`, `username`, `password`
+and `folder`. The receiver uses direct TLS to `imap.qq.com:993` and looks for
+unread mail with subjects starting with `rdi-opr-`. It checks the single QQ
+From address, any Return-Path and the operation's target QQ. The mail provider
+handles sender authentication.
+
+The three optional timing settings in `[imap]` take positive integers. DNS, TCP
+and TLS share `connectionTimeoutMillis` (default 10000 ms). Each stalled read
+or write has its own `timeoutMillis` (default 10000 ms). Progress resets the
+timer, so the batch can run as long as needed. The receiver waits
+`pollIntervalSeconds` (default 5 seconds) after each successful or failed poll.
+
 Omit `[imap]` to suspend collection. The worker takes an advisory lock, reads
 unseen messages by UID and marks them seen after the account and receipt
 transaction commits. Inspect persistent failures and incomplete receipts before

@@ -2,6 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use dm_master::{
+    account::AccountConfig,
     config::Config,
     http::{AppState, gateway_router, router},
 };
@@ -32,27 +33,23 @@ async fn run() -> Result<()> {
             .context("set DM_MIGRATION_URL for this command only")?;
         return dm_master::db::PgHostRepo::migrate(&url).await;
     }
-    let maintenance = args.next_if(|a| matches!(a.as_str(), "modpack-backup" | "modpack-verify"));
-    let mut args: Vec<_> = args.collect();
-    let secrets = if let Some(pos) = args.iter().position(|a| a == "--secrets") {
-        anyhow::ensure!(pos + 1 < args.len(), "--secrets requires a path");
-        args.remove(pos);
-        Some(PathBuf::from(args.remove(pos)))
-    } else {
-        None
-    };
-    let Some(path) = dm_config::config_path(args.into_iter())? else {
+    let show_key = args.next_if(|a| a == "jwt-public-key").is_some();
+    let maintenance =
+        args.next_if(|a| !show_key && matches!(a.as_str(), "modpack-backup" | "modpack-verify"));
+    let Some(path) = dm_config::config_path(args)? else {
         println!(
-            "dm-master [--config PATH] [--secrets PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL) or dm-master <modpack-backup|modpack-verify> [--config PATH]"
+            "dm-master [--config PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL) or dm-master <jwt-public-key|modpack-backup|modpack-verify> [--config PATH]"
         );
         return Ok(());
     };
-    let config = tokio::task::spawn_blocking(move || {
-        Config::from_settings(dm_config::Settings::load(&path)?)
-    })
-    .await??;
+    let settings = tokio::task::spawn_blocking(move || dm_config::Settings::load(&path)).await??;
     if let Some(command) = maintenance {
-        return modpack_maintenance(config, &command).await;
+        return modpack_maintenance(Config::from_settings(settings)?, &command).await;
+    }
+    let (config, accounts) = AccountConfig::from_settings(settings)?;
+    if show_key {
+        println!("{}", accounts.jwt_public_key());
+        return Ok(());
     }
     let listen = config.http_listen;
     let tls = match &config.tls {
@@ -69,10 +66,8 @@ async fn run() -> Result<()> {
             )
         }
     };
-    let mut state = AppState::new(config).await?;
-    if let Some(path) = secrets {
-        state.enable_accounts(&path).await?;
-    }
+    let state = AppState::new(config).await?;
+    let app = router(state.clone(), accounts).await?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -93,8 +88,7 @@ async fn run() -> Result<()> {
         let stopped = async move {
             let _ = closing.changed().await;
         };
-        let app =
-            router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
         if let Some(tls) = tls {
             let local = tokio::net::TcpListener::bind(dm_config::LOCAL_GATEWAY)
                 .await

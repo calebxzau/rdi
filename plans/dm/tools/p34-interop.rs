@@ -595,7 +595,7 @@ async fn client_against_current_master(pool: sqlx::PgPool) {
     state.repo.test_account(visitor).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let app = crate::http::router(state.clone());
+    let app = super::router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let outcome = tokio::task::spawn_blocking(move || exercise(state, origin, visitor)).await;
     server.abort();

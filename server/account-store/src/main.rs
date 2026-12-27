@@ -9,7 +9,7 @@ use rdi_account_store::PasswordCipher;
 use source::{Account, Snapshot};
 use sqlx::{Connection, PgConnection, Row};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     io::{self, Write},
     path::Path,
@@ -55,41 +55,58 @@ fn required(key: &str) -> Result<String> {
         .with_context(|| format!("set {key}"))
 }
 
-struct Roles {
+/// Only split deployments manage database roles. A shared login keeps its existing grants.
+struct SplitRoles {
     legacy: String,
     dm: String,
     owner: String,
 }
-impl Roles {
-    fn load() -> Result<Self> {
+impl SplitRoles {
+    fn load(username: &str) -> Result<Option<Self>> {
         let name = |key: &str, default: &str| env::var(key).unwrap_or_else(|_| default.into());
-        let roles = Self {
-            legacy: required("ACCOUNT_LEGACY_ROLE")?,
-            dm: name("ACCOUNT_DM_ROLE", "rdi_dm"),
-            owner: name("ACCOUNT_OWNER_ROLE", "rdi_account_owner"),
-        };
-        roles.validate()?;
-        Ok(roles)
+        Self::resolve(
+            username,
+            required("ACCOUNT_LEGACY_ROLE")?,
+            name("ACCOUNT_DM_ROLE", "rdi_dm"),
+            env::var("ACCOUNT_OWNER_ROLE").ok(),
+        )
     }
 
-    fn validate(&self) -> Result<()> {
-        let mut unique = HashSet::new();
-        for r in self.all() {
+    fn resolve(
+        username: &str,
+        legacy: String,
+        dm: String,
+        owner: Option<String>,
+    ) -> Result<Option<Self>> {
+        if legacy == dm {
+            ensure!(
+                dm == username,
+                "共用PG账号时，请将迁移连接的用户名也填成两个服务使用的账号"
+            );
+            // Existing TOML files can still contain the old template's NOLOGIN owner.
+            return Ok(None);
+        }
+        let owner = owner.unwrap_or_else(|| "rdi_account_owner".to_owned());
+        ensure!(
+            owner != legacy && owner != dm,
+            "分角色部署时表主须独立于两个服务"
+        );
+        let roles = Self { legacy, dm, owner };
+        for r in roles.all() {
             ensure!(
                 !r.is_empty()
                     && r.len() <= 63
-                    && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && unique.insert(r),
-                "请核对 legacy_role、dm_role 和 owner_role，三者须不同且只能包含字母、数字和下划线"
+                    && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "分角色部署的角色名须为1至63个英文字母、数字或下划线"
             );
         }
-        Ok(())
+        Ok(Some(roles))
     }
     fn all(&self) -> [&str; 3] {
         [&self.legacy, &self.dm, &self.owner]
     }
     fn grants(&self) -> String {
-        let mut script = include_str!("../finalize.sql").to_owned();
+        let mut script = include_str!("../split-grants.sql").to_owned();
         for (marker, role) in ["@legacy@", "@dm@", "@owner@"].into_iter().zip(self.all()) {
             script = script.replace(marker, &format!("\"{role}\""));
         }
@@ -121,7 +138,7 @@ impl Roles {
                 .await?;
                 ensure!(can_create, "请由PG管理员预先创建NOLOGIN表主 {role}");
                 if missing_owner == Some(Action::Apply) {
-                    // Role names have already passed the same allowlist as finalize.sql.
+                    // Role names have already passed the same allowlist as split-grants.sql.
                     sqlx::query(&format!(r#"CREATE ROLE "{role}" NOLOGIN"#))
                         .execute(&mut *c)
                         .await?;
@@ -392,6 +409,9 @@ async fn run() -> Result<()> {
     };
     let action = action(args)?;
     let settings = config::Settings::load(path).await?;
+    if settings.split_roles.is_none() {
+        println!("共用PG账号，沿用现有表主和授权，忽略 owner_role 和 create_owner_if_missing。");
+    }
     if action == Action::CheckConfig {
         println!("配置格式检查通过，尚未连接数据库。请运行 audit 核对数据库和权限。");
         return Ok(());
@@ -411,7 +431,7 @@ async fn run() -> Result<()> {
     if action == Action::Apply {
         confirm_apply(&settings)?;
     }
-    let roles = settings.roles;
+    let split_roles = settings.split_roles;
     let secret = settings.password_key;
     let db = settings
         .mongo
@@ -460,9 +480,24 @@ async fn run() -> Result<()> {
         action != Action::Verify || migrated,
         "target not yet upgraded"
     );
-    roles
-        .check(&mut tx, migrated, settings.create_owner.then_some(action))
+    if let Some(roles) = &split_roles {
+        roles
+            .check(&mut tx, migrated, settings.create_owner.then_some(action))
+            .await?;
+    } else if migrated {
+        rdi_account_store::check_dm_permissions(&mut *tx, None).await?;
+    } else {
+        let can_upgrade: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege('public','CREATE') AND pg_has_role(relowner,'USAGE')
+             FROM pg_class WHERE oid='public.account'::regclass",
+        )
+        .fetch_one(&mut *tx)
         .await?;
+        ensure!(
+            can_upgrade,
+            "共用PG账号需要能修改public.account并在public下建表"
+        );
+    }
     let source = match &db {
         Some(db) => Snapshot::read(db)
             .await
@@ -489,11 +524,23 @@ async fn run() -> Result<()> {
             sqlx::query("INSERT INTO public.receipt(receipt_id,status,msg,finished_at,expires_at) VALUES($1,$2,$3,now(),now()+interval '30 days')")
                 .bind(oid).bind(status).bind(msg).execute(&mut *tx).await?;
         }
-        sqlx::raw_sql(&roles.grants())
+        sqlx::raw_sql(include_str!("../finalize.sql"))
             .execute(&mut *tx)
             .await
-            .context("account grants failed")?;
-        roles.check(&mut tx, true, None).await?;
+            .context("account constraints failed")?;
+        if let Some(roles) = split_roles {
+            sqlx::raw_sql(&roles.grants())
+                .execute(&mut *tx)
+                .await
+                .context("account grants failed")?;
+            roles.check(&mut tx, true, None).await?;
+        } else {
+            sqlx::raw_sql(include_str!("../../dm-deploy/shared-startup.sql"))
+                .execute(&mut *tx)
+                .await
+                .context("Modpack V2 upload eligibility view failed")?;
+            rdi_account_store::check_dm_permissions(&mut *tx, None).await?;
+        }
         let check = PasswordCipher::load_on(&mut tx, &secret).await?;
         compare(&mut tx, &source, Some(&check)).await?;
         if let Some(db) = &db {

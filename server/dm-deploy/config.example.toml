@@ -2,12 +2,12 @@
 # Beijing clock hours, shared by Master and Gateway. [] disables peak hours.
 peak_hours = [18, 19, 20, 21, 22, 23]
 
-# dm-master only. Omit this entire section from the gateway copy.
+# The local dm-master and dm-gateway share this file. Keep it private (chmod 600).
 [database]
 host = '127.0.0.1'
 port = 5432
 name = 'rdi'
-username = 'rdi_dm'
+username = 'rdi'
 password = ''
 
 [master]
@@ -56,6 +56,40 @@ match_outside_china = false
 # Generate once with openssl rand -hex 32
 gateway_token = ''
 ticket_public_keys = ['mTa7w4O1Al1wF2Cc8ZrYja2MkVdSTiyJA2LPEhJLWWg=']
+
+# Use the exact password_key used during the offline account migration.
+password_key = "__rdi__"
+access_token_minutes = 60
+# Controls the launcher's automatic host list refresh only.
+list_enabled = true
+
+# Required. Generate once with openssl rand -base64 32.
+# Run ./dm-master jwt-public-key to obtain [jwt.publicKeys] for server/master.
+[jwt]
+kid = "account-1"
+private_key = ""
+
+# Optional during rotation. The current JWT public key is derived automatically.
+# [jwt.public_keys]
+# account-old = "BASE64_OF_OLD_PUBLIC_KEY"
+
+# Required. Copy the old Master's dmTicket.keyId and dmTicket.privateKey.
+# Standard Base64 of a PKCS#8 Ed25519 key or 32-byte seed matching ticket_public_keys.
+[ticket]
+kid = "1"
+private_key = ""
+
+# Optional, receive only. Omit the entire section to disable QQ collection.
+# [imap]
+# host = "imap.qq.com"
+# port = 993
+# folder = "INBOX"
+# username = ""
+# password = ""
+# Optional positive integers. Values shown are the defaults.
+# connectionTimeoutMillis = 10000  # DNS, TCP and TLS combined
+# timeoutMillis = 10000            # per stalled read or write
+# pollIntervalSeconds = 5          # wait after each poll, including failures
 
 # [tls]
 # cert = '/opt/rdi/dm/certs/fullchain.pem'

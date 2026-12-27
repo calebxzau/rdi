@@ -19,7 +19,7 @@ foreach ($crate in @('dm-master', 'dm-gateway')) {
         Pop-Location
     }
 }
-foreach ($file in @('start-dm-master.sh', 'start-dm-gateway.sh', 'config.example.toml', 'secrets.example.toml', 'grant-startup.sql', 'README.md')) {
+foreach ($file in @('start-dm-master.sh', 'start-dm-gateway.sh', 'config.example.toml', 'grant-startup.sql', 'shared-startup.sql', 'README.md')) {
     Copy-Item (Join-Path $here $file) (Join-Path $Out $file) -Force
 }
 Get-ChildItem $Out | ForEach-Object {

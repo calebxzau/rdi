@@ -1,3 +1,4 @@
+use super::host_router as router;
 use super::*;
 use crate::{
     model::{HostRecord, SessionRequest},

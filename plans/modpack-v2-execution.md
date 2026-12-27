@@ -12,7 +12,7 @@
 
 ## 本机服务
 
-1. 在隔离的PostgreSQL 18库中准备[账号表](../server/master/src/main/resources/db/migration/V1__create_account_schema.sql)和专用DM角色，再按[部署说明](../server/dm-deploy/README.md)核对[启动权限](../server/dm-deploy/grant-startup.sql)。上传资格读取`modpack_upload_eligibility(id,has_msid)`。账号由账号系统维护。
+1. 在隔离的PostgreSQL 18库中准备[账号表](../server/master/src/main/resources/db/migration/V1__create_account_schema.sql)，再按[部署说明](../server/dm-deploy/README.md)准备共用账号或分角色配置。上传资格读取`modpack_upload_eligibility(id,has_msid)`。账号由账号系统维护。
 2. 确认dm-master和dm-gateway都已支持共享配置中的`[modpack]`后再显式添加该段。dm-master启动时应用SQLx迁移。单独迁移可用`dm-master migrate`，此命令只读取`DM_MIGRATION_URL`。校验CurseForge需要给dm-master进程设置`RDI_CURSEFORGE_API_KEY`。
 3. 单人测试要求包含[世界探针](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/ModpackTestProbe.kt)的新版Core。默认走创建世界界面，预制地图走指定目录。自定义菜单或确认弹窗可能中断自动开局。探针要求内置服务器持续推进，且客户端能响应10秒。该记录由启动器上报，只说明本地测试结果，无法防止恶意客户端伪造。
 
@@ -62,9 +62,9 @@ admins = []
 
 候选分支解决了8个文件的冲突。SQLx迁移编号保持不变。账号切换按[账号迁移计划](account-migration.md)执行。Flyway创建初始账号表，离线迁移工具升级该表，dm-master负责后续账号写入。以下内容更新了原设计中的账号归属说明。
 
-- 账号和房间共用`rdi_dm`登录角色和最多10个连接的池。整合包复用该角色，另用最多8个连接，避免占满存档连接。规划PG容量时需计入这两个池和维护命令的额外连接。
-- 在已运行DM的库上也要重新执行[启动授权脚本](../server/dm-deploy/grant-startup.sql)，检查V2表所有者并创建上传资格视图。切换前拒绝读取密码和MSID原值。切换后账号服务需要读取加密密码并修改账号，角色不能改写账号ID、删除账号或修改密钥元数据。整合包代码只通过视图读取绑定状态。独立连接池不隔离数据库权限。
-- dm-master读取`--secrets`签发登录JWT和DM票据。整合包接口使用DM的`api`票据。网关配置可省略数据库。旧Master的测试目录若沿用旧版`[jwt].secret`会在初始化时报`UnknownKeyException`，需按账号方案配置`publicKeys`。仅隔离测试环境可以使用自动生成的默认配置。
+- 账号和房间共用同一个PG登录角色和最多10个连接的池。整合包复用该角色，另用最多8个连接，避免占满存档连接。规划PG容量时需计入这两个池和维护命令的额外连接。
+- 共用`rdi`时，账号迁移工具自动补建缺失的上传资格视图。若在账号迁移前启用V2，先用同一账号执行[shared-startup.sql](../server/dm-deploy/shared-startup.sql)。分角色部署继续执行[启动授权脚本](../server/dm-deploy/grant-startup.sql)检查表主和授权。整合包代码只通过视图读取绑定状态。独立连接池不隔离数据库权限。
+- dm-master启动时从`config.toml`加载账号服务，签发登录JWT和DM票据。整合包接口使用DM的`api`票据。网关配置可省略数据库。旧Master的测试目录若沿用旧版`[jwt].secret`会在初始化时报`UnknownKeyException`，需按账号方案配置`publicKeys`。仅隔离测试环境可以使用自动生成的默认配置。
 - 启动器按账号UUID处理玩家身份，仅对旧整合包转换ObjectId。旧发布端不可达时按房间查找已核验的V1安装记录，仍然读取V2房间锁定的修订。平台文件通过外部下载源获取，不携带RDI登录凭据。
 
 ### 合并后复验

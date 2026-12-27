@@ -22,6 +22,7 @@ sha1 = "0.10"
 zstd = "0.13"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+tokio-io-timeout = "1.2.1"
 tokio-util = { version = "0.7", features = ["io","io-util"] }
 tracing = "0.1"
 tracing-appender = "0.2"
@@ -29,7 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 hex = "0.4"
 crc32fast = "1"
-ed25519-dalek = "2"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
 base64 = "0.22"
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 mail-parser = "0.11.1"
@@ -40,7 +41,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 ring = "0.17"
 sha2 = "0.10"
 subtle = "2"
-toml = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
@@ -49,6 +49,7 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

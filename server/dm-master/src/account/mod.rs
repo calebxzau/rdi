@@ -8,7 +8,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use crate::{http::AppState, model::Response, tickets::unix_seconds};
+use crate::{config::Config, http::AppState, model::Response, tickets::unix_seconds};
 use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
@@ -22,89 +22,74 @@ use axum::{
 use rdi_account_store::PasswordCipher;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::PgPool;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Secrets {
-    auth: Auth,
-    jwt: keys::JwtConfig,
-    ticket: keys::KeyConfig,
-    imap: Option<mail::Imap>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Auth {
-    #[serde(default = "default_password_key")]
+/// Consumed only at startup. Signing keys do not belong in the cloneable host config.
+pub struct AccountConfig {
     password_key: String,
-    access_token_minutes: u32,
-    #[serde(default = "default_list_enabled")]
     list_enabled: bool,
+    keys: keys::Keys,
+    imap: Option<dm_config::Imap>,
 }
 
-fn default_password_key() -> String {
-    "__rdi__".into()
-}
-fn default_list_enabled() -> bool {
-    true
-}
-
-impl Secrets {
-    fn load(path: &Path) -> anyhow::Result<Self> {
-        let file = std::fs::File::open(path).context("open account secrets")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                file.metadata()?.permissions().mode() & 0o077 == 0,
-                "account secrets must be private (0600)"
-            );
-        }
-        let input = std::io::read_to_string(file)?;
-        // TOML diagnostics can contain the entire secret-bearing line.
-        let secrets: Self =
-            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid account secrets file"))?;
+impl AccountConfig {
+    pub fn from_settings(mut settings: dm_config::Settings) -> anyhow::Result<(Config, Self)> {
         ensure!(
-            secrets.auth.access_token_minutes == 60,
+            settings.auth.access_token_minutes == 60,
             "access_token_minutes must be 60"
         );
-        if let Some(imap) = &secrets.imap {
+        if let Some(imap) = &settings.imap {
             imap.validate()?;
         }
-        Ok(secrets)
+        let password_key = settings
+            .auth
+            .password_key
+            .take()
+            .unwrap_or_else(|| "__rdi__".into());
+        ensure!(!password_key.is_empty(), "empty auth.password_key");
+        let jwt = settings
+            .jwt
+            .take()
+            .context("missing [jwt] in config.toml")?;
+        let ticket = settings
+            .ticket
+            .take()
+            .context("missing [ticket] in config.toml")?;
+        let imap = settings.imap.take();
+        let list_enabled = settings.auth.list_enabled;
+        let config = Config::from_settings(settings)?;
+        let keys = keys::Keys::load(jwt, ticket, &config.ticket_keys)?;
+        Ok((
+            config,
+            Self {
+                password_key,
+                list_enabled,
+                keys,
+                imap,
+            },
+        ))
     }
-}
 
-pub(crate) type Accounts = Arc<Service>;
-pub(crate) struct Service {
-    pool: PgPool,
-    cipher: PasswordCipher,
-    keys: keys::Keys,
-    list_enabled: bool,
-    msa: msa::Verifier,
-    limits: login::Limits,
-}
+    /// Safe to copy into the legacy Master's config. Does not require PostgreSQL.
+    pub fn jwt_public_key(&self) -> String {
+        self.keys.public_key_toml()
+    }
 
-impl AppState {
-    pub async fn enable_accounts(&mut self, path: &Path) -> anyhow::Result<()> {
-        ensure!(self.accounts.is_none(), "accounts already enabled");
-        let secrets = Secrets::load(path)?;
-        let keys = keys::Keys::load(secrets.jwt, secrets.ticket, &self.config.ticket_keys)?;
-        let pool = self.repo.pool().clone();
+    pub(crate) async fn start(self, state: &AppState) -> anyhow::Result<Accounts> {
+        let pool = state.repo.pool().clone();
         rdi_account_store::check_dm_permissions(&pool, None).await?;
-        let cipher = PasswordCipher::load(&pool, &secrets.auth.password_key).await?;
+        let cipher = PasswordCipher::load(&pool, &self.password_key).await?;
         let service = Arc::new(Service {
             pool,
             cipher,
-            keys,
-            list_enabled: secrets.auth.list_enabled,
+            keys: self.keys,
+            list_enabled: self.list_enabled,
             msa: msa::Verifier::new()?,
             limits: Default::default(),
         });
         service.cleanup().await?;
-        if let Some(imap) = secrets.imap {
+        if let Some(imap) = self.imap {
             mail::start(service.clone(), imap).await?;
         }
         let cleanup = service.clone();
@@ -116,9 +101,18 @@ impl AppState {
                 }
             }
         });
-        self.accounts = Some(service);
-        Ok(())
+        Ok(service)
     }
+}
+
+pub(crate) type Accounts = Arc<Service>;
+pub(crate) struct Service {
+    pool: PgPool,
+    cipher: PasswordCipher,
+    keys: keys::Keys,
+    list_enabled: bool,
+    msa: msa::Verifier,
+    limits: login::Limits,
 }
 
 pub(crate) async fn require_loopback(

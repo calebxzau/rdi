@@ -17,7 +17,14 @@ has stale fields and one is missing. A host and a base world reference the
 historical UUID.
 
 The harness copies the executable to a temporary directory so the operator's
-own configuration cannot be loaded. After testing the environment workflow,
+own configuration cannot be loaded. It runs both layouts on separate instances.
+The first uses an ordinary `rdi` login for both services, migration and table
+ownership. It tests the minimal TOML template and the old template with matching
+logins, verifies that a PG-only player blocks migration and checks constraints,
+ownership and Modpack V2 upload eligibility. Both runs compare the synthetic
+MongoDB records and indexes before and after the migration.
+
+The second uses separate roles. After testing the environment workflow,
 it uses a copy of the restored database to test the packaged TOML template,
 configuration lookup from a different working directory, confirmation and
 cancellation, transactional NOLOGIN owner creation and rollback, verification
@@ -37,8 +44,9 @@ textures over loopback HTTP.
 The harness checks that login retries and renewal leave one login record.
 It changes the password, tests renewal with both passwords and checks that
 an existing JWT can still request a ticket. Finally, it stops dm-master,
-backs up the new database, restores it into another empty database and starts
-dm-master against that copy. The latest password, both IDs, an issued ticket,
+backs up the new database, restores it into a separate test database with the
+original owner and starts dm-master against that copy using the original login.
+The latest password, both IDs, an issued ticket,
 the original host and the receipt must survive. Timings use a monotonic clock
 and apply only to this synthetic data set.
 

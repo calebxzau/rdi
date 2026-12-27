@@ -1,11 +1,11 @@
 use super::valid_oid;
 use crate::tickets::{TicketKeys, unix_seconds};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -14,20 +14,7 @@ const LIFETIME: i64 = 3600;
 const ISSUER: &str = "dm-master";
 const AUDIENCE: [&str; 2] = ["dm-master", "server-master"];
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct KeyConfig {
-    pub kid: String,
-    pub private_key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct JwtConfig {
-    pub kid: String,
-    pub private_key: String,
-    pub public_keys: HashMap<String, String>,
-}
+pub(super) use dm_config::{JwtConfig, KeyConfig};
 
 pub(super) struct Keys {
     jwt: SigningKey,
@@ -77,8 +64,21 @@ impl Keys {
             valid_kid(&ticket.kid) && valid_kid(&jwt.kid),
             "invalid signing key ID"
         );
-        let ticket_key = SigningKey::from_bytes(&raw_key(&ticket.private_key)?);
-        let jwt_key = SigningKey::from_bytes(&raw_key(&jwt.private_key)?);
+        let bytes = STANDARD
+            .decode(ticket.private_key.trim())
+            .context("invalid ticket.private_key Base64")?;
+        let ticket_key = if let Ok(seed) = <&[u8; 32]>::try_from(bytes.as_slice()) {
+            SigningKey::from_bytes(seed)
+        } else {
+            // The Kotlin Master stored the original ticket signer as Base64 PKCS#8 DER.
+            SigningKey::from_pkcs8_der(&bytes).map_err(|_| {
+                anyhow::anyhow!(
+                    "ticket.private_key must be a 32-byte seed or an Ed25519 PKCS#8 key"
+                )
+            })?
+        };
+        let jwt_key =
+            SigningKey::from_bytes(&raw_key(&jwt.private_key).context("invalid jwt.private_key")?);
         ensure!(
             tickets.contains(&ticket_key.verifying_key()),
             "ticket signing key is absent from auth.ticket_public_keys"
@@ -93,8 +93,15 @@ impl Keys {
             );
             trusted.insert(kid, key);
         }
+        let current = jwt_key.verifying_key();
         ensure!(
-            trusted.get(&jwt.kid) == Some(&jwt_key.verifying_key()),
+            !tickets.contains(&current),
+            "JWT and ticket keys must be distinct"
+        );
+        ensure!(
+            trusted
+                .insert(jwt.kid.clone(), current)
+                .is_none_or(|key| key == current),
             "JWT signing key does not match configured public key"
         );
         Ok(Self {
@@ -104,6 +111,14 @@ impl Keys {
             ticket: ticket_key,
             ticket_kid: ticket.kid,
         })
+    }
+
+    pub(super) fn public_key_toml(&self) -> String {
+        format!(
+            "[jwt.publicKeys]\n\"{}\" = \"{}\"",
+            self.kid,
+            STANDARD.encode(self.jwt.verifying_key().as_bytes())
+        )
     }
 
     pub(super) fn login(&self, id: Uuid, oid: &str, now: i64) -> (String, i64) {

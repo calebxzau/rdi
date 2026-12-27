@@ -51,7 +51,6 @@ pub struct AppState {
     modpacks: Option<Arc<modpacks::Service>>,
     limits: Arc<limits::Limits>,
     pub config: Config,
-    pub(crate) accounts: Option<crate::account::Accounts>,
     pub store: HostDiskStore,
     pub repo: PgHostRepo,
     creation_gate: Arc<Mutex<()>>,
@@ -167,7 +166,6 @@ impl AppState {
             store,
             repo,
             config,
-            accounts: None,
             worlds: Registry::default(),
             limits: Arc::default(),
             creation_gate: Arc::default(),
@@ -248,7 +246,20 @@ impl AppState {
     }
 }
 
-pub fn router(state: AppState) -> Router {
+/// The public listener always provides the account service. The gateway listener never does.
+pub async fn router(
+    state: AppState,
+    config: crate::account::AccountConfig,
+) -> anyhow::Result<Router> {
+    let accounts = config.start(&state).await?;
+    let mut routes = crate::account::router(accounts);
+    if state.config.tls.is_none() {
+        routes = routes.layer(middleware::from_fn(crate::account::require_loopback));
+    }
+    Ok(host_router(state).merge(routes))
+}
+
+fn host_router(state: AppState) -> Router {
     // Anything a player can reach needs a ticket from the RDI master.
     let player_routes = Router::new()
         .route("/hosts", get(list_my_hosts).post(create_host))
@@ -309,9 +320,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             limit_session_source,
         ));
-    let accounts = state.accounts.clone();
-    let insecure = state.config.tls.is_none();
-    let router = Router::new()
+    Router::new()
         .route("/info", get(info))
         .route("/server-entry", get(server_entry))
         .merge(player_routes)
@@ -323,19 +332,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             limit_anonymous,
         ))
-        .with_state(state);
-    match accounts {
-        Some(accounts) => {
-            let routes = crate::account::router(accounts);
-            let routes = if insecure {
-                routes.layer(middleware::from_fn(crate::account::require_loopback))
-            } else {
-                routes
-            };
-            router.merge(routes)
-        }
-        None => router,
-    }
+        .with_state(state)
 }
 
 pub fn gateway_router(state: AppState) -> Router {

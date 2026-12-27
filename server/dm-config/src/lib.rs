@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -15,6 +16,10 @@ pub struct Settings {
     pub modpack: Modpack,
     pub gateway: Gateway,
     pub auth: Auth,
+    // Required for serving accounts, optional for the gateway and offline commands.
+    pub jwt: Option<JwtConfig>,
+    pub ticket: Option<KeyConfig>,
+    pub imap: Option<Imap>,
     pub tls: Option<Tls>,
     #[serde(default = "peak_hours")]
     pub peak_hours: Vec<u8>,
@@ -125,6 +130,91 @@ pub struct GatewayNode {
 pub struct Auth {
     pub gateway_token: String,
     pub ticket_public_keys: Vec<String>,
+    pub password_key: Option<String>,
+    #[serde(default = "token_minutes")]
+    pub access_token_minutes: u32,
+    #[serde(default = "enabled")]
+    pub list_enabled: bool,
+}
+
+fn token_minutes() -> u32 {
+    60
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyConfig {
+    pub kid: String,
+    pub private_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    pub kid: String,
+    pub private_key: String,
+    #[serde(default)]
+    pub public_keys: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Imap {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub folder: String,
+    #[serde(default = "imap_timeout_millis")]
+    pub connection_timeout_millis: u32,
+    #[serde(default = "imap_timeout_millis")]
+    pub timeout_millis: u32,
+    #[serde(default = "imap_poll_seconds")]
+    pub poll_interval_seconds: u32,
+}
+
+fn imap_timeout_millis() -> u32 {
+    10_000
+}
+
+fn imap_poll_seconds() -> u32 {
+    5
+}
+
+impl Imap {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.connection_timeout_millis > 0,
+            "imap.connectionTimeoutMillis must be positive"
+        );
+        ensure!(
+            self.timeout_millis > 0,
+            "imap.timeoutMillis must be positive"
+        );
+        ensure!(
+            self.poll_interval_seconds > 0,
+            "imap.pollIntervalSeconds must be positive"
+        );
+        ensure!(
+            self.host.eq_ignore_ascii_case("imap.qq.com") && self.port == 993,
+            "QQ IMAP requires imap.qq.com:993"
+        );
+        ensure!(
+            !self.username.trim().is_empty()
+                && !self.password.is_empty()
+                && !self.folder.trim().is_empty(),
+            "incomplete QQ IMAP settings"
+        );
+        Ok(())
+    }
+
+    pub fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.poll_interval_seconds.into())
+    }
+
+    pub fn mailbox(&self) -> String {
+        format!("{}/{}", self.username.to_ascii_lowercase(), self.folder)
+    }
 }
 
 #[derive(Deserialize)]
@@ -168,7 +258,7 @@ impl Settings {
         Self::parse(&input).with_context(|| format!("check {}", path.display()))
     }
 
-    fn parse(input: &str) -> Result<Self> {
+    pub fn parse(input: &str) -> Result<Self> {
         // TOML diagnostics can include raw lines containing credentials.
         let s: Self = toml::from_str(input).map_err(|e: toml::de::Error| {
             let line = e.span().map(|r| {
@@ -273,6 +363,63 @@ mod tests {
         include_str!("../../dm-deploy/config.example.toml")
             .replace("password = ''", "password = 'a@b:#%'")
             .replace("gateway_token = ''", "gateway_token = 'test'")
+    }
+
+    #[test]
+    fn qq_imap_is_optional_and_accepts_the_five_mailbox_fields() {
+        let config = example();
+        assert!(Settings::parse(&config).unwrap().imap.is_none());
+        let input = config
+            + r#"
+[imap]
+host = "imap.qq.com"
+port = 993
+username = "12345@qq.com"
+password = "test"
+folder = "INBOX"
+"#;
+        let mut imap = Settings::parse(&input).unwrap().imap.unwrap();
+        imap.validate().unwrap();
+        assert_eq!(imap.mailbox(), "12345@qq.com/INBOX");
+        assert_eq!(imap.connection_timeout_millis, 10_000);
+        assert_eq!(imap.timeout_millis, 10_000);
+        assert_eq!(imap.poll_interval().as_secs(), 5);
+        imap.port = 143;
+        assert!(imap.validate().is_err());
+        imap.port = 993;
+        imap.host = "other.example".into();
+        assert!(imap.validate().is_err());
+        imap.host = "imap.qq.com".into();
+        imap.password.clear();
+        assert!(imap.validate().is_err());
+    }
+
+    #[test]
+    fn qq_imap_timing_is_configurable_and_requires_positive_values() {
+        let config = example()
+            + r#"
+[imap]
+host = "imap.qq.com"
+port = 993
+username = "12345@qq.com"
+password = "test"
+folder = "INBOX"
+connectionTimeoutMillis = 1234
+timeoutMillis = 5678
+pollIntervalSeconds = 2
+"#;
+        let imap = Settings::parse(&config).unwrap().imap.unwrap();
+        imap.validate().unwrap();
+        assert_eq!(imap.connection_timeout_millis, 1234);
+        assert_eq!(imap.timeout_millis, 5678);
+        assert_eq!(imap.poll_interval().as_secs(), 2);
+        for value in ["1234", "5678", "2"] {
+            let field = format!(" = {value}\n");
+            let invalid = config.replace(&field, " = 0\n");
+            let imap = Settings::parse(&invalid).unwrap().imap.unwrap();
+            assert!(imap.validate().is_err());
+            assert!(Settings::parse(&config.replace(&field, " = -1\n")).is_err());
+        }
     }
 
     #[test]
@@ -381,7 +528,9 @@ mod tests {
             gateway.find("[database]").unwrap()..gateway.find("[master]").unwrap(),
             "",
         );
+        gateway.truncate(gateway.find("password_key =").unwrap());
         let settings = Settings::parse(&gateway).unwrap();
+        assert!(settings.jwt.is_none() && settings.ticket.is_none());
         assert!(settings.database.is_none());
         assert_eq!(
             settings.master_url(),
@@ -392,6 +541,7 @@ mod tests {
 
     #[test]
     fn raw_password_and_paths() {
+        assert!(config_path(["--secrets".into(), "extra.toml".into()].into_iter()).is_err());
         assert_eq!(
             Settings::parse(&example())
                 .unwrap()

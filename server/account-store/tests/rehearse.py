@@ -73,25 +73,33 @@ def sql(pg, statement, *, user="postgres", db="rdi", reject=False):
     ).decode().strip()
 
 
-def seed(pg, mongo, port, password):
+def seed(pg, mongo, port, password, shared):
     migrations = SERVER / "master/src/main/resources/db/migration"
-    sql(pg, f"""
-        CREATE ROLE rdi_account_owner NOLOGIN;
-        CREATE ROLE rdi_dm LOGIN PASSWORD '{password}';
-        CREATE ROLE rdi_legacy LOGIN PASSWORD '{password}';
-        CREATE DATABASE rdi;
-    """, db="postgres")
+    if shared:
+        sql(pg, f"""
+            CREATE ROLE rdi LOGIN PASSWORD '{password}';
+            CREATE DATABASE rdi OWNER rdi;
+        """, db="postgres")
+    else:
+        sql(pg, f"""
+            CREATE ROLE rdi_account_owner NOLOGIN;
+            CREATE ROLE rdi_dm LOGIN PASSWORD '{password}';
+            CREATE ROLE rdi_legacy LOGIN PASSWORD '{password}';
+            CREATE DATABASE rdi;
+        """, db="postgres")
     for filename in ["V1__create_account_schema.sql", "V2__create_base_world_schema.sql"]:
-        sql(pg, (migrations / filename).read_text())
-    startup = (SERVER / "dm-deploy/grant-startup.sql").read_text()
-    sql(pg, startup)
-    sql(pg, "SELECT pwd FROM account", user="rdi_dm", reject=True)
-    sql(pg, "SELECT msid FROM account", user="rdi_dm", reject=True)
-    sql(pg, "GRANT SELECT(pwd) ON account TO rdi_dm")
-    sql(pg, startup, reject=True)
-    sql(pg, "REVOKE SELECT(pwd) ON account FROM rdi_dm")
+        sql(pg, (migrations / filename).read_text(), user="rdi" if shared else "postgres")
+    if not shared:
+        startup = (SERVER / "dm-deploy/grant-startup.sql").read_text()
+        sql(pg, startup)
+        sql(pg, "SELECT pwd FROM account", user="rdi_dm", reject=True)
+        sql(pg, "SELECT msid FROM account", user="rdi_dm", reject=True)
+        sql(pg, "GRANT SELECT(pwd) ON account TO rdi_dm")
+        sql(pg, startup, reject=True)
+        sql(pg, "REVOKE SELECT(pwd) ON account FROM rdi_dm")
+    login = "rdi" if shared else "rdi_dm"
     invoke([DM, "migrate"], label="DM schema", env={
-        **os.environ, "DM_MIGRATION_URL": f"postgres://rdi_dm:{password}@127.0.0.1:{port}/rdi",
+        **os.environ, "DM_MIGRATION_URL": f"postgres://{login}:{password}@127.0.0.1:{port}/rdi",
     })
     sql(pg, f"""
         INSERT INTO account (id,name,qq,pwd) VALUES ('{OLD["uuid"]}', 'OldMirror', '12345', 'old-mirror');
@@ -116,19 +124,27 @@ def seed(pg, mongo, port, password):
     """.encode())
 
 
-def check_file_config(tool, pg, pg_port, mongo_port, password, key):
-    # Start from the pre-cutover backup restored by the environment workflow.
-    sql(pg, "CREATE DATABASE file_test TEMPLATE restored", db="postgres")
+def check_file_config(tool, pg, pg_port, mongo_port, password, key, shared):
+    db = "rdi" if shared else "file_test"
+    login = "rdi" if shared else "postgres"
+    if not shared:
+        # Start from the pre-cutover backup restored by the environment workflow.
+        sql(pg, "CREATE DATABASE file_test TEMPLATE restored", db="postgres")
     config = tool.with_name("migration.toml")
     sample = (STORE / "migration.example.toml").read_text()
     settings = (sample.replace("port = 27017", f"port = {mongo_port}")
                 .replace("port = 5432", f"port = {pg_port}")
-                .replace("name = 'rdi'", "name = 'file_test'")
-                .replace("name = 'rdi5'", "name = 'rdi'")
-                .replace("legacy_role = 'rdi'", "legacy_role = 'rdi_legacy'")
-                .replace("owner_role = 'rdi_account_owner'", "owner_role = 'file_test_owner'")
-                .replace("username = 'postgres'\npassword = ''", f"username = 'postgres'\npassword = '{password}'")
+                .replace("\nname = 'rdi'\n", f"\nname = '{db}'\n")
+                .replace("\nname = 'rdi5'\n", "\nname = 'rdi'\n")
+                .replace("username = 'rdi'\npassword = ''", f"username = '{login}'\npassword = '{password}'")
                 .replace("__rdi__", key))
+    if not shared:
+        settings += """
+legacy_role = 'rdi_legacy'
+dm_role = 'rdi_dm'
+owner_role = 'file_test_owner'
+create_owner_if_missing = true
+"""
 
     def run(*args, answer=b"", reject=False):
         result = subprocess.run([tool, *args], input=answer, cwd=tool.parent.parent, capture_output=True,
@@ -149,19 +165,49 @@ def check_file_config(tool, pg, pg_port, mongo_port, password, key):
     run("check-config")
     run("--config", "missing.toml", "audit", reject=True)
     run("audit")
-    run("migrate", "--apply", answer=b"rdi\n", reject=True)
+    answer = f"{db}\n".encode()
+    run("migrate", "--apply", answer=b"wrong_database\n", reject=True)
     run("migrate", "--apply", reject=True)
     check(owner_count() == "0", "read-only operation created owner")
-    sql(pg, "ALTER TABLE account ADD CONSTRAINT forced_rollback CHECK (name <> 'MissingMirror')", db="file_test")
-    run("migrate", "--apply", answer=b"file_test\n", reject=True)
+    if shared:
+        # An operator may have edited just the logins in the original template.
+        config.write_text(settings + """
+legacy_role = 'rdi'
+dm_role = 'rdi'
+owner_role = 'file_test_owner'
+create_owner_if_missing = true
+""")
+        sql(pg, "INSERT INTO account(id,name,qq,pwd) VALUES (uuidv7(),'PgOnly','12347','fixture')")
+        run("migrate", "--apply", answer=answer, reject=True)
+        check(sql(pg, "SELECT count(*) FROM account WHERE name='PgOnly'") == "1", "lost PG-only account")
+        sql(pg, "DELETE FROM account WHERE name='PgOnly'")
+    sql(pg, "ALTER TABLE account ADD CONSTRAINT forced_rollback CHECK (name <> 'MissingMirror')", db=db)
+    run("migrate", "--apply", answer=answer, reject=True)
     check(owner_count() == "0", "failed migration committed owner")
-    sql(pg, "ALTER TABLE account DROP CONSTRAINT forced_rollback", db="file_test")
-    run("migrate", "--apply", answer=b"file_test\n")
-    check(owner_count() == "1", "missing NOLOGIN owner")
+    check(sql(pg, """SELECT count(*),bool_and(name='OldMirror' AND pwd='old-mirror'),
+              to_regclass('public.account_crypto_meta') IS NULL FROM account""", db=db) == "1|t|t",
+          "failed migration changed mirror or left metadata")
+    sql(pg, "ALTER TABLE account DROP CONSTRAINT forced_rollback", db=db)
+    run("migrate", "--apply", answer=answer)
+    check(owner_count() == ("0" if shared else "1"), "unexpected NOLOGIN owner creation")
+    if shared:
+        config.write_text(settings)
+        check(sql(pg, """SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+                AND relname IN ('account','receipt','auth_log','account_crypto_meta')
+                AND relowner='rdi'::regrole""") == "4", "changed shared ownership")
+        check(sql(pg, """SELECT count(*) FROM pg_constraint WHERE conrelid='public.account'::regclass
+                AND conname IN ('account_oid_format','account_oid_unique','account_pwd_format')""") == "3",
+              "missing identity or password constraints")
+        check(sql(pg, "SELECT id FROM modpack_upload_eligibility WHERE has_msid", user="rdi") == OLD["uuid"],
+              "missing upload eligibility view")
+        sql(pg, (SERVER / "dm-deploy/shared-startup.sql").read_text(), user="rdi")
+        check(sql(pg, """SELECT count(*) FROM base_world b JOIN host h ON b.owner_id=h.creator_id
+                        JOIN account a ON a.id=h.creator_id""", user="rdi") == "1", "lost owner reference")
     report = run("--config", str(config), "verify")
     check(b"source=2 target=2 matched=2" in report, "TOML migration counts")
-    run("migrate", "--apply", answer=b"file_test\n", reject=True)
-    print("TOML lookup, confirmation, role rollback, migration, verification and replay refusal passed", flush=True)
+    run("migrate", "--apply", answer=answer, reject=True)
+    run("verify")
+    print(f"TOML {login} confirmation, rollback, migration, verification and replay refusal passed", flush=True)
 
 
 def race_migration(tool, pg, mongo, env):
@@ -309,7 +355,7 @@ def public_key(seed):
     return base64.b64encode(key[-32:]).decode()
 
 
-def exercise(pg, db_port, password, key, work):
+def exercise(pg, db_port, password, key, work, db_user):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -320,7 +366,7 @@ def exercise(pg, db_port, password, key, work):
         host = "127.0.0.1"
         port = {db_port}
         name = "rdi"
-        username = "rdi_dm"
+        username = "{db_user}"
         password = "{password}"
         [master]
         port = {port}
@@ -331,22 +377,19 @@ def exercise(pg, db_port, password, key, work):
         [auth]
         gateway_token = "{secrets.token_hex(32)}"
         ticket_public_keys = ["{public_key(ticket)}"]
-    """)
-    secret_path = work / "secrets.toml"
-    secret_path.write_text(f"""
-        [auth]
         password_key = "{key}"
         access_token_minutes = 60
         [jwt]
         kid = "fixture"
         private_key = "{base64.b64encode(jwt).decode()}"
-        [jwt.public_keys]
-        fixture = "{public_key(jwt)}"
         [ticket]
         kid = "fixture-dm"
         private_key = "{base64.b64encode(ticket).decode()}"
     """)
-    secret_path.chmod(0o600)
+    (work / "config.toml").chmod(0o600)
+    key_check = subprocess.run([DM, "jwt-public-key"], cwd=work, capture_output=True, timeout=15)
+    check(key_check.returncode == 0 and key_check.stdout.decode().strip() ==
+          f'[jwt.publicKeys]\n"fixture" = "{public_key(jwt)}"', "offline JWT public key export")
 
     def call(path, body=None, token=None, *, method=None, status=200):
         headers = {"Content-Type": "application/json"}
@@ -370,7 +413,7 @@ def exercise(pg, db_port, password, key, work):
 
     @contextlib.contextmanager
     def running():
-        service = subprocess.Popen([DM, "--config", "config.toml", "--secrets", "secrets.toml"],
+        service = subprocess.Popen([DM],
                                    cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    env={**os.environ, "DM_LOG_DIR": str(work / "logs"), "RUST_LOG": "info"})
         try:
@@ -445,11 +488,15 @@ def exercise(pg, db_port, password, key, work):
 
     backup = invoke([DOCKER, "exec", pg, "pg_dump", "-U", "postgres", "rdi"], label="post-write backup")
     started = time.monotonic()
-    sql(pg, "CREATE DATABASE recovered", db="postgres")
+    owner = sql(pg, "SELECT datdba::regrole FROM pg_database WHERE datname=current_database()")
+    check(owner in {"postgres", "rdi"}, "unexpected test database owner")
+    sql(pg, f"CREATE DATABASE recovered OWNER {owner}", db="postgres")
     invoke([DOCKER, "exec", "-i", pg, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "recovered"],
            label="post-write restore", data=backup)
     config = work / "config.toml"
-    config.write_text(config.read_text().replace('name = "rdi"', 'name = "recovered"'))
+    # Match the entire setting, since the shared username and database are both "rdi".
+    config.write_text(config.read_text().replace('        name = "rdi"\n', '        name = "recovered"\n'))
+    check(f'username = "{db_user}"' in config.read_text(), "restore changed the login")
     with running():
         call("/player/login", renew, status=401)
         player, token = call("/player/login", {**renew, "pwd": new_password})
@@ -469,7 +516,17 @@ def exercise(pg, db_port, password, key, work):
     print("dm-master login, renewal, signed host access, receipt and textures passed", flush=True)
 
 
-def main():
+def source_snapshot(mongo):
+    return invoke([DOCKER, "exec", "-i", mongo, "mongosh", "--quiet", "rdi", "--file", "/dev/stdin"],
+                  label="snapshot source collections and indexes", data=b"""
+        for (const name of db.getCollectionNames().sort()) {
+            const col = db.getCollection(name);
+            print(EJSON.stringify([name,col.getIndexes(),col.find().sort({_id:1}).toArray()], {relaxed:false}));
+        }
+    """)
+
+
+def rehearse(shared):
     check(MIGRATOR.is_file() and DM.is_file(), "build both binaries first")
     password = secrets.token_hex(16)
     key = secrets.token_hex(32)
@@ -480,23 +537,28 @@ def main():
         os.environ["DM_LOG_DIR"] = str(work / "logs")
         with database("postgres:18", 5432, password) as (pg, pg_port):
             with database("mongo:8.0", 27017) as (mongo, mongo_port):
-                seed(pg, mongo, pg_port, password)
-                env = {
-                    "ACCOUNT_LEGACY_ROLE": "rdi_legacy",
-                    "ACCOUNT_PASSWORD_KEY": key,
-                    "ACCOUNT_MONGO_URI": f"mongodb://127.0.0.1:{mongo_port}/rdi?directConnection=true",
-                    "ACCOUNT_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{pg_port}/rdi",
-                    "ACCOUNT_DATABASE_NAME": "rdi",
-                }
-                migrate(tool, pg, mongo, env)
-                check_file_config(tool, pg, pg_port, mongo_port, password, key)
-            exercise(pg, pg_port, password, key, work)
+                seed(pg, mongo, pg_port, password, shared)
+                before = source_snapshot(mongo)
+                if not shared:
+                    env = {
+                        "ACCOUNT_LEGACY_ROLE": "rdi_legacy",
+                        "ACCOUNT_PASSWORD_KEY": key,
+                        "ACCOUNT_MONGO_URI": f"mongodb://127.0.0.1:{mongo_port}/rdi?directConnection=true",
+                        "ACCOUNT_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{pg_port}/rdi",
+                        "ACCOUNT_DATABASE_NAME": "rdi",
+                    }
+                    migrate(tool, pg, mongo, env)
+                check_file_config(tool, pg, pg_port, mongo_port, password, key, shared)
+                check(before and source_snapshot(mongo) == before, "MongoDB records or indexes changed")
+                print("MongoDB source records and indexes unchanged", flush=True)
+            exercise(pg, pg_port, password, key, work, "rdi" if shared else "rdi_dm")
     print("isolated rehearsal passed")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        rehearse(shared=True)
+        rehearse(shared=False)
     except RuntimeError as error:
         raise SystemExit(str(error)) from None
     except Exception as error:

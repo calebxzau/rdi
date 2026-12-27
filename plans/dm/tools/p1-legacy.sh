@@ -12,7 +12,10 @@ mkdir -p "$repo/server/dm-master/target"
 scratch=$(mktemp -d "$repo/server/dm-master/target/p1-legacy.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cd "$repo"
-tar -cf - server/dm-master/{Cargo.toml,Cargo.lock,src,migrations,ip2region_v4.xdb} \
+tar -cf - server/dm-master/{Cargo.toml,Cargo.lock,build.rs,src,migrations,ip2region_v4.xdb} \
+    server/account-store/{Cargo.toml,src,check-dm-role.sql,upgrade.sql,finalize.sql,split-grants.sql} \
+    server/dm-deploy/{config.example.toml,grant-startup.sql} common/account-vectors \
+    common/{modpack-rs,modpack-archive-rs}/{Cargo.toml,src} common/modpack-rs/tests/fixtures/installed.json \
     server/dm-config/{Cargo.toml,src} common/dm-rs/{Cargo.toml,src} common/anvilrw-rs/{Cargo.toml,src} \
     server/master/src/main/resources/db/migration/V1__create_account_schema.sql |
     tar -xf - -C "$scratch"

@@ -10,57 +10,23 @@ use axum::{
     extract::{Path, State},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use dm_config::Imap;
 use futures_util::TryStreamExt;
 use mail_parser::{Message, MessageParser, PartType, decoders::html::html_to_text};
 use ring::aead;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{fmt::Debug, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
 };
+use tokio_io_timeout::TimeoutStream;
 use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Imap {
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-    folder: String,
-    #[serde(default)]
-    trusted_qq_inbox: bool,
-}
-
-impl Imap {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            self.trusted_qq_inbox,
-            "QQ receiver requires a verified sender-only folder"
-        );
-        ensure!(
-            self.host.eq_ignore_ascii_case("imap.qq.com") && self.port == 993,
-            "QQ IMAP requires imap.qq.com:993"
-        );
-        ensure!(
-            !self.username.trim().is_empty()
-                && !self.password.is_empty()
-                && !self.folder.trim().is_empty(),
-            "incomplete QQ IMAP settings"
-        );
-        Ok(())
-    }
-
-    fn mailbox(&self) -> String {
-        format!("{}/{}", self.username.to_ascii_lowercase(), self.folder)
-    }
-}
 
 pub(super) async fn start(service: Accounts, imap: Imap) -> anyhow::Result<()> {
     // A dedicated connection holds the advisory lock for the worker lifetime.
@@ -76,17 +42,31 @@ pub(super) async fn start(service: Accounts, imap: Imap) -> anyhow::Result<()> {
                 tracing::error!("QQ receiver lost database lock, stopping collection");
                 break;
             }
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(60), poll(&service, &imap)).await,
-                Ok(Ok(()))
-            ) {
+            if poll(&service, &imap).await.is_err() {
                 // Transport and parser diagnostics may include mail content and credentials.
                 tracing::warn!("QQ collection failed, unread messages will be retried");
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(imap.poll_interval()).await;
         }
     });
     Ok(())
+}
+
+// DNS, TCP and TLS share the connection deadline. After that, time only
+// stalled socket operations, so long batches and database work can finish.
+async fn timed_stream<T: AsyncRead + AsyncWrite>(
+    imap: &Imap,
+    connect: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<Pin<Box<TimeoutStream<T>>>> {
+    let deadline = Duration::from_millis(imap.connection_timeout_millis.into());
+    let stream = tokio::time::timeout(deadline, connect)
+        .await
+        .context("QQ IMAP connection timed out")??;
+    let mut stream = TimeoutStream::new(stream);
+    let timeout = Duration::from_millis(imap.timeout_millis.into());
+    stream.set_read_timeout(Some(timeout));
+    stream.set_write_timeout(Some(timeout));
+    Ok(Box::pin(stream))
 }
 
 async fn poll(service: &Service, imap: &Imap) -> anyhow::Result<()> {
@@ -98,10 +78,14 @@ async fn poll(service: &Service, imap: &Imap) -> anyhow::Result<()> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let socket = TcpStream::connect((imap.host.as_str(), imap.port)).await?;
-    let stream = TlsConnector::from(Arc::new(tls))
-        .connect(ServerName::try_from(imap.host.clone())?, socket)
-        .await?;
+    let stream = timed_stream(imap, async {
+        let socket = TcpStream::connect((imap.host.as_str(), imap.port)).await?;
+        let name = ServerName::try_from(imap.host.clone())?;
+        Ok(TlsConnector::from(Arc::new(tls))
+            .connect(name, socket)
+            .await?)
+    })
+    .await?;
     let mut client = async_imap::Client::new(stream);
     client
         .read_response()
@@ -191,8 +175,6 @@ fn sender(mail: &Message<'_>) -> Option<String> {
     let address = from.address()?.to_ascii_lowercase();
     let qq = address.strip_suffix("@qq.com")?;
     validate_qq(qq).ok()?;
-    // The operator must restrict the folder to authenticated QQ senders at delivery.
-    // Never use arbitrary Authentication-Results headers as proof of authenticity.
     if let Some(path) = mail.header("Return-Path") {
         if !path
             .as_text()?
@@ -233,7 +215,7 @@ fn decode(encoded: &str) -> Option<Operation> {
 }
 
 fn operation(mail: &Message<'_>) -> std::result::Result<Operation, &'static str> {
-    let qq = sender(mail).ok_or("只允许通过验证的QQ邮箱发件人")?;
+    let qq = sender(mail).ok_or("QQ邮箱发件地址无效或与回信路径不一致")?;
     let mut code = None;
     for part in mail.text_bodies().chain(mail.html_bodies()) {
         if part.is_encoding_problem {
@@ -415,25 +397,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trusted_delivery_must_be_explicit() {
-        let imap = Imap {
-            username: "test@qq.com".into(),
-            password: "test".into(),
+    fn test_imap() -> Imap {
+        Imap {
             host: "imap.qq.com".into(),
             port: 993,
+            username: "test@qq.com".into(),
+            password: "test".into(),
             folder: "INBOX".into(),
-            trusted_qq_inbox: false,
+            connection_timeout_millis: 300,
+            timeout_millis: 100,
+            poll_interval_seconds: 2,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_and_socket_have_independent_timeouts() {
+        use std::{future::pending, io::ErrorKind};
+        use tokio::{
+            io::{AsyncReadExt, DuplexStream},
+            time::Instant,
         };
-        assert!(imap.validate().is_err());
-        assert!(
-            Imap {
-                trusted_qq_inbox: true,
-                ..imap
+
+        let imap = test_imap();
+        let start = Instant::now();
+        let error = timed_stream::<DuplexStream>(&imap, pending())
+            .await
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!((300..=301).contains(&start.elapsed().as_millis()));
+
+        let (client, mut server) = tokio::io::duplex(16);
+        let mut stream = timed_stream(&imap, async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(client)
+        })
+        .await
+        .unwrap();
+        // A slow response can take more than one timeout if each read makes progress.
+        let writer = tokio::spawn(async move {
+            for part in [b"abc", b"def", b"ghi"] {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                server.write_all(part).await.unwrap();
             }
-            .validate()
-            .is_ok()
+            server
+        });
+        let mut bytes = [0; 9];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"abcdefghi");
+        let _server = writer.await.unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().kind(),
+            ErrorKind::TimedOut
         );
+        assert!((100..=101).contains(&start.elapsed().as_millis()));
+        let start = Instant::now();
+        assert_eq!(
+            stream.write_all(&[0; 32]).await.unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert!((100..=101).contains(&start.elapsed().as_millis()));
     }
 
     async fn imap_mock(service: &Service, seen: bool) -> anyhow::Result<()> {
@@ -473,7 +496,8 @@ mod tests {
                     .unwrap();
             }
         });
-        let mut session = async_imap::Client::new(client)
+        let stream = timed_stream(&test_imap(), async { Ok(client) }).await?;
+        let mut session = async_imap::Client::new(stream)
             .login("mock", "test")
             .await
             .map_err(|_| anyhow::anyhow!("login"))?;

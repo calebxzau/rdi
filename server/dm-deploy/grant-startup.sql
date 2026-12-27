@@ -1,3 +1,4 @@
+-- Split roles only. For a shared login use shared-startup.sql instead.
 -- Run as the database administrator in the DM database after Flyway creates account.
 -- rdi_dm must be a dedicated LOGIN role and own any existing DM tables.
 BEGIN;

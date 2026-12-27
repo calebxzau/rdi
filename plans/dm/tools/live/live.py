@@ -71,7 +71,7 @@ def build_services(root):
     for module in modules:
         directory = source / module
         directory.mkdir(parents=True)
-        for name in ("Cargo.toml", "Cargo.lock", "build.rs", "ip2region_v4.xdb", "check-dm-role.sql"):
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs", "ip2region_v4.xdb", "check-dm-role.sql", "upgrade.sql", "finalize.sql"):
             file = REPO / module / name
             if file.is_file():
                 shutil.copyfile(file, directory / name)
@@ -79,6 +79,10 @@ def build_services(root):
             folder = REPO / module / name
             if folder.is_dir():
                 shutil.copytree(folder, directory / name)
+    fixture = source / "server/dm-master/src/bin"
+    fixture.mkdir(exist_ok=True)
+    shutil.copyfile(TOOLS / "live-accounts.rs", fixture / "live-accounts.rs")
+    shutil.copyfile(ACCOUNT_SQL, fixture / "account.sql")
     for service in SERVICES:
         # A fixture under client/launcher/target must not inherit that Cargo workspace.
         with (source / "server" / service / "Cargo.toml").open("a", encoding="utf-8") as file:
@@ -168,16 +172,22 @@ def prepare(options):
     args[args.index("--width") + 1] = "960"
     args[args.index("--height") + 1] = "540"
     (root / "program.txt").write_text("\n".join(args) + "\n", encoding="utf-8")
-    shutil.copyfile(ACCOUNT_SQL, root / "account.sql")
     services = build_services(root) if options.build_services else options.services
     binaries = {}
-    for service in SERVICES:
+    for service in (*SERVICES, "live-accounts"):
         path = (services / (service + ".exe")).resolve(strict=True)
         binaries[service] = {"path": str(path), "sha256": sha256(path)}
     metadata = {"neoForge": version, "coreSha256": sha256(options.core), "services": binaries, "capture": options.capture,
                 "inspect": options.inspect}
     (root / "prepared.json").write_text(json.dumps(metadata, indent=2))
     print("prepared", root, "core SHA256", metadata["coreSha256"])
+
+
+def initialize_accounts(metadata, pg_port, password, players, key):
+    binary = metadata["services"]["live-accounts"]
+    require(sha256(Path(binary["path"])) == binary["sha256"], "fixture binary changed since preparation")
+    data = {"port": pg_port, "password": password, "players": players, "signer": key}
+    return command(binary["path"], input=json.dumps(data).encode(), timeout=30)
 
 
 def identity():
@@ -560,23 +570,21 @@ def run(options):
         pg_port = int(addr.split(":")[-1])
         wait_until(pg_ready, processes)
         require(sql("SHOW server_version;").startswith("18."), "expected PostgreSQL 18")
-        statement = (root / "account.sql").read_text()
-        for role, (player, qq) in roles.items():
-            statement += ("\nINSERT INTO account(id,name,pwd,qq,skin) VALUES "
-                          f"('{account[role]}','{player}','isolated','{qq}','http://127.0.0.1:1/skin');")
-        modpack_v2 = os.environ.get("RDI_DM_LIVE_MODPACK_V2") == "1"
-        if modpack_v2:
-            require(case == "rust-takeover", "Modpack V2 requires the two-client takeover scenario")
-            statement += """
-                UPDATE account SET msid=uuidv7();
-                CREATE VIEW modpack_upload_eligibility AS SELECT id, msid IS NOT NULL AS has_msid FROM account;
-            """
-        sql(statement)
         processes.append(start(root, "signer", ["java.exe", "-cp", "classes", "LocalTickets", *account.values()]))
         wait_until(ready.exists, processes)
         *ports, key = ready.read_text().splitlines()
         require(len(ports) == len(roles) and len(set(ports)) == len(roles), "invalid signer ports")
         require(len(base64.b64decode(key, validate=True)) == 32, "invalid ticket public key")
+        auth = initialize_accounts(metadata, pg_port, password, [
+            (account[role], legacy[account[role]], player, qq) for role, (player, qq) in roles.items()
+        ], key)
+        modpack_v2 = os.environ.get("RDI_DM_LIVE_MODPACK_V2") == "1"
+        if modpack_v2:
+            require(case == "rust-takeover", "Modpack V2 requires the two-client takeover scenario")
+            sql("""
+                UPDATE account SET msid=uuidv7();
+                CREATE VIEW modpack_upload_eligibility AS SELECT id, msid IS NOT NULL AS has_msid FROM account;
+            """)
         master, gateway = port(), port()
         require(master != gateway, "duplicate service port")
         chunks = os.environ.get("RDI_DM_LIVE_CHUNKS") == "1"
@@ -593,9 +601,7 @@ data_dir='./data'
 [gateway]
 public_host='127.0.0.1'
 port={gateway}
-[auth]
-gateway_token='{secrets.token_hex(32)}'
-ticket_public_keys=['{key}']
+{auth}
 """)
         for service, number in zip(SERVICES, (master, gateway)):
             process = start(root, service, [metadata["services"][service]["path"], "--config", str(config)])

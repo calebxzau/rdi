@@ -1,4 +1,4 @@
-use crate::{Roles, required};
+use crate::{SplitRoles, required};
 use anyhow::{Context, Result, ensure};
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use serde::Deserialize;
@@ -10,7 +10,7 @@ pub(crate) struct Settings {
     pub pg: PgConnectOptions,
     pub database: String,
     pub mongo: Option<ClientOptions>,
-    pub roles: Roles,
+    pub split_roles: Option<SplitRoles>,
     pub password_key: String,
     pub create_owner: bool,
     pub from_file: bool,
@@ -49,8 +49,8 @@ struct Postgres {
 #[serde(deny_unknown_fields)]
 struct Account {
     password_key: String,
-    legacy_role: String,
-    dm_role: String,
+    legacy_role: Option<String>,
+    dm_role: Option<String>,
     owner_role: Option<String>,
     #[serde(default)]
     create_owner_if_missing: bool,
@@ -141,19 +141,16 @@ impl Settings {
             .database(&p.name)
             .username(&p.username)
             .password(&p.password);
-        let roles = Roles {
-            legacy: a.legacy_role,
-            dm: a.dm_role,
-            owner: a
-                .owner_role
-                .unwrap_or_else(|| "rdi_account_owner".to_owned()),
+        let split_roles = match (a.legacy_role, a.dm_role) {
+            (None, None) => None,
+            (Some(legacy), Some(dm)) => SplitRoles::resolve(&p.username, legacy, dm, a.owner_role)?,
+            _ => anyhow::bail!("legacy_role 和 dm_role 请同时填写或同时省略"),
         };
-        roles.validate()?;
         Ok(Self {
             pg,
             database: p.name,
             mongo: Some(mongo),
-            roles,
+            split_roles,
             password_key: a.password_key,
             create_owner: a.create_owner_if_missing,
             from_file: true,
@@ -177,13 +174,14 @@ impl Settings {
             );
             Some(options)
         };
+        let pg: PgConnectOptions = required("ACCOUNT_DATABASE_URL")?
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid PostgreSQL configuration"))?;
         Ok(Self {
-            pg: required("ACCOUNT_DATABASE_URL")?
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid PostgreSQL configuration"))?,
+            split_roles: SplitRoles::load(pg.get_username())?,
+            pg,
             database: required("ACCOUNT_DATABASE_NAME")?,
             mongo,
-            roles: Roles::load()?,
             password_key: required("ACCOUNT_PASSWORD_KEY")?,
             create_owner: false,
             from_file: false,
@@ -198,19 +196,36 @@ mod tests {
     const SAMPLE: &str = include_str!("../migration.example.toml");
 
     #[test]
-    fn template_and_optional_owner_fields() -> Result<()> {
+    fn shared_login_accepts_template_and_existing_files() -> Result<()> {
         let config = Settings::parse(SAMPLE)?;
-        assert!(config.create_owner && config.from_file);
+        assert!(config.from_file && config.split_roles.is_none());
         assert_eq!(config.pg.get_database(), Some("rdi"));
-        assert_eq!(config.pg.get_username(), "postgres");
-        assert_eq!(config.roles.all(), ["rdi", "rdi_dm", "rdi_account_owner"]);
+        assert_eq!(config.pg.get_username(), "rdi");
         let mongo = config.mongo.unwrap();
         assert_eq!(mongo.default_database.as_deref(), Some("rdi5"));
         assert!(mongo.credential.is_none());
-        let original = SAMPLE.split("owner_role =").next().unwrap();
-        let config = Settings::parse(original)?;
-        assert_eq!(config.roles.owner, "rdi_account_owner");
+        for owner in ["rdi", "rdi_account_owner"] {
+            let existing = format!(
+                "{SAMPLE}\nlegacy_role = 'rdi'\ndm_role = 'rdi'\nowner_role = '{owner}'\ncreate_owner_if_missing = true"
+            );
+            assert!(Settings::parse(&existing)?.split_roles.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_roles_keep_optional_owner_and_reject_ambiguous_names() -> Result<()> {
+        let split = format!("{SAMPLE}\nlegacy_role = 'legacy'\ndm_role = 'rdi_dm'");
+        let config = Settings::parse(&split)?;
+        assert_eq!(
+            config.split_roles.unwrap().all(),
+            ["legacy", "rdi_dm", "rdi_account_owner"]
+        );
         assert!(!config.create_owner);
+        for owner in ["legacy", "rdi_dm", "invalid-role", ""] {
+            assert!(Settings::parse(&format!("{split}\nowner_role = '{owner}'")).is_err());
+        }
+        assert!(Settings::parse(&split.replace("'legacy'", "'rdi_dm'")).is_err());
         Ok(())
     }
 
@@ -237,8 +252,8 @@ mod tests {
             SAMPLE.replace("password = ''", "password = 'private"),
             SAMPLE.replace("port = 5432", "port = 0"),
             SAMPLE.replace("auth_source", "auth_soucre"),
-            SAMPLE.replace("'rdi_dm'", "'rdi'"),
-            SAMPLE.replace("'rdi_account_owner'", "'invalid-role'"),
+            format!("{SAMPLE}\nlegacy_role = 'rdi'"),
+            format!("{SAMPLE}\ndm_role = 'rdi'"),
             SAMPLE.replace("__rdi__", ""),
         ] {
             let err = Settings::parse(&input).err().unwrap();

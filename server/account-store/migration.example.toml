@@ -14,19 +14,13 @@ password = ''
 auth_source = 'admin'
 
 [postgres]
-# 目标。填写现有账号镜像所在的库。以下用户名和密码只供离线迁移使用。
+# 目标。填写现有账号镜像所在的库，沿用两个Master共用的PG账号。
 host = '127.0.0.1'
 port = 5432
 name = 'rdi'
-username = 'postgres'
+username = 'rdi'
 password = ''
 
 [account]
-# 与dm-master的 secrets.toml 中 [auth] password_key 完全相同，建议覆盖公开示例值。
+# 与dm-master的 config.toml 中 [auth] password_key 完全相同，建议覆盖公开示例值。
 password_key = '__rdi__'
-# 旧Master的 [postgres] username 和 dm-master的 [database] username，均须已经存在。
-legacy_role = 'rdi'
-dm_role = 'rdi_dm'
-# 账号表所有者，无需密码。仅正式迁移时可在PG事务内补建缺少的NOLOGIN角色。
-owner_role = 'rdi_account_owner'
-create_owner_if_missing = true

@@ -16,7 +16,7 @@ cargo build --release
 
 ## 运行
 
-按[部署说明](../dm-deploy/README.md)准备省略整个`[database]`段的网关配置，执行`./dm-gateway --config gateway.toml`。网关无需PostgreSQL账号或dm-master的私钥。服务器网络需允许访问网关TCP端口。
+按[部署说明](../dm-deploy/README.md)准备与同机dm-master共用的`config.toml`，执行`./dm-gateway`。异机部署时省略数据库、密码密钥、签名私钥和收信配置。服务器网络需允许访问网关TCP端口。
 
 房主使用Minecraft1.21.1客户端Mod进入自己的单人世界。客户端通过`-Drdi.dm.server`配置的dm-master上传初始化资料并取得UUIDv7房间ID，然后连接本网关。网关通过`gateway.master_url`确认房间存在和接管资格，访问`/gateway/*`时带上`auth.gateway_token`。注册时携带房间ID、可选的接管资格、玩家票据和实际打开的存档版本。
 
