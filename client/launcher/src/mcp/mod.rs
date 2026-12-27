@@ -255,14 +255,17 @@ pub async fn handle(context: &tools::Context, headers: &hyper::HeaderMap, body: 
 /// Setup instructions copied from both the AI menu and the upload guide.
 pub fn prompt(port: u16) -> String {
     format!(
-        "请一步步指导我在当前AI软件的设置中手动添加RDI启动器的MCP服务器。若不支持，请直接告诉我。
+        "请帮我把RDI启动器接入当前AI软件。如果你能修改当前软件的设置，请直接添加并启用以下自定义连接器（MCP）。已有相同配置时请复用，不要重复添加。
 
 名称：rdi
-类型：Streamable HTTP（MCP 2026-07-28或2025-11-25）
+类型：Streamable HTTP
+支持的协议版本：2026-07-28、2025-11-25
 地址：http://127.0.0.1:{port}/mcp
 无需认证
 
-已有配置请刷新工具清单。如需重启AI软件，请提醒我。配置完成后，请通过MCP工具调用launcher_status_get确认连接。"
+如果已有的rdi指向其他地址，请先向我确认再更改。如果你无法直接配置，请一步步指导我手动添加。若当前软件不支持连接本机的自定义连接器（MCP），请直接告诉我。
+
+配置后请刷新工具清单，调用launcher_status_get确认连接。只有调用成功后才告诉我已连接。如需重启AI软件，请提醒我重启后再验证。"
     )
 }
 

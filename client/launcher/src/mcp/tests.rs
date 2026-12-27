@@ -454,11 +454,16 @@ fn stopping_closes_kept_alive_connections() {
 }
 
 #[test]
-fn prompt_guides_manual_setup_without_credentials() {
+fn prompt_prefers_direct_setup_with_manual_fallback() {
     let text = prompt(51234);
-    for expected in ["手动添加", "名称：rdi", "Streamable HTTP", "http://127.0.0.1:51234/mcp", "无需认证", "重启", "launcher_status_get"] {
+    for expected in [
+        "直接添加并启用", "自定义连接器（MCP）", "不要重复添加", "手动添加",
+        "名称：rdi", "Streamable HTTP", "http://127.0.0.1:51234/mcp",
+        "无需认证", "重启", "launcher_status_get",
+    ] {
         assert!(text.contains(expected), "{expected}");
     }
+    assert!(!text.replace("自定义连接器（MCP）", "").contains("MCP"));
     assert!(!text.contains("Authorization") && !text.contains("Bearer"));
 }
 
