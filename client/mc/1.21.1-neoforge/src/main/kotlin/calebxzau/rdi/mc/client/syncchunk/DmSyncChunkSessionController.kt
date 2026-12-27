@@ -2,7 +2,9 @@ package calebxzau.rdi.mc.client.syncchunk
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 
 /** Master-authoritative DM sync-chunk state machine. Calls are owned by the integrated-server dispatcher. */
 class DmSyncChunkSessionController(
@@ -12,11 +14,12 @@ class DmSyncChunkSessionController(
     private val dispatch: (Runnable) -> Unit,
     private val listener: Listener,
     initialSnapshot: DmSyncChunkSnapshot? = null,
+    private val accountId: UUID? = null,
 ) {
     interface Transport {
         fun get(hostId: UUID, sessionId: UUID): Result<DmSyncChunkSnapshot>
         fun add(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey): Result<DmSyncChunkMutation>
-        fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey): Result<DmSyncChunkMutation>
+        fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey, asOwner: Boolean = false): Result<DmSyncChunkMutation>
     }
 
     interface Listener {
@@ -32,6 +35,8 @@ class DmSyncChunkSessionController(
     private var sessionId: UUID? = null
     private var snapshot: DmSyncChunkSnapshot? = initialSnapshot
     private var loading = false
+    private var refreshing = false
+    private var loadedAt = Long.MIN_VALUE
     private var paused = false
     private var inFlight: Pending? = null
     private var recovering: Pending? = null
@@ -48,6 +53,8 @@ class DmSyncChunkSessionController(
         token++
         paused = false
         lastUnavailableMessage = null
+        loadedAt = Long.MIN_VALUE
+        refreshing = false
         loading = true
         listener.onSnapshot(snapshot ?: EMPTY, true)
         load(token)
@@ -60,6 +67,7 @@ class DmSyncChunkSessionController(
         inFlight = null
         recovering = null
         loading = false
+        refreshing = false
         paused = true
         notifyUnavailable(message)
     }
@@ -74,6 +82,7 @@ class DmSyncChunkSessionController(
         sessionId = null
         snapshot = null
         loading = false
+        refreshing = false
         paused = true
         lastUnavailableMessage = null
         listener.onSnapshot(EMPTY, false)
@@ -81,7 +90,35 @@ class DmSyncChunkSessionController(
 
     fun currentSnapshot(): DmSyncChunkSnapshot? = snapshot
     fun canEdit(): Boolean = !loading && !paused && snapshot != null
-    internal fun canCapture(): Boolean = canEdit() && inFlight == null
+    internal fun canCapture(): Boolean = canEdit() && !refreshing && inFlight == null
+
+    /** A creator can edit the list outside this session. Serialize reads with local edits. */
+    internal fun refreshSince(since: Long): Boolean {
+        if (!canCapture()) return false
+        if (loadedAt >= since) return true
+        refreshing = true
+        load(token)
+        return false
+    }
+
+    /** Shutdown runs on the server thread after its tick loop, so callbacks can no longer run. */
+    internal fun refreshForFinal(timeoutMillis: Long): Result<Unit> = runCatching {
+        check(canEdit() && inFlight == null && queue.isEmpty()) { "区块标记正在确认" }
+        val host = checkNotNull(hostId)
+        val session = checkNotNull(sessionId)
+        token++
+        refreshing = false
+        val read = CompletableFuture.supplyAsync({ transport.get(host, session).getOrThrow() }, background)
+        val next = read.get(timeoutMillis, TimeUnit.MILLISECONDS)
+        checkRevision(next)
+        snapshot = next
+    }
+
+    private fun checkRevision(next: DmSyncChunkSnapshot) {
+        val previous = snapshot ?: return
+        check(next.revision > previous.revision ||
+            (next.revision == previous.revision && next.chunks == previous.chunks)) { "标记列表版本异常" }
+    }
 
     fun request(operation: DmSyncChunkOperation): Boolean {
         if (!canEdit()) {
@@ -101,22 +138,35 @@ class DmSyncChunkSessionController(
     private fun load(expectedToken: Long) {
         val host = hostId ?: return
         val session = sessionId ?: return
+        val started = System.nanoTime()
         background.execute {
             val result = transport.get(host, session)
-            dispatch(Runnable { onLoad(expectedToken, result) })
+            dispatch(Runnable { onLoad(expectedToken, started, result) })
         }
     }
 
-    private fun onLoad(expectedToken: Long, result: Result<DmSyncChunkSnapshot>) {
+    private fun onLoad(expectedToken: Long, started: Long, result: Result<DmSyncChunkSnapshot>) {
         if (expectedToken != token) return
+        val wasRefreshing = refreshing
+        refreshing = false
         result.onSuccess {
+            if (runCatching { checkRevision(it) }.isFailure) {
+                loading = false
+                paused = true
+                cancelQueued("标记列表版本异常，操作已取消")
+                notifyUnavailable("标记列表版本异常，区块标记暂时不可用")
+                return@onSuccess
+            }
+            loadedAt = started
             val pending = recovering
             if (pending == null) {
+                val changed = snapshot?.revision != it.revision || snapshot?.limits != it.limits
                 snapshot = it
                 loading = false
                 paused = false
                 lastUnavailableMessage = null
-                listener.onSnapshot(it, false)
+                if (changed) cancelQueued("标记列表有更新，操作已取消")
+                if (!wasRefreshing || changed) listener.onSnapshot(it, false)
                 pump()
             } else when {
                 it.revision > pending.revision -> {
@@ -155,7 +205,7 @@ class DmSyncChunkSessionController(
     }
 
     private fun pump() {
-        if (loading || paused || inFlight != null) return
+        if (loading || refreshing || paused || inFlight != null) return
         val operation = queue.removeFirstOrNull() ?: return
         val host = hostId
         val session = sessionId
@@ -164,27 +214,25 @@ class DmSyncChunkSessionController(
             listener.onOperationFailed(operation, "标记列表尚未加载")
             return
         }
-        val pending = Pending(operation, revision)
-        inFlight = pending
-        val requestToken = token
-        background.execute {
-            val result = when (operation.kind) {
-                DmSyncChunkOperationKind.Add -> transport.add(host, session, revision, operation.playerId, operation.chunk)
-                DmSyncChunkOperationKind.Remove -> transport.remove(host, session, revision, operation.playerId, operation.chunk)
-            }
-            dispatch(Runnable { onMutation(requestToken, pending, result) })
-        }
+        val asOwner = operation.kind == DmSyncChunkOperationKind.Remove && operation.playerId == accountId &&
+            snapshot?.chunks?.any { it.key == operation.chunk && it.ownerId != operation.playerId } == true
+        submit(host, session, Pending(operation, revision, asOwner))
     }
 
     private fun retryFrozen(pending: Pending) {
         val host = hostId ?: return
         val session = sessionId ?: return
+        submit(host, session, pending)
+    }
+
+    private fun submit(host: UUID, session: UUID, pending: Pending) {
         inFlight = pending
         val requestToken = token
+        val operation = pending.operation
         background.execute {
-            val result = when (pending.operation.kind) {
-                DmSyncChunkOperationKind.Add -> transport.add(host, session, pending.revision, pending.operation.playerId, pending.operation.chunk)
-                DmSyncChunkOperationKind.Remove -> transport.remove(host, session, pending.revision, pending.operation.playerId, pending.operation.chunk)
+            val result = when (operation.kind) {
+                DmSyncChunkOperationKind.Add -> transport.add(host, session, pending.revision, operation.playerId, operation.chunk)
+                DmSyncChunkOperationKind.Remove -> transport.remove(host, session, pending.revision, operation.playerId, operation.chunk, pending.asOwner)
             }
             dispatch(Runnable { onMutation(requestToken, pending, result) })
         }
@@ -223,7 +271,7 @@ class DmSyncChunkSessionController(
                     inFlight = null
                     recovering = null
                     val message = when (error.reason) {
-                        "OwnedByOther" -> "这里已由其他玩家标记，只有标记者能取消"
+                        "OwnedByOther" -> "这里已由其他玩家标记，标记者和房间创建者可以取消"
                         "TotalLimitReached" -> "已达到房间的区块标记上限，请先取消不需要的标记"
                         else -> "无法修改这里的标记，请换个位置重试"
                     }
@@ -256,7 +304,7 @@ class DmSyncChunkSessionController(
         val entry = current.chunks.firstOrNull { it.key == operation.chunk }
         return when (operation.kind) {
             DmSyncChunkOperationKind.Add -> entry?.ownerId == operation.playerId
-            DmSyncChunkOperationKind.Remove -> entry == null || entry.ownerId != operation.playerId
+            DmSyncChunkOperationKind.Remove -> entry == null
         }
     }
 
@@ -271,7 +319,7 @@ class DmSyncChunkSessionController(
         listener.onUnavailable(message)
     }
 
-    private data class Pending(val operation: DmSyncChunkOperation, val revision: Long)
+    private data class Pending(val operation: DmSyncChunkOperation, val revision: Long, val asOwner: Boolean)
 
     companion object {
         private const val MAX_QUEUE = 64

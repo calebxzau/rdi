@@ -89,7 +89,7 @@ impl Chunks {
             }
             return Ok(snapshot(controller.current().context("缺少区块标记列表")?));
         }
-        let mutation = Mutation {
+        let mut mutation = Mutation {
             action: match method {
                 "dm.chunks.add" => Action::Add,
                 "dm.chunks.remove" => Action::Remove,
@@ -101,6 +101,15 @@ impl Chunks {
         };
         if controller.current().map(|s| s.revision) != Some(mutation.revision) {
             return failure(Failure::rejected("RevisionConflict", "标记列表版本已变化"));
+        }
+        if mutation.action == Action::Remove
+            && mutation.player == session.account
+            && controller
+                .current()
+                .and_then(|s| s.chunks.get(&mutation.key))
+                .is_some_and(|owner| *owner != session.account)
+        {
+            mutation.action = Action::RemoveAsOwner;
         }
         let result = if let Some(pending) = &self.pending {
             ensure!(*pending == mutation, "请先确认上一项区块标记操作");
@@ -138,7 +147,10 @@ impl Chunks {
                 self.pending = Some(mutation);
                 Err(error.into())
             }
-            Err(error) => failure(error),
+            Err(error) => {
+                self.pending = None;
+                failure(error)
+            }
         }
     }
 }
@@ -173,12 +185,13 @@ fn snapshot(current: &Snapshot) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rdi_dm::client::remote::{Body, Method, Request as HttpRequest, Response};
+    use rdi_dm::client::remote::{Auth, Body, Method, Request as HttpRequest, Response};
 
     #[derive(Default)]
     struct Server {
         writes: Vec<Value>,
         reads: usize,
+        existing_owner: Option<Uuid>,
     }
 
     impl Transport for Server {
@@ -190,11 +203,30 @@ mod tests {
             let mut data = json!({"revision":4,"chunks":[],"limits":{"maxTotal":1}});
             if request.method == Method::Get {
                 self.reads += 1;
+                if let Some(owner) = self.existing_owner {
+                    data["chunks"] = json!([{
+                        "dimensionId":"minecraft:overworld","chunkX":-3,"chunkZ":8,"ownerId":owner
+                    }]);
+                }
             } else {
                 let Body::Json(body) = request.body else {
                     panic!("missing mutation")
                 };
                 self.writes.push(body.clone());
+                if let Auth::Api(_) = request.auth {
+                    assert_eq!(request.method, Method::Delete);
+                    assert!(request.path.ends_with("/owner/sync-chunks"));
+                    assert!(body.get("sessionId").is_none());
+                    assert!(body.get("playerId").is_none());
+                    self.existing_owner = None;
+                    data["revision"] = json!(5);
+                    data["outcome"] = json!("Removed");
+                    return Ok(Response {
+                        status: 200,
+                        body: json!({"code":0,"data":data}),
+                        retry_after: None,
+                    });
+                }
                 if self.writes.len() == 1 {
                     return Err(Failure::Unknown(anyhow::anyhow!("lost reply")));
                 }
@@ -210,6 +242,37 @@ mod tests {
                 retry_after: None,
             })
         }
+    }
+
+    #[test]
+    fn only_the_launching_account_can_request_creator_moderation() -> Result<()> {
+        let session = Session {
+            account: Uuid::now_v7(),
+            host: Uuid::now_v7(),
+            session: Uuid::now_v7(),
+        };
+        let mut body = json!({
+            "dmSessionId": Uuid::now_v7(), "operationId": Uuid::now_v7(),
+            "hostId": session.host, "sessionId": session.session,
+        });
+        let mut server = Server {
+            existing_owner: Some(Uuid::now_v7()),
+            ..Server::default()
+        };
+        let mut chunks = Chunks::default();
+        let mut call = |method: &str, body: &Value| {
+            chunks.execute(&mut server, session, method, body, &|| Ok(()))
+        };
+        call("dm.chunks.get", &body)?;
+        body["expectedRevision"] = json!(4);
+        body["chunk"] = json!({"dimensionId":"minecraft:overworld","chunkX":-3,"chunkZ":8});
+        body["playerId"] = json!(Uuid::now_v7());
+        assert_eq!(call("dm.chunks.remove", &body)?["reason"], "OwnedByOther");
+        body["playerId"] = json!(session.account);
+        assert_eq!(call("dm.chunks.add", &body)?["reason"], "OwnedByOther");
+        assert_eq!(call("dm.chunks.remove", &body)?["outcome"], "Removed");
+        assert_eq!(server.writes.len(), 1);
+        Ok(())
     }
 
     #[test]

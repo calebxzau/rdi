@@ -196,6 +196,7 @@ foreach ($case in 'launcher', 'game', 'title', 'disconnect', 'force', 'guest') {
 | `rust-force` | `RDI_DM_LIVE_RECOVERY=local`、`cloud`或`preserve` | 本机保存过程中强退，再选择本机、云端或保全未验证副本。`preserve`先把元数据移到测试目录，并检查救援目录里的原始文件 |
 | `rust-force` | `RDI_DM_LIVE_RECOVERY=local`与`RDI_DM_LIVE_RECOVERY_FAULT=version`或`lease` | 点击选择之后，回环代理仅修改一次主服务响应。模拟权威版本前进或续租失败，核对游戏保持未托管、元数据与level.dat不变 |
 | `rust-takeover` | `RDI_DM_LIVE_CHUNKS=1`和可选的`RDI_DM_LIVE_INTERRUPT=1` | 两名玩家、1个标记配额，核对重复添加、归属、满额和换主后的PG记录。可在访客第一次下载时断流 |
+| `rust-takeover` | `RDI_DM_LIVE_PUBLIC=1`和`RDI_DM_LIVE_CHUNKS=1` | 创建者退回标题画面后公开房间并重开。未受邀访客从公共列表进入并登记，创建者移除该标记。访客接管并保存退出后，创建者改回私人房间。核对访客失去访问权、PG成员数为1、标记数为0、版本号为5 |
 | `rust-takeover` | `RDI_DM_LIVE_ACTIVE_DOWNLOAD=1` | 代理将首次预下载的轮询间隔设为60秒。第二次响应只发送首字节，等原房主退出，要求旧预下载连接在接管同步请求前关闭。换主后检查玩家物品、金块和箱子槽7的19颗绿宝石 |
 | `rust-host` | `RDI_DM_LIVE_ROLLBACK_CORE`设为旧Core的路径 | 旧进程退出、确认无挂起包后，切回旧Core与游戏写入方，核对同一世界的下一次确认 |
 

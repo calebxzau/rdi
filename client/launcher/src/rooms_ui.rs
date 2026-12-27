@@ -43,6 +43,7 @@ enum Op {
     Quit,
     Delete,
     Rename,
+    Visibility,
 }
 impl Op {
     fn fallback(self) -> &'static str {
@@ -54,13 +55,14 @@ impl Op {
             Op::Quit => "退出失败",
             Op::Delete => "删除房间失败",
             Op::Rename => "重命名失败",
+            Op::Visibility => "修改房间可见性失败",
         }
     }
 }
 
 enum Reply {
     Detail(u64, Result<HostDetail>),
-    DmDetail(u64, Result<(crate::api::dm::Host, Option<crate::play::room::Brief>, Vec<crate::api::dm::Member>)>),
+    DmDetail(u64, Result<(crate::api::dm::HostDetail, Option<crate::play::room::Brief>, Vec<crate::api::dm::Member>)>),
     Members(u64, Result<Vec<Member>>),
     Player(String, Result<(String, image::RgbaImage)>),
     /// A member's whole player for the 3D card.
@@ -78,6 +80,7 @@ enum Reply {
 enum Confirm {
     Member(MenuEntry, String),
     PackUpdate,
+    Publish,
 }
 
 /// What closing the alert does next.
@@ -132,6 +135,11 @@ pub struct RoomsUi {
 
 fn rooms(ui: &AppWindow) -> Rooms<'_> {
     ui.global::<Rooms>()
+}
+
+fn can_change_visibility(g: &Rooms<'_>) -> bool {
+    let info = g.get_info();
+    info.is_dm && info.is_owner && info.dm_idle && !g.get_loading() && !g.get_changing_visibility()
 }
 
 fn hex_id(value: &str) -> bool {
@@ -352,6 +360,7 @@ impl RoomsUi {
             g.set_alert_title("".into());
             g.set_delete_open(false);
             g.set_rename_open(false);
+            g.set_changing_visibility(false);
             g.set_invite_open(false);
             g.set_friend_open(false);
             g.set_custom_open(false);
@@ -401,6 +410,7 @@ impl RoomsUi {
                 self.dm_members.clear();
                 g.set_deleting(false);
                 g.set_renaming(false);
+                g.set_changing_visibility(false);
                 g.set_can_invite(false);
                 self.detail = None;
                 self.members.clear();
@@ -423,6 +433,15 @@ impl RoomsUi {
                 }
             }
             "settings" => self.open_edit(&ui),
+            "dm-visibility" if can_change_visibility(&g) => {
+                if g.get_info().is_public {
+                    self.set_visibility(&ui, false);
+                } else {
+                    self.confirm = Some(Confirm::Publish);
+                    g.set_confirm_message("公开后，所有登录玩家都能下载和修改存档、接管房间。改回私人房间也无法收回已下载的副本。".into());
+                    g.set_confirm_title("设为公共房间？".into());
+                }
+            }
             "rename" if g.get_info().is_dm && g.get_info().is_owner => {
                 g.set_rename_text(g.get_info().name);
                 g.set_rename_open(true);
@@ -486,6 +505,7 @@ impl RoomsUi {
                 match self.confirm.take() {
                     Some(Confirm::Member(entry, uid)) => self.member_op(entry, uid),
                     Some(Confirm::PackUpdate) => self.update_pack(&ui),
+                    Some(Confirm::Publish) => self.set_visibility(&ui, true),
                     None => {}
                 }
             }
@@ -493,12 +513,12 @@ impl RoomsUi {
                 g.set_confirm_title("".into());
                 self.confirm = None;
             }
-            "invite" => {
+            "invite" if g.get_can_invite() => {
                 g.set_invite_qq("".into());
                 g.set_invite_open(true);
             }
             "invite-cancel" => g.set_invite_open(false),
-            "invite-ok" => {
+            "invite-ok" if g.get_invite_open() && g.get_can_invite() => {
                 let qq = g.get_invite_qq().trim().to_owned();
                 if qq.is_empty() {
                     self.alert(&ui, "错误", "QQ不能为空", AfterAlert::Nothing);
@@ -578,17 +598,30 @@ impl RoomsUi {
         };
         g.set_loading(true);
         g.set_error("".into());
+        if uuid::Uuid::parse_str(&self.host).is_ok() {
+            self.dm_members.clear();
+            self.member_rows.clear();
+            self.menu_member = None;
+            g.set_menu_open(false);
+            g.set_can_invite(false);
+            g.set_info(RoomInfo::default());
+        }
         let (epoch, host, tx) = (self.detail_epoch, self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             if let Ok(id) = uuid::Uuid::parse_str(&host) {
                 let result = async {
-                    let (host, members) = tokio::try_join!(api.dm_host(id), api.dm_members(id))?;
-                    anyhow::ensure!(host.id == id, "DM房间编号与请求不符");
+                    let detail = api.dm_host_detail(id).await?;
+                    let host = &detail.host;
+                    let members = if host.can_view_members() {
+                        api.dm_members(id).await?
+                    } else {
+                        Vec::new()
+                    };
                     let pack = async {
                         if let Some(revision) = host.revision()? {
-                            return v2_room_pack(&api, &host, revision).await;
+                            return v2_room_pack(&api, host, revision).await;
                         }
-                        let pack_id = crate::play::room::dm_pack_id(&host)?;
+                        let pack_id = crate::play::room::dm_pack_id(host)?;
                         crate::play::room::installed_brief(api.server(), &crate::local_packs::versions_dir(), &pack_id, &host.pack_ver).await
                     }.await;
                     let pack = match pack {
@@ -598,7 +631,7 @@ impl RoomsUi {
                             None
                         }
                     };
-                    Ok((host, pack, members))
+                    Ok((detail, pack, members))
                 }.await;
                 let _ = tx.send(Reply::DmDetail(epoch, result));
             } else {
@@ -621,8 +654,10 @@ impl RoomsUi {
         });
     }
 
-    fn show_dm_detail(&mut self, ui: &AppWindow, host: crate::api::dm::Host, pack: Option<crate::play::room::Brief>, members: Vec<crate::api::dm::Member>) {
+    fn show_dm_detail(&mut self, ui: &AppWindow, detail: crate::api::dm::HostDetail, pack: Option<crate::play::room::Brief>, members: Vec<crate::api::dm::Member>) {
         let g = rooms(ui);
+        let dm_idle = detail.is_idle();
+        let host = detail.host;
         let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
         let modpack = match host.revision() {
             Ok(Some(revision)) => revision.modpack_id.to_string(),
@@ -630,6 +665,7 @@ impl RoomsUi {
             Err(_) => String::new(),
         };
         let version = dm_version(&host);
+        let can_view_members = host.can_view_members();
         let can_play = pack.as_ref().is_some_and(|pack| crate::dm::capabilities::for_pack(pack).can_play(host.state));
         let previous = g.get_info();
         let same_pack = previous.mid == modpack.as_str() && previous.has_pack_icon;
@@ -638,7 +674,8 @@ impl RoomsUi {
             pack_initial: name_placeholder(pack_name), hid: host.id.to_string().into(), mid: modpack.into(),
             pack_icon: if same_pack { previous.pack_icon } else { Default::default() }, has_pack_icon: same_pack,
             is_dm: true, dm_status: host.state.label().into(), is_owner: host.role == crate::api::dm::Role::Owner,
-            can_view_members: true, can_play, needs_name: true, ..Default::default()
+            is_public: host.is_public, dm_idle,
+            can_view_members, can_play, needs_name: true, ..Default::default()
         });
         if !same_pack && let Some((api, icon)) = self.api.clone().zip(pack.and_then(|pack| pack.icon)) {
             let (epoch, tx) = (self.detail_epoch, self.tx.clone());
@@ -894,6 +931,14 @@ impl RoomsUi {
         });
     }
 
+    fn set_visibility(&mut self, ui: &AppWindow, is_public: bool) {
+        let g = rooms(ui);
+        if !can_change_visibility(&g) || g.get_info().is_public == is_public { return; }
+        let Ok(host) = uuid::Uuid::parse_str(&self.host) else { return };
+        g.set_changing_visibility(true);
+        self.run_op(Op::Visibility, move |api| async move { api.dm_set_public(host, is_public).await });
+    }
+
     fn delete(&mut self, ui: &AppWindow) {
         let g = rooms(ui);
         if let Ok(host) = uuid::Uuid::parse_str(&self.host) {
@@ -926,8 +971,14 @@ impl RoomsUi {
         if let Op::Rename = op {
             rooms(ui).set_renaming(false);
         }
+        if let Op::Visibility = op {
+            rooms(ui).set_changing_visibility(false);
+            self.hosts_changed = true;
+            self.load_detail(ui);
+        }
         match result {
             Ok(()) => match op {
+                Op::Visibility => {}
                 Op::Rename => {
                     rooms(ui).set_rename_open(false);
                     self.hosts_changed = true;
@@ -1375,7 +1426,7 @@ impl RoomsUi {
                     g.set_loading(false);
                     g.set_members_loading(false);
                     match result {
-                        Ok((host, pack, members)) => self.show_dm_detail(&ui, host, pack, members),
+                        Ok((detail, pack, members)) => self.show_dm_detail(&ui, detail, pack, members),
                         Err(error) => g.set_error(message(&error).into()),
                     }
                 }

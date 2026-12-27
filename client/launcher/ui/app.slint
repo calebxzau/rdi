@@ -100,7 +100,6 @@ export component AppWindow inherits Window {
     out property <bool> host-list-near-end: root.host-list-visible && host-list-view.near-end;
     out property <int> host-list-first-room: host-list-view.first-visible-room;
     out property <int> host-list-end-room: host-list-view.end-visible-room;
-    changed host-list-near-end => { if root.host-list-near-end {root.load-host-page();} }
     changed host-list-visible => {root.scroll-changed();}
     changed host-list-first-room => {if root.host-list-visible {root.scroll-changed();}}
     changed host-list-end-room => {if root.host-list-visible {root.scroll-changed();}}
@@ -669,6 +668,7 @@ export component AppWindow inherits Window {
         enabled: !root.modal-open && root.activity-panel == 0;
         rooms: root.all-hosts; loading: root.loading-more || (root.loading && root.all-hosts.length == 0);
         error: root.error != "" ? root.error : root.page-error;
+        load => {root.load-host-page();}
         retry => {if root.error != "" {root.retry();} else {root.retry-page();}}
         open(id) => {Rooms.action("open", id);}
     }

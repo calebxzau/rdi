@@ -19,7 +19,7 @@ pub struct Key {
 }
 
 impl Key {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         let (namespace, path) = self
             .dimension_id
             .split_once(':')
@@ -63,15 +63,15 @@ struct Limits {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Response {
+pub struct Response {
     revision: i64,
     limits: Limits,
     chunks: Vec<Entry>,
-    outcome: Option<Outcome>,
+    pub outcome: Option<Outcome>,
 }
 
 impl Response {
-    fn snapshot(self) -> Result<Snapshot> {
+    pub fn snapshot(self) -> Result<Snapshot> {
         ensure!(self.revision >= 0, "negative sync-chunk revision");
         ensure!(
             (1..=i32::MAX as usize).contains(&self.limits.max_total),
@@ -115,6 +115,8 @@ pub enum Outcome {
 pub enum Action {
     Add,
     Remove,
+    /// Delete as the authenticated launching account, subject to the creator check.
+    RemoveAsOwner,
 }
 
 #[derive(Debug)]
@@ -130,6 +132,7 @@ impl Change {
         match self.action {
             Action::Add => owns,
             Action::Remove => !owns,
+            Action::RemoveAsOwner => !snapshot.chunks.contains_key(&self.key),
         }
     }
 
@@ -144,10 +147,9 @@ impl Change {
             ));
         }
         match snapshot.chunks.get(&self.key) {
-            Some(owner) if *owner != self.player => Err(Failure::rejected(
-                "OwnedByOther",
-                "sync chunk belongs to another player",
-            )),
+            Some(owner) if *owner != self.player && self.action != Action::RemoveAsOwner => Err(
+                Failure::rejected("OwnedByOther", "sync chunk belongs to another player"),
+            ),
             None if self.action == Action::Add && snapshot.chunks.len() >= snapshot.max_total => {
                 Err(Failure::rejected(
                     "TotalLimitReached",
@@ -252,6 +254,12 @@ impl Controller {
                 "a sync-chunk request is awaiting reconciliation",
             ));
         }
+        if change.action == Action::RemoveAsOwner && change.player != session.account {
+            return Err(Failure::rejected(
+                "OwnedByOther",
+                "only the launching account can request creator moderation",
+            ));
+        }
         let current = self
             .current
             .as_ref()
@@ -271,20 +279,31 @@ impl Controller {
         recovering: bool,
     ) -> Result<ResultState, Failure> {
         let pending = self.pending.as_ref().expect("pending sync-chunk request");
-        let method = match pending.change.action {
-            Action::Add => Method::Put,
-            Action::Remove => Method::Delete,
-        };
-        let body = json!({
-            "sessionId": self.session.session,
+        let mut body = json!({
             "expectedRevision": pending.revision,
-            "playerId": pending.change.player,
             "chunk": pending.change.key,
         });
+        let (method, route, auth) = match pending.change.action {
+            Action::RemoveAsOwner => (
+                Method::Delete,
+                "owner/sync-chunks",
+                Auth::Api(self.session.account),
+            ),
+            action => {
+                body["sessionId"] = json!(self.session.session);
+                body["playerId"] = json!(pending.change.player);
+                let method = if action == Action::Add {
+                    Method::Put
+                } else {
+                    Method::Delete
+                };
+                (method, "sync-chunks", Auth::Mutation)
+            }
+        };
         let request = Request {
-            auth: Auth::Mutation,
+            auth,
             body: Body::Json(&body),
-            ..Request::session(self.session, method, "sync-chunks")
+            ..Request::session(self.session, method, route)
         };
         let result = remote::send(transport, request, check).and_then(remote::parse::<Response>);
         match result {
@@ -297,7 +316,10 @@ impl Controller {
                     && matches!(
                         (pending.change.action, outcome),
                         (Action::Add, Outcome::Added | Outcome::AlreadyPresent)
-                            | (Action::Remove, Outcome::Removed | Outcome::AlreadyAbsent)
+                            | (
+                                Action::Remove | Action::RemoveAsOwner,
+                                Outcome::Removed | Outcome::AlreadyAbsent
+                            )
                     )
                 {
                     self.current = Some(snapshot);

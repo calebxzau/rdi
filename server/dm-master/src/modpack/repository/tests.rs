@@ -117,15 +117,19 @@ async fn upgrade_legacy_host_and_check_grants(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let row: (Option<Uuid>, Option<i32>, String) = sqlx::query_as(
+    sqlx::raw_sql(include_str!("../../../migrations/0005_host_visibility.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row: (Option<Uuid>, Option<i32>, String, bool) = sqlx::query_as(
         "UPDATE host SET name = 'renamed'
-        WHERE id = $1 RETURNING modpack_version_id, modpack_rev_id, pack_ver",
+        WHERE id = $1 RETURNING modpack_version_id, modpack_rev_id, pack_ver, is_public",
     )
     .bind(host)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(row, (None, None, "1.0".into()));
+    assert_eq!(row, (None, None, "1.0".into(), false));
     for column in ["modpack_version_id = uuidv7()", "modpack_rev_id = 1"] {
         assert!(
             sqlx::query(&format!("UPDATE host SET {column} WHERE id = $1"))
@@ -707,6 +711,13 @@ async fn host_binding_blocks_purge(pool: PgPool) {
     );
     let updated = publish(&repo, owner, &update(&receipt, &first)).await;
     assert_eq!(updated.rev_id, 2);
+    assert!(repo.host_installation(host, admin).await.is_err());
+    sqlx::query("UPDATE host SET is_public = true WHERE id = $1")
+        .bind(host)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(repo.host_installation(host, admin).await.unwrap().rev_id, 1);
     repo.yank(
         owner,
         target.modpack_id,
@@ -719,6 +730,7 @@ async fn host_binding_blocks_purge(pool: PgPool) {
     assert!(repo.host_installation(host, admin).await.is_err());
     repo.block(admin, target).await.unwrap();
     assert!(repo.host_installation(host, owner).await.is_err());
+    assert!(repo.host_installation(host, admin).await.is_err());
     assert!(matches!(
         repo.purge(owner, target).await,
         Err(Error::Forbidden)

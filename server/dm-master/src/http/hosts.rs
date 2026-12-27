@@ -2,8 +2,12 @@ use super::*;
 use crate::store::validate_name;
 use crate::{
     config::MAX_MEMBERS_PER_HOST,
-    model::{AddMemberRequest, HostBriefData, HostData, RenameHostRequest},
+    model::{
+        AddMemberRequest, HostBriefData, HostData, HostRecord, PresenceState, PublicHostsPage,
+        PublicHostsQuery, UpdateHostRequest,
+    },
 };
+use axum::extract::Query;
 
 pub(super) async fn list_my_hosts(
     State(state): State<AppState>,
@@ -13,12 +17,52 @@ pub(super) async fn list_my_hosts(
         Ok(records) => records,
         Err(err) => return database_error(err),
     };
+    json(Response::ok(brief_hosts(&state, records).await))
+}
+
+pub(super) async fn list_public_hosts(
+    State(state): State<AppState>,
+    Extension(player): Extension<TicketPlayer>,
+    query: Result<Query<PublicHostsQuery>, axum::extract::rejection::QueryRejection>,
+) -> HttpResponse {
+    let Ok(Query(query)) = query else {
+        return error("公开房间分页参数无效");
+    };
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=50).contains(&limit) {
+        return error("每页房间数量需为1到50");
+    }
+    let mut records = match state
+        .repo
+        .list_public(player.id, query.before, limit + 1)
+        .await
+    {
+        Ok(records) => records,
+        Err(err) => return database_error(err),
+    };
+    let next_before = if records.len() > limit as usize {
+        records.pop();
+        records.last().map(|(record, _, _)| record.id)
+    } else {
+        None
+    };
+    json(Response::ok(PublicHostsPage {
+        items: brief_hosts(&state, records).await,
+        next_before,
+    }))
+}
+
+async fn brief_hosts(
+    state: &AppState,
+    records: Vec<(HostRecord, HostRole, i64)>,
+) -> Vec<HostBriefData> {
     let mut hosts = Vec::with_capacity(records.len());
     for (record, role, member_count) in records {
         let (presence, _) = state.presence.state_for(record.id).await;
         hosts.push(HostBriefData {
             id: record.id,
             name: record.name,
+            is_public: record.is_public,
             state: presence,
             creator_id: record.creator_id,
             role,
@@ -34,7 +78,7 @@ pub(super) async fn list_my_hosts(
             member_count,
         });
     }
-    json(Response::ok(hosts))
+    hosts
 }
 
 pub(super) async fn delete_host(
@@ -42,31 +86,16 @@ pub(super) async fn delete_host(
     Extension(player): Extension<TicketPlayer>,
     SafePath(id): SafePath<Uuid>,
 ) -> HttpResponse {
-    use crate::model::PresenceState;
-    const BUSY: &str = "房间正忙，请稍后再试";
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(HostRole::Member) => return error("只有房间创建者才能删除房间"),
+        Ok(_) => return error("只有房间创建者才能删除房间"),
         Err(response) => return response,
     }
-    match state.presence.state_for(id).await.0 {
-        PresenceState::Offline => {}
-        PresenceState::Online | PresenceState::Leaving => {
-            return error("房间还在运行，房主退出后才能删除");
-        }
-        PresenceState::Unavailable => return error("暂时无法确认房间状态，请稍后再试"),
-    }
-    if state.registration_pending(id) || state.takeovers.state(id, Instant::now()).is_some() {
-        return error("房间正在被接管，请稍后再试");
-    }
-    let slot = state.host_upload_slot(id);
-    let Ok(_upload) = slot.try_acquire_owned() else {
-        return error(BUSY);
+    let _upload = match idle_host(&state, id, "删除").await {
+        Ok(upload) => upload,
+        Err(response) => return response,
     };
-    if state.worlds.with(id, |v| v.busy()).unwrap_or_default() {
-        return error(BUSY);
-    }
     match state.repo.delete(id).await {
         Ok(true) => {}
         Ok(false) => return error(NO_HOST_ACCESS),
@@ -82,6 +111,33 @@ pub(super) async fn delete_host(
     json(Response::<()>::empty())
 }
 
+/// Hold the upload permit through the change, while the caller holds host_gate.
+async fn idle_host(
+    state: &AppState,
+    id: Uuid,
+    action: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, HttpResponse> {
+    const BUSY: &str = "房间正忙，请稍后再试";
+    match state.presence.state_for(id).await.0 {
+        PresenceState::Offline => {}
+        PresenceState::Online | PresenceState::Leaving => {
+            return Err(error(format!("房间还在运行，房主退出后才能{action}")));
+        }
+        PresenceState::Unavailable => return Err(error("暂时无法确认房间状态，请稍后再试")),
+    }
+    if state.registration_pending(id) || state.takeovers.state(id, Instant::now()).is_some() {
+        return Err(error("房间正在被接管，请稍后再试"));
+    }
+    let upload = state
+        .host_upload_slot(id)
+        .try_acquire_owned()
+        .map_err(|_| error(BUSY))?;
+    if state.worlds.with(id, |v| v.busy()).unwrap_or_default() {
+        return Err(error(BUSY));
+    }
+    Ok(upload)
+}
+
 pub(super) async fn get_host(
     State(state): State<AppState>,
     Extension(player): Extension<TicketPlayer>,
@@ -89,7 +145,7 @@ pub(super) async fn get_host(
 ) -> HttpResponse {
     // Serialize the presence snapshot and offline recovery with takeover and registration.
     let _gate = state.host_gate(id).await;
-    let role = match require_role(&state, id, player.id).await {
+    let role = match require_access(&state, id, player.id).await {
         Ok(role) => role,
         Err(response) => return response,
     };
@@ -122,6 +178,7 @@ pub(super) async fn get_host(
     json(Response::ok(HostData {
         id: host.id,
         name: host.name,
+        is_public: host.is_public,
         state: presence,
         game_port,
         creator_id: host.creator_id,
@@ -149,7 +206,8 @@ pub(super) async fn get_host_mods(
     Extension(player): Extension<TicketPlayer>,
     SafePath(id): SafePath<Uuid>,
 ) -> HttpResponse {
-    if let Err(response) = require_role(&state, id, player.id).await {
+    let _gate = state.host_gate(id).await;
+    if let Err(response) = require_access(&state, id, player.id).await {
         return response;
     }
     match state.repo.mods(id).await {
@@ -159,24 +217,44 @@ pub(super) async fn get_host_mods(
     }
 }
 
-pub(super) async fn rename_host(
+pub(super) async fn update_host(
     State(state): State<AppState>,
     Extension(player): Extension<TicketPlayer>,
     SafePath(id): SafePath<Uuid>,
-    SafeJson(request): SafeJson<RenameHostRequest>,
+    SafeJson(request): SafeJson<UpdateHostRequest>,
 ) -> HttpResponse {
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(HostRole::Member) => return error("只有房间创建者才能重命名房间"),
+        Ok(_) => return error("只有房间创建者才能修改房间设置"),
         Err(response) => return response,
     }
-    let name = request.name.trim();
-    if let Err(err) = validate_name(name) {
+    let name = request.name.as_deref().map(str::trim);
+    if name.is_none() && request.is_public.is_none() {
+        return error("请指定房间名称或公开状态");
+    }
+    if let Some(name) = name
+        && let Err(err) = validate_name(name)
+    {
         return error(err.to_string());
     }
-    match state.repo.rename(id, name).await {
-        Ok(()) => json(Response::ok(serde_json::json!({"id": id, "name": name}))),
+    let _upload = if request.is_public.is_some() {
+        match idle_host(&state, id, "修改公开状态").await {
+            Ok(upload) => Some(upload),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    match state.repo.update_host(id, name, request.is_public).await {
+        Ok((name, is_public)) => {
+            if request.is_public.is_some() {
+                state.takeovers.forget(id);
+            }
+            json(Response::ok(
+                serde_json::json!({"id": id, "name": name, "isPublic": is_public}),
+            ))
+        }
         Err(err) => database_error(err),
     }
 }
@@ -204,7 +282,7 @@ pub(super) async fn add_member(
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(HostRole::Member) => return error("只有房间创建者才能邀请好友"),
+        Ok(_) => return error("只有房间创建者才能邀请好友"),
         Err(response) => return response,
     }
     match state
@@ -222,7 +300,6 @@ pub(super) async fn remove_member(
     Extension(player): Extension<TicketPlayer>,
     SafePath((host, account)): SafePath<(Uuid, Uuid)>,
 ) -> HttpResponse {
-    use crate::model::PresenceState;
     let _gate = state.host_gate(host).await;
     match require_role(&state, host, player.id).await {
         Ok(HostRole::Owner) if player.id != account => {}
@@ -260,7 +337,7 @@ pub(super) async fn session_member(
     if let Err(response) = checkpoint_session(&state, host, &headers).await {
         return response;
     }
-    match state.repo.role(host, account).await {
+    match state.repo.access_role(host, account).await {
         Ok(role) => json(Response::ok(role.is_some())),
         Err(err) => database_error(err),
     }

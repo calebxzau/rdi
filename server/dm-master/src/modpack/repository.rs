@@ -1150,10 +1150,12 @@ impl PgModpackRepo {
     }
 
     pub async fn host_installation(&self, host: Uuid, actor: Uuid) -> Result<Installation> {
+        use crate::db::{HOST_ACCESS, HOST_ACCESS_JOIN};
         sqlx::query_as(&format!("{INSTALLATION}
             JOIN host h ON h.modpack_id = v.modpack_id AND h.modpack_version_id = v.id AND h.modpack_rev_id = r.id
-            JOIN host_member m ON m.host_id = h.id
-            WHERE h.id = $1 AND m.account_id = $2 AND r.status IN ('ready', 'yanked')"))
+            {HOST_ACCESS_JOIN}
+            WHERE h.id = $1 AND {HOST_ACCESS}
+              AND (r.status = 'ready' OR (r.status = 'yanked' AND m.account_id IS NOT NULL))"))
             .bind(host).bind(actor).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
     }
 

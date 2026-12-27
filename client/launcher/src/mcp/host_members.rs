@@ -8,6 +8,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use rdi_dm::client::sync_chunks::{Key, Outcome};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -16,7 +17,15 @@ pub(super) fn schema(name: &str) -> Value {
     let qq = json!({"type": "string", "pattern": "^[0-9]{1,20}$", "description": "The player's QQ number."});
     let properties = match name {
         "player_get" => json!({"qq": qq}),
-        "host_member_list" => json!({"host_id": host}),
+        "host_member_list" | "host_sync_chunk_list" => json!({"host_id": host}),
+        "host_set_public" => json!({"host_id": host, "is_public": {"type":"boolean"}}),
+        "host_sync_chunk_remove" => json!({
+            "host_id": host,
+            "expected_revision": {"type":"integer","minimum":0,"maximum":i64::MAX - 1},
+            "dimension_id": {"type":"string","minLength":1},
+            "chunk_x": {"type":"integer","minimum":i32::MIN,"maximum":i32::MAX},
+            "chunk_z": {"type":"integer","minimum":i32::MIN,"maximum":i32::MAX}
+        }),
         "host_member_add" => json!({"host_id": host, "qq": qq}),
         "host_member_remove" => json!({
             "host_id": host,
@@ -51,6 +60,34 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     let host = parse_host_id(arguments)?;
     let host_id = string_arg(arguments, "host_id")?;
     let result = match name {
+        "host_set_public" | "host_sync_chunk_list" | "host_sync_chunk_remove" => {
+            let HostId::Dm(id) = host else { bail!("This action requires a DM host.") };
+            let info = require_owner(&api, id).await?;
+            if name == "host_set_public" {
+                let public = arguments["is_public"].as_bool().context("Specify is_public.")?;
+                ensure!(info.is_idle(), "Wait until the DM host is offline and no takeover is pending.");
+                api.dm_set_public(id, public).await?;
+                Ok(json!({"host_id":id, "is_public":public}))
+            } else if name == "host_sync_chunk_list" {
+                let snapshot = api.dm_owner_chunks(id).await?;
+                let chunks = snapshot.chunks.into_iter().map(|(key, owner)| json!({
+                    "dimension_id":key.dimension_id, "chunk_x":key.chunk_x,
+                    "chunk_z":key.chunk_z, "owner_id":owner,
+                })).collect::<Vec<_>>();
+                return Ok(json!({"host_id":id, "revision":snapshot.revision, "max_total":snapshot.max_total, "chunks":chunks}));
+            } else {
+                let coord = |field: &str| arguments[field].as_i64().and_then(|n| i32::try_from(n).ok()).context("Invalid chunk coordinate.");
+                let key = Key {
+                    dimension_id: string_arg(arguments, "dimension_id")?.to_owned(),
+                    chunk_x: coord("chunk_x")?,
+                    chunk_z: coord("chunk_z")?,
+                };
+                let expected = arguments["expected_revision"].as_i64().context("Specify expected_revision from sync_chunk_list.")?;
+                let (outcome, revision) = api.dm_remove_chunk(id, expected, &key).await?;
+                return Ok(json!({"host_id":id, "revision":revision, "removed":outcome == Outcome::Removed,
+                    "dimension_id":key.dimension_id, "chunk_x":key.chunk_x, "chunk_z":key.chunk_z}));
+            }
+        }
         "host_member_list" => {
             let members = match host {
                 HostId::Cloud(id) => cloud_members(&api, id).await?,
@@ -106,10 +143,10 @@ async fn require_manager(api: &Client, id: &str) -> Result<HostDetail> {
     Ok(host)
 }
 
-async fn require_owner(api: &Client, id: Uuid) -> Result<dm::Host> {
-    let host = api.dm_host(id).await?;
-    ensure!(host.role == dm::Role::Owner, "Only the DM host owner can do this.");
-    Ok(host)
+async fn require_owner(api: &Client, id: Uuid) -> Result<dm::HostDetail> {
+    let detail = api.dm_host_detail(id).await?;
+    ensure!(detail.host.role == dm::Role::Owner, "Only the DM host owner can do this.");
+    Ok(detail)
 }
 
 async fn cloud_members(api: &Client, id: &str) -> Result<Vec<Value>> {
@@ -130,6 +167,7 @@ fn dm_member(member: dm::Member) -> Value {
     let role = match member.role {
         dm::Role::Owner => "OWNER",
         dm::Role::Member => "MEMBER",
+        dm::Role::Guest => "GUEST",
     };
     json!({"player_id": member.id, "name": member.name, "role": role})
 }
@@ -159,7 +197,7 @@ async fn remove(api: &Client, host: HostId<'_>, player_id: &str) -> Result<()> {
             let target = dm_player_id(api, player_id).await?;
             // DM's DELETE route also lets a member leave by supplying their own UUID.
             ensure!(target != api.account_uuid()?, "You cannot remove yourself.");
-            let host = require_owner(api, id).await?;
+            let host = require_owner(api, id).await?.host;
             ensure!(target != host.creator_id, "You cannot remove the host owner.");
             let members = api.dm_members(id).await?;
             ensure!(members.iter().any(|m| m.id == target && m.role == dm::Role::Member), "Player is not a removable member.");
@@ -195,6 +233,20 @@ pub(super) fn render(name: &str, value: &Value) -> String {
         "host_member_add" => format!("Added QQ {} to host {host}.", value["qq"].as_str().unwrap_or_default()),
         "host_member_remove" => format!("Removed player {player} from host {host}."),
         "host_rename" => format!("Renamed host {host} to {}.", value["name"]),
+        "host_set_public" if value["is_public"] == true =>
+            format!("DM host {host} is public. Any signed-in player can download, edit and take over the save."),
+        "host_set_public" => format!("DM host {host} is private. Access is limited to the owner and invited members."),
+        "host_sync_chunk_list" => {
+            let count = value["chunks"].as_array().map_or(0, Vec::len);
+            let mut out = format!("Host {host} | revision {} | {count}/{} sync chunks", value["revision"], value["max_total"]);
+            super::render::table(&mut out, &value["chunks"], &["dimension_id", "chunk_x", "chunk_z", "owner_id"]);
+            out
+        }
+        "host_sync_chunk_remove" => {
+            let outcome = if value["removed"] == true { "removed" } else { "already absent" };
+            format!("Host {host} | sync mark {} ({}, {}) {outcome} | revision {}",
+                value["dimension_id"].as_str().unwrap_or_default(), value["chunk_x"], value["chunk_z"], value["revision"])
+        }
         _ => unreachable!("unknown host member tool"),
     }
 }

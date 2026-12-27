@@ -1,5 +1,5 @@
 use crate::{
-    model::{HostMemberData, HostRecord, HostRole, SyncChunk, SyncChunkMutationRequest},
+    model::{HostMemberData, HostRecord, HostRole, SyncChunk, SyncChunkCoordinates},
     mods::{HostMods, ModFingerprint},
     sync_chunks::{self, MembershipRevision, MutationError, MutationOutcome, SyncChunkSnapshot},
 };
@@ -9,6 +9,12 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct PgHostRepo(PgPool);
+
+/// Shared by host access and pinned installations. $2 is the requesting account.
+pub(crate) const HOST_ACCESS_JOIN: &str = "
+    JOIN account a ON a.id = $2
+    LEFT JOIN host_member m ON m.host_id = h.id AND m.account_id = a.id";
+pub(crate) const HOST_ACCESS: &str = "(h.is_public OR m.account_id IS NOT NULL)";
 
 #[derive(sqlx::FromRow)]
 struct ChunkRow {
@@ -68,6 +74,21 @@ impl PgHostRepo {
             .await
     }
 
+    pub async fn access_role(
+        &self,
+        host: Uuid,
+        account: Uuid,
+    ) -> Result<Option<HostRole>, sqlx::Error> {
+        sqlx::query_scalar(&format!(
+            "SELECT COALESCE(m.role, 'GUEST') FROM host h {HOST_ACCESS_JOIN}
+             WHERE h.id = $1 AND {HOST_ACCESS}"
+        ))
+        .bind(host)
+        .bind(account)
+        .fetch_optional(&self.0)
+        .await
+    }
+
     pub async fn list(
         &self,
         account: Uuid,
@@ -75,6 +96,34 @@ impl PgHostRepo {
         let rows = sqlx::query("SELECT h.*, m.role, (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
              FROM host_member m JOIN host h ON h.id = m.host_id WHERE m.account_id = $1 ORDER BY h.id DESC")
             .bind(account).fetch_all(&self.0).await?;
+        Self::brief_rows(&rows)
+    }
+
+    pub async fn list_public(
+        &self,
+        account: Uuid,
+        before: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT h.*, COALESCE(m.role, 'GUEST') AS role,
+                    (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
+             FROM host h
+             LEFT JOIN host_member m ON m.host_id = h.id AND m.account_id = $1
+             WHERE h.is_public AND ($2::uuid IS NULL OR h.id < $2)
+             ORDER BY h.id DESC LIMIT $3",
+        )
+        .bind(account)
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(&self.0)
+        .await?;
+        Self::brief_rows(&rows)
+    }
+
+    fn brief_rows(
+        rows: &[sqlx::postgres::PgRow],
+    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
         rows.iter()
             .map(|row| {
                 Ok((
@@ -162,13 +211,21 @@ impl PgHostRepo {
         Ok(exists)
     }
 
-    pub async fn rename(&self, host: Uuid, name: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE host SET name = $2 WHERE id = $1")
-            .bind(host)
-            .bind(name)
-            .execute(&self.0)
-            .await?;
-        Ok(())
+    pub async fn update_host(
+        &self,
+        host: Uuid,
+        name: Option<&str>,
+        is_public: Option<bool>,
+    ) -> Result<(String, bool), sqlx::Error> {
+        sqlx::query_as(
+            "UPDATE host SET name = COALESCE($2, name), is_public = COALESCE($3, is_public)
+             WHERE id = $1 RETURNING name, is_public",
+        )
+        .bind(host)
+        .bind(name)
+        .bind(is_public)
+        .fetch_one(&self.0)
+        .await
     }
 
     pub async fn members(&self, host: Uuid) -> Result<Vec<HostMemberData>, sqlx::Error> {
@@ -323,8 +380,9 @@ impl PgHostRepo {
     pub async fn mutate_sync_chunk(
         &self,
         host: Uuid,
-        request: &SyncChunkMutationRequest,
-        delete: bool,
+        expected_revision: i64,
+        key: &SyncChunkCoordinates,
+        mutation: sync_chunks::Mutation,
         max_total: usize,
     ) -> Result<(SyncChunkSnapshot, MutationOutcome), MutationError> {
         fn storage(error: sqlx::Error) -> MutationError {
@@ -340,13 +398,16 @@ impl PgHostRepo {
         let current = Self::read_chunks_on(&mut tx, host, revision)
             .await
             .map_err(storage)?;
-        let (snapshot, outcome) = sync_chunks::mutate(current, request, delete, max_total)?;
-        let key = &request.chunk;
+        let (snapshot, outcome) =
+            sync_chunks::mutate(current, expected_revision, key, mutation, max_total)?;
         match outcome {
             MutationOutcome::Added => {
+                let sync_chunks::Mutation::Add(player) = mutation else {
+                    unreachable!("only an add can create a sync chunk")
+                };
                 sqlx::query("INSERT INTO sync_chunk (host_id,dimension_id,chunk_x,chunk_z,owner_id,added_revision) VALUES ($1,$2,$3,$4,$5,$6)")
                     .bind(host).bind(&key.dimension_id).bind(key.chunk_x).bind(key.chunk_z)
-                    .bind(request.player_id).bind(snapshot.revision).execute(&mut *tx).await.map_err(storage)?;
+                    .bind(player).bind(snapshot.revision).execute(&mut *tx).await.map_err(storage)?;
             }
             MutationOutcome::Removed => {
                 sqlx::query("DELETE FROM sync_chunk WHERE host_id = $1 AND dimension_id = $2 AND chunk_x = $3 AND chunk_z = $4")

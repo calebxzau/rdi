@@ -65,6 +65,13 @@ impl Http {
                     && request.path == "/hosts"
                     && request.upload_sha1.is_none()
             }
+            (Some(session), Auth::Api(account), Method::Delete, Body::Json(body)) => {
+                account == self.identity.account_id
+                    && request.path == format!("/hosts/{}/owner/sync-chunks", session.host)
+                    && request.upload_sha1.is_none()
+                    && body.get("playerId").is_none()
+                    && body.get("sessionId").is_none()
+            }
             (Some(session), Auth::Session(id), method, body) if id == session.session => {
                 let route = match (method, body, request.upload_sha1) {
                     (Method::Post, Body::Binary { .. }, Some(_)) => "world-checkpoint/upload",

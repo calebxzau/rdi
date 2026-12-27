@@ -45,6 +45,7 @@ impl<T> Response<T> {
 pub struct HostRecord {
     pub id: Uuid,
     pub name: String,
+    pub is_public: bool,
     pub creator_id: Uuid,
     pub last_host_id: Uuid,
     pub modpack_id: Uuid,
@@ -65,6 +66,9 @@ pub enum HostRole {
     Owner,
     #[sqlx(rename = "MEMBER")]
     Member,
+    /// Derived for a player who can join a public host without membership.
+    #[sqlx(rename = "GUEST")]
+    Guest,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -79,9 +83,32 @@ pub struct HostMemberData {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateHostRequest {
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub is_public: Option<bool>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RenameHostRequest {
-    pub name: String,
+pub struct PublicHostsQuery {
+    pub limit: Option<u32>,
+    pub before: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicHostsPage {
+    pub items: Vec<HostBriefData>,
+    pub next_before: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,12 +132,13 @@ pub struct InfoData {
     pub server_time_seconds: i64,
 }
 
-/// One row of the player's room list.
+/// One row of a host list.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostBriefData {
     pub id: Uuid,
     pub name: String,
+    pub is_public: bool,
     pub creator_id: Uuid,
     pub role: HostRole,
     pub modpack_id: Uuid,
@@ -129,6 +157,7 @@ pub struct HostBriefData {
 pub struct HostData {
     pub id: Uuid,
     pub name: String,
+    pub is_public: bool,
     pub creator_id: Uuid,
     pub last_host_id: Uuid,
     pub role: HostRole,

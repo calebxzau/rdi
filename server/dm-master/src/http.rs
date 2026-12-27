@@ -263,9 +263,14 @@ fn host_router(state: AppState) -> Router {
     // Anything a player can reach needs a ticket from the RDI master.
     let player_routes = Router::new()
         .route("/hosts", get(list_my_hosts).post(create_host))
+        .route("/hosts/public", get(list_public_hosts))
         .route(
             "/hosts/{host_id}",
-            get(get_host).patch(rename_host).delete(delete_host),
+            get(get_host).patch(update_host).delete(delete_host),
+        )
+        .route(
+            "/hosts/{host_id}/owner/sync-chunks",
+            get(list_owner_sync_chunks).delete(remove_owner_sync_chunk),
         )
         .route(
             "/hosts/{host_id}/members",
@@ -562,6 +567,18 @@ fn business_error(err: anyhow::Error) -> HttpResponse {
 
 async fn require_role(state: &AppState, id: Uuid, player: Uuid) -> Result<HostRole, HttpResponse> {
     match state.repo.role(id, player).await {
+        Ok(Some(role)) => Ok(role),
+        Ok(None) => Err(error(NO_HOST_ACCESS)),
+        Err(err) => Err(database_error(err)),
+    }
+}
+
+async fn require_access(
+    state: &AppState,
+    id: Uuid,
+    player: Uuid,
+) -> Result<HostRole, HttpResponse> {
+    match state.repo.access_role(id, player).await {
         Ok(Some(role)) => Ok(role),
         Ok(None) => Err(error(NO_HOST_ACCESS)),
         Err(err) => Err(database_error(err)),

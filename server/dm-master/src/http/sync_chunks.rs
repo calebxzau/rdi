@@ -1,11 +1,18 @@
 use super::*;
 use crate::{
     model::{
-        SyncChunkErrorData, SyncChunkErrorReason, SyncChunkLimits, SyncChunkMutationRequest,
-        SyncChunkOutcome, SyncChunksData,
+        SyncChunkCoordinates, SyncChunkErrorData, SyncChunkErrorReason, SyncChunkLimits,
+        SyncChunkMutationRequest, SyncChunkOutcome, SyncChunksData,
     },
-    sync_chunks::{MutationError, MutationOutcome},
+    sync_chunks::{Mutation, MutationError, MutationOutcome},
 };
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OwnerRemoval {
+    expected_revision: i64,
+    chunk: SyncChunkCoordinates,
+}
 
 pub(super) struct SyncChunkJson<T>(T);
 
@@ -84,10 +91,61 @@ pub(super) async fn get_sync_chunks(
     if let Err(r) = state.limits.check(limits::Key::Session(session_id)) {
         return r;
     }
+    read_snapshot(&state, host_id).await
+}
+
+async fn read_snapshot(state: &AppState, host_id: Uuid) -> HttpResponse {
     match state.repo.read_sync_chunks(host_id).await {
-        Ok(snapshot) => json(Response::ok(sync_chunk_data(&state, snapshot, None))),
+        Ok(snapshot) => json(Response::ok(sync_chunk_data(state, snapshot, None))),
         Err(err) => database_error(err),
     }
+}
+
+async fn require_owner(
+    state: &AppState,
+    host_id: Uuid,
+    player: &TicketPlayer,
+) -> Result<(), HttpResponse> {
+    match state.repo.role(host_id, player.id).await {
+        Ok(Some(HostRole::Owner)) => Ok(()),
+        Ok(_) => Err(sync_chunk_error(
+            SyncChunkErrorReason::OwnedByOther,
+            "只有房间创建者可以管理其他玩家的区块标记",
+        )),
+        Err(err) => Err(database_error(err)),
+    }
+}
+
+pub(super) async fn list_owner_sync_chunks(
+    State(state): State<AppState>,
+    Extension(player): Extension<TicketPlayer>,
+    Path(host_id): Path<Uuid>,
+) -> HttpResponse {
+    let _gate = state.host_gate(host_id).await;
+    if let Err(response) = require_owner(&state, host_id, &player).await {
+        return response;
+    }
+    read_snapshot(&state, host_id).await
+}
+
+pub(super) async fn remove_owner_sync_chunk(
+    State(state): State<AppState>,
+    Extension(player): Extension<TicketPlayer>,
+    Path(host_id): Path<Uuid>,
+    SyncChunkJson(request): SyncChunkJson<OwnerRemoval>,
+) -> HttpResponse {
+    let _gate = state.host_gate(host_id).await;
+    if let Err(response) = require_owner(&state, host_id, &player).await {
+        return response;
+    }
+    apply_mutation(
+        &state,
+        host_id,
+        request.expected_revision,
+        &request.chunk,
+        Mutation::RemoveAny,
+    )
+    .await
 }
 
 async fn mutate_sync_chunk(
@@ -100,12 +158,6 @@ async fn mutate_sync_chunk(
         Ok(value) => value,
         Err(_) => return sync_chunk_error(SyncChunkErrorReason::InvalidRequest, "invalid host id"),
     };
-    if request.expected_revision < 0 {
-        return sync_chunk_error(
-            SyncChunkErrorReason::InvalidRequest,
-            "expectedRevision must be nonnegative",
-        );
-    }
     let _gate = state.host_gate(host_id).await;
     if !state
         .presence
@@ -120,14 +172,50 @@ async fn mutate_sync_chunk(
     if let Err(r) = state.limits.check(limits::Key::Session(request.session_id)) {
         return r;
     }
-    match state.repo.role(host_id, request.player_id).await {
+    // The session supplies the player's ID. Only the authenticated owner route
+    // can remove a mark on someone else's behalf.
+    match state.repo.access_role(host_id, request.player_id).await {
         Ok(Some(_)) => {}
-        Ok(None) => return error(NO_HOST_ACCESS),
+        Ok(None) => return sync_chunk_error(SyncChunkErrorReason::InvalidRequest, NO_HOST_ACCESS),
         Err(err) => return database_error(err),
+    }
+    let mutation = if delete {
+        Mutation::RemoveOwn(request.player_id)
+    } else {
+        Mutation::Add(request.player_id)
+    };
+    apply_mutation(
+        &state,
+        host_id,
+        request.expected_revision,
+        &request.chunk,
+        mutation,
+    )
+    .await
+}
+
+async fn apply_mutation(
+    state: &AppState,
+    host_id: Uuid,
+    expected_revision: i64,
+    chunk: &SyncChunkCoordinates,
+    mutation: Mutation,
+) -> HttpResponse {
+    if expected_revision < 0 {
+        return sync_chunk_error(
+            SyncChunkErrorReason::InvalidRequest,
+            "expectedRevision must be nonnegative",
+        );
     }
     match state
         .repo
-        .mutate_sync_chunk(host_id, &request, delete, state.config.sync_chunk_max_total)
+        .mutate_sync_chunk(
+            host_id,
+            expected_revision,
+            chunk,
+            mutation,
+            state.config.sync_chunk_max_total,
+        )
         .await
     {
         Ok((snapshot, outcome)) => {
@@ -138,7 +226,7 @@ async fn mutate_sync_chunk(
                 MutationOutcome::AlreadyAbsent => SyncChunkOutcome::AlreadyAbsent,
             };
             json(Response::ok(sync_chunk_data(
-                &state,
+                state,
                 snapshot,
                 Some(outcome),
             )))

@@ -32,6 +32,10 @@ pub(super) async fn rejoin(
         .context("missing title checkpoint")?;
     ensure!(meta.pending_upload.is_none());
     registration::offline(identity, host, meta.last_confirmed).await?;
+    if public_takeover() {
+        ensure!(!account.dm_host(host).await?.is_public);
+        account.dm_set_public(host, true).await?;
+    }
     fs::write(game.cwd.join("manual-rejoin"), host.to_string())?;
     game.wait(games, id, "manual takeover", |state, dm| {
         state["state"] == "singleplayer" && dm["state"] == "Connected" && dm["hosting"] == true

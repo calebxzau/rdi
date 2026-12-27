@@ -1,3 +1,5 @@
+mod owner_chunks;
+
 use super::Client;
 use super::server::ServerApi;
 pub(super) use crate::dm::identity::Tickets;
@@ -41,6 +43,7 @@ impl State {
 pub enum Role {
     Owner,
     Member,
+    Guest,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub struct Host {
     pub state: State,
     pub creator_id: Uuid,
     pub role: Role,
+    #[serde(default)]
+    pub is_public: bool,
     pub modpack_id: Uuid,
     pub pack_ver: String,
     #[serde(default)]
@@ -62,7 +67,31 @@ pub struct Host {
     pub member_count: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicHostPage {
+    pub items: Vec<Host>,
+    pub next_before: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HostDetail {
+    #[serde(flatten)]
+    pub host: Host,
+    takeover: Option<String>,
+}
+
+impl HostDetail {
+    pub fn is_idle(&self) -> bool {
+        self.host.state == State::Offline && self.takeover.is_none()
+    }
+}
+
 impl Host {
+    pub fn can_view_members(&self) -> bool {
+        matches!(self.role, Role::Owner | Role::Member)
+    }
+
     pub fn revision(&self) -> Result<Option<rdi_modpack::Revision>> {
         rdi_modpack::Revision::from_host(self.modpack_source, self.modpack_id, self.modpack_version_id, self.modpack_rev_id)
     }
@@ -168,8 +197,22 @@ impl Client {
         self.dm_request(Method::GET, "/hosts", None).await?.context("房间列表缺少数据")
     }
 
+    pub async fn dm_public_hosts(&self, before: Option<Uuid>, limit: u32) -> Result<PublicHostPage> {
+        let mut path = format!("/hosts/public?limit={limit}");
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        self.dm_request(Method::GET, &path, None).await?.context("公共房间列表缺少数据")
+    }
+
     pub async fn dm_host(&self, id: Uuid) -> Result<Host> {
-        self.dm_request(Method::GET, &format!("/hosts/{id}"), None).await?.context("房间详情缺少数据")
+        Ok(self.dm_host_detail(id).await?.host)
+    }
+
+    pub(crate) async fn dm_host_detail(&self, id: Uuid) -> Result<HostDetail> {
+        let detail: HostDetail = self.dm_request(Method::GET, &format!("/hosts/{id}"), None).await?.context("房间详情缺少数据")?;
+        anyhow::ensure!(detail.host.id == id, "DM房间编号与请求不符");
+        Ok(detail)
     }
 
     pub async fn dm_members(&self, id: Uuid) -> Result<Vec<Member>> {
@@ -188,6 +231,19 @@ impl Client {
 
     pub async fn dm_rename(&self, id: Uuid, name: &str) -> Result<()> {
         self.dm_request::<Value>(Method::PATCH, &format!("/hosts/{id}"), Some(json!({ "name": name }))).await?;
+        Ok(())
+    }
+
+    pub async fn dm_set_public(&self, id: Uuid, is_public: bool) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Updated {
+            id: Uuid,
+            is_public: bool,
+        }
+        let updated: Updated = self.dm_request(Method::PATCH, &format!("/hosts/{id}"), Some(json!({ "isPublic": is_public })))
+            .await?.context("房间公开状态更新缺少数据")?;
+        anyhow::ensure!(updated.id == id && updated.is_public == is_public, "服务器返回的房间公开状态与请求不符");
         Ok(())
     }
 
@@ -223,6 +279,74 @@ async fn send<'a>(
 mod tests {
     use super::*;
     use crate::api::server::tests::mock;
+
+    #[tokio::test]
+    async fn public_hosts_use_cursor_and_guest_role() {
+        let (server, ticket) = mock("200 OK", None, r#"{"code":0,"data":"ticket"}"#, None).await;
+        let mut api = Client::for_test(server, "66a000000000000000000001", "player");
+        let before = Uuid::from_u128(3);
+        let id = Uuid::from_u128(2);
+        let body = json!({"code": 0, "msg": "", "data": {
+            "items": [{
+                "id": id, "creatorId": Uuid::nil(), "name": "world", "state": "Offline",
+                "role": "GUEST", "isPublic": true, "modpackId": Uuid::nil(), "packVer": "1"
+            }],
+            "nextBefore": id
+        }});
+        let (master, request) = mock("200 OK", None, &body.to_string(), None).await;
+        api.test_dm_base = Some(master.base());
+        let page = api.dm_public_hosts(Some(before), 20).await.unwrap();
+        assert_eq!(page.next_before, Some(id));
+        assert_eq!(page.items[0].role, Role::Guest);
+        assert!(page.items[0].is_public);
+        assert!(!page.items[0].can_view_members());
+        assert!(request.await.unwrap().starts_with(&format!("GET /hosts/public?limit=20&before={before} HTTP/")));
+        ticket.await.unwrap();
+
+        let mut legacy = body["data"]["items"][0].clone();
+        legacy["role"] = json!("MEMBER");
+        legacy.as_object_mut().unwrap().remove("isPublic");
+        let host: Host = serde_json::from_value(legacy).unwrap();
+        assert!(!host.is_public);
+        assert!(host.can_view_members());
+    }
+
+    #[test]
+    fn offline_host_is_busy_during_takeover() {
+        let mut body = json!({
+            "id": Uuid::nil(), "creatorId": Uuid::nil(), "name": "world", "state": "Offline",
+            "role": "OWNER", "modpackId": Uuid::nil(), "packVer": "1"
+        });
+        let detail: HostDetail = serde_json::from_value(body.clone()).unwrap();
+        assert!(detail.is_idle());
+        for state in ["Electing", "Claimed"] {
+            body["takeover"] = json!(state);
+            let detail: HostDetail = serde_json::from_value(body.clone()).unwrap();
+            assert!(!detail.is_idle());
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_visibility_requires_matching_host_and_explicit_confirmation() {
+        let (server, ticket) = mock("200 OK", None, r#"{"code":0,"data":"ticket"}"#, None).await;
+        let mut api = Client::for_test(server, "66a000000000000000000001", "player");
+        let id = Uuid::from_u128(1);
+        for (data, accepted) in [
+            (json!({"id": id, "isPublic": false}), true),
+            (json!({"id": id}), false),
+            (json!({"id": id, "isPublic": true}), false),
+            (json!({"id": Uuid::nil(), "isPublic": false}), false),
+        ] {
+            let body = json!({"code": 0, "msg": "", "data": data});
+            let (master, request) = mock("200 OK", None, &body.to_string(), None).await;
+            api.test_dm_base = Some(master.base());
+            assert_eq!(api.dm_set_public(id, false).await.is_ok(), accepted);
+            let request = request.await.unwrap();
+            assert!(request.starts_with(&format!("PATCH /hosts/{id} HTTP/")));
+            assert!(request.ends_with(r#"{"isPublic":false}"#));
+        }
+        ticket.await.unwrap();
+    }
 
     #[tokio::test]
     async fn dm_master_failover_replays_reads_without_replaying_unknown_writes() {

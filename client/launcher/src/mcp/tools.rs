@@ -244,10 +244,15 @@ impl InternalOp {
             TaskGet => task_get_schema(),
             TaskCancel => task_id_schema(),
             PlayerGet => super::host_members::schema("player_get"),
-            HostList => no_arguments(),
+            HostList => json!({"type":"object", "properties":{
+                "scope":{"type":"string","enum":["mine","public"],"default":"mine","description":"Mine includes cloud and DM memberships. Public lists DM hosts."},
+                "before":{"type":"string","description":"Public only. Cursor from next_before."},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Public only. Defaults to 20."}
+            }, "additionalProperties":false}),
             HostGet => host_id_schema(),
             HostCreationOptionsGet => super::host_creation::schema("host_creation_options_get"),
             HostMemberList => super::host_members::schema("host_member_list"),
+            HostSetPublic | HostSyncChunkList | HostSyncChunkRemove => super::host_members::schema(self.key()),
             HostRename => super::host_members::schema("host_rename"),
             HostMemberAdd => super::host_members::schema("host_member_add"),
             HostMemberRemove => super::host_members::schema("host_member_remove"),
@@ -368,7 +373,8 @@ pub(super) async fn run_op(context: &Context, op: InternalOp, arguments: &Value)
         PreviewImport | ArchiveImport | PreviewExport | ArchiveExport => super::modpack_archive::run(context, op, arguments).await,
         ModpackInstall | ModpackPlay => super::modpack_play::run(context, name, arguments).await,
         HostCreationOptionsGet | HostCreate => super::host_creation::run(context, name, arguments).await,
-        PlayerGet | HostMemberList | HostMemberAdd | HostMemberRemove | HostRename => super::host_members::run(context, name, arguments).await,
+        PlayerGet | HostMemberList | HostMemberAdd | HostMemberRemove | HostRename
+        | HostSetPublic | HostSyncChunkList | HostSyncChunkRemove => super::host_members::run(context, name, arguments).await,
         HostList | HostGet | HostPlay | HostModpackInstall => super::hosts::run(context, name, arguments).await,
         ModpackInstalledList => list_modpacks(context).await,
         TaskList => Ok(json!({"tasks": context.tasks.list().iter().map(task_summary).collect::<Vec<_>>()})),

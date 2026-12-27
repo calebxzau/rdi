@@ -55,6 +55,26 @@ their own computer. On 1.21.1 NeoForge, the player runs `/rdi host create` in
 their single-player world. Keep the same host type throughout the workflow.
 Report errors without switching types. Modpack V2 does not support cloud hosts.
 
+### DM host visibility and sync marks
+
+`host_query(action="list")` shows owned and invited hosts. Use
+`host_query(action="list", scope="public")` to discover public DM hosts and pass
+`next_before` as `before` for the next page. A guest can play and take over a
+public save without joining the member list.
+
+New DM hosts are private. Only the creator can use
+`host_manage(action="set_public", host_id=..., is_public=true)` while the host
+is offline and idle. Confirm this with the player first. Any signed-in player
+can download and edit a public save. Setting `is_public=false` restricts future
+access to the creator and invited members. Downloaded copies remain.
+
+The creator can inspect registrations with
+`host_query(action="sync_chunk_list", host_id=...)`. Confirm the exact mark
+before calling `host_manage(action="sync_chunk_remove", host_id=...,
+expected_revision=..., dimension_id=..., chunk_x=..., chunk_z=...)`. Use chunk
+coordinates and the returned revision. Recheck the list after a conflict.
+Future edits to an unmarked chunk may be lost.
+
 ### Upload draft Mod sides
 
 When a draft opens, the launcher looks for a successful join test with the same Minecraft

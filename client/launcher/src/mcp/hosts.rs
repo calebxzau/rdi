@@ -13,6 +13,17 @@ use uuid::Uuid;
 pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Value> {
     if name == "host_list" {
         let account = tools::signed_in(context).await?;
+        if arguments["scope"] == "public" {
+            let before = tools::optional_string(arguments, "before")?
+                .map(Uuid::parse_str).transpose().context("Invalid public host cursor.")?;
+            let limit = arguments["limit"].as_u64().unwrap_or(20);
+            ensure!((1..=50).contains(&limit), "Expected a page size from 1 to 50.");
+            let page = account.api.dm_public_hosts(before, limit as u32).await?;
+            let mut list = dm_rows(&account.api, page.items).await;
+            list["next_before"] = json!(page.next_before);
+            return Ok(list);
+        }
+        ensure!(arguments.get("before").is_none() && arguments.get("limit").is_none(), "Pagination requires scope=public.");
         let (cloud, dm) = tokio::join!(cloud_list_hosts(&account.api), dm_list(&account.api));
         return combine_lists(cloud, dm);
     }
@@ -172,7 +183,8 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
     let check = match host {
         HostId::Cloud(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
         HostId::Dm(id) => {
-            let (host, pack) = dm_pack(&kit.api, &deps.versions, id).await?;
+            let (detail, pack) = dm_pack(&kit.api, &deps.versions, id).await?;
+            let host = detail.host;
             ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
             if let Some(r) = host.revision()? {
                 ensure!(!include_extras && update == pack_install::Update::default(), "DM修订不支持迁移单人存档或替换其他版本");
@@ -226,15 +238,20 @@ fn dm_summary(host: &dm::Host, pack: Option<&Brief>) -> Value {
     let role = match host.role {
         dm::Role::Owner => "owner",
         dm::Role::Member => "member",
+        dm::Role::Guest => "guest",
     };
     json!({
-        "type": "dm", "host_id": host.id, "name": host.name,
+        "type": "dm", "host_id": host.id, "name": host.name, "is_public": host.is_public,
         "status": status, "role": role, "can_play": pack.is_some_and(|pack| capabilities::for_pack(pack).can_play(host.state)),
     })
 }
 
 async fn dm_list(api: &Client) -> Result<Value> {
-    let hosts = api.dm_hosts().await?.into_iter().map(|host| {
+    Ok(dm_rows(api, api.dm_hosts().await?).await)
+}
+
+async fn dm_rows(api: &Client, hosts: Vec<dm::Host>) -> Value {
+    let hosts = hosts.into_iter().map(|host| {
         let id = match room::dm_pack_id(&host) {
             Ok(id) => Some(id),
             Err(error) => {
@@ -252,17 +269,22 @@ async fn dm_list(api: &Client) -> Result<Value> {
             Err(error) => tracing::warn!(%error, "Cannot load DM modpacks"),
         }
     }
+    // Installation access and the pinned revision both depend on the host.
+    let mut revisions = HashMap::new();
     for (host,id) in &hosts {
-        if let (Ok(Some(r)),Some(id)) = (host.revision(),id) && !packs.contains_key(id) {
+        if let (Ok(Some(r)),Some(_)) = (host.revision(),id) {
             match modpack_v2::manifest(api,r,Some(host.id)).await {
-                Ok(m) => { packs.insert(id.clone(), room::v2_brief(&m)); }
+                Ok(m) => { revisions.insert(host.id, room::v2_brief(&m)); }
                 Err(e) => tracing::warn!(%e,host=%host.id,"Cannot load DM revision"),
             }
         }
     }
     let mut missing = 0;
     let rows = hosts.into_iter().map(|(host, id)| {
-        let pack = id.as_ref().and_then(|id| packs.get(id));
+        let pack = match host.modpack_source {
+            rdi_modpack::Source::V1 => id.as_ref().and_then(|id| packs.get(id)),
+            rdi_modpack::Source::V2 => revisions.get(&host.id),
+        };
         let mut row = dm_summary(&host, pack);
         row["modpack_source"] = json!(host.modpack_source);
         row["version_id"] = json!(host.modpack_version_id);
@@ -285,42 +307,45 @@ async fn dm_list(api: &Client) -> Result<Value> {
     } else {
         Vec::new()
     };
-    Ok(json!({"hosts": rows, "warnings": warnings}))
+    json!({"hosts": rows, "warnings": warnings})
 }
 
-async fn dm_pack(api: &Client, versions: &std::path::Path, id: Uuid) -> Result<(dm::Host, Brief)> {
-    let host = api.dm_host(id).await.context("获取DM房间信息失败")?;
-    ensure!(host.id == id, "DM房间编号与请求不符");
-    let pack_id = room::dm_pack_id(&host)?;
+async fn dm_pack(api: &Client, versions: &std::path::Path, id: Uuid) -> Result<(dm::HostDetail, Brief)> {
+    let detail = api.dm_host_detail(id).await.context("获取DM房间信息失败")?;
+    let host = &detail.host;
+    let pack_id = room::dm_pack_id(host)?;
     let pack = if let Some(r) = host.revision()? {
         room::v2_brief(&modpack_v2::manifest(api, r, Some(host.id)).await?)
     } else { room::installed_brief(api.server(), versions, &pack_id, &host.pack_ver).await? };
-    Ok((host, pack))
+    Ok((detail, pack))
 }
 
 async fn dm_detail(context: &Context, id: Uuid) -> Result<Value> {
     let account = tools::signed_in(context).await?;
-    let (host, pack) = dm_pack(&account.api, &context.versions, id).await?;
+    let (detail, pack) = dm_pack(&account.api, &context.versions, id).await?;
+    let host = &detail.host;
     let state = if let Some(r) = host.revision()? {
         if let Some(task) = context.tasks.active(&dm_task(r)) { pack_install::State::Installing(task) }
         else if instances::installed(&instances::select(&context.versions,r,true)?)?.is_some_and(|m| m.revision==r) {pack_install::State::Installed}
         else {pack_install::State::Missing}
     } else { pack_install::state_in(&context.tasks, &context.versions, &pack.id, &host.pack_ver) };
-    Ok(dm_detail_value(&host, &pack, state))
+    Ok(dm_detail_value(host, &pack, state, detail.is_idle()))
 }
 
-fn dm_detail_value(host: &dm::Host, pack: &Brief, state: pack_install::State) -> Value {
+fn dm_detail_value(host: &dm::Host, pack: &Brief, state: pack_install::State, idle: bool) -> Value {
     let mut detail = dm_summary(host, Some(pack));
     let owner = host.role == dm::Role::Owner;
     detail["owner_id"] = json!(host.creator_id);
     detail["permissions"] = json!({
         "can_play": detail["can_play"],
-        "can_view_members": true,
+        "can_view_members": host.can_view_members(),
+        "can_set_public": owner && idle,
+        "can_manage_sync_chunks": owner,
         "can_manage": owner,
         "can_rename": owner,
         "can_invite": owner,
         "can_remove_members": owner,
-        "can_leave": !owner,
+        "can_leave": host.role == dm::Role::Member,
     });
     detail["modpack"] = json!({"id": pack.id, "name": pack.name, "version": host.pack_ver});
     if host.modpack_source == rdi_modpack::Source::V2 {
@@ -345,8 +370,11 @@ pub(super) fn render(name: &str, value: &Value) -> String {
     };
     super::render::table(&mut out, &value["hosts"], &[
         "type", "host_id", "name", "status", "role", "can_play", "modpack", "modpack_id", "modpack_version",
-        "modpack_source", "version_id", "rev_id", "supported", "online_players", "member_count",
+        "modpack_source", "version_id", "rev_id", "supported", "online_players", "member_count", "is_public",
     ]);
+    if let Some(cursor) = value["next_before"].as_str() {
+        out.push_str(&format!("\nnext_before={cursor}"));
+    }
     if let Some(warnings) = value["warnings"].as_array() {
         for warning in warnings.iter().filter_map(Value::as_str) {
             out.push('\n');
@@ -394,7 +422,7 @@ mod tests {
             modloader: "neoforge".into(),
             icon: None,
         };
-        let member = dm_detail_value(&host, &pack, pack_install::State::Installing("run-1".into()));
+        let member = dm_detail_value(&host, &pack, pack_install::State::Installing("run-1".into()), true);
         assert_eq!(member["status"], "offline");
         assert_eq!(member["can_play"], true);
         assert_eq!(member["permissions"]["can_leave"], true);
@@ -404,11 +432,20 @@ mod tests {
         let yaml = render("host_get", &member);
         assert!(yaml.contains("type: dm") && yaml.contains("task_id: run-1"));
 
+        host.role = dm::Role::Guest;
+        host.is_public = true;
+        let guest = dm_detail_value(&host, &pack, pack_install::State::Installed, true);
+        assert_eq!(guest["role"], "guest");
+        assert_eq!(guest["is_public"], true);
+        assert_eq!(guest["can_play"], true);
+        for field in ["can_leave", "can_view_members", "can_set_public", "can_manage_sync_chunks"] {
+            assert_eq!(guest["permissions"][field], false);
+        }
         host.role = dm::Role::Owner;
         host.state = dm::State::Leaving;
         pack.mc_ver = "V201".into();
         pack.modloader = "forge".into();
-        let owner = dm_detail_value(&host, &pack, pack_install::State::Installed);
+        let owner = dm_detail_value(&host, &pack, pack_install::State::Installed, false);
         assert_eq!(owner["status"], "leaving");
         assert_eq!(owner["can_play"], false);
         assert_eq!(owner["permissions"]["can_play"], false);

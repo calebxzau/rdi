@@ -30,7 +30,8 @@ internal class LauncherSyncChunkTransport(
     override fun add(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
         mutate("dm.chunks.add", hostId, sessionId, revision, playerId, chunk)
 
-    override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
+    // The launcher derives creator moderation from its own bound account and snapshot.
+    override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey, asOwner: Boolean) =
         mutate("dm.chunks.remove", hostId, sessionId, revision, playerId, chunk)
 
     private fun mutate(

@@ -116,17 +116,35 @@ Retry the identical stream with its original UUIDv7 `createRequestId`. Changing
 its content returns HTTP 409. A player can create one host per modpack, within
 `master.max_hosts_per_player` (default 5).
 
-Members can read host details, the Mod fingerprint and the world, and take over
-an offline host. The owner can rename via `PATCH /hosts/{hostId}`, invite by QQ
-via `POST /hosts/{hostId}/members`, and remove members. A member can remove
-their own membership. A member currently hosting must save and exit first.
+Migration 0005 makes existing and new hosts private by default. Both details
+and list entries include `isPublic`. The creator can change the name or
+visibility with `PATCH /hosts/{hostId}`, for example `{"isPublic":true}`.
+Visibility changes require an idle offline host with no registration, takeover
+or upload in progress. Changing back to private cannot recall downloaded copies.
+
+Private hosts allow the owner and invited members to play. Public hosts allow
+any signed-in player to join, read the Mod fingerprint, download and edit the
+world, and participate in takeover. The same election, lease and single active
+writer checks apply. The master rechecks access during registration and
+recovery even for the last player to run the host.
+
+`GET /hosts/public?limit=20&before=<uuid>` lists public hosts by descending ID.
+Omit `before` on the first request. The page contains `items` and an optional
+`nextBefore` cursor. The limit ranges from 1 to 50. A public visitor receives
+role `GUEST` without a membership row or access to the member list. Public
+visitors can install a ready pinned V2 revision. A yanked revision still
+requires membership.
+
+The owner can invite by QQ via `POST /hosts/{hostId}/members` and remove
+members. A member can leave. A member currently hosting must save and exit
+first. Removing a member of a public host leaves them with public guest access.
 The owner can delete an idle offline host. The deletion and a pending world
 cleanup task commit together. Disk cleanup runs in the background and retries
 after errors or restarts.
 
-Each guest login verifies membership through
+Each guest login verifies current join access through
 `GET /hosts/{hostId}/session/members/{accountId}` with the current
-`X-DM-Session`. The response contains a boolean.
+`X-DM-Session`. The boolean includes public guest access.
 
 Takeover candidates may report `downloadBps` in bytes per second from a
 successful checkpoint or initial world download during this join. A cache hit
@@ -154,9 +172,19 @@ The active DM session uses `X-DM-Session: UUID` for roster and checkpoint reques
 `revision`, `chunks`, and `limits: { "maxTotal": 256 }`. Every accepted
 mutation increments `revision`, including no-op mutations. Results report
 `Added`, `AlreadyPresent`, `Removed`, or `AlreadyAbsent`. A chunk is identified
-by dimension, X, and Z; one player may fill the entire host limit, only its
-owner may delete it, and another player cannot claim it. Duplicate adds remain
-successful at capacity. The persisted chunk schema uses `ownerId`.
+by dimension, X, and Z. One player may fill the entire host limit. Adding
+someone else's mark never changes its owner. Duplicate adds remain successful
+at capacity. The persisted chunk schema uses `ownerId`.
+
+The ordinary session route trusts the running game to identify the player
+making each request and only removes marks registered to that player. The
+creator can independently list and remove anyone's marks using an API ticket
+with `GET` and `DELETE /hosts/{hostId}/owner/sync-chunks`. This works offline
+and while someone else runs the game. The DELETE body carries only
+`expectedRevision` and `chunk` from the example above. On revision conflict,
+reload the roster and check the intended registration before retrying.
+Removal cancels synchronization for that chunk. It does not erase the world
+on the active player's computer. Future edits may be lost.
 
 Only the active routes above are accepted. Section-shaped requests, `ownerUuid`,
 and the former section-based routes are invalid.
@@ -180,7 +208,7 @@ All paths in this table are under `/hosts/{hostId}/world-checkpoint`.
 
 `GET /hosts/{hostId}` includes the latest sequence, cycle UUID and manifest
 SHA-1. The gateway must submit all three during registration. A stale base is
-refused. Members with no cache receive a streaming DMWD. A returning member
+refused. Players with no cache receive a streaming DMWD. A returning player
 can use a shared DMPT chain or a manifest followed by missing entries.
 The master schedules an anchor on a commit at least 180 seconds after the
 previous anchor and keeps up to 32MiB of patches per host on disk. A patch

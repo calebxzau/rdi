@@ -139,10 +139,10 @@ async fn gateway_registration(
         Ok(None) => return error("host not found"),
         Err(_) => return storage_failure("cannot read host"),
     };
-    match state.repo.role(id, player.id).await {
+    match state.repo.access_role(id, player.id).await {
         Ok(Some(_)) => {}
         Ok(None) => return refused(RegistrationRefusal::NotOwner),
-        Err(_) => return storage_failure("cannot read host members"),
+        Err(_) => return storage_failure("cannot read host access"),
     }
     if request.claim_id.is_none() && record.last_host_id != player.id {
         return refused(RegistrationRefusal::NotOwner);
@@ -211,7 +211,7 @@ async fn gateway_rejection(
     };
     Ok(state
         .repo
-        .role(host, record.last_host_id)
+        .access_role(host, record.last_host_id)
         .await?
         .is_none()
         .then_some("NotMember"))

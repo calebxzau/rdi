@@ -136,24 +136,24 @@ object DmJoinGate {
     }
 
     @JvmStatic
-    fun verifyMembership(server: MinecraftServer, allowed: DmJoinCheck.Allowed, complete: java.util.function.Consumer<DmJoinCheck>) {
+    fun verifyJoinAccess(server: MinecraftServer, allowed: DmJoinCheck.Allowed, complete: java.util.function.Consumer<DmJoinCheck>) {
         val integrated = server as? IntegratedServer
         val session = integrated?.let(DmHostService::joinSession)
-        val unavailable = DmJoinCheck.Refused("暂时无法验证房间成员，请稍后重试")
+        val unavailable = DmJoinCheck.Refused("暂时无法验证进房权限，请稍后重试")
         if (integrated == null || session == null) {
             complete.accept(unavailable)
             return
         }
         Thread.startVirtualThread {
             val result = DmHttpClient(session.config)
-                .isSessionMember(session.hostId, session.sessionId, allowed.playerId)
+                .canJoinSession(session.hostId, session.sessionId, allowed.playerId)
                 .fold(
-                    onSuccess = { member ->
+                    onSuccess = { canJoin ->
                         if (DmHostService.joinSession(integrated) != session) unavailable
-                        else if (member) allowed else DmJoinCheck.Refused("你不是该房间成员")
+                        else if (canJoin) allowed else DmJoinCheck.Refused("私人房间仅限房主和受邀成员加入")
                     },
                     onFailure = { error ->
-                        logger.warn("DM membership check failed for host {}", session.hostId, error)
+                        logger.warn("DM join access check failed for host {}", session.hostId, error)
                         unavailable
                     },
                 )

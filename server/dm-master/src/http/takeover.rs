@@ -19,7 +19,7 @@ async fn takeover_host<'a>(
     let host = Uuid::parse_str(host_id)
         .map_err(|_| takeover_error(TakeoverErrorReason::InvalidRequest, "invalid host id"))?;
     let guard = state.host_gate(host).await;
-    require_role(state, host, player).await?;
+    require_access(state, host, player).await?;
     Ok((host, guard))
 }
 

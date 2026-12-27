@@ -1,5 +1,6 @@
-use crate::model::{SyncChunk, SyncChunkMutationRequest};
+use crate::model::{SyncChunk, SyncChunkCoordinates};
 use anyhow::{Result, bail};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +47,13 @@ impl SyncChunkSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Mutation {
+    Add(Uuid),
+    RemoveOwn(Uuid),
+    RemoveAny,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MutationOutcome {
     Added,
     AlreadyPresent,
@@ -64,56 +72,48 @@ pub enum MutationError {
 
 pub fn mutate(
     mut snapshot: SyncChunkSnapshot,
-    request: &SyncChunkMutationRequest,
-    delete: bool,
+    expected_revision: i64,
+    chunk: &SyncChunkCoordinates,
+    mutation: Mutation,
     max_total: usize,
 ) -> Result<(SyncChunkSnapshot, MutationOutcome), MutationError> {
-    if request.expected_revision != snapshot.revision {
+    if expected_revision != snapshot.revision {
         return Err(MutationError::RevisionConflict);
     }
-    validate_coordinates(&request.chunk).map_err(MutationError::InvalidRequest)?;
-    let key = (
-        &request.chunk.dimension_id,
-        request.chunk.chunk_x,
-        request.chunk.chunk_z,
-    );
+    validate_coordinates(chunk).map_err(MutationError::InvalidRequest)?;
+    let key = (&chunk.dimension_id, chunk.chunk_x, chunk.chunk_z);
     let existing = snapshot
         .chunks
         .iter()
         .position(|c| (&c.dimension_id, c.chunk_x, c.chunk_z) == key);
-    let outcome = if delete {
-        match existing {
-            None => MutationOutcome::AlreadyAbsent,
-            Some(i) if snapshot.chunks[i].owner_id != request.player_id => {
-                return Err(MutationError::OwnedByOther);
-            }
-            Some(i) => {
-                snapshot.chunks.remove(i);
-                snapshot
-                    .membership_revisions
-                    .retain(|r| (&r.dimension_id, r.chunk_x, r.chunk_z) != key);
-                MutationOutcome::Removed
-            }
+    let outcome = match (mutation, existing) {
+        (Mutation::Add(player), Some(i)) if snapshot.chunks[i].owner_id == player => {
+            MutationOutcome::AlreadyPresent
         }
-    } else {
-        match existing {
-            Some(i) if snapshot.chunks[i].owner_id == request.player_id => {
-                MutationOutcome::AlreadyPresent
+        (Mutation::Add(_), Some(_)) => return Err(MutationError::OwnedByOther),
+        (Mutation::Add(player), None) => {
+            if snapshot.chunks.len() >= max_total {
+                return Err(MutationError::TotalLimitReached);
             }
-            Some(_) => return Err(MutationError::OwnedByOther),
-            None => {
-                if snapshot.chunks.len() >= max_total {
-                    return Err(MutationError::TotalLimitReached);
-                }
-                snapshot.chunks.push(SyncChunk {
-                    dimension_id: request.chunk.dimension_id.clone(),
-                    chunk_x: request.chunk.chunk_x,
-                    chunk_z: request.chunk.chunk_z,
-                    owner_id: request.player_id,
-                });
-                MutationOutcome::Added
-            }
+            snapshot.chunks.push(SyncChunk {
+                dimension_id: chunk.dimension_id.clone(),
+                chunk_x: chunk.chunk_x,
+                chunk_z: chunk.chunk_z,
+                owner_id: player,
+            });
+            MutationOutcome::Added
         }
+        (Mutation::RemoveOwn(player), Some(i)) if snapshot.chunks[i].owner_id != player => {
+            return Err(MutationError::OwnedByOther);
+        }
+        (_, Some(i)) => {
+            snapshot.chunks.remove(i);
+            snapshot
+                .membership_revisions
+                .retain(|r| (&r.dimension_id, r.chunk_x, r.chunk_z) != key);
+            MutationOutcome::Removed
+        }
+        (_, None) => MutationOutcome::AlreadyAbsent,
     };
     snapshot.revision = snapshot
         .revision
@@ -121,9 +121,9 @@ pub fn mutate(
         .ok_or_else(|| MutationError::Storage(anyhow::anyhow!("revision overflow")))?;
     if outcome == MutationOutcome::Added {
         snapshot.membership_revisions.push(MembershipRevision {
-            dimension_id: request.chunk.dimension_id.clone(),
-            chunk_x: request.chunk.chunk_x,
-            chunk_z: request.chunk.chunk_z,
+            dimension_id: chunk.dimension_id.clone(),
+            chunk_x: chunk.chunk_x,
+            chunk_z: chunk.chunk_z,
             revision: snapshot.revision,
         });
     }

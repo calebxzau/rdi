@@ -21,15 +21,28 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         .with_context(|| format!("Choose topic: {}", topics.join(", ")))?;
     let pack = "66c000000000000000000002";
     let host = "66c000000000000000000003";
+    let dm = "0193d3a4-1111-7000-8000-000000000001";
     let d = "draft-id";
     let (hint, example) = match op {
-        HostList => ("Lists cloud and DM hosts. Check source failures.", json!({})),
+        HostList => ("Default mine includes cloud and DM memberships. For public DM hosts, pass next_before as before on the next page.", json!({"scope":"public","limit":20})),
         HostGet => ("Use the exact host_id from list.", json!({"host_id":host})),
         HostCreationOptionsGet => (
             "Use a built version, never latest. Default to cloud even on 1.21.1. Only use host_type=dm for explicit DM or self-hosting requests. Check existing hosts and keep the same type for host_create. Only the player can create DM hosts in game.",
             json!({"modpack_id":pack,"version":"1.0"}),
         ),
         HostMemberList => ("Check roles before inviting or removing anyone.", json!({"host_id":host})),
+        HostSetPublic => (
+            "Offline DM owner only. Get explicit approval first. Any signed-in player can discover, download, edit and take over a public save. Making it private again cannot recall copies.",
+            json!({"host_id":dm,"is_public":false}),
+        ),
+        HostSyncChunkList => (
+            "DM owner only. Read the current revision, coordinates and registrant UUID before removing a sync mark.",
+            json!({"host_id":dm}),
+        ),
+        HostSyncChunkRemove => (
+            "DM owner only. Confirm the exact mark with the player. Future changes to this chunk may be lost. Use the revision from sync_chunk_list and recheck after conflicts.",
+            json!({"host_id":dm,"expected_revision":7,"dimension_id":"minecraft:overworld","chunk_x":-3,"chunk_z":5}),
+        ),
         HostRename => (
             "Confirm the new name with the player.",
             json!({"host_id":host,"name":"Friends"}),

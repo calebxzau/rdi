@@ -719,12 +719,20 @@ port={gateway}
                 mutations = [r for r in mutations if r["endpoint"] == "sync-chunks" and r["method"] != "GET"]
                 # The launcher checks ownership and quota before submitting a request.
                 chat = (root / "guest/logs/latest.log").read_text(encoding="utf-8")
-                require("只有标记者能取消" in chat and "已达到房间的区块标记上限" in chat,
+                require("标记者和房间创建者可以取消" in chat and "已达到房间的区块标记上限" in chat,
                         "missing ownership or quota rejection in the guest game")
-                require([r["result"] for r in mutations] == ["Added", "AlreadyPresent", "Removed", "Added"],
+                public = os.environ.get("RDI_DM_LIVE_PUBLIC") == "1"
+                outcomes = ["Added", "AlreadyPresent", "Removed", "Added"]
+                if public:
+                    outcomes += ["OwnedByOther", "Removed"]
+                require([r["result"] for r in mutations] == outcomes,
                         f"unexpected marker results {mutations}")
-                rows = sql("SELECT sync_chunk.owner_id,added_revision,sync_chunk_revision FROM sync_chunk JOIN host ON host.id=host_id;")
-                require(rows == account["guest"] + "|4|4", "wrong marker owner or revision after takeover")
+                if public:
+                    rows = sql("SELECT is_public,sync_chunk_revision,(SELECT count(*) FROM sync_chunk),(SELECT count(*) FROM host_member) FROM host;")
+                    require(rows == "f|5|0|1", "privacy, marker or membership changed after takeover")
+                else:
+                    rows = sql("SELECT sync_chunk.owner_id,added_revision,sync_chunk_revision FROM sync_chunk JOIN host ON host.id=host_id;")
+                    require(rows == account["guest"] + "|4|4", "wrong marker owner or revision after takeover")
                 (root / "chunks.txt").write_text(rows)
             if marker_race:
                 session = (root / "host/held-marker").read_text().strip()

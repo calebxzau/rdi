@@ -63,7 +63,8 @@ pub fn render(tool: &str, arguments: &Value, value: &Value) -> String {
             super::modpack_archive::render(value),
         "modpack_install" | "modpack_play" => super::modpack_play::render(tool, value),
         "host_creation_options_get" | "host_create" => super::host_creation::render(tool, value),
-        "player_get" | "host_member_list" | "host_member_add" | "host_member_remove" | "host_rename" => super::host_members::render(tool, value),
+        "player_get" | "host_member_list" | "host_member_add" | "host_member_remove" | "host_rename"
+        | "host_set_public" | "host_sync_chunk_list" | "host_sync_chunk_remove" => super::host_members::render(tool, value),
         "host_list" | "host_get" => super::hosts::render(tool, value),
         "host_play" => entered(value),
         "host_modpack_install" => install(value),

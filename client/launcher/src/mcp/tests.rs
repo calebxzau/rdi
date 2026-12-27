@@ -1113,4 +1113,5 @@ fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
 }
 
 mod contract;
+mod dm_public;
 mod downloads;

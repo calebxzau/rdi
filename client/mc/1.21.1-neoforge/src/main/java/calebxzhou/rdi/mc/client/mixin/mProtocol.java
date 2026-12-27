@@ -110,7 +110,7 @@ abstract class mServerLoginPacketListener {
         } else {
             if (rdi$pendingHello != null) {
                 ci.cancel();
-                disconnect(Component.literal("正在验证房间成员，请重新连接"));
+                disconnect(Component.literal("正在验证进房权限，请重新连接"));
                 return;
             }
             // In a DM host the signed ticket decides who the guest is.
@@ -124,7 +124,7 @@ abstract class mServerLoginPacketListener {
                 ci.cancel();
                 rdi$pendingHello = packet;
                 var session = DmJoinGate.sessionId(server);
-                DmJoinGate.verifyMembership(server, allowed, result -> connection.channel().eventLoop().execute(() -> {
+                DmJoinGate.verifyJoinAccess(server, allowed, result -> connection.channel().eventLoop().execute(() -> {
                     var listener = (ServerLoginPacketListenerImpl) (Object) this;
                     if (!connection.isConnected() || connection.getPacketListener() != listener || rdi$pendingHello != packet) {
                         return;

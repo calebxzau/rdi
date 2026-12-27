@@ -17,6 +17,61 @@ class DmSyncChunkSessionControllerTest {
     private val key = SyncChunkKey("minecraft:overworld", -3, 8)
 
     @Test
+    fun externalRemovalRefreshesTheRosterBeforeCaptureAndSerializesEdits() {
+        val fixture = Fixture()
+        fixture.transport.getResults += Result.success(snapshot(1, listOf(entry())))
+        fixture.beginAndLoad()
+        val due = System.nanoTime()
+        fixture.transport.getResults += Result.success(snapshot(2))
+        assertFalse(fixture.controller.refreshSince(due))
+        assertFalse(fixture.controller.canCapture())
+        assertTrue(fixture.controller.request(operation()))
+        fixture.background.runNext()
+        assertEquals(2L, fixture.controller.currentSnapshot()?.revision)
+        assertTrue(fixture.listener.failed.single().contains("操作已取消"))
+        assertTrue(fixture.controller.refreshSince(due))
+        assertTrue(fixture.controller.request(operation()))
+        assertFalse(fixture.controller.canCapture())
+        fixture.transport.addResults += Result.success(mutation(3, DmSyncChunkMutation.Outcome.Added, listOf(entry())))
+        fixture.background.runNext()
+        assertEquals(listOf(2L), fixture.transport.addRevisions)
+        assertTrue(fixture.controller.refreshSince(due))
+        assertTrue(fixture.controller.canCapture())
+    }
+
+    @Test
+    fun failedRefreshPreventsStaleCaptureAndRetries() {
+        val fixture = Fixture()
+        fixture.transport.getResults += Result.success(snapshot(1, listOf(entry())))
+        fixture.beginAndLoad()
+        val due = System.nanoTime()
+        fixture.transport.getResults += Result.failure(IOException("offline"))
+        assertFalse(fixture.controller.refreshSince(due))
+        fixture.background.runNext()
+        assertFalse(fixture.controller.canCapture())
+        fixture.transport.getResults += Result.success(snapshot(2))
+        fixture.scheduled.removeFirst().run()
+        fixture.background.runNext()
+        assertTrue(fixture.controller.refreshSince(due))
+        assertTrue(fixture.controller.currentSnapshot()!!.chunks.isEmpty())
+    }
+
+    @Test
+    fun replacementAfterLostCreatorRemovalIsNotReportedAsSuccess() {
+        val fixture = Fixture()
+        fixture.transport.getResults += Result.success(snapshot(1, listOf(entry())))
+        fixture.beginAndLoad()
+        fixture.transport.removeResults += Result.failure(IOException("lost response"))
+        fixture.transport.getResults += Result.success(snapshot(3, listOf(DmSyncChunkEntry(key, UUID.randomUUID()))))
+        fixture.controller.request(DmSyncChunkOperation(DmSyncChunkOperationKind.Remove, hostId, key))
+        fixture.background.runNext()
+        fixture.background.runNext()
+        assertEquals(listOf(false), fixture.listener.reconciled)
+        assertEquals(listOf(true), fixture.transport.ownerRemovals)
+        assertEquals(3L, fixture.controller.currentSnapshot()?.revision)
+    }
+
+    @Test
     fun rejectedMarksExplainOwnershipAndQuotaWithoutReportingSuccess() {
         for ((reason, explanation) in listOf("OwnedByOther" to "其他玩家", "TotalLimitReached" to "上限")) {
             val fixture = Fixture()
@@ -204,6 +259,7 @@ class DmSyncChunkSessionControllerTest {
             retryLater = { scheduled += it },
             dispatch = { it.run() },
             listener = listener,
+            accountId = hostId,
         )
 
         fun beginAndLoad() {
@@ -230,6 +286,7 @@ class DmSyncChunkSessionControllerTest {
         val addResults = ArrayDeque<Result<DmSyncChunkMutation>>()
         val removeResults = ArrayDeque<Result<DmSyncChunkMutation>>()
         val addRevisions = mutableListOf<Long>()
+        val ownerRemovals = mutableListOf<Boolean>()
 
         override fun get(hostId: UUID, sessionId: UUID): Result<DmSyncChunkSnapshot> =
             getResults.removeFirst()
@@ -251,7 +308,11 @@ class DmSyncChunkSessionControllerTest {
             revision: Long,
             playerId: UUID,
             chunk: SyncChunkKey,
-        ): Result<DmSyncChunkMutation> = removeResults.removeFirst()
+            asOwner: Boolean,
+        ): Result<DmSyncChunkMutation> {
+            ownerRemovals += asOwner
+            return removeResults.removeFirst()
+        }
     }
 
     private class RecordingListener : DmSyncChunkSessionController.Listener {

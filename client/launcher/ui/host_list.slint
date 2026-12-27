@@ -2,10 +2,12 @@ import { PlayerHead } from "components/player_head.slint";
 import { NameInitial, NameInitialIcon } from "components/name_initial_icon.slint";
 import { EmptyState, ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { Theme } from "theme.slint";
+import { AutoLoad } from "components/auto_load.slint";
 
 export struct HostListRow {
     id: string,
     name: string,
+    visibility: string,
     modpack: string,
     initial: NameInitial,
     icon: image,
@@ -22,6 +24,7 @@ export component HostList inherits Rectangle {
     out property <int> first-visible-room: max(0, floor(-list.content-y / list.row-height)) * list.columns;
     out property <int> end-visible-room: max(0, ceil((list.height - list.content-y) / list.row-height)) * list.columns;
     callback retry();
+    callback load();
     // U4c1: a click opens the room's details, as in Compose.
     callback open(string);
 
@@ -34,13 +37,21 @@ export component HostList inherits Rectangle {
         list := Flickable {
             x: 10px; y: 16px; width: parent.width - 32px; height: parent.height - self.y - 16px;
             property <length> gap: 6px;
-            property <length> minimum-card-width: 156px;
+            // DM entries come first. Leave room for both the name and the visibility badge.
+            property <length> minimum-card-width: root.rooms.length > 0 && root.rooms[0].visibility != "" ? 224px : 156px;
             property <int> columns: max(1, floor((self.width + self.gap) / (self.minimum-card-width + self.gap)));
             property <length> card-width: (self.width - (self.columns - 1) * self.gap) / self.columns;
             property <length> row-height: 68px;
             property <length> rows-height: ceil(root.rooms.length / self.columns) * self.row-height;
             content-width: self.width;
             content-height: max(self.height, self.rows-height + (root.loading || root.error != "" ? 80px : 0px));
+            AutoLoad {
+                near-end: root.near-end;
+                can-load: root.visible && !root.loading && root.error == "";
+                reset: !root.visible;
+                count: root.rooms.length;
+                load => { root.load(); }
+            }
 
             for room[i] in root.rooms: Rectangle {
                 x: mod(i, list.columns) * (list.card-width + list.gap);
@@ -77,7 +88,16 @@ export component HostList inherits Rectangle {
                     }
                     VerticalLayout {
                         horizontal-stretch: 1; alignment: center; spacing: 3px;
-                        Text { text: room.name; min-width: 0px; overflow: elide; color: Theme.ink; font-size: 16px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text { text: room.name; horizontal-stretch: 1; min-width: 0px; overflow: elide; color: Theme.ink; font-size: 16px; font-weight: 600; }
+                            if room.visibility != "": Rectangle {
+                                width: 34px; height: 18px; border-radius: 5px;
+                                background: room.visibility == "公共" ? #d1e6cd : #dfe3dd;
+                                Text { text: room.visibility; color: room.visibility == "公共" ? #326a43 : #5b625b;
+                                    font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
                         Text { text: room.modpack; min-width: 0px; overflow: elide; color: #5b625b; font-size: 13px; }
                     }
                 }

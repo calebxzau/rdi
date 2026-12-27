@@ -160,7 +160,7 @@ fn all_help_examples_match_public_schemas_and_round_trip() {
             );
         }
     }
-    assert_eq!((names.len(), ops.len()), (32, 56));
+    assert_eq!((names.len(), ops.len()), (32, 59));
     for args in [
         json!({"action":"search","platform":"mr","project_id":"Ab12","minecraft":"1.20.1","loader":"forge"}),
         json!({"action":"search","query":"x","draft_id":"draft-id"}),

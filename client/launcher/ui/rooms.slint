@@ -20,7 +20,7 @@ export struct RoomInfo {
     can-play: bool,
     // The test account; only it sees 后台 (owner, 2026-11-27).
     is-dav: bool,
-    is-dm: bool, dm-status: string,
+    is-dm: bool, dm-status: string, is-public: bool, dm-idle: bool,
 }
 // role: 0 owner, 1 admin, 2 member.
 // figure: the member as a 3D player, drawn by the render loop (src/member_figures.rs).
@@ -42,6 +42,7 @@ export global Rooms {
     in-out property <bool> loading;
     in-out property <string> error;
     in-out property <RoomInfo> info;
+    in-out property <bool> changing-visibility;
     in-out property <bool> members-loading;
     in-out property <string> members-note;
     in-out property <[RoomMember]> members;
@@ -200,6 +201,11 @@ export component RoomDetails inherits Rectangle {
             x: 20px; y: 14px; width: parent.width - 40px; height: 48px; spacing: 10px;
             Text { text: root.info.name != "" ? root.info.name + (root.info.is-dm ? ".dm" : "") : "房间详情"; color: Theme.ink; font-size: 22px; font-weight: 600;
                 vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 80px; }
+            if root.ready && root.info.is-dm: Text {
+                text: root.info.is-public ? "公共房间" : "私人房间";
+                color: root.info.is-public ? #326a43 : #5b625b;
+                font-size: 14px; vertical-alignment: center;
+            }
             if root.ready: pack-card := Rectangle {
                 width: 250px; border-radius: 12px; background: pack-touch.has-hover ? #ffffff : #ffffffb8;
                 border-width: 1px; border-color: #d5dccf;
@@ -236,6 +242,19 @@ export component RoomDetails inherits Rectangle {
         if Rooms.loading && root.info.hid == "": LoadingState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px; }
         if Rooms.error != "": ErrorState { x: 20px; y: 72px; width: parent.width - 40px; height: parent.height - 88px; message: Rooms.error;
             retry => { Rooms.action("retry", ""); } }
+        if root.ready && root.info.is-dm && !root.info.can-view-members: VerticalLayout {
+            x: 24px; y: 76px; width: parent.width - 48px; height: parent.height - self.y - 20px;
+            alignment: center; spacing: 16px;
+            Text {
+                text: root.info.can-play ? "公共房间，所有登录玩家都能修改存档和接管房间。" : "暂时无法游玩此房间";
+                color: Theme.ink; horizontal-alignment: center; wrap: word-wrap;
+            }
+            if root.info.can-play: HorizontalLayout {
+                alignment: center;
+                PageButton { glyph: "\u{f04b}"; label: "开始游玩"; filled: true; busy: Rooms.entering;
+                    clicked => { Rooms.action("play", root.info.hid); } }
+            }
+        }
         if root.ready && root.info.can-view-members: members := Rectangle {
             x: 24px; y: 76px; width: parent.width - 48px; height: parent.height - self.y - 20px;
             // The title, the cards and the button row are one block, centred on the page both ways and
@@ -255,6 +274,13 @@ export component RoomDetails inherits Rectangle {
             property <length> block-y: max(0px, (self.height - self.grid-height - 112px) / 2);
             title := HorizontalLayout { x: members.block-x; y: members.block-y; width: members.block-width; height: 28px; spacing: 8px; alignment: start;
                 SectionTitle { text: "成员列表"; vertical-alignment: center; }
+                if root.info.is-dm && root.info.is-owner: RoomCheck {
+                    text: "公共房间"; checked: root.info.is-public;
+                    accessible-label: "设为公共房间";
+                    enabled: root.info.dm-idle && !Rooms.changing-visibility;
+                    hint: root.info.dm-idle ? "" : "仅房间离线且无人接管时可修改";
+                    toggled => { Rooms.action("dm-visibility", ""); }
+                }
                 if !root.info.is-dm: Text { text: "仅房间成员可随时启动房间"; color: #5b625b; font-size: 13px; vertical-alignment: center; }
             }
             if Rooms.members-loading && Rooms.members.length == 0: LoadingState { x: members.block-x; y: members.block-y + 36px; width: members.block-width; height: 48px; }

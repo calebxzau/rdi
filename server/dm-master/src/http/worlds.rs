@@ -350,7 +350,7 @@ fn journal_files(root: &std::path::Path) -> Result<Vec<PathBuf>> {
 }
 
 impl AppState {
-    // Called under host_gate after membership validation. A cold download must
+    // Called under host_gate after access validation. A cold download must
     // verify the committed revision and recover its journal before taking a reader.
     async fn ensure_world_loaded(&self, host: Uuid) -> Result<(), HttpResponse> {
         if self.worlds.latest(host).is_some() {
@@ -636,13 +636,17 @@ pub(super) async fn upload_world_checkpoint(
     .unwrap_or_else(recovering)
 }
 
-async fn member(state: &AppState, id: Uuid, player: Uuid) -> Result<HostRecord, HttpResponse> {
+async fn accessible_host(
+    state: &AppState,
+    id: Uuid,
+    player: Uuid,
+) -> Result<HostRecord, HttpResponse> {
     let record = match state.repo.get(id).await {
         Ok(Some(r)) => r,
         Ok(None) => return Err(fail(StatusCode::NOT_FOUND, "HostNotFound")),
         Err(e) => return Err(recovering(e)),
     };
-    match state.repo.role(id, player).await {
+    match state.repo.access_role(id, player).await {
         Ok(Some(_)) => Ok(record),
         Ok(None) => Err(fail(StatusCode::FORBIDDEN, "NotMember")),
         Err(e) => Err(recovering(e)),
@@ -746,7 +750,7 @@ pub(super) async fn sync_world(
         None => return invalid("sync"),
     };
     let _gate = state.host_gate(id).await;
-    let record = match member(&state, id, player.id).await {
+    let record = match accessible_host(&state, id, player.id).await {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -807,7 +811,7 @@ pub(super) async fn entries(
         None => return invalid("entries"),
     };
     let _gate = state.host_gate(id).await;
-    if let Err(e) = member(&state, id, player.id).await {
+    if let Err(e) = accessible_host(&state, id, player.id).await {
         return e;
     }
     if let Err(e) = state.ensure_world_loaded(id).await {

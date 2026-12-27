@@ -520,7 +520,7 @@ mod tests {
         let me = Uuid::parse_str("01a2ce8b-d541-7345-8abc-5f23ac19105f").unwrap();
         let mut host = dm::Host {
             id: Uuid::now_v7(), name:"我的世界".into(), state:dm::State::Offline,
-            creator_id:me,
+            creator_id:me, is_public:false,
             role:dm::Role::Member, member_count: None, modpack_id:Uuid::parse_str(&uuid_of(PACK).unwrap()).unwrap(),
             pack_ver:"0.9".into(), modpack_source:Default::default(), modpack_version_id:None, modpack_rev_id:None,
         };

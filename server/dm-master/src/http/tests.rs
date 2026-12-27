@@ -372,6 +372,7 @@ fn test_host(creator: Uuid) -> HostRecord {
     HostRecord {
         id: Uuid::now_v7(),
         name: "room".into(),
+        is_public: false,
         creator_id: creator,
         last_host_id: creator,
         modpack_id: test_pack_id(),
@@ -2035,7 +2036,13 @@ async fn concurrent_offline_queries_and_takeover_share_the_host_gate(pool: sqlx:
         ),
     );
     wait_for_blocked_host_read(&pool).await;
-    assert!(state.host_upload_slot(host).try_acquire_owned().is_err());
+    // Access checks now read host.is_public before taking the upload permit.
+    // The host gate must already exclude concurrent changes at this point.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), state.host_gate(host))
+            .await
+            .is_err()
+    );
     let second = tokio::spawn(
         app.clone().oneshot(
             Request::get(format!("/hosts/{host}"))
@@ -2079,6 +2086,17 @@ async fn concurrent_offline_queries_and_takeover_share_the_host_gate(pool: sqlx:
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(data["data"]["outcome"], "Granted");
     assert_eq!(data["data"]["claimId"], claim_id.to_string());
+
+    // An in-flight upload must still prevent an offline recovery.
+    let _upload = state.host_upload_slot(host).try_acquire_owned().unwrap();
+    let detail = player_call(
+        &authed_router(state.clone()),
+        "GET",
+        &format!("/hosts/{host}"),
+        &valid_ticket(tickets::AUDIENCE_API, TEST_PLAYER, None),
+    )
+    .await;
+    assert_eq!(detail["data"]["state"], "Unavailable");
 }
 
 async fn blocked_checkpoint_status(
@@ -2442,3 +2460,5 @@ async fn gateway_restart_clears_orphaned_registering_and_fences_stale_instance(p
 }
 
 mod modpacks_v2;
+mod sync_chunks;
+mod public_hosts;

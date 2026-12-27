@@ -41,6 +41,7 @@ object SyncChunkService {
         val scopeId: Long,
         val hostId: UUID,
         val sessionId: UUID,
+        val accountId: UUID,
         val owner: IntegratedServer,
         val controller: DmSyncChunkSessionController,
         val suggestions: DmBuildSuggestions,
@@ -73,8 +74,9 @@ object SyncChunkService {
                     override fun get(hostId: UUID, sessionId: UUID) = client.getSyncChunks(hostId, sessionId)
                     override fun add(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
                         client.addSyncChunk(hostId, sessionId, revision, playerId, chunk)
-                    override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey) =
-                        client.removeSyncChunk(hostId, sessionId, revision, playerId, chunk)
+                    override fun remove(hostId: UUID, sessionId: UUID, revision: Long, playerId: UUID, chunk: SyncChunkKey, asOwner: Boolean) =
+                        if (asOwner) client.removeSyncChunkAsOwner(hostId, revision, chunk)
+                        else client.removeSyncChunk(hostId, sessionId, revision, playerId, chunk)
                 }
             }
             val controller = DmSyncChunkSessionController(
@@ -84,8 +86,9 @@ object SyncChunkService {
                 dispatch = { task -> integratedServer.execute(task) },
                 listener = listenerFor(integratedServer, epoch),
                 initialSnapshot = snapshot,
+                accountId = ipc.identity.accountId,
             )
-            binding = Binding(epoch, epoch, hostId, sessionId, integratedServer, controller,
+            binding = Binding(epoch, epoch, hostId, sessionId, ipc.identity.accountId, integratedServer, controller,
                 retained?.suggestions ?: DmBuildSuggestions(), retained?.welcomed ?: Collections.newSetFromMap(WeakHashMap()))
             controller.begin(hostId, sessionId)
         }
@@ -168,6 +171,20 @@ object SyncChunkService {
 
     data class BackupSnapshot(val revision: Long, val chunks: List<SyncChunkKey>)
 
+    internal fun refreshSince(owner: IntegratedServer, since: Long): Boolean {
+        val current = binding ?: return false
+        if (current.owner !== owner || current.epoch != lifecycle.get()) return false
+        return current.controller.refreshSince(since)
+    }
+
+    internal fun refreshForFinal(owner: IntegratedServer, timeoutMillis: Long): Result<Unit> {
+        val current = binding
+        if (current == null || current.owner !== owner || current.epoch != lifecycle.get()) {
+            return Result.failure(IllegalStateException("房间连接已变化"))
+        }
+        return current.controller.refreshForFinal(timeoutMillis)
+    }
+
     fun backupSnapshot(owner: IntegratedServer, expectedHostId: UUID? = null, expectedSessionId: UUID? = null): Result<BackupSnapshot> = runCatching {
         val current = binding ?: error("标记列表尚未加载")
         check(current.owner === owner) { "当前世界不是DM房主世界" }
@@ -189,6 +206,7 @@ object SyncChunkService {
         val server = player.server as? IntegratedServer ?: return false
         val current = binding
         if (current?.owner !== server || current.epoch != lifecycle.get() || !current.controller.canEdit()) return false
+        if (player.uuid == current.accountId && !player.connection.connection.isMemoryConnection) return false
         return current.controller.request(DmSyncChunkOperation(kind, player.uuid, key))
     }
 

@@ -1,7 +1,7 @@
 use crate::{
     AppWindow, GameRow, HostListRow, NameInitial, TileData,
     anim::Spring,
-    api::{Client, model::*},
+    api::{Client, dm, model::*},
     config::Config,
     hosts::{self, Hosts},
     images::{self, HeadCache},
@@ -11,7 +11,7 @@ use rdi_launcher::scene::player::{Appearance, Skin};
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroUsize,
     rc::Rc,
     sync::{
@@ -27,13 +27,46 @@ const ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the 游戏 menu's 5分钟前启动 is brought up to date while no game changes.
 const GAME_TIMES_REFRESH: Duration = Duration::from_secs(30);
 
-type DmHosts = Vec<(crate::api::dm::Host, Option<crate::play::room::Brief>)>;
+type DmHost = (dm::Host, Option<crate::play::room::Brief>);
+type DmHosts = Vec<DmHost>;
+
+#[derive(Default)]
+struct PublicHosts {
+    rows: BTreeMap<uuid::Uuid, DmHost>,
+    before: Option<uuid::Uuid>,
+    ended: bool,
+}
+
+impl PublicHosts {
+    fn page(&mut self, rows: DmHosts, next_before: Option<uuid::Uuid>) {
+        self.before = next_before;
+        self.ended = next_before.is_none();
+        for (host, pack) in rows {
+            self.rows.insert(host.id, (host, pack));
+        }
+    }
+
+    fn discovered<'a>(&'a self, mine: &[DmHost]) -> impl Iterator<Item = &'a DmHost> {
+        let ids: HashSet<_> = mine.iter().map(|(host, _)| host.id).collect();
+        self.rows.values().rev().filter(move |(host, _)| !ids.contains(&host.id))
+    }
+}
 
 async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
     if !api.server().dm_list_enabled() {
         return Ok(Vec::new());
     }
-    let hosts = api.dm_hosts().await?;
+    dm_briefs(api, api.dm_hosts().await?).await
+}
+
+async fn fetch_public_page(api: &Client, before: Option<uuid::Uuid>) -> Result<(DmHosts, Option<uuid::Uuid>)> {
+    let page = api.dm_public_hosts(before, 20).await?;
+    anyhow::ensure!(!page.items.iter().any(|host| !host.is_public), "公共房间列表包含私人房间");
+    anyhow::ensure!(page.next_before.is_none_or(|next| before.is_none_or(|old| next < old)), "公开房间分页游标无效");
+    Ok((dm_briefs(api, page.items).await?, page.next_before))
+}
+
+async fn dm_briefs(api: &Client, hosts: Vec<dm::Host>) -> Result<DmHosts> {
     if hosts.is_empty() {
         return Ok(Vec::new());
     }
@@ -120,7 +153,8 @@ enum Event {
     Appearance(u64, Result<Appearance>),
     CrowdSkin(u64, String, Option<Skin>),
     OnlineSkinsFinished(u64),
-    Page(u64, Result<Vec<HostBrief>>),
+    Page(u64, u64, Result<Vec<HostBrief>>),
+    PublicPage(u64, u64, Result<(DmHosts, Option<uuid::Uuid>)>),
     Online(u64, Result<Vec<String>>),
     Art(u64, String, Art),
     Icon(u64, String, Option<image::RgbaImage>),
@@ -155,6 +189,7 @@ impl Interaction {
 }
 struct Entry {
     latest: String,
+    visibility: &'static str,
     name: String,
     detail: String,
     version: String,
@@ -370,6 +405,8 @@ pub struct App {
     config: Config,
     hosts: Hosts,
     dm_hosts: DmHosts,
+    public_hosts: PublicHosts,
+    host_list_open: bool,
     dm_list_failed: bool,
     dm_players: HashMap<uuid::Uuid, String>,
     packs: Vec<crate::packs::InstalledPack>,
@@ -396,6 +433,11 @@ pub struct App {
     people: PeopleCache,
     jobs: HashMap<String, JoinHandle<()>>,
     page_job: Option<JoinHandle<()>>,
+    public_job: Option<JoinHandle<()>>,
+    page_seq: u64,
+    public_seq: u64,
+    page_failed: bool,
+    public_failed: bool,
     poll_job: Option<JoinHandle<()>>,
     next_online_poll: Option<Instant>,
     mine_job: Option<JoinHandle<()>>,
@@ -477,6 +519,8 @@ impl App {
             config,
             hosts: Hosts::default(),
             dm_hosts: Vec::new(),
+            public_hosts: PublicHosts::default(),
+            host_list_open: false,
             dm_list_failed: false,
             dm_players: HashMap::new(),
             packs: vec![],
@@ -502,6 +546,11 @@ impl App {
             people: lru::LruCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap()),
             jobs: HashMap::new(),
             page_job: None,
+            public_job: None,
+            page_seq: 0,
+            public_seq: 0,
+            page_failed: false,
+            public_failed: false,
             poll_job: None,
             next_online_poll: None,
             mine_job: None,
@@ -546,9 +595,8 @@ impl App {
         ui.on_retry_page(move || {
             if let Some(a) = weak.upgrade() {
                 let mut a = a.borrow_mut();
-                if let Some(ui) = a.ui.upgrade() {
-                    ui.set_page_error("".into());
-                }
+                a.page_failed = false;
+                a.public_failed = false;
                 a.load_page();
             }
         });
@@ -846,6 +894,10 @@ impl App {
         self.login_ui.borrow_mut().sign_out(session);
     }
     fn stop_jobs(&mut self) {
+        self.public_hosts = PublicHosts::default();
+        self.host_list_open = false;
+        self.page_failed = false;
+        self.public_failed = false;
         self.enter_cancel.borrow().cancel();
         self.pending_enter.borrow_mut().take();
         self.epoch += 1;
@@ -858,6 +910,7 @@ impl App {
         }
         for job in [
             &mut self.page_job,
+            &mut self.public_job,
             &mut self.poll_job,
             &mut self.mine_job,
             &mut self.appearance_job,
@@ -942,11 +995,13 @@ impl App {
             .map(|p| p.version.clone())
             .unwrap_or_default()
     }
-    fn dm_entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        self.dm_hosts.iter().map(|(host, pack)| {
+    fn dm_entries(&self, include_public: bool) -> impl Iterator<Item = Entry> + '_ {
+        let public = include_public.then(|| self.public_hosts.discovered(&self.dm_hosts));
+        self.dm_hosts.iter().chain(public.into_iter().flatten()).map(|(host, pack)| {
             let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
             Entry {
                 latest: String::new(),
+                visibility: if host.is_public { "公共" } else { "私人" },
                 name: format!("{}.dm", host.name),
                 detail: format!("{pack_name} · {}", host.state.label()),
                 version: crate::rooms_ui::dm_version(host),
@@ -965,9 +1020,10 @@ impl App {
 
     fn entries(&self, tab: usize) -> Vec<Entry> {
         if tab == 0 {
-            self.dm_entries()
+            self.dm_entries(false)
                 .chain(self.hosts.shown(false).into_iter().cloned().map(|h| Entry {
                     latest: String::new(),
+                    visibility: "",
                     initial: host_placeholder(&h.name, &h.modpack_name),
                     name: h.name,
                     detail: h.modpack_name,
@@ -993,6 +1049,7 @@ impl App {
                 .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
                 .map(|m| Entry {
                     latest: m.latest.clone().unwrap_or_default(),
+                    visibility: "",
                     name: m.name.clone(),
                     initial: name_placeholder(&m.name),
                     detail: match (m.local, m.install_time()) {
@@ -1095,6 +1152,10 @@ impl App {
         let Some(api) = self.api.clone() else {
             return;
         };
+        if reset {
+            self.reset_public_hosts();
+            self.load_page();
+        }
         if let Some(job) = self.mine_job.take() {
             job.abort();
         }
@@ -1125,30 +1186,68 @@ impl App {
             );
         }));
     }
-    fn load_page(&mut self) {
-        if self.hosts.ended || self.page_job.is_some() {
-            return;
+    fn reset_public_hosts(&mut self) {
+        self.public_seq += 1;
+        if let Some(job) = self.public_job.take() {
+            job.abort();
         }
+        self.public_hosts = PublicHosts::default();
+        self.public_failed = false;
+    }
+
+    fn load_page(&mut self) {
         let Some(api) = self.api.clone() else {
             return;
         };
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        if !ui.get_host_list_visible() || !ui.get_page_error().is_empty() {
+        if !ui.get_host_list_visible() {
             return;
         }
-        ui.set_loading_more(true);
-        let tx = self.tx.clone();
         let epoch = self.epoch;
-        let page = self.hosts.next_page;
-        self.page_job = Some(self.runtime.spawn(async move {
-            let _ = tx.send(Event::Page(
-                epoch,
-                api.get(&format!("/host/list/{page}")).await,
-            ));
-        }));
+        if !self.hosts.ended && !self.page_failed && self.page_job.is_none() {
+            let tx = self.tx.clone();
+            let page = self.hosts.next_page;
+            let seq = self.page_seq;
+            let api = api.clone();
+            self.page_job = Some(self.runtime.spawn(async move {
+                let result = api.get(&format!("/host/list/{page}")).await;
+                let _ = tx.send(Event::Page(epoch, seq, result));
+            }));
+        }
+        if api.server().dm_list_enabled() && !self.public_hosts.ended && !self.public_failed && self.public_job.is_none() {
+            let tx = self.tx.clone();
+            let before = self.public_hosts.before;
+            let seq = self.public_seq;
+            self.public_job = Some(self.runtime.spawn(async move {
+                let result = fetch_public_page(&api, before).await;
+                let _ = tx.send(Event::PublicPage(epoch, seq, result));
+            }));
+        }
+        self.show_page_status(&ui);
     }
+
+    fn show_page_status(&self, ui: &AppWindow) {
+        let loading = self.page_job.is_some() || self.public_job.is_some();
+        ui.set_loading_more(loading);
+        ui.set_page_error(if !loading && (self.page_failed || self.public_failed) {
+            "房间加载失败".into()
+        } else {
+            "".into()
+        });
+    }
+
+    fn page_finished(&mut self, ui: &AppWindow) {
+        self.refresh();
+        // A public page may consist entirely of rooms already in /hosts.
+        if ui.get_host_list_near_end() {
+            self.load_page();
+        } else {
+            self.show_page_status(ui);
+        }
+    }
+
     fn refresh(&mut self) {
         let Some(ui) = self.ui.upgrade() else {
             return;
@@ -1156,15 +1255,22 @@ impl App {
         let size = (108.0 * ui.window().scale_factor()).ceil().max(1.0) as u32;
         let mut wanted = HashSet::new();
         let mut pending = vec![];
-        if ui.get_host_list_visible() {
+        let list_visible = ui.get_host_list_visible();
+        if list_visible && !self.host_list_open {
+            self.reset_public_hosts();
+            self.load_page();
+        }
+        self.host_list_open = list_visible;
+        if list_visible {
             let visible =
                 ui.get_host_list_first_room() as usize..ui.get_host_list_end_room() as usize;
             // What each room showed, kept while its new art loads.
             let shown: HashMap<_, _> = self.host_list_rows.iter().map(|row| (row.id.clone(), row)).collect();
             let entries: Vec<_> = self
-                .dm_entries()
+                .dm_entries(true)
                 .chain(self.hosts.shown(true).into_iter().map(|host| Entry {
                     latest: String::new(),
+                    visibility: "",
                     name: host.name.clone(),
                     detail: host.modpack_name.clone(),
                     version: host.pack_ver.clone().unwrap_or_default(),
@@ -1186,6 +1292,7 @@ impl App {
                     let mut row = HostListRow {
                         id: entry.art.id.as_str().into(),
                         name: entry.name.into(),
+                        visibility: entry.visibility.into(),
                         modpack: if entry.version.trim().is_empty() { entry.detail.into() } else {
                             format!("{} · {}", entry.detail, entry.version).into()
                         },
@@ -1611,9 +1718,8 @@ impl App {
                     }
                 }
                 Event::OnlineSkinsFinished(epoch) if epoch == self.epoch => self.crowd_job = None,
-                Event::Page(epoch, result) if epoch == self.epoch => {
+                Event::Page(epoch, seq, result) if epoch == self.epoch && seq == self.page_seq => {
                     self.page_job = None;
-                    ui.set_loading_more(false);
                     match result {
                         Ok(page) => {
                             self.hosts.page(page);
@@ -1622,16 +1728,24 @@ impl App {
                                 ended = self.hosts.ended,
                                 "Host page merged"
                             );
-                            self.refresh();
-                            if ui.get_host_list_near_end() {
-                                self.load_page();
-                            }
                         }
                         Err(error) => {
                             tracing::error!(error=?error,"Host page failed");
-                            ui.set_page_error(format!("{error:#}").into());
+                            self.page_failed = true;
                         }
                     }
+                    self.page_finished(&ui);
+                }
+                Event::PublicPage(epoch, seq, result) if epoch == self.epoch && seq == self.public_seq => {
+                    self.public_job = None;
+                    match result {
+                        Ok((rows, next_before)) => self.public_hosts.page(rows, next_before),
+                        Err(error) => {
+                            tracing::warn!(%error, "公共房间列表加载失败");
+                            self.public_failed = true;
+                        }
+                    }
+                    self.page_finished(&ui);
                 }
                 Event::Online(epoch, result)
                     if epoch == self.epoch && self.crowd_enabled() =>
@@ -1692,7 +1806,9 @@ impl App {
                             if let Some(job) = self.page_job.take() {
                                 job.abort();
                             }
-                            ui.set_loading_more(false);
+                            self.page_seq += 1;
+                            self.page_failed = false;
+                            self.show_page_status(&ui);
                             self.hosts = Hosts::default();
                             self.hosts.merge(mine);
                             dirty = true;
@@ -1836,6 +1952,7 @@ impl Drop for App {
         }
         for j in [
             &self.page_job,
+            &self.public_job,
             &self.poll_job,
             &self.appearance_job,
             &self.crowd_job,
@@ -1851,6 +1968,31 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_pages_deduplicate_memberships_and_follow_the_server_cursor() {
+        let row = |id, role| {
+            let host = serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::from_u128(id), "creatorId": uuid::Uuid::nil(),
+                "name": "world", "state": "Offline", "role": role, "isPublic": true,
+                "modpackId": uuid::Uuid::nil(), "packVer": "1"
+            })).unwrap();
+            (host, None)
+        };
+        let mut public = PublicHosts::default();
+        let mine = vec![row(4, "OWNER"), row(3, "MEMBER")];
+        let before = uuid::Uuid::from_u128(3);
+        public.page(mine.clone(), Some(before));
+        assert_eq!(public.before, Some(before));
+        assert!(!public.ended);
+        assert_eq!(public.discovered(&mine).count(), 0);
+
+        public.page(vec![row(2, "GUEST"), row(1, "GUEST"), row(1, "GUEST")], None);
+        assert!(public.ended);
+        let ids = public.discovered(&mine).map(|(host, _)| host.id.as_u128()).collect::<Vec<_>>();
+        assert_eq!(ids, [2, 1]);
+        assert_eq!(public.discovered(&[row(2, "MEMBER")]).count(), 3);
+    }
 
     fn room(id: &str, url: Option<&str>, heads: &[&str]) -> ArtSource {
         ArtSource {

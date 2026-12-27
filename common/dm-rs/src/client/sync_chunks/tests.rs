@@ -26,9 +26,13 @@ impl Script {
     fn write(&mut self, change: &Change, revision: i64, data: Result<Value, Failure>) {
         let method = match change.action {
             Action::Add => Method::Put,
-            Action::Remove => Method::Delete,
+            Action::Remove | Action::RemoveAsOwner => Method::Delete,
         };
-        let request = json!({"expectedRevision":revision,"sessionId": self.session.session,"playerId": change.player, "chunk": change.key});
+        let mut request = json!({"expectedRevision":revision, "chunk": change.key});
+        if change.action != Action::RemoveAsOwner {
+            request["sessionId"] = json!(self.session.session);
+            request["playerId"] = json!(change.player);
+        }
         self.responses.push_back((method, Some(request), data));
     }
 }
@@ -41,9 +45,14 @@ impl Transport for Script {
     ) -> Result<remote::Response, Failure> {
         check().map_err(Failure::Unknown)?;
         let (method, body, data) = self.responses.pop_front().expect("unexpected request");
+        let route = if matches!(request.auth, Auth::Api(_)) {
+            "owner/sync-chunks"
+        } else {
+            "sync-chunks"
+        };
         assert_eq!(
             request.path,
-            format!("/hosts/{}/sync-chunks", self.session.host)
+            format!("/hosts/{}/{route}", self.session.host)
         );
         assert_eq!(request.method, method);
         match request.body {
@@ -52,7 +61,12 @@ impl Transport for Script {
                 assert!(body.is_none());
             }
             Body::Json(json) => {
-                assert_eq!(request.auth, Auth::Mutation);
+                if json.get("sessionId").is_some() {
+                    assert_eq!(request.auth, Auth::Mutation);
+                } else {
+                    assert_eq!(request.auth, Auth::Api(self.session.account));
+                    assert_eq!(request.method, Method::Delete);
+                }
                 assert_eq!(*json, body.unwrap());
             }
             _ => panic!("unexpected binary payload"),
@@ -80,6 +94,41 @@ fn change(action: Action, player: Uuid) -> Change {
 fn snapshot(revision: i64, owner: Option<Uuid>) -> Value {
     let chunks = owner.map(|owner| json!({"dimensionId":"test:custom/world", "chunkX":-3, "chunkZ":17, "ownerId":owner})).into_iter().collect::<Vec<_>>();
     json!({"revision":revision, "chunks":chunks, "limits":{"maxTotal":1}})
+}
+
+#[test]
+fn owner_removal_uses_ticket_and_does_not_retry_over_a_replacement() -> Result<()> {
+    let mut transport = Script::new();
+    let session = transport.session;
+    let mut controller = Controller::new(session)?;
+    let owner = Uuid::now_v7();
+    transport.load(snapshot(1, Some(owner)));
+    controller.load(&mut transport, session, &|| Ok(()))?;
+    assert_eq!(
+        controller
+            .mutate(
+                &mut transport,
+                session,
+                change(Action::RemoveAsOwner, owner),
+                &|| Ok(())
+            )
+            .unwrap_err()
+            .reason(),
+        Some("OwnedByOther")
+    );
+    let remove = change(Action::RemoveAsOwner, session.account);
+    transport.write(
+        &remove,
+        1,
+        Err(Failure::Unknown(anyhow::anyhow!("timeout"))),
+    );
+    transport.load(snapshot(3, Some(Uuid::now_v7())));
+    assert_eq!(
+        controller.mutate(&mut transport, session, remove, &|| Ok(()))?,
+        ResultState::Reconciled { achieved: false }
+    );
+    assert!(transport.responses.is_empty());
+    Ok(())
 }
 
 #[test]

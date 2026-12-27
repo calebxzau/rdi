@@ -176,7 +176,7 @@ class DmHttpClient(
         return if (total >= 32768L) bytesPerSecond(total, System.nanoTime() - started) else null
     }
 
-    fun isSessionMember(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
+    fun canJoinSession(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
         val query = request("hosts/$hostId/session/members/$playerId")
             .timeout(Duration.ofSeconds(5))
             .header("X-DM-Session", sessionId.toString()).GET().build()
@@ -184,11 +184,11 @@ class DmHttpClient(
         checkAuthenticated(response.statusCode())
         val envelope = JsonParser.parseString(response.body()).asJsonObject
         require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) {
-            envelope.stringOrNull("msg") ?: "房间成员核验失败"
+            envelope.stringOrNull("msg") ?: "进房权限核验失败"
         }
-        val member = envelope.getAsJsonPrimitive("data")
-        require(member != null && member.isBoolean) { "房间成员核验响应无效" }
-        member.asBoolean
+        val canJoin = envelope.getAsJsonPrimitive("data")
+        require(canJoin != null && canJoin.isBoolean) { "进房权限核验响应无效" }
+        canJoin.asBoolean
     }
 
     fun reportCandidate(hostId: UUID, candidateId: UUID, metrics: DmCandidateMetrics): Result<Unit> = runCatching {
@@ -317,6 +317,26 @@ class DmHttpClient(
     ): Result<DmSyncChunkMutation> = syncChunkMutation(
         hostId, sessionId, expectedRevision, playerId, chunk, "DELETE",
     )
+
+    fun removeSyncChunkAsOwner(hostId: UUID, expectedRevision: Long, chunk: SyncChunkKey): Result<DmSyncChunkMutation> =
+        runCatching {
+            require(expectedRevision >= 0) { "同步区块revision无效" }
+            val body = JsonObject().apply {
+                addProperty("expectedRevision", expectedRevision)
+                add("chunk", chunk.toJson())
+            }
+            val request = playerRequest("hosts/$hostId/owner/sync-chunks")
+                .header("Content-Type", "application/json")
+                .method("DELETE", HttpRequest.BodyPublishers.ofString(body.toString(), Charsets.UTF_8))
+                .build()
+            val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+            checkAuthenticated(response.statusCode())
+            val mutation = parseSyncSnapshot(parseSyncResponse(response.body(), response.statusCode()), mutation = true)
+            check(mutation.snapshot.chunks.none { it.key == chunk } &&
+                (mutation.outcome == DmSyncChunkMutation.Outcome.Removed || mutation.outcome == DmSyncChunkMutation.Outcome.AlreadyAbsent)
+            ) { "移除区块标记结果无效" }
+            mutation
+        }
 
     private fun getJson(request: HttpRequest.Builder): Result<JsonObject> = runCatching {
         checkActive()

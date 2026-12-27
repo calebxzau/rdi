@@ -34,6 +34,7 @@ object DmWorldCheckpointService {
     private val preloadStarted = AtomicBoolean()
     /** How long saving and quitting may wait for the final checkpoint before going offline without it. */
     private const val FINAL_CHECKPOINT_MILLIS = 20_000L
+    private val MARK_REFRESH_NANOS = TimeUnit.SECONDS.toNanos(5)
     @Volatile private var binding: Binding? = null
     private var generation = 0L
 
@@ -72,6 +73,7 @@ object DmWorldCheckpointService {
         val players = DmPlayerPositions()
         /** Taken while players are still online, for the checkpoint after the world's last save. */
         @Volatile var finalKeep: Set<SyncChunkKey>? = null
+        @Volatile var finalRefreshNanos = 0L
     }
 
     private class Job(
@@ -218,7 +220,10 @@ object DmWorldCheckpointService {
     fun prepareFinal(owner: IntegratedServer) {
         val current = binding?.takeIf { it.owner === owner } ?: return
         current.session.health.stopping = true
-        keepSet(current)
+        val started = System.nanoTime()
+        val refresh = if (current.paused) Result.success(Unit) else SyncChunkService.refreshForFinal(owner, 3_000)
+        current.finalRefreshNanos = System.nanoTime() - started
+        refresh.mapCatching { keepSet(current).getOrThrow() }
             .onSuccess { keep ->
                 current.session.keep = keep
                 current.finalKeep = keep
@@ -233,10 +238,11 @@ object DmWorldCheckpointService {
      */
     fun runFinal(owner: IntegratedServer) {
         val current = binding?.takeIf { it.owner === owner } ?: return DmIpc.progress("finished", "unknown")
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FINAL_CHECKPOINT_MILLIS)
+        // Charge the extra roster read to the network budget, excluding Minecraft's local save.
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FINAL_CHECKPOINT_MILLIS) - current.finalRefreshNanos
         var outcome = "failed"
         try {
-            DmIpc.progress("final_sync", remainingMs = FINAL_CHECKPOINT_MILLIS)
+            DmIpc.progress("final_sync", remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(0))
             // Let the previous upload settle before building the final archive.
             while ((current.running != null || current.recovering) && System.nanoTime() < deadline) Thread.sleep(50)
             check(current.running == null && !current.recovering) { "上次同步尚未完成" }
@@ -327,6 +333,8 @@ object DmWorldCheckpointService {
         if (current.running != null || current.recovering) return
         val now = System.nanoTime()
         val due = current.nextDue
+        // Poll while idle and require a read started after this checkpoint became due.
+        val fresh = SyncChunkService.refreshSince(current.owner, if (now >= due) due else now - MARK_REFRESH_NANOS)
         if (now < due && !current.alerts.waitingForSlots && prep?.inWindow(now, due) != true) return
         if (current.owner.allLevels.any { it.noSave }) {
             if (now >= due || current.alerts.waitingForSlots) {
@@ -347,6 +355,7 @@ object DmWorldCheckpointService {
             current.status = if (players.isEmpty()) "等待重新同步" else DmSnapshotMemoryCapture.slotMessage(players)
             if (now < due) return
         }
+        if (now >= due && !fresh) return
         if (prep != null) {
             if (prep.needsScope(now, due)) {
                 // An unavailable speculative scope must never move a periodic deadline.

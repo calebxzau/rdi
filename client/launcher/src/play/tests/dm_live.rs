@@ -325,6 +325,10 @@ async fn visit(
     Ok(())
 }
 
+fn public_takeover() -> bool {
+    env::var("RDI_DM_LIVE_PUBLIC").as_deref() == Ok("1")
+}
+
 async fn managed_visitor(
     root: &Path,
     host: &Instance,
@@ -333,9 +337,19 @@ async fn managed_visitor(
 ) -> Result<(Instance, String, Value)> {
     let mut guest = Instance::load(root, "guest")?;
     ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
-    host.account()?
-        .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
-        .await?;
+    if public_takeover() {
+        let client = guest.account()?;
+        let page = client.dm_public_hosts(None, 1).await?;
+        ensure!(page.items.len() == 1 && page.items[0].id == host_id);
+        ensure!(page.items[0].is_public && page.items[0].role == crate::api::dm::Role::Guest);
+        ensure!(client.dm_hosts().await?.is_empty());
+        ensure!(client.dm_members(host_id).await.is_err());
+        println!("uninvited guest verified on public page");
+    } else {
+        host.account()?
+            .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
+            .await?;
+    }
     if modpack::enabled() {
         modpack::visitor(host, &mut guest, host_id).await?;
     }
@@ -355,6 +369,18 @@ async fn managed_visitor(
             .any(|c| c == "takeover")
     );
     wait_for_marker(host, "guest-marker").await?;
+    if public_takeover() && env::var("RDI_DM_LIVE_CHUNKS").as_deref() == Ok("1") {
+        wait_for_marker(host, "chunks-complete").await?;
+        let owner = host.account()?;
+        let snapshot = owner.dm_owner_chunks(host_id).await?;
+        ensure!(snapshot.chunks.len() == 1 && snapshot.revision == 4);
+        let (key, player) = snapshot.chunks.first_key_value().unwrap();
+        ensure!(*player == guest.account_id);
+        ensure!(guest.account()?.dm_remove_chunk(host_id, snapshot.revision, key).await.is_err());
+        let result = owner.dm_remove_chunk(host_id, snapshot.revision, key).await?;
+        ensure!(result == (rdi_dm::client::sync_chunks::Outcome::Removed, 5));
+        println!("creator removed the visitor's sync mark during play");
+    }
     guest
         .wait(games, &id, "continuous visit", |s, dm| {
             s["state"] == "multiplayer"
@@ -436,6 +462,16 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     let host_id = serde_json::from_value(status["hostId"].clone())?;
     let reopen = env::var("RDI_DM_LIVE_MANUAL_REJOIN").as_deref() == Ok("1");
     ensure!(!reopen || case == "rust-title");
+    if public_takeover() {
+        ensure!(case == "rust-takeover");
+        let guest = Instance::load(root, "guest")?.account()?;
+        ensure!(guest.dm_host(host_id).await.is_err());
+        fs::write(host.cwd.join("do-leave"), [])?;
+        host.wait(games, &id, "title before publishing", |s, dm| {
+            s["state"] == "title" && dm["dmSessionId"].is_null()
+        }).await?;
+        takeover::rejoin(&host, games, &id, &link, host_id, &status).await?;
+    }
     if case.starts_with("rust-fault-") {
         faults::exercise(root, games, &host, &id, host_id, &link, case).await?;
         if case == "rust-fault-timeout" {
@@ -584,7 +620,22 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
     );
     if let Some((guest, guest_id, session)) = guest {
         ensure!(games.awaiting_games());
+        let visitor = guest.account()?;
         check_handoff(games, guest, guest_id, session, host_id).await?;
+        if public_takeover() {
+            let owner = host.account()?;
+            ensure!(owner.dm_members(host_id).await?.len() == 1);
+            timeout(Duration::from_secs(30), async {
+                while !owner.dm_host_detail(host_id).await?.is_idle() {
+                    sleep(Duration::from_millis(250)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+            owner.dm_set_public(host_id, false).await?;
+            ensure!(visitor.dm_host(host_id).await.is_err());
+            ensure!(visitor.dm_public_hosts(None, 1).await?.items.is_empty());
+            println!("private again, former guest no longer has access");
+        }
     }
     ensure!(!games.awaiting_games());
     if case == "takeover" {
