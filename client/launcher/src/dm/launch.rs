@@ -1,6 +1,6 @@
 //! Select one DM owner before spawning the game. A failed IPC negotiation
 //! never starts a second writer in the same game.
-use super::{identity::Identity, transport};
+use super::{capabilities::Capabilities, identity::Identity, transport};
 use crate::api::{dm_route::Route, server::ServerApi};
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Read, path::Path};
@@ -48,6 +48,70 @@ pub(crate) fn clear_overrides(jvm: &mut Vec<String>, server: &ServerApi) -> Resu
     Ok(())
 }
 
+pub(crate) fn check_backend(local: Capabilities) -> Result<()> {
+    let rollback = std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin");
+    validate_backend(local, rollback)
+}
+
+fn validate_backend(local: Capabilities, rollback: bool) -> Result<()> {
+    ensure!(
+        !local.requires_launcher() || !rollback,
+        "Minecraft 1.20.1的DM房间需要启动器管理存档和隧道，请取消RDI_DM_BACKEND=kotlin后重启启动器"
+    );
+    Ok(())
+}
+
+pub(crate) async fn configure_for_game(
+    local: Capabilities,
+    identity: &mut Identity,
+    game: &Path,
+    core: std::path::PathBuf,
+    host: Option<Uuid>,
+    jvm: &mut Vec<String>,
+) -> Result<Option<&'static str>> {
+    ensure!(local.join, "当前游戏不支持DM房间");
+    let mut args = Vec::new();
+    let result = if local.requires_launcher() {
+        configure_managed_only(local, identity, game, core, &mut args).await
+    } else {
+        configure(identity, game, core, host, &mut args).await
+    };
+    match result {
+        Ok(backend) => {
+            jvm.extend(args);
+            Ok(Some(backend))
+        }
+        Err(error) if host.is_none() => {
+            tracing::warn!(%error, "此次单机游戏未启用DM联机");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+// 1.20.1 requires the complete launcher mode, even with legacy trial flags.
+async fn configure_managed_only(
+    local: Capabilities,
+    identity: &mut Identity,
+    game: &Path,
+    core: std::path::PathBuf,
+    jvm: &mut Vec<String>,
+) -> Result<&'static str> {
+    check_backend(local)?;
+    require_core(core).await?;
+    configure_service(identity, game, jvm, false).await
+}
+
+async fn require_core(core: std::path::PathBuf) -> Result<()> {
+    ensure!(
+        tokio::task::spawn_blocking(move || compatible(&core))
+            .await?
+            .context("无法读取RDI核心DM能力，请更新游戏核心")?,
+        "当前RDI核心不支持DM房间，请更新游戏核心"
+    );
+    Ok(())
+}
+
 pub(crate) async fn configure(
     identity: &mut Identity,
     game: &Path,
@@ -55,12 +119,7 @@ pub(crate) async fn configure(
     host: Option<Uuid>,
     jvm: &mut Vec<String>,
 ) -> Result<&'static str> {
-    ensure!(
-        tokio::task::spawn_blocking(move || compatible(&core))
-            .await?
-            .context("无法读取RDI核心DM能力")?,
-        "当前RDI核心不支持启动器取票，请更新游戏核心"
-    );
+    require_core(core).await?;
     let rollback = std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin");
     if !rollback {
         identity.configure_managed(game)?;
@@ -78,6 +137,15 @@ pub(crate) async fn configure(
             return Ok("Rust访客预下载");
         }
     }
+    configure_service(identity, game, jvm, rollback).await
+}
+
+async fn configure_service(
+    identity: &mut Identity,
+    game: &Path,
+    jvm: &mut Vec<String>,
+    rollback: bool,
+) -> Result<&'static str> {
     let service = identity.origin.starts_with("https://");
     // Never import an external accelerated route into a loopback trial.
     let route = if service {
@@ -85,11 +153,13 @@ pub(crate) async fn configure(
     } else {
         Route::default()
     };
-    jvm.extend(route.jvm_args());
+    let args = route.jvm_args();
     if rollback {
+        jvm.extend(args);
         return Ok("Kotlin");
     }
     enable(identity, game, route)?;
+    jvm.extend(args);
     Ok(arguments(identity, jvm))
 }
 
@@ -172,6 +242,78 @@ mod tests {
         std::fs::write(&path, "broken")?;
         assert!(compatible(&path).is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_core_only_blocks_an_explicit_dm_request() -> Result<()> {
+        let game = TestDir::new("dm-optional-core");
+        let core = game.join("core.jar");
+        let server = ServerApi::with_token("http://127.0.0.1:65331", "test");
+        for marker in [None, Some("launcherWriter+launcherTunnel+service")] {
+            if let Some(marker) = marker {
+                let mut jar = ZipWriter::new(File::create(&core)?);
+                jar.start_file(MARKER, SimpleFileOptions::default())?;
+                writeln!(jar, "{marker}")?;
+                jar.finish()?;
+            }
+            for loader in ["forge", "Fabric"] {
+                let local = crate::dm::capabilities::for_game("1.20.1", loader, true);
+                let mut identity = account(&server);
+                let mut args = Vec::new();
+                let solo = configure_for_game(local, &mut identity, &game, core.clone(), None, &mut args).await?;
+                assert_eq!(solo, None);
+                assert!(!identity.managed && !identity.launcher_tunnel && args.is_empty());
+                let err = configure_for_game(
+                    local, &mut identity, &game, core.clone(), Some(Uuid::now_v7()), &mut args,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("RDI核心") || err.to_string().contains("RDI_DM_BACKEND=kotlin")
+                );
+                assert!(!identity.managed && !identity.launcher_tunnel && args.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn minecraft_1201_always_selects_both_launcher_services() -> Result<()> {
+        let game = TestDir::new("dm-1201-core");
+        let core = game.join("core.jar");
+        let mut jar = ZipWriter::new(File::create(&core)?);
+        jar.start_file(MARKER, SimpleFileOptions::default())?;
+        writeln!(jar, "{CAPABILITIES}")?;
+        jar.finish()?;
+        let server = ServerApi::with_token("http://127.0.0.1:65331", "test");
+        for loader in ["forge", "Fabric"] {
+            let local = crate::dm::capabilities::for_game("1.20.1", loader, true);
+            let mut identity = account(&server);
+            let mut args = Vec::new();
+            let result = configure_for_game(
+                local, &mut identity, &game, core.clone(), Some(Uuid::now_v7()), &mut args,
+            ).await;
+            if std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin") {
+                assert!(result.is_err() && args.is_empty() && !identity.managed);
+            } else {
+                assert_eq!(result?, Some("Rust存档和隧道"));
+                assert!(identity.managed && identity.launcher_tunnel);
+                assert_eq!(args, ["-Drdi.dm.writer=launcher", "-Drdi.dm.tunnel=launcher"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_neoforge_supports_the_kotlin_override() {
+        use crate::dm::capabilities::for_game;
+        for loader in ["forge", "fabric"] {
+            let local = for_game("1.20.1", loader, true);
+            assert!(validate_backend(local, false).is_ok());
+            let error = validate_backend(local, true).unwrap_err();
+            assert!(error.to_string().contains("RDI_DM_BACKEND=kotlin"));
+        }
+        assert!(validate_backend(for_game("1.21.1", "neoforge", true), true).is_ok());
     }
 
     #[test]
