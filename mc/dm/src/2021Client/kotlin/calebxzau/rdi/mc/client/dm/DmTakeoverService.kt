@@ -12,7 +12,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
-import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.network.chat.Component
@@ -629,7 +628,7 @@ object DmTakeoverService {
             val minecraft = Minecraft.getInstance()
             minecraft.level?.let { level ->
                 level.disconnect()
-                minecraft.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
+                DmGame.clearLevel(minecraft)
             }
             minecraft.setScreen(DmTakeoverScreen(current.parent ?: TitleScreen()))
             attempt.leftWorld.complete(Unit)

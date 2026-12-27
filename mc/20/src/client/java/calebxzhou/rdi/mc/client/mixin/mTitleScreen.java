@@ -1,5 +1,6 @@
 package calebxzhou.rdi.mc.client.mixin;
 
+import calebxzau.rdi.mc.v20.client.RoomJoinUi20;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.gui.GuiGraphics;
@@ -12,9 +13,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-
-import static calebxzau.rdi.mc.v20.client.RoomJoinUi20.JOIN_BUTTON;
-import static calebxzau.rdi.mc.v20.client.RoomJoinUi20.layoutJoinButton;
 
 /**
  * calebxzhou @ 2025-04-15 10:32
@@ -36,8 +34,10 @@ public class mTitleScreen extends Screen {
 
     @Inject(method = "createNormalMenuOptions", at = @At("HEAD"))
     private void RDI$AddMultiplayerButton(int y, int rowHeight, CallbackInfo ci) {
-         layoutJoinButton(this.width);
-         addRenderableWidget(JOIN_BUTTON);
+        var button = RoomJoinUi20.roomButton(this);
+        if (button == null) return;
+        int buttonWidth = Math.min(500, this.width - 20);
+        addRenderableWidget(button.bounds((this.width - buttonWidth) / 2, 0, buttonWidth, 50).build());
     }
 
 }

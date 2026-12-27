@@ -52,7 +52,7 @@ object DmLifecycle {
     }
 
     // Keep the host connected while Minecraft waits for the integrated server's final save.
-    private fun leaveWorld() {
+    internal fun leaveWorld() {
         DmHostCreationService.cancel()
         if (!DmHostService.beginLeaving()) {
             DmWorldCheckpointService.stop()
@@ -74,8 +74,11 @@ object DmLifecycle {
         if (server !is IntegratedServer) return
         try {
             if (DmHostService.isLeaving(server)) {
-                DmWorldCheckpointService.runFinal(server)
-                DmHostService.finishLeaving(server)
+                try {
+                    DmWorldCheckpointService.runFinal(server)
+                } finally {
+                    DmHostService.finishLeaving(server)
+                }
             } else {
                 DmIpc.progress("finished", if (DmIpc.hosting()) "unknown" else "not_applicable")
             }
@@ -89,11 +92,15 @@ object DmLifecycle {
             val minecraft = Minecraft.getInstance()
             if (minecraft.singleplayerServer != null || DmIpc.hosting()) DmIpc.progress("saving_world")
             else DmIpc.progress("finished", "not_applicable")
-            DmParticipantSession.stop()
-            DmTakeoverService.cancel()
-            DmIpc.leaveInactive()
-            leaveWorld()
+            stopClientFlows()
         }
+    }
+
+    internal fun stopClientFlows() {
+        DmParticipantSession.stop()
+        DmTakeoverService.cancel()
+        DmIpc.leaveInactive()
+        leaveWorld()
     }
 
     fun onClientTick(marking: Boolean) {

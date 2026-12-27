@@ -39,11 +39,9 @@ public abstract class mFabricMultiplayerScreen extends Screen {
 
     @Inject(method = "init", at = @At("TAIL"))
     private void rdi$addRoomButton(CallbackInfo ci) {
-        this.rdi$roomButton = this.addRenderableWidget(
-                RoomJoinUi20.createRoomButton((Screen) (Object) this)
-                        .size(200, RDI$ROOM_BUTTON_HEIGHT)
-                        .build()
-        );
+        var button = RoomJoinUi20.roomButton(this);
+        if (button == null) return;
+        this.rdi$roomButton = this.addRenderableWidget(button.size(200, RDI$ROOM_BUTTON_HEIGHT).build());
         this.rdi$roomButton.active = this.minecraft.allowsMultiplayer();
         this.rdi$layoutRoomEntry();
     }
