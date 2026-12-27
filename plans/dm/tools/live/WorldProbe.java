@@ -3,17 +3,10 @@ package ipcprobe;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.GenericMessageScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.Registries;
-import net.minecraft.network.chat.Component;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.NbtAccounter;
-import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
-import net.minecraft.world.level.storage.LevelStorageSource;
-import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows;
 import java.util.UUID;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.item.ItemStack;
@@ -24,19 +17,8 @@ import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
-import net.minecraft.world.level.levelgen.WorldOptions;
-import net.minecraft.world.level.levelgen.presets.WorldPresets;
-import net.neoforged.api.distmarker.Dist;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.bus.api.EventPriority;
-import net.neoforged.neoforge.event.server.ServerStoppingEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.event.tick.ServerTickEvent;
-import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 
 // Only loaded from the temporary test mod folder. No production account or world is used.
-@EventBusSubscriber(modid="rdi", value=Dist.CLIENT)
 public class WorldProbe {
     private static final boolean HOST = "host".equals(System.getProperty("probe.role"));
     private static final boolean TAKEOVER = "takeover".equals(System.getProperty("probe.role"));
@@ -63,8 +45,7 @@ public class WorldProbe {
         System.out.println("IPC_PROBE " + name + " " + message);
     }
 
-    @SubscribeEvent
-    public static void onTick(ClientTickEvent.Post event) throws java.io.IOException {
+    public static void onTick() throws java.io.IOException {
         var mc = Minecraft.getInstance();
         RecoveryProbe.tick(mc);
         if ("rust-esc".equals(System.getProperty("probe.case")) && !HOST && mc.screen != null
@@ -85,7 +66,7 @@ public class WorldProbe {
         }
         if (mc.level != null && Files.deleteIfExists(Path.of("do-leave"))) {
             mc.level.disconnect();
-            mc.disconnect(new GenericMessageScreen(Component.translatable("menu.savingLevel")));
+            ProbePlatform.leave(mc);
             mc.setScreen(new TitleScreen());
             report("left", "returned to title");
             return;
@@ -97,8 +78,7 @@ public class WorldProbe {
                     report("failed", "missing restored world");
                     return;
                 }
-                new WorldOpenFlows(mc, LevelStorageSource.createDefault(RESTORED))
-                    .openWorld("world", () -> report("failed", "openWorld"));
+                ProbePlatform.open(mc, RESTORED);
             }
             return;
         }
@@ -124,7 +104,7 @@ public class WorldProbe {
             }
             report("lan-limit", "8 before and after LAN publication");
             mc.level.disconnect();
-            mc.disconnect(new GenericMessageScreen(Component.translatable("menu.savingLevel")));
+            ProbePlatform.leave(mc);
             mc.setScreen(new TitleScreen());
             opened = false;
             checkingLan = false;
@@ -135,10 +115,7 @@ public class WorldProbe {
             String name = checkingLan ? "LAN_Probe" : WORLD;
             var settings = new LevelSettings(name, GameType.CREATIVE, false, Difficulty.PEACEFUL,
                 true, new GameRules(), WorldDataConfiguration.DEFAULT);
-            mc.createWorldOpenFlows().createFreshLevel(name, settings,
-                new WorldOptions(53531L, false, false), registry -> registry
-                    .registryOrThrow(Registries.WORLD_PRESET)
-                    .getHolderOrThrow(WorldPresets.FLAT).value().createWorldDimensions(), mc.screen);
+            ProbePlatform.create(mc, name, settings);
         }
         if (saved && !creating && mc.level != null && mc.getOverlay() == null && Files.exists(Path.of("do-create"))) {
             creating = true;
@@ -160,28 +137,24 @@ public class WorldProbe {
         }
     }
 
-    @SubscribeEvent(priority = EventPriority.LOWEST)
-    public static void delayLocalSave(ServerStoppingEvent event) throws InterruptedException {
-        if (!HOST || !Boolean.getBoolean("probe.slowSave") || !event.getServer().isPublished()) return;
+    public static void delayLocalSave(net.minecraft.server.MinecraftServer server) throws InterruptedException {
+        if (!HOST || !Boolean.getBoolean("probe.slowSave") || !server.isPublished()) return;
         long started = System.nanoTime();
         report("delaying-local-save", "entered local save");
         Thread.sleep(Boolean.getBoolean("probe.stall") ? 40_000 : 16_000);
         report("local-delay-ms", Long.toString((System.nanoTime() - started) / 1_000_000));
     }
 
-    @SubscribeEvent
-    public static void onStopped(ServerStoppedEvent event) {
+    public static void onStopped(net.minecraft.server.MinecraftServer server) {
         // A host can stop its tick loop before disconnecting the remaining
         // players. Check their saved data after the final local save too.
         if (HOST && LIVE_TAKEOVER && markedGuest != null) {
-            verifyGuestSave(event.getServer());
+            verifyGuestSave(server);
         }
     }
 
-    @SubscribeEvent
-    public static void onServer(ServerTickEvent.Post event) {
+    public static void onServer(net.minecraft.server.MinecraftServer server) {
         if (checkingLan) return;
-        var server = event.getServer();
         if (HOST) IdleProbe.host(server);
         if (Files.exists(Path.of("check-alive")) && !Files.exists(Path.of("alive"))) {
             report("alive", Integer.toString(server.getTickCount()));
@@ -224,12 +197,12 @@ public class WorldProbe {
             .resolve("playerdata").resolve(markedGuest + ".dat");
         markedGuest = null;
         try {
-            var tag = NbtIo.readCompressed(path, NbtAccounter.create(64L * 1024 * 1024));
+            var tag = ProbePlatform.read(path);
             boolean found = false;
             for (var item : tag.getList("Inventory", Tag.TAG_COMPOUND)) {
                 var stacked = (CompoundTag) item;
                 if (stacked.getByte("Slot") == 4 && "minecraft:gold_ingot".equals(stacked.getString("id"))
-                    && stacked.getInt("count") == 11) found = true;
+                    && ProbePlatform.count(stacked) == 11) found = true;
             }
             if (!found) throw new IllegalStateException("guest slot 4 was not saved");
             report("guest-saved", "11 gold ingots saved in slot 4");
@@ -252,10 +225,10 @@ public class WorldProbe {
                 try (var files = Files.list(world.resolve("playerdata"))) {
                     for (var path : files.filter(f -> f.getFileName().toString().endsWith(".dat")).toList()) {
                         if (path.getFileName().toString().equals(player.getUUID() + ".dat")) continue;
-                        var nbt = NbtIo.readCompressed(path, NbtAccounter.create(64L * 1024 * 1024));
+                        var nbt = ProbePlatform.read(path);
                         for (var item : nbt.getList("Inventory", Tag.TAG_COMPOUND)) {
                             var stack = (CompoundTag) item;
-                            if ("minecraft:diamond".equals(stack.getString("id"))) diamonds += stack.getInt("count");
+                            if ("minecraft:diamond".equals(stack.getString("id"))) diamonds += ProbePlatform.count(stack);
                         }
                     }
                 }

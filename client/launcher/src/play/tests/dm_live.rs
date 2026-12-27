@@ -23,6 +23,8 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Instance {
+    #[serde(default)]
+    runtime: Option<(String, String)>,
     program: String,
     args: Vec<String>,
     cwd: PathBuf,
@@ -147,15 +149,13 @@ impl Instance {
         }
         games.bind_dm(&id, identity)?;
         games.expect_game_tools(&id);
-        spawn_and_watch(
-            games,
-            &id,
-            &command,
-            &self.cwd,
-            label,
-            None,
-            Some(("1.21.1", "neoforge")),
-        )?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .map_or(("1.21.1", "neoforge"), |(mc, loader)| {
+                (mc.as_str(), loader.as_str())
+            });
+        spawn_and_watch(games, &id, &command, &self.cwd, label, None, Some(runtime))?;
         println!("{label} started {id}");
         Ok(id)
     }
@@ -683,7 +683,7 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated PG18, live NeoForge and local DM services"]
+#[ignore = "requires isolated PG18, live Minecraft and local DM services"]
 async fn managed_neoforge_dm() -> Result<()> {
     let root = PathBuf::from(env::var_os("RDI_DM_LIVE_DIR").context("live workspace")?);
     let case = env::var("RDI_DM_LIVE_CASE").unwrap_or_else(|_| "launcher".into());

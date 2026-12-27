@@ -46,7 +46,7 @@ def sha1(path):
         return hashlib.file_digest(source, "sha1").hexdigest()
 
 
-def read_classpath(path, embedded):
+def read_classpath(path, embedded, loader="neoforge"):
     lines = path.read_text().splitlines()
     require(len(lines) == 2 and lines[0] == "-classpath", "unexpected Java classpath file")
     entries = []
@@ -55,8 +55,11 @@ def read_classpath(path, embedded):
         if item.suffix.lower() != ".jar" or item.name in embedded or "/build/shared/" in item.as_posix():
             continue
         entries.append(item.resolve(strict=True).as_posix())
-    require(any("create-6." in entry for entry in entries), "missing Create dependency")
-    require(any(Path(entry).name.startswith("neoforge-21.1.") for entry in entries), "missing NeoForge")
+    if loader == "neoforge":
+        require(any("create-6." in entry for entry in entries), "missing Create dependency")
+        require(any(Path(entry).name.startswith("neoforge-21.1.") for entry in entries), "missing NeoForge")
+    else:
+        require(any(Path(item).name.startswith("hash4j-") for item in entries), "missing hash4j")
     return entries
 
 
@@ -105,10 +108,22 @@ def prepare(options):
         require(os.environ.get("RDI_DM_LIVE_CASE") == "rust-fault-restart", "marker race needs gateway restart")
     root.mkdir(parents=True, exist_ok=False)
     core = root / "core"
+    loader = getattr(options, "loader", "neoforge")
+    legacy_mc = loader != "neoforge"
+    mc = "1.20.1" if legacy_mc else "1.21.1"
+    if legacy_mc:
+        require(os.environ.get("RDI_DM_LIVE_DEFAULT") == os.environ.get("RDI_DM_LIVE_TUNNEL") == "1",
+                "1.20.1 requires the managed writer and tunnel")
+        require(not (options.capture or options.inspect or marker_race or os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
+                     or os.environ.get("RDI_DM_LIVE_CHUNKS") or os.environ.get("RDI_DM_LIVE_MODPACK_V2")),
+                "requested probe needs NeoForge")
+    module = REPO / f"client/mc/{mc}-{loader}"
+    descriptor = {"neoforge": "META-INF/neoforge.mods.toml", "forge": "META-INF/mods.toml",
+                  "fabric": "fabric.mod.json"}[loader]
     if os.environ.get("RDI_DM_LIVE_DEFAULT") == "1":
         shutil.copyfile(options.core, root / "core.jar")
     with zipfile.ZipFile(options.core) as archive:
-        require("META-INF/neoforge.mods.toml" in archive.namelist(), "missing Core metadata")
+        require(descriptor in archive.namelist(), "missing Core metadata")
         require("calebxzau/rdi/mc/client/dm/DmHostCreationService.class" in archive.namelist(), "missing DM host service")
         embedded = {Path(name).name for name in archive.namelist()
                     if name.startswith("META-INF/jarjar/") and name.endswith(".jar")}
@@ -116,20 +131,34 @@ def prepare(options):
         if any(name.startswith("io/fusionauth/http/") for name in archive.namelist()):
             embedded.add("java-http-1.4.0.jar")
         archive.extractall(core)
-    with (core / "META-INF/neoforge.mods.toml").open("a", encoding="utf-8") as file:
-        file.write('\n[[mixins]]\nconfig="ipcprobe.mixins.json"\n')
+    if loader == "neoforge":
+        with (core / descriptor).open("a", encoding="utf-8") as file:
+            file.write('\n[[mixins]]\nconfig="ipcprobe.mixins.json"\n')
+    elif loader == "fabric":
+        manifest = json.loads((core / descriptor).read_text(encoding="utf-8"))
+        manifest["mixins"].append("ipcprobe.mixins.json")
+        (core / descriptor).write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        # Gradle puts development dependencies (including MixinExtras) on the classpath.
+        shutil.rmtree(core / "META-INF/jarjar", ignore_errors=False)
+    if legacy_mc:
+        embedded = set()
     (core / "ipcprobe.mixins.json").write_text(json.dumps({
         "required": True, "minVersion": "0.8", "package": "ipcprobe.mixin",
-        "compatibilityLevel": "JAVA_21", "client": ["LocalBind", "NoLanBroadcast", "BlockAutoStart"] +
+        "compatibilityLevel": "JAVA_17" if legacy_mc else "JAVA_21",
+        "client": ["LocalBind", "NoLanBroadcast", "BlockAutoStart"] +
+        (["ClientProbe", "ServerProbe"] if legacy_mc else []) +
         (["CaptureProbe"] if options.capture else []) + (["InspectProbe"] if options.inspect else []) +
         (["CaptureMarker", "DelayedMarker"] if marker_race else []),
         "injectors": {"defaultRequire": 1},
     }))
-    cp = [core.as_posix(), *read_classpath(options.classpath, embedded)]
-    properties = (MODDEV.parents[1] / "gradle.properties").read_text().splitlines()
-    version = next(line.split("=", 1)[1].strip() for line in properties if line.startswith("neo_version="))
-    require(any(Path(item).name == f"neoforge-{version}.jar" for item in cp),
-            f"re-export the NeoForge {version} client2 classpath")
+    cp = [core.as_posix(), *read_classpath(options.classpath, embedded, loader)]
+    properties = dict(line.split("=", 1) for line in (module / "gradle.properties").read_text().splitlines()
+                      if "=" in line and not line.startswith("#"))
+    version = properties[{"neoforge": "neo_version", "forge": "forge_version", "fabric": "fabric_loader_version"}[loader]].strip()
+    jar = {"neoforge": f"neoforge-{version}.jar", "forge": f"forge-{mc}-{version}.jar",
+           "fabric": f"fabric-loader-{version}.jar"}[loader]
+    require(any(Path(item).name == jar for item in cp), f"re-export {loader} {version} classpath")
     rollback = os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
     if rollback:
         legacy = root / "rollback-core"
@@ -146,26 +175,45 @@ def prepare(options):
     (root / "classes").mkdir()
     subprocess.run(["javac.exe", "-proc:none", "-encoding", "UTF-8", "@classpath.txt",
                     "-d", "classes", TOOLS / "LocalBind.java", TOOLS / "WorldProbe.java", TOOLS / "GroupProbe.java",
-                    TOOLS / "FrameProbe.java", TOOLS / "RecoveryProbe.java", TOOLS / "ChunkProbe.java",
+                    TOOLS / "RecoveryProbe.java",
+                    *([TOOLS / "v20" / name for name in ("ClientProbe.java", "ServerProbe.java", "ProbePlatform.java")]
+                      if legacy_mc else [TOOLS / "FrameProbe.java", TOOLS / "ChunkProbe.java", TOOLS / "ProbePlatform.java"]),
                     TOOLS / "PayloadCodec.java", TOOLS / "NoLanBroadcast.java", TOOLS / "IdleProbe.java",
                     TOOLS / "BlockAutoStart.java", TOOLS / "LocalTickets.java",
                     *([TOOLS / "CaptureMarker.java", TOOLS / "DelayedMarker.java"] if marker_race else []),
                     *([TOOLS / "CaptureProbe.java"] if options.capture else []),
                     *([TOOLS / "InspectProbe.java"] if options.inspect else [])], cwd=root, check=True)
 
-    vm = (MODDEV / "client2RunVmArgs.txt").read_text().splitlines()
-    ignored = IPC_PREFIXES + ("-DlegacyClassPath.file=", "-Dforge.logging.markers=", "-Dmixin.hotSwap=", "-Drdi.debug=")
-    vm = [item for item in vm if not item.startswith(ignored)]
+    if legacy_mc:
+        shutil.copytree(root / "classes/ipcprobe", core / "ipcprobe")
+    if loader == "fabric":
+        # Loom's launch configuration supplies a remapped development classpath and native libraries.
+        cfg = (module / ".gradle/loom-cache/launch.cfg").read_text().splitlines()
+        keys = [line.strip() for line in cfg[1:cfg.index("clientArgs")]]
+        vm = ["-D" + line.replace("\\", "/") for line in keys if not line.startswith("fabric.classPathGroups=")]
+        vm += ["--enable-native-access=ALL-UNNAMED", "-Drdi.media.path=" + (REPO / "common/media-rs/target/release/rdi_media.dll").as_posix()]
+        args = ["net.fabricmc.loader.impl.launch.knot.KnotClient", "--version", mc, "--gameDir", ".",
+                "--width", "960", "--height", "540"]
+        args.extend(line.strip().replace("\\", "/") for line in cfg[cfg.index("clientArgs") + 1:])
+    else:
+        run = module / "build/moddev" / ("client" if legacy_mc else "client2")
+        vm = Path(str(run) + "RunVmArgs.txt").read_text().splitlines()
+        ignored = IPC_PREFIXES + ("-DlegacyClassPath.file=", "-Dforge.logging.markers=", "-Dmixin.hotSwap=", "-Drdi.debug=")
+        vm = [item for item in vm if not item.startswith(ignored)]
+        legacy = Path(str(run) + "LegacyClasspath.txt").read_text().splitlines()
+        excluded = ("\\build\\classes\\", "\\build\\shared\\", "\\build\\resources\\")
+        legacy = [item for item in legacy if not any(part in item for part in excluded)
+                  and Path(item).name not in embedded]
+        (root / "legacy.txt").write_text("\n".join(legacy) + "\n", encoding="utf-8")
+        vm.append("-DlegacyClassPath.file=" + (root / "legacy.txt").as_posix())
+        args = Path(str(run) + "RunProgramArgs.txt").read_text().splitlines()
+        key = "--fml.forgeVersion" if legacy_mc else "--fml.neoForgeVersion"
+        require(args[args.index(key) + 1] == version, "re-run Gradle client preparation")
+        if legacy_mc:
+            args = args[:args.index("--username")]
+            args.append("-mixin.config=ipcprobe.mixins.json")
     require(not any("http://" in item or "https://" in item for item in vm), "unexpected URL in development JVM settings")
-    legacy = (MODDEV / "client2LegacyClasspath.txt").read_text().splitlines()
-    excluded = ("\\build\\classes\\", "\\build\\shared\\", "\\build\\resources\\")
-    legacy = [item for item in legacy if not any(part in item for part in excluded)
-              and Path(item).name not in embedded]
-    (root / "legacy.txt").write_text("\n".join(legacy) + "\n", encoding="utf-8")
-    vm.append("-DlegacyClassPath.file=" + (root / "legacy.txt").as_posix())
     (root / "vm.txt").write_text("\n".join(vm) + "\n", encoding="utf-8")
-    args = (MODDEV / "client2RunProgramArgs.txt").read_text().splitlines()
-    require(args[args.index("--fml.neoForgeVersion") + 1] == version, "re-run prepareClient2Run")
     require(args[args.index("--gameDir") + 1] == ".", "game directory must be relative")
     require(not any(arg.startswith(("--quickPlay", "--accessToken", "--username", "--uuid")) for arg in args),
             "unexpected login or quick-play option")
@@ -177,7 +225,7 @@ def prepare(options):
     for service in (*SERVICES, "live-accounts"):
         path = (services / (service + ".exe")).resolve(strict=True)
         binaries[service] = {"path": str(path), "sha256": sha256(path)}
-    metadata = {"neoForge": version, "coreSha256": sha256(options.core), "services": binaries, "capture": options.capture,
+    metadata = {"runtime": [mc, loader], "loaderVersion": version, "coreSha256": sha256(options.core), "services": binaries, "capture": options.capture,
                 "inspect": options.inspect}
     (root / "prepared.json").write_text(json.dumps(metadata, indent=2))
     print("prepared", root, "core SHA256", metadata["coreSha256"])
@@ -200,6 +248,7 @@ def players(case):
 
 def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key, players_by_role, tls_issuer=None):
     game = root / role
+    runtime = json.loads((root / "prepared.json").read_text()).get("runtime", ["1.21.1", "neoforge"])
     game.mkdir()
     player, qq = players_by_role["guest" if role == "takeover" else role]
     ticket_base = tls_issuer or f"http://127.0.0.1:{ticket_port}"
@@ -213,7 +262,7 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
     args.extend(["--username", player, "--uuid", account, "--accessToken", "0", "--userType", "legacy"])
     (game / "program.txt").write_text("\n".join(args) + "\n", encoding="utf-8")
     pressure = len(players_by_role) == 9
-    if pressure:
+    if pressure or runtime[1] == "forge":
         # Skip FML's optional splash renderer when starting nine windows on one GPU.
         (game / "config").mkdir(exist_ok=True)
         (game / "config/fml.toml").write_text("earlyWindowControl = false\n", encoding="utf-8")
@@ -233,6 +282,10 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
         "-Dprobe.role=" + role, "-Drdi.dm.server=" + origin,
         "-Drdi.dm.ticketPublicKey=" + public_key, "-Drdi.dm.pack=" + pack, "@program.txt",
     ]
+    if runtime[0] == "1.20.1":
+        jvm = [arg for arg in jvm if not arg.startswith("-Dfml.modFolders=")]
+        if runtime[1] == "forge":
+            jvm.insert(-1, "-Dfml.modFolders=rdi%%" + str(root / "core"))
     if tls_issuer:
         jvm = [arg for arg in jvm if not arg.startswith("-Drdi.dm.ticketPublicKey=")]
         jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
@@ -269,7 +322,7 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
         (game / "recordings").mkdir()
         jvm.insert(-1, "-Dprobe.measure=true")
         jvm.insert(-1, "-XX:StartFlightRecording=settings=" + str(root / "metrics.jfc") + ",dumponexit=true")
-    config = {"program": "java.exe", "args": jvm, "cwd": str(game), "accountId": account,
+    config = {"runtime": runtime, "program": "java.exe", "args": jvm, "cwd": str(game), "accountId": account,
               "legacyOid": legacy_oid, "qq": qq, "origin": origin,
               "ticketUrl": ticket_base + "/player/dm-ticket"}
     (root / (role + ".json")).write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -384,7 +437,7 @@ def check_receipt(root, case, final, account, capture):
                 require((root / "host/player-limit").exists(), "nine-player limit not checked")
         else:
             require((root / "host/slot-cleared").is_file(), "temporary slot was not observed")
-        require((root / "host/fixture").is_file(), "missing Create fixture")
+        require((root / "host/fixture").is_file(), "missing group fixture")
         if os.environ.get("RDI_DM_LIVE_IDLE") == "1":
             events = [int((root / path).read_text()) for path in
                       ("guest/away-start", "host/away-changed", "guest/away-end", "guest/away-restored")]
@@ -826,6 +879,7 @@ def main():
     setup.add_argument("--workspace", type=Path, required=True)
     setup.add_argument("--core", type=Path, required=True)
     setup.add_argument("--classpath", type=Path, required=True)
+    setup.add_argument("--loader", choices=("neoforge", "forge", "fabric"), default="neoforge")
     setup.add_argument("--capture", action="store_true", help="archive frozen batches and matching Kotlin packets")
     setup.add_argument("--inspect", action="store_true", help="verify the pending final DMUP via launcher IPC")
     services = setup.add_mutually_exclusive_group(required=True)

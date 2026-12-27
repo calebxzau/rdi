@@ -23,13 +23,13 @@ def prepare(root, game, core, classpath):
     entries = live.read_classpath(classpath, embedded)
     cp = root / "classpath.txt"
     cp.write_text("-classpath\n" + ";".join([str(core), *entries]) + "\n", encoding="utf-8")
-    files = ("LocalBind", "NoLanBroadcast", "GroupProbe", "FrameProbe", "RecoveryProbe",
+    files = ("LocalBind", "NoLanBroadcast", "WorldProbe", "GroupProbe", "FrameProbe", "RecoveryProbe",
              "ChunkProbe", "PayloadCodec", "IdleProbe", "LocalTickets")
-    probe = (live.TOOLS / "WorldProbe.java").read_text(encoding="utf-8")
-    live.require('modid="rdi"' in probe, "unexpected WorldProbe subscriber")
-    (root / "WorldProbe.java").write_text(probe.replace('modid="rdi"', 'modid="ipcprobe"'), encoding="utf-8")
+    probe = (live.TOOLS / "ProbePlatform.java").read_text(encoding="utf-8")
+    live.require('modid="rdi"' in probe, "unexpected ProbePlatform subscriber")
+    (root / "ProbePlatform.java").write_text(probe.replace('modid="rdi"', 'modid="ipcprobe"'), encoding="utf-8")
     subprocess.run(["javac.exe", "-proc:none", "-encoding", "UTF-8", "@" + str(cp), "-d", classes,
-                    root / "WorldProbe.java", *(live.TOOLS / (name + ".java") for name in files)], check=True)
+                    root / "ProbePlatform.java", *(live.TOOLS / (name + ".java") for name in files)], check=True)
     with zipfile.ZipFile(game / "mods/desktop-probe.jar", "w") as archive:
         for path in (classes / "ipcprobe").rglob("*.class"):
             archive.write(path, path.relative_to(classes).as_posix())

@@ -22,6 +22,24 @@ impl Capabilities {
 }
 
 pub(crate) fn for_game(mc: &str, loader: &str, with_core: bool) -> Capabilities {
+    // The isolated live harness exercises new Core builds before a loader is
+    // offered to players. Never infer support from arbitrary installed mods.
+    #[cfg(test)]
+    if mc == "1.20.1"
+        && with_core
+        && ["forge", "fabric"]
+            .iter()
+            .any(|id| loader.eq_ignore_ascii_case(id))
+        && std::env::var_os("RDI_DM_LIVE_DIR").is_some()
+        && std::env::var("RDI_DM_LIVE_DEFAULT").as_deref() == Ok("1")
+    {
+        return Capabilities {
+            join: true,
+            host: true,
+            takeover: true,
+            layout: Some("1.20.1"),
+        };
+    }
     if with_core && mc == "1.21.1" && loader.eq_ignore_ascii_case("neoforge") {
         Capabilities {
             join: true,

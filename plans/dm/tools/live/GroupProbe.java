@@ -9,12 +9,8 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import calebxzau.rdi.mc.client.dm.DmWorldCheckpointService;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.NbtAccounter;
-import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
@@ -113,8 +109,8 @@ final class GroupProbe {
 
     private static void verify(MinecraftServer server, ServerPlayer player, boolean initial) throws Exception {
         var world = server.overworld();
-        var shaft = BuiltInRegistries.BLOCK.get(ResourceLocation.parse("create:shaft"));
-        if (shaft == Blocks.AIR) throw new IllegalStateException("missing Create shaft");
+        var shaft = ProbePlatform.landmark();
+        if (shaft == Blocks.AIR) throw new IllegalStateException("missing test landmark");
         if (initial) {
             if (Files.exists(PAYLOAD)) {
                 var data = server.getWorldPath(LevelResource.ROOT).resolve("data");
@@ -125,7 +121,7 @@ final class GroupProbe {
             world.setBlockAndUpdate(BASE, Blocks.EMERALD_BLOCK.defaultBlockState());
             player.getInventory().setItem(4, new ItemStack(Items.GOLD_INGOT, amount(player)));
             player.teleportTo(0.5, -59, 0.5);
-            WorldProbe.report("fixture", "Create shaft, gold block, unmarked distant emerald block");
+            WorldProbe.report("fixture", shaft + ", gold block, unmarked distant emerald block");
             return;
         }
         var dimensions = new java.util.TreeSet<String>();
@@ -145,14 +141,14 @@ final class GroupProbe {
             for (var file : files.filter(p -> p.getFileName().toString().endsWith(".dat")).toList()) {
                 var id = UUID.fromString(file.getFileName().toString().replace(".dat", ""));
                 if (id.equals(player.getUUID())) continue;
-                var data = NbtIo.readCompressed(file, NbtAccounter.create(64L * 1024 * 1024));
+                var data = ProbePlatform.read(file);
                 for (var item : data.getList("Inventory", Tag.TAG_COMPOUND)) {
                     var stack = (CompoundTag) item;
                     if (stack.getByte("Slot") == 4 && stack.getString("id").equals("minecraft:gold_ingot")) {
-                        inventory.put(id, stack.getInt("count"));
+                        inventory.put(id, ProbePlatform.count(stack));
                     }
                     if (stack.getByte("Slot") == 3 && stack.getString("id").equals("minecraft:diamond")) {
-                        diamonds += stack.getInt("count");
+                        diamonds += ProbePlatform.count(stack);
                     }
                 }
             }
