@@ -130,14 +130,14 @@ object DmParticipantSession {
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
         if (DmPrefetchMode.requested) {
             try {
-                DmPrefetchMode.validate(joining.config, joining.hostId)
+                DmAutoOpenService.validatePrefetch(joining.config, joining.hostId)
             } catch (error: IllegalArgumentException) {
                 logger.warn(DmPrefetchMode.GUEST_ONLY, error)
                 minecraft.gui.setOverlayMessage(Component.literal(DmPrefetchMode.GUEST_ONLY), false)
                 return
             }
         }
-        val account = minecraft.user.profileId
+        val account = minecraft.dmAccountId()
         val ipc = runCatching { DmIpc.enter(account, joining.config, joining.hostId, DmIpc.Phase.Guest) }
             .getOrElse { error ->
                 logger.warn("Cannot start DM session for {}", joining.hostId, error)

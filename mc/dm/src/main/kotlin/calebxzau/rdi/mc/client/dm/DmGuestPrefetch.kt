@@ -19,11 +19,6 @@ internal object DmPrefetchMode {
     val requested = System.getProperty("rdi.dm.prefetch") != null
     const val GUEST_ONLY = "预下载试验仅允许加入指定的本地房间"
 
-    fun validate(config: DmConfig, host: UUID) {
-        if (!requested) return
-        validate(System.getProperty("rdi.dm.prefetch"), DmAutoOpenService.launch?.id, config, host)
-    }
-
     fun validate(mode: String?, launch: UUID?, config: DmConfig, host: UUID) {
         require(mode == "rust" && launch == host && config.master == null && config.gateway == null &&
             config.baseUri.rawPath == "/") { GUEST_ONLY }

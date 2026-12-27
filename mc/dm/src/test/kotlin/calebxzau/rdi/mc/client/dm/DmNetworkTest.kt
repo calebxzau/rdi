@@ -29,6 +29,17 @@ class DmNetworkTest {
     }
 
     @Test
+    fun launcherOnlyCoresRequireBothWriterAndTunnel() {
+        fun select(mode: String? = null, writer: Boolean = false, tunnel: Boolean = false, prefetch: Boolean = false) =
+            DmNetwork.select(mode, writer, tunnel, prefetch, requiresLauncher = true)
+        assertFailsWith<IllegalArgumentException> { select() }
+        assertFailsWith<IllegalArgumentException> { select(prefetch = true) }
+        assertFailsWith<IllegalArgumentException> { select(writer = true) }
+        assertEquals(DmNetwork.Local, select(writer = true, tunnel = true))
+        assertEquals(DmNetwork.Service, select("service", writer = true, tunnel = true))
+    }
+
+    @Test
     fun serviceAllowsDifferentHttpsNodesButRejectsUnsafeOrigins() {
         service.validate(routed, issuer)
         service.validate(DmConfig(origin), issuer)

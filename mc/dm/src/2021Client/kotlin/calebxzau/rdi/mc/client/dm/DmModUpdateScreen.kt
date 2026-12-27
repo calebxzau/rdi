@@ -3,7 +3,6 @@ package calebxzau.rdi.mc.client.dm
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.MultiLineLabel
-import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 
 /**
@@ -14,7 +13,7 @@ class DmModUpdateScreen(
     private val detail: String,
     private val onConfirm: () -> Unit,
     private val onCancel: () -> Unit,
-) : Screen(Component.literal("你的Mod和房间不一致")) {
+) : DmScreen(Component.literal("你的Mod和房间不一致")) {
     private var label = MultiLineLabel.EMPTY
     private var decided = false
 

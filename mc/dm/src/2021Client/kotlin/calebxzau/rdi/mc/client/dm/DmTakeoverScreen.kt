@@ -7,7 +7,7 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 
 /** Shown from the moment a guest loses its host, while it checks the host, waits for or performs a takeover. */
-class DmTakeoverScreen(private val parent: Screen) : Screen(Component.literal(DmTakeoverService.title)) {
+class DmTakeoverScreen(private val parent: Screen) : DmScreen(Component.literal(DmTakeoverService.title)) {
     private var button: Button? = null
     private lateinit var retry: Button
 

@@ -15,9 +15,7 @@ import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.TitleScreen
-import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
 import net.minecraft.network.chat.Component
-import net.minecraft.world.level.storage.LevelStorageSource
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
 import java.util.UUID
@@ -181,7 +179,7 @@ object DmTakeoverService {
     }
 
     private fun newFlow(participant: DmParticipantSession.Participant, parent: Screen?): Flow {
-        val account = Minecraft.getInstance().user.profileId
+        val account = Minecraft.getInstance().dmAccountId()
         val ipc = DmIpc.enter(account, participant.config, participant.hostId, DmIpc.Phase.Recovering)
         return Flow(generation.incrementAndGet(), participant, ipc, parent)
     }
@@ -376,7 +374,7 @@ object DmTakeoverService {
     private fun claimLoop(current: Flow, client: DmHttpClient) {
         val participant = current.participant
         val mc = Minecraft.getInstance()
-        val cache = DmWorldCache(mc.gameDirectory.toPath(), participant.hostId, participant.config, mc.user.profileId)
+        val cache = DmWorldCache(mc.gameDirectory.toPath(), participant.hostId, participant.config, mc.dmAccountId())
         DmDiskCleanup.sweep(cache.dm, cache.config, cache.account)
         fun completed() = runCatching {
             cache.access(replace = true, cancelled = { !isCurrent(current) }) { it.current()?.version() }
@@ -455,7 +453,7 @@ object DmTakeoverService {
         try {
             status = "正在同步房间存档…"
             val mc = Minecraft.getInstance()
-            val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.user.profileId)
+            val cache = DmWorldCache(mc.gameDirectory.toPath(), hostId, current.participant.config, mc.dmAccountId())
             val cancelled = { !isCurrent(current) || attempt.claimLost }
             val host = readClaimedHost(cancelled, { Thread.sleep(250) }) { client.getHost(hostId).getOrThrow() }
             if (host.state != "Offline") {
@@ -524,8 +522,7 @@ object DmTakeoverService {
             }
             val minecraft = Minecraft.getInstance()
             try {
-                WorldOpenFlows(minecraft, LevelStorageSource.createDefault(directory))
-                    .openWorld(DmWorldCache.WORLD_NAME) { attempt.hosting.complete(HostingResult.Failed) }
+                DmGame.openWorld(minecraft, directory) { attempt.hosting.complete(HostingResult.Failed) }
             } catch (error: Exception) {
                 logger.error("Cannot open DM world {}", directory, error)
                 attempt.hosting.complete(HostingResult.Failed)

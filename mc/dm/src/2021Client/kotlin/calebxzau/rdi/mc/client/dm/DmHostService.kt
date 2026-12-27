@@ -11,9 +11,7 @@ import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.server.IntegratedServer
-import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
-import net.minecraft.network.chat.HoverEvent
 import net.minecraft.network.chat.MutableComponent
 import net.minecraft.util.HttpUtil
 import net.minecraft.world.level.storage.LevelResource
@@ -89,7 +87,7 @@ object DmHostService {
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
         if (retiredRooms.containsKey(server)) return Result.failure(IllegalStateException("请重新打开房间"))
-        val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.user.profileId)
+        val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.dmAccountId())
         if (server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize() != cache.world)
             return Result.failure(IllegalStateException("请从房间列表打开房间副本"))
         val opened = if (DmIpc.launcherWriter) null else {
@@ -339,7 +337,7 @@ object DmHostService {
                 }
             }
         }, hosting.config.gateway ?: endpoint, hosting.hostId, targetPort, direct = endpoint,
-            claimId = hosting.claimId, listener = object : DmHostTunnel.Listener {
+            claimId = hosting.claimId, tickets = DmTickets, listener = object : DmHostTunnel.Listener {
             override fun onReady(session: UUID, gamePort: Int) {
                 claim = null
                 val confirmed = if (DmIpc.launcherWriter) {
@@ -484,10 +482,7 @@ object DmHostService {
 
     /** [text] that copies [value] when clicked and shows [hint] on hover. */
     private fun copyable(text: String, value: String, hint: String): MutableComponent =
-        Component.literal(text).withStyle { style ->
-            style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, value))
-                .withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint)))
-        }
+        Component.literal(text).withStyle { style -> DmGame.copyable(style, value, hint) }
 
     private fun sendMessage(minecraft: Minecraft, message: String) = sendMessage(minecraft, Component.literal(message))
 

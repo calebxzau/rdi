@@ -2,15 +2,12 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.dm.v3.*
 import calebxzau.rdi.mc.dm.DmBridge
-import calebxzau.rdi.mc.client.mixin.AccessorIOUtilities
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import com.google.gson.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.TitleScreen
-import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
-import net.minecraft.world.level.storage.LevelStorageSource
 import net.minecraft.client.Minecraft
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
@@ -78,7 +75,7 @@ object DmHostCreationService {
                 return Result.failure(IllegalStateException("无法读取当前的Mod列表", error))
             }
         if (job != null) return Result.failure(IllegalStateException("正在创建房间"))
-        val ipc = runCatching { DmIpc.enter(minecraft.user.profileId, config, null, DmIpc.Phase.Creating) }
+        val ipc = runCatching { DmIpc.enter(minecraft.dmAccountId(), config, null, DmIpc.Phase.Creating) }
             .getOrElse { return Result.failure(it) }
         // Opening the pause screen itself triggers an autosave before the explicit flush.
         DmStrictCaptureGuard.begin(server)
@@ -162,7 +159,7 @@ object DmHostCreationService {
             checkCurrentWorld(current)
             val dm = current.minecraft.gameDirectory.toPath().toAbsolutePath().normalize().resolve("rdi/dm")
             Files.createDirectories(dm)
-            val account = current.minecraft.user.profileId
+            val account = current.minecraft.dmAccountId()
             if (!DmIpc.launcherWriter) DmDiskCleanup.sweep(dm, current.config, account)
             val bytes = Files.walk(current.root).use { paths ->
                 paths.filter { Files.isRegularFile(it) }.mapToLong { Files.size(it) }.sum()
@@ -176,7 +173,7 @@ object DmHostCreationService {
                 try {
                     check(!current.cancelled.get() && DmStrictCaptureGuard.session(current.server) === guard)
                     check(current.server.saveEverything(false, true, true)) { "世界保存失败" }
-                    saved.complete(AccessorIOUtilities.`rdi$getSaveDataTasks`())
+                    saved.complete(DmSaveTasks.pending(current.server))
                 } catch (error: Throwable) {
                     saved.completeExceptionally(error)
                 }
@@ -306,7 +303,7 @@ object DmHostCreationService {
         ).also { current.receipt = it }
         current.createdHost = receipt.host
         val cache = DmWorldCache(current.minecraft.gameDirectory.toPath(), receipt.host, current.config,
-            current.minecraft.user.profileId)
+            current.minecraft.dmAccountId())
         current.fullCopy?.let { copy ->
             val parent = cache.dm.resolve("create-${current.requestId}")
             require(Files.isDirectory(parent, java.nio.file.LinkOption.NOFOLLOW_LINKS))
@@ -335,7 +332,7 @@ object DmHostCreationService {
 
     private fun serverPauseState(current: Job): Boolean {
         val result = CompletableFuture<Boolean>()
-        current.server.execute { result.complete(current.server.isPaused) }
+        current.server.execute { result.complete(DmGame.serverPaused(current.server)) }
         return result.get(5, TimeUnit.SECONDS)
     }
 
@@ -379,11 +376,10 @@ object DmHostCreationService {
             DmIpc.opening(current.ipc, cache.hostId, version)
             mc.level?.disconnect()
             mc.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
-            WorldOpenFlows(mc, LevelStorageSource.createDefault(cache.directory))
-                .openWorld(DmWorldCache.WORLD_NAME) {
-                    DmIpc.leave(current.ipc)
-                    mc.setScreen(TitleScreen())
-                }
+            DmGame.openWorld(mc, cache.directory) {
+                DmIpc.leave(current.ipc)
+                mc.setScreen(TitleScreen())
+            }
         }
     }
 
