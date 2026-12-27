@@ -24,29 +24,40 @@ const WRITE_BLOCK: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldLayout {
+    Anvil1201,
     Anvil1211,
 }
 
 impl WorldLayout {
     pub fn from_id(id: &str) -> Result<Self> {
         match id {
+            "1.20.1" => Ok(Self::Anvil1201),
             "1.21.1" => Ok(Self::Anvil1211),
             _ => bail!("unsupported DM world layout: {id}"),
         }
     }
 
     pub fn region_path(self, group: &Group) -> Result<PathBuf> {
-        Ok(PathBuf::from(self.region_name(group)?))
+        Ok(PathBuf::from(self.region_namer()(group)?))
     }
 
-    fn region_name(self, group: &Group) -> Result<String> {
-        group.check()?;
-        let (folder, _) = REGION_FOLDERS[usize::from(group.folder)];
-        let file = format!("r.{}.{}.mca", group.x, group.z);
+    // Both releases use the same Anvil paths. Keep their negotiated IDs
+    // distinct so a game can never open a world for a different MC version.
+    fn region_namer(self) -> fn(&Group) -> Result<String> {
         match self {
-            Self::Anvil1211 if group.dimension.is_empty() => Ok(format!("{folder}/{file}")),
-            Self::Anvil1211 => Ok(format!("{}/{folder}/{file}", group.dimension)),
+            Self::Anvil1201 | Self::Anvil1211 => anvil_region_name,
         }
+    }
+}
+
+fn anvil_region_name(group: &Group) -> Result<String> {
+    group.check()?;
+    let (folder, _) = REGION_FOLDERS[usize::from(group.folder)];
+    let file = format!("r.{}.{}.mca", group.x, group.z);
+    if group.dimension.is_empty() {
+        Ok(format!("{folder}/{file}"))
+    } else {
+        Ok(format!("{}/{folder}/{file}", group.dimension))
     }
 }
 
@@ -168,14 +179,14 @@ pub(super) fn validate_paths(
     manifest: &Manifest,
     active: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    check_paths(WorldLayout::Anvil1211, manifest, active)?;
+    check_paths(anvil_region_name, manifest, active)?;
     Ok(())
 }
 
 type Paths = BTreeMap<String, (String, PathKind)>;
 
 fn check_paths(
-    layout: WorldLayout,
+    region_name: fn(&Group) -> Result<String>,
     manifest: &Manifest,
     active: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Paths, Vec<String>)> {
@@ -184,7 +195,7 @@ fn check_paths(
         .records
         .groups
         .keys()
-        .map(|group| layout.region_name(group))
+        .map(region_name)
         .collect::<Result<Vec<_>>>()?;
     for (path, record) in &manifest.records.files {
         active()?;
@@ -212,7 +223,7 @@ pub fn materialize(
     active()?;
     // Validate the untrusted paths and the record limits before touching disk.
     manifest.version()?;
-    let (paths, region_paths) = check_paths(layout, manifest, &mut active)?;
+    let (paths, region_paths) = check_paths(layout.region_namer(), manifest, &mut active)?;
     let candidate = private_dir(private_parent, "dm-world-")?;
     for (path, kind) in paths.values() {
         active()?;

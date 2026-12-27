@@ -52,6 +52,13 @@ fn ungzip(path: &Path) -> Result<Vec<u8>> {
 
 #[test]
 fn restores_levels_keep_unrelated_tags_and_players() -> Result<()> {
+    for layout in [WorldLayout::Anvil1201, WorldLayout::Anvil1211] {
+        check_restored_levels(layout)?;
+    }
+    Ok(())
+}
+
+fn check_restored_levels(layout: WorldLayout) -> Result<()> {
     let mut fixture = Fixture::default();
     let mut manifest = manifest();
     let level = fixture.insert(Kind::Nbt, LEVEL.to_vec());
@@ -69,13 +76,7 @@ fn restores_levels_keep_unrelated_tags_and_players() -> Result<()> {
         ("empty/nested".into(), Record::Dir),
     ]);
     let parent = parent()?;
-    let dir = materialize(
-        WorldLayout::Anvil1211,
-        &manifest,
-        &fixture,
-        parent.path(),
-        || Ok(()),
-    )?;
+    let dir = materialize(layout, &manifest, &fixture, parent.path(), || Ok(()))?;
     let root = dir.path();
     // Read the result independently of the materializer, comparing all uncompressed bytes.
     assert_eq!(ungzip(&root.join("level.dat"))?, SANITIZED);
@@ -102,6 +103,9 @@ fn make_group(dimension: &str, x: i32, z: i32, folder: u8) -> Group {
 #[test]
 fn maps_dimensions_and_rejects_unknown_layouts() -> Result<()> {
     let layout = WorldLayout::from_id("1.21.1")?;
+    let legacy = WorldLayout::from_id("1.20.1")?;
+    assert_eq!(legacy, WorldLayout::Anvil1201);
+    assert_eq!(layout, WorldLayout::Anvil1211);
     for (group, path) in [
         (make_group("", -2, 1, 0), "region/r.-2.1.mca"),
         (make_group("DIM-1", 0, 7, 1), "DIM-1/entities/r.0.7.mca"),
@@ -112,6 +116,7 @@ fn maps_dimensions_and_rejects_unknown_layouts() -> Result<()> {
         ),
     ] {
         assert_eq!(layout.region_path(&group)?, Path::new(path));
+        assert_eq!(legacy.region_path(&group)?, Path::new(path));
     }
     assert!(WorldLayout::from_id("26.1").is_err());
     assert!(
@@ -146,6 +151,13 @@ fn integer(bytes: &[u8], offset: usize) -> u32 {
 
 #[test]
 fn region_slots_timestamps_and_external_threshold() -> Result<()> {
+    for layout in [WorldLayout::Anvil1201, WorldLayout::Anvil1211] {
+        check_region_slots(layout)?;
+    }
+    Ok(())
+}
+
+fn check_region_slots(layout: WorldLayout) -> Result<()> {
     let mut manifest = manifest();
     let mut fixture = Fixture::default();
     let internal = fixture.insert(Kind::Poi, random_bytes(254 * 4096 + 512));
@@ -159,13 +171,7 @@ fn region_slots_timestamps_and_external_threshold() -> Result<()> {
         ]),
     );
     let parent = parent()?;
-    let dir = materialize(
-        WorldLayout::Anvil1211,
-        &manifest,
-        &fixture,
-        parent.path(),
-        || Ok(()),
-    )?;
+    let dir = materialize(layout, &manifest, &fixture, parent.path(), || Ok(()))?;
     let root = dir.path().join("dimensions/probe/deep/poi");
     let bytes = fs::read(root.join("r.-2.-3.mca"))?;
     assert_eq!(bytes.len(), 258 * 4096);
