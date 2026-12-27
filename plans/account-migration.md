@@ -11,6 +11,7 @@
 | 决定 | 原因和代价 |
 |---|---|
 | 在Rust的dm-master内设账号和认证模块，PostgreSQL的`public.account`为唯一账号主表 | DM已有数据库、账号外键、HTTPS和玩家路由。复用同一服务可消除旧Master对登录和签票的依赖，少维护一个进程。切换后PostgreSQL故障会影响登录 |
+| dm-master的房间与账号业务共用一个PostgreSQL登录角色和连接池 | 两个模块在同一进程，按当前规模只维护一份数据库凭据。房间模块也具有账号读写权限，旧Master继续使用独立的受限身份 |
 | 老账号保留ObjectId末尾补零得到的UUID，新账号生成UUIDv7和同一秒的ObjectId | 游戏按UUID读取玩家数据。重发老UUID会把老玩家识别成新角色。新账号遵循项目UUIDv7约定，旧业务还能用ObjectId |
 | 映射存到`account.id`和`account.legacy_oid` | 一个账号只有一对永久ID。同一行写入、两列唯一，按任一ID都能查到另一端，避免另建映射表和双写 |
 | 舍弃`score`、`inviter`、`allowUploadModpack` | 三个字段已废弃。不迁移、不参与鉴权。沿用目前各业务的实际上传资格、作者及协作者规则 |
@@ -115,7 +116,7 @@ Core ── 公开游戏档案与衣肤查询 ──▶ dm-master
 
 ### 4.1 服务端
 
-以下示例属于dm-master独享的`secrets.toml`。沿用现有[配置](../server/dm-deploy/config.example.toml)的`[auth]`命名，不把账号秘密并入网关共用的文件。这里的加密仅适用于服务端PostgreSQL的`account.pwd`。本机SQLite按[第6.1节](#61-本地账号迁移)明文保存。
+以下示例属于dm-master独享的`secrets.toml`。沿用现有[配置](../server/dm-deploy/config.example.toml)的`[auth]`命名，网关不接收数据库口令或账号密钥。这里的加密仅适用于服务端PostgreSQL的`account.pwd`。本机SQLite按[第6.1节](#61-本地账号迁移)明文保存。
 
 ```toml
 [auth]
@@ -132,10 +133,10 @@ access_token_minutes = 60
 
 ### 4.2 权限及迁移归属
 
-- **dm-master使用两个连接池。** 房间模块沿用[启动授权脚本](../server/dm-deploy/grant-startup.sql)约束的`rdi_dm`，不能读`pwd`或修改账号。账号模块另用受限角色，授予账号查询、注册、可变字段更新、回执处理、登录记录写入和过期清理权限，对密钥元数据只读。运行角色不得改写两个ID、删除账号或变更账号表结构。分池防止房间业务误用账号权限，两个连接的凭据仍在同一进程内。
+- **dm-master复用`rdi_dm`和同一连接池。** [启动授权脚本](../server/dm-deploy/grant-startup.sql)只授予DM建表、外键和资料查询所需权限。切换前不能读取旧镜像的密码。切换时[迁移事务](../server/account-store/finalize.sql)给同一角色授予账号查询、注册、可变字段更新、回执处理、登录记录写入和过期清理权限，对密钥元数据只读。运行角色不得改写两个ID、删除账号或变更账号表结构。迁移复核和启用账号服务时执行[同一权限检查](../server/account-store/check-dm-role.sql)。启用收件时另用相同凭据保持一条会话锁连接，避免锁返回连接池。
 - **所有权独立。** 迁移时检查实际表主，由具备权限的迁移角色执行`ALTER TABLE public.account OWNER TO rdi_account_owner`，辅助表同属该独立角色。运行角色不得为超级用户或能切换到所有者。[PostgreSQL所有者可重新授予权限](https://www.postgresql.org/docs/18/ddl-priv.html)，因此还需核查角色继承、`PUBLIC`、表级和列级授权，并用各运行身份实测。
 - **旧Master只读账号。** [PgAccountRepo](../server/master/src/main/kotlin/calebxzau/rdi/server/account/PgAccountRepo.kt)停止全列查询，按业务读取公开资料、双ID和绑定状态。QQ查找限于有权限的入口。保留其他业务表原有权限，不能通过镜像或辅助表读写密码。
-- **配置隔离。** [dm-config](../server/dm-config/src/lib.rs)会拒绝未知字段。保留网关共用主配置的格式，dm-master单独加载账号数据库口令、密码密钥、IMAP凭据、JWT及DM票据私钥。部署限制`secrets.toml`仅dm-master服务身份可读（Unix权限`0600`或等效ACL），网关不得获得该文件。更新发布脚本和示例，日志只打印非敏感检查结果。
+- **数据库配置只填一次。** dm-master从[主配置](../server/dm-deploy/config.example.toml)的`[database]`读取连接信息。[secrets.toml](../server/dm-deploy/secrets.example.toml)仅配置账号参数、密码密钥、JWT与DM票据密钥及可选IMAP凭据，删除旧的`[database]`段。[dm-config](../server/dm-config/src/lib.rs)允许网关使用省略整个`[database]`段的配置副本。按[部署说明](../server/dm-deploy/README.md)限制两个dm-master文件仅其服务身份可读，网关单独读取`gateway.toml`。
 - [旧Master的Flyway](../server/master/src/main/kotlin/calebxzhou/rdi/master/infra/postgres/DatabaseProvider.kt)和[DM的SQLx](../server/dm-master/src/db.rs)都会自动迁移。保留已应用的历史和校验值。建议把账号表后续变更集中到显式执行、带版本记录的账号迁移步骤，由表所有者执行。旧Flyway停止演进账号表，继续维护它拥有的其他表。不要让常规启动触发账户主库切换、扫描MongoDB或重加密。
 - 现有库从Flyway建好的账号表升级。全新DM独立库先用同一账号基线和增量脚本初始化最终结构，再执行依赖`account(id)`的DM迁移。需要与旧Master共存的新库先应用其Flyway历史，不能二次建表。更新SQLx测试中仅加载V1和插入明文`testonly`的夹具。两种安装路径的最终字段、约束、索引、权限要一致。
 
@@ -362,7 +363,7 @@ access_token_minutes = 60
 | 启动器本地迁移 | 用合成账号验证`data.db`明文密码与原输入逐字节相同，服务端`account.pwd`仍为密文。覆盖多账号JSON、禁用自动登录、重复导入、事务前后中断、密码失效、写盘和清理失败。旧文件只在核验通过后移除，不再写回。退出保留密码且不自动登录，移除只删对应本机账号 |
 | 旧版升级 | 本地旧Master停签后，用无JWT和过期JWT验证匿名文件及哈希，旧登录能显示升级提示。覆盖Compose 5.17.1、6.7.15和旧Slint，检查410回退、本机替换`start.exe`、重开、补运行库、导入账号并向dm-master登录。另测覆盖安装、旧Core被阻止和更新端离线。缺少历史发行包时单列未实测版本 |
 | ID与缓存 | 新老玩家交叉执行MCP建房、查人、加人及按两类ID移除成员，校验头像、地图模板归属、正版会话读取与退出清理。新玩家与同秒注册的其他账号不能串用缓存 |
-| 权限与地图模板 | 用真实运行角色验证旧Master和`rdi_dm`均无法读取密码、写账号或取得表主权限。验证两条模板创建路径混合并发、3个上限、管理员例外、事务回滚和恢复任务 |
+| 权限与地图模板 | 验证旧Master无法读取密码或写账号，`rdi_dm`切换后可登录、注册及改资料。两者均不能修改任一ID、删号、修改密钥元数据或取得表主权限。验证两条模板创建路径混合并发、3个上限、管理员例外、事务回滚和恢复任务 |
 | 旧业务回归 | 新旧玩家交叉创建房间、邀请、查询在线玩家、查看皮肤、聊天、读写备份、导入存档、管理成员。已有V1包继续上传新版本、管理协作者和开房。未授权者仍被拒绝 |
 | 旧Master离线 | 本地停止旧Master，验证已更新启动器冷启动进入主界面、登录、签票、续登、查看DM、邀请、游戏内建房及进房。清空衣肤缓存后验证新老UUID、按名称查询、两种authlib格式、皮肤和披风。单列已安装包从启动器重新进房的结果，记录旧包资料和Core发布端请求。允许旧业务明确显示不可用 |
 | 故障与恢复 | 确认`audit`与`verify`只读，测试并发迁移、重复执行、提交断线和源库冻结失败。PostgreSQL不可用时不接受旧库密码。旧镜像误启动不能写入。分别在提交前、提交后开放前、开放新写入后中断并演练恢复。新注册玩家UUID、最新密码和邮件结果均须保留 |

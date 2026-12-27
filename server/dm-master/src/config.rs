@@ -78,7 +78,9 @@ impl Config {
             settings.peak_hours,
             settings.gateway.nodes,
         )?;
-        let db = settings.database;
+        let db = settings
+            .database
+            .context("missing database configuration")?;
         let mut keys = TicketKeys::default();
         for key in settings.auth.ticket_public_keys {
             keys.add_base64(&key)?;

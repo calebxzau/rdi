@@ -1,4 +1,4 @@
-//! Shared by the offline account importer and the dm-master account pool.
+//! Shared by the offline account importer and dm-master.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
@@ -14,6 +14,20 @@ const FORMAT: i32 = 1;
 const ROUNDS: u32 = 600_000;
 const CHECK: &[u8] = b"rdi-account-key-check";
 const KDF: &str = "pbkdf2-sha256";
+
+/// Verify effective grants, including inherited and PUBLIC privileges.
+/// Use the connected role at startup, or the target login during migration.
+pub async fn check_dm_permissions<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    role: Option<&str>,
+) -> Result<()> {
+    let valid: bool = sqlx::query_scalar(include_str!("../check-dm-role.sql"))
+        .bind(role)
+        .fetch_one(executor)
+        .await?;
+    ensure!(valid, "invalid dm-master account privileges");
+    Ok(())
+}
 
 /// Preserve the registration rule used by both the importer and account service.
 pub fn name_units(name: &str) -> Option<usize> {

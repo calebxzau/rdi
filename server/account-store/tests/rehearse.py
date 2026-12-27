@@ -77,14 +77,18 @@ def seed(pg, mongo, port, password):
     migrations = SERVER / "master/src/main/resources/db/migration"
     sql(pg, f"""
         CREATE ROLE rdi_account_owner NOLOGIN;
-        CREATE ROLE rdi_account LOGIN PASSWORD '{password}';
         CREATE ROLE rdi_dm LOGIN PASSWORD '{password}';
         CREATE ROLE rdi_legacy LOGIN PASSWORD '{password}';
         CREATE DATABASE rdi;
     """, db="postgres")
     for filename in ["V1__create_account_schema.sql", "V2__create_base_world_schema.sql"]:
         sql(pg, (migrations / filename).read_text())
-    sql(pg, (SERVER / "dm-deploy/grant-startup.sql").read_text())
+    startup = (SERVER / "dm-deploy/grant-startup.sql").read_text()
+    sql(pg, startup)
+    sql(pg, "SELECT pwd FROM account", user="rdi_dm", reject=True)
+    sql(pg, "GRANT SELECT(pwd) ON account TO rdi_dm")
+    sql(pg, startup, reject=True)
+    sql(pg, "REVOKE SELECT(pwd) ON account FROM rdi_dm")
     invoke([DM, "migrate"], label="DM schema", env={
         **os.environ, "DM_MIGRATION_URL": f"postgres://rdi_dm:{password}@127.0.0.1:{port}/rdi",
     })
@@ -214,14 +218,28 @@ def migrate(pg, mongo, env):
         SELECT count(*) FROM account WHERE id='{OLD["uuid"]}' AND legacy_oid='{OLD["id"]}'
             AND pwd LIKE 'v1:%' AND name='{OLD["name"]}' AND skin='{SKIN}' AND cape='{CAPE}'
     """) == "1", "migrated identity or ciphertext")
-    for role in ["rdi_dm", "rdi_legacy", "rdi_account"]:
+    startup = (SERVER / "dm-deploy/grant-startup.sql").read_text()
+    sql(pg, startup)
+    sql(pg, "GRANT UPDATE(legacy_oid) ON account TO rdi_dm")
+    sql(pg, startup, reject=True)
+    run("verify", reject=True)
+    sql(pg, "REVOKE UPDATE(legacy_oid) ON account FROM rdi_dm")
+    sql(pg, "GRANT rdi_dm TO rdi_legacy WITH INHERIT FALSE")
+    run("verify", reject=True)
+    sql(pg, "REVOKE rdi_dm FROM rdi_legacy")
+    run("verify", expected=b"source=2 target=2 matched=2")
+    for role in ["rdi_dm", "rdi_legacy"]:
         check(sql(pg, "SELECT count(id) FROM account", user=role) == "2", "restricted account reads")
-        sql(pg, "SET ROLE rdi_account_owner", user=role, reject=True)
-        for statement in ["UPDATE account SET id=id", "DELETE FROM account"]:
+        for statement in ["SET ROLE rdi_account_owner", "UPDATE account SET id=id",
+                          "UPDATE account SET legacy_oid=legacy_oid", "DELETE FROM account",
+                          "UPDATE account_crypto_meta SET salt=salt"]:
             sql(pg, statement, user=role, reject=True)
-        if role != "rdi_account":
-            for statement in ["SELECT pwd FROM account", "UPDATE account SET name=name", "SELECT * FROM receipt"]:
-                sql(pg, statement, user=role, reject=True)
+    for statement in ["SELECT pwd FROM account", "UPDATE account SET name=name", "SET ROLE rdi_dm",
+                      "SELECT * FROM receipt", "SELECT * FROM auth_log", "SELECT * FROM account_crypto_meta"]:
+        sql(pg, statement, user="rdi_legacy", reject=True)
+    check(sql(pg, "SELECT count(pwd) FROM account", user="rdi_dm") == "2", "shared role password access")
+    sql(pg, "UPDATE account SET name=name", user="rdi_dm")
+    print("shared DM login, legacy read-only access and pre/post-cutover grants passed", flush=True)
     started = time.monotonic()
     sql(pg, "CREATE DATABASE restored", db="postgres")
     invoke([DOCKER, "exec", "-i", pg, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "restored"],
@@ -264,9 +282,6 @@ def exercise(pg, db_port, password, key, work):
     """)
     secret_path = work / "secrets.toml"
     secret_path.write_text(f"""
-        [database]
-        username = "rdi_account"
-        password = "{password}"
         [auth]
         password_key = "{key}"
         access_token_minutes = 60

@@ -14,11 +14,11 @@ sudo setfacl -m u:rdi-deploy:rwx /opt/rdi/dm
 
 ## PostgreSQL 18权限
 
-主站先在同一库完成Flyway迁移并创建`public.account`。冻结账号写入后按[离线迁移说明](../account-store/README.md)将MongoDB账号及旧回执迁入PostgreSQL。为DM准备专用LOGIN角色`rdi_dm`，确保它能连接目标库，默认搜索路径指向`public`。使用其他角色名时同步修改SQL和配置。两个进程都能读取此凭据，避免使用超级用户或继承主站权限。
+主站先在同一库完成Flyway迁移并创建`public.account`。dm-master的房间和账号业务共用一个LOGIN角色`rdi_dm`及同一个连接池。确保它能连接目标库，默认搜索路径指向`public`。使用其他角色名时同步修改SQL、配置和迁移工具的`ACCOUNT_DM_ROLE`。旧Master继续使用自己的登录角色，两者不能互为成员。
 
-由数据库管理员在目标库执行[grant-startup.sql](grant-startup.sql)。脚本授予`public`的USAGE和CREATE、`account(id)`的REFERENCES，以及`account`中`id`、`name`、`qq`、`skin`、`is_slim`的SELECT。旧版`grant-runtime.sql`只提供运行权限，启动自动迁移还需要建表和变更表结构的权限。
-
-已有库由管理员先核对`host`、`host_member`、`host_mods`、`host_cleanup`、`sync_chunk`和`_sqlx_migrations`的所有者。对已有且归属其他角色的DM表逐个执行`ALTER TABLE public.<表名> OWNER TO rdi_dm`。账号迁移工具会把`account`及辅助表交给独立的NOLOGIN角色。旧Master和DM业务角色不能拥有或写入账号表。授权脚本发现DM表所有者不符或账号表权限过宽时会报错并回滚。
+1. 由管理员核对已有DM表的所有者。对归属其他角色的`host`、`host_member`、`host_mods`、`host_cleanup`、`sync_chunk`和`_sqlx_migrations`逐个执行`ALTER TABLE public.<表名> OWNER TO rdi_dm`。
+2. 在目标库执行[grant-startup.sql](grant-startup.sql)，授予`public`的USAGE和CREATE、`account(id)`的REFERENCES及房间所需的资料列读取权限。迁移前该角色不能读取密码或写账号。脚本可在切换后重跑，不会授予账号写权限。
+3. 冻结账号写入后按[离线迁移说明](../account-store/README.md)导入MongoDB账号及旧回执。迁移事务将账号主表和辅助表交给独立NOLOGIN表主，给`rdi_dm`授予登录、注册、改资料、处理回执及审计所需权限，旧Master只读账号的非密码列。两者均不得改写两个ID、删除账号或修改密钥元数据。
 
 每次dm-master监听端口前都会校验历史并执行未应用的SQLx迁移。迁移失败时进程退出，先核对日志、目标库及权限。需要提前迁移时可单独设置环境变量`DM_MIGRATION_URL`并运行`./dm-master migrate`，使用同一DM角色。连接URL中的特殊字符需百分号编码。
 
@@ -39,7 +39,7 @@ ORDER BY created_at;
 
 两个服务默认读取工作目录的`config.toml`，也可传`--config PATH`。相对路径基于工作目录。旧版升级时将`dm.env`和原来的服务参数迁入配置文件。以本次发布的[配置模板](config.example.toml)核对字段，未知字段会导致启动失败。
 
-1. 将`/opt/rdi/dm/config.toml`设为600并确保服务账号可读。在`database`中填写主机、端口、库名、上述账号和原始密码。
+1. 在dm-master专用的`config.toml`的`[database]`中填写主机、端口、库名、上述账号和原始密码。为网关准备省略整个`[database]`段的`gateway.toml`，其他设置保持一致。配置权限设为0600，分别归对应服务身份所有。使用独立系统用户或等效隔离，避免网关读到数据库凭据。
 2. 旧配置的`DM_GATEWAY_TOKEN`移入`auth.gateway_token`，首次安装用`openssl rand -hex 32`生成。将`DM_TICKET_PUBLIC_KEYS`拆为`auth.ticket_public_keys`数组，与dm-master独享配置的`[ticket]`私钥及游戏客户端公钥匹配。
 3. 将`DM_MASTER_PORT`、`DM_PUBLIC_HOST`和`DM_TUNNEL_PORT`分别迁到`master.port`、`gateway.public_host`和`gateway.port`。模板使用15566提供HTTP或HTTPS，15567供房主和访客共用。检查玩家能访问的网关地址和TCP端口，确保两服务端口互异。
 4. 确保`master.data_dir`指向原存档目录且服务账号可写。核对上传、世界、日志增量、房间数量和同步区块上限。模板的`max_upload_mib`为256，省略时为512。用`/info`核对实际生效的存档限制。
@@ -47,7 +47,7 @@ ORDER BY created_at;
 
 ### 账号服务
 
-1. 按[独享配置示例](secrets.example.toml)在网关不可读的位置创建文件，权限0600。仅dm-master可读，避免和共享配置一起分发。数据库名、主机和端口来自共享配置，账号池使用独立的`rdi_account`。填写与离线工具一致的`auth.password_key`，公开示例值不提供保密性。
+1. 按[独享配置示例](secrets.example.toml)在网关不可读的位置创建文件，权限0600。从旧版`secrets.toml`移除整个`[database]`段，保留该段会导致校验失败。填写与离线工具一致的`auth.password_key`，公开示例值不提供保密性。
 2. 按[签名密钥说明](../dm-master/README.md#account-service)分别准备JWT与短期票据密钥。旧Master的`[jwt.publicKeys]`只接收JWT公钥及其kid。先发布验证公钥再换签发密钥，保留仍在有效期内的旧公钥。
 3. 暂停收信时删除整个`[imap]`段。启用前确认收件端只允许经过验证的QQ发件人进入指定文件夹，核对旧邮件处理进度，再设置`trusted_qq_inbox = true`。服务仅收信。模板里的未验证邮箱配置会导致启动失败。
 4. 通过`--secrets`显式启用账号路由。省略该参数仅启动DM业务，`/info`成功无法证明登录可用。生产必须启用直连HTTPS，无TLS时账号接口仅接受回环连接。账号库迁移与DM启动时的SQLx迁移分别执行。
@@ -77,7 +77,7 @@ provinces = ["广西"]
 peak_hour_only = false
 ```
 
-两程序共用严格校验的配置。启用新字段前一起更新dm-master和dm-gateway，旧配置可以继续直连。修改规则后重启dm-master，若改变网关监听或上报设置还需重启网关。回滚到旧二进制前同步恢复旧配置。启动器缓存选路结果60秒，缓存过期后查询失败则走直连。游戏在启动时接收选定线路，已建立的游戏连接不会随配置变更迁移。
+两个程序使用同一配置格式。启用新字段前一起更新dm-master和dm-gateway，旧配置可以继续直连。修改规则后重启dm-master，若改变网关监听或上报设置还需重启网关。回滚到旧二进制前同步恢复旧配置。启动器缓存选路结果60秒，缓存过期后查询失败则走直连。游戏在启动时接收选定线路，已建立的游戏连接不会随配置变更迁移。
 
 ## 维护窗口与发布
 
@@ -92,7 +92,7 @@ ssh -T -i ~/.ssh/rdi-deploy -o IdentitiesOnly=yes rdi-deploy@rdi6 dm-status
 
 发布脚本通过`rdi-deploy@rdi6`暂存并按顺序校验`dm-master`、`dm-gateway`、`start-dm-master.sh`、`start-dm-gateway.sh`的SHA1。接收端保存整组旧文件，逐个替换`/opt/rdi/dm/`中的四个文件，再回读校验。重复发布相同内容保留原备份。`dm-status`的`disk`行显示磁盘SHA1，`dm-previous verified`表示上一组文件校验通过。由管理员在服务管理器中单独核对进程状态。
 
-确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`，将示例路径替换为实际路径。确认迁移成功、公开档案可查且`/info`正常后再启动`./start-dm-gateway.sh`。MCSManager也可直接运行两个程序。
+确认四个磁盘哈希与本地产物一致、没有中断标记后，管理员在`/opt/rdi/dm`启动`./start-dm-master.sh --config config.toml --secrets /path/to/secrets.toml`，将示例路径替换为实际路径。确认迁移成功、公开档案可查且`/info`正常后再启动`./start-dm-gateway.sh --config gateway.toml`。MCSManager也可直接运行两个程序。
 
 ## 中断恢复与回滚
 

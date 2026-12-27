@@ -1,4 +1,4 @@
-//! Account operations use a separate, restricted PostgreSQL pool.
+//! Account and host operations share the dm-master PostgreSQL pool.
 mod keys;
 mod login;
 mod mail;
@@ -21,28 +21,17 @@ use axum::{
 };
 use rdi_account_store::PasswordCipher;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::PgPool;
 use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Secrets {
-    database: Database,
     auth: Auth,
     jwt: keys::JwtConfig,
     ticket: keys::KeyConfig,
     imap: Option<mail::Imap>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Database {
-    username: String,
-    password: String,
 }
 
 #[derive(Deserialize)]
@@ -81,10 +70,6 @@ impl Secrets {
             secrets.auth.access_token_minutes == 60,
             "access_token_minutes must be 60"
         );
-        ensure!(
-            !secrets.database.username.is_empty() && !secrets.database.password.is_empty(),
-            "incomplete account database credentials"
-        );
         if let Some(imap) = &secrets.imap {
             imap.validate()?;
         }
@@ -103,28 +88,12 @@ pub(crate) struct Service {
 }
 
 impl AppState {
-    pub async fn enable_accounts(
-        &mut self,
-        path: &Path,
-        database: PgConnectOptions,
-    ) -> anyhow::Result<()> {
+    pub async fn enable_accounts(&mut self, path: &Path) -> anyhow::Result<()> {
         ensure!(self.accounts.is_none(), "accounts already enabled");
         let secrets = Secrets::load(path)?;
         let keys = keys::Keys::load(secrets.jwt, secrets.ticket, &self.config.ticket_keys)?;
-        ensure!(
-            database.get_username() != secrets.database.username,
-            "use separate DM and account roles"
-        );
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(
-                database
-                    .username(&secrets.database.username)
-                    .password(&secrets.database.password),
-            )
-            .await
-            .context("connect account PostgreSQL")?;
-        store::check_permissions(&pool, self.repo.pool()).await?;
+        let pool = self.repo.pool().clone();
+        rdi_account_store::check_dm_permissions(&pool, None).await?;
         let cipher = PasswordCipher::load(&pool, &secrets.auth.password_key).await?;
         let service = Arc::new(Service {
             pool,

@@ -109,12 +109,12 @@ fn secrets_are_private_and_reject_unknown_fields() {
     let input = include_str!("../../../dm-deploy/secrets.example.toml")
         .split("[imap]")
         .next()
-        .unwrap()
-        .replace("password = \"\"", "password = \"test\"");
+        .unwrap();
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(input.as_bytes()).unwrap();
     assert!(Secrets::load(file.path()).is_ok());
-    file.write_all(b"unexpected = 'private value'").unwrap();
+    file.write_all(b"\n[database]\nusername = 'extra'\npassword = 'private value'")
+        .unwrap();
     let error = Secrets::load(file.path()).err().unwrap();
     assert!(!error.to_string().contains("private value"));
 }
@@ -465,47 +465,58 @@ async fn microsoft_registration_and_binding(pool: PgPool) {
 async fn restricted_roles(pool: PgPool) {
     let _service = service(pool.clone()).await;
     let suffix = Uuid::now_v7().simple().to_string();
-    let (owner, legacy, dm, auth) = (
+    let (owner, legacy, dm) = (
         format!("owner_{suffix}"),
         format!("legacy_{suffix}"),
         format!("dm_{suffix}"),
-        format!("auth_{suffix}"),
     );
     let create = format!(
-        "CREATE ROLE {owner}; CREATE ROLE {legacy}; CREATE ROLE {dm} LOGIN PASSWORD 'test'; CREATE ROLE {auth} LOGIN PASSWORD 'test';"
+        "CREATE ROLE {owner}; CREATE ROLE {legacy} LOGIN PASSWORD 'test'; CREATE ROLE {dm} LOGIN PASSWORD 'test';"
     );
     sqlx::raw_sql(&create).execute(&pool).await.unwrap();
     let grants = include_str!("../../../account-store/finalize.sql")
         .replace("@owner@", &owner)
         .replace("@legacy@", &legacy)
-        .replace("@dm@", &dm)
-        .replace("@auth@", &auth);
+        .replace("@dm@", &dm);
     sqlx::raw_sql(&grants).execute(&pool).await.unwrap();
     let options = pool.connect_options().as_ref().clone().password("test");
     let dm_pool = PgPool::connect_with(options.clone().username(&dm))
         .await
         .unwrap();
-    let auth_pool = PgPool::connect_with(options.username(&auth)).await.unwrap();
-    store::check_permissions(&auth_pool, &dm_pool)
+    let legacy_pool = PgPool::connect_with(options.username(&legacy))
         .await
         .unwrap();
-    assert!(PasswordCipher::load(&auth_pool, "wrong").await.is_err());
-    assert!(PasswordCipher::load(&auth_pool, "test").await.is_ok());
+    rdi_account_store::check_dm_permissions(&dm_pool, None)
+        .await
+        .unwrap();
+    assert!(PasswordCipher::load(&dm_pool, "wrong").await.is_err());
+    assert!(PasswordCipher::load(&dm_pool, "test").await.is_ok());
+    sqlx::query("SELECT id, legacy_oid FROM account")
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
     for statement in [
         "SELECT pwd FROM account",
-        "UPDATE account SET name='evil'",
+        "UPDATE account SET name=name",
         "DELETE FROM account",
         "SELECT * FROM receipt",
+        "SELECT * FROM auth_log",
+        "SELECT * FROM account_crypto_meta",
     ] {
-        assert!(sqlx::query(statement).execute(&dm_pool).await.is_err());
+        assert!(sqlx::query(statement).execute(&legacy_pool).await.is_err());
     }
+    sqlx::query("UPDATE account SET name=name RETURNING pwd")
+        .execute(&dm_pool)
+        .await
+        .unwrap();
     for statement in [
         "UPDATE account SET id=id",
         "UPDATE account SET legacy_oid=legacy_oid",
         "DELETE FROM account",
         "DELETE FROM account_crypto_meta",
+        "UPDATE account_crypto_meta SET salt=salt",
     ] {
-        assert!(sqlx::query(statement).execute(&auth_pool).await.is_err());
+        assert!(sqlx::query(statement).execute(&dm_pool).await.is_err());
     }
     let login = contract()["login"].clone();
     let mut keys = crate::tickets::TicketKeys::default();
@@ -526,9 +537,6 @@ async fn restricted_roles(pool: PgPool) {
     let secrets = tempfile::NamedTempFile::new().unwrap();
     let input = format!(
         r#"
-        [database]
-        username = "{auth}"
-        password = "test"
         [auth]
         password_key = "test"
         access_token_minutes = 60
@@ -546,12 +554,9 @@ async fn restricted_roles(pool: PgPool) {
         STANDARD.encode(ticket.to_bytes())
     );
     std::fs::write(secrets.path(), input).unwrap();
-    state
-        .enable_accounts(secrets.path(), dm_pool.connect_options().as_ref().clone())
-        .await
-        .unwrap();
+    state.enable_accounts(secrets.path()).await.unwrap();
     let gateway = crate::http::gateway_router(state.clone());
-    let app = crate::http::router(state);
+    let app = crate::http::router(state.clone());
     let req = Request::post("/player/login").body(Body::empty()).unwrap();
     assert_eq!(
         gateway.oneshot(req).await.unwrap().status(),
@@ -571,26 +576,40 @@ async fn restricted_roles(pool: PgPool) {
         call(&app, "POST", "/player/login", login, "").await.0,
         StatusCode::OK
     );
-    for role in [&dm, &auth] {
-        sqlx::raw_sql(&format!("GRANT {owner} TO {role}"))
-            .execute(&pool)
-            .await
-            .unwrap();
+    state.accounts.as_ref().unwrap().pool.close().await;
+    assert!(
+        state.repo.pool().is_closed(),
+        "hosts and accounts must share one pool"
+    );
+    for (grant, revoke) in [
+        (
+            format!("GRANT {owner} TO {dm}"),
+            format!("REVOKE {owner} FROM {dm}"),
+        ),
+        (
+            format!("GRANT UPDATE(id) ON account TO {dm}"),
+            format!("REVOKE UPDATE(id) ON account FROM {dm}"),
+        ),
+        (
+            format!("REVOKE SELECT ON account_crypto_meta FROM {dm}"),
+            format!("GRANT SELECT ON account_crypto_meta TO {dm}"),
+        ),
+    ] {
+        sqlx::raw_sql(&grant).execute(&pool).await.unwrap();
         assert!(
-            store::check_permissions(&auth_pool, &dm_pool)
+            rdi_account_store::check_dm_permissions(&dm_pool, None)
                 .await
                 .is_err()
         );
-        sqlx::raw_sql(&format!("REVOKE {owner} FROM {role}"))
-            .execute(&pool)
+        sqlx::raw_sql(&revoke).execute(&pool).await.unwrap();
+        rdi_account_store::check_dm_permissions(&dm_pool, None)
             .await
             .unwrap();
     }
     dm_pool.close().await;
-    auth_pool.close().await;
-    let cleanup = format!(
-        "DROP OWNED BY {owner},{legacy},{dm},{auth} CASCADE; DROP ROLE {owner},{legacy},{dm},{auth};"
-    );
+    legacy_pool.close().await;
+    let cleanup =
+        format!("DROP OWNED BY {owner},{legacy},{dm} CASCADE; DROP ROLE {owner},{legacy},{dm};");
     sqlx::raw_sql(&cleanup).execute(&pool).await.unwrap();
 }
 

@@ -43,7 +43,6 @@ fn required(key: &str) -> Result<String> {
 struct Roles {
     legacy: String,
     dm: String,
-    auth: String,
     owner: String,
 }
 impl Roles {
@@ -52,7 +51,6 @@ impl Roles {
         let roles = Self {
             legacy: required("ACCOUNT_LEGACY_ROLE")?,
             dm: name("ACCOUNT_DM_ROLE", "rdi_dm"),
-            auth: name("ACCOUNT_AUTH_ROLE", "rdi_account"),
             owner: name("ACCOUNT_OWNER_ROLE", "rdi_account_owner"),
         };
         let mut unique = HashSet::new();
@@ -67,15 +65,12 @@ impl Roles {
         }
         Ok(roles)
     }
-    fn all(&self) -> [&str; 4] {
-        [&self.legacy, &self.dm, &self.auth, &self.owner]
+    fn all(&self) -> [&str; 3] {
+        [&self.legacy, &self.dm, &self.owner]
     }
     fn grants(&self) -> String {
         let mut script = include_str!("../finalize.sql").to_owned();
-        for (marker, role) in ["@legacy@", "@dm@", "@auth@", "@owner@"]
-            .into_iter()
-            .zip(self.all())
-        {
+        for (marker, role) in ["@legacy@", "@dm@", "@owner@"].into_iter().zip(self.all()) {
             script = script.replace(marker, &format!("\"{role}\""));
         }
         script
@@ -84,7 +79,7 @@ impl Roles {
     async fn check(&self, c: &mut PgConnection, final_state: bool) -> Result<()> {
         for role in self.all() {
             let (login, admin): (bool, bool) = sqlx::query_as(
-                "SELECT rolcanlogin, rolsuper OR rolcreaterole FROM pg_roles WHERE rolname=$1",
+                "SELECT rolcanlogin, rolsuper OR rolcreaterole OR rolbypassrls FROM pg_roles WHERE rolname=$1",
             )
             .bind(role)
             .fetch_optional(&mut *c)
@@ -97,50 +92,45 @@ impl Roles {
             if role == self.owner {
                 continue;
             }
-            let can_become_owner: bool =
-                sqlx::query_scalar("SELECT pg_has_role($1::name,$2::name,'MEMBER')")
-                    .bind(role)
-                    .bind(&self.owner)
-                    .fetch_one(&mut *c)
-                    .await?;
-            ensure!(!can_become_owner, "runtime role inherits owner");
+            let other = if role == self.dm {
+                &self.legacy
+            } else {
+                &self.dm
+            };
+            let inherits: bool = sqlx::query_scalar(
+                "SELECT pg_has_role($1::name,$2::name,'MEMBER')
+                     OR pg_has_role($1::name,$3::name,'MEMBER')",
+            )
+            .bind(role)
+            .bind(&self.owner)
+            .bind(other)
+            .fetch_one(&mut *c)
+            .await?;
+            ensure!(!inherits, "unexpected role membership for {role}");
             if !final_state {
                 continue;
             }
-            let (pwd,write,change_id,destroy,secret):(bool,bool,bool,bool,bool)=sqlx::query_as(
-                "SELECT has_column_privilege($1::name,'public.account','pwd','SELECT'),
-                has_any_column_privilege($1::name,'public.account','INSERT,UPDATE'),
-                has_column_privilege($1::name,'public.account','id','UPDATE') OR has_column_privilege($1::name,'public.account','legacy_oid','UPDATE'),
-                has_table_privilege($1::name,'public.account','DELETE,TRUNCATE,TRIGGER'),
-                has_any_column_privilege($1::name,'public.account_crypto_meta','SELECT')")
-                .bind(role).fetch_one(&mut *c).await?;
-            let readable: bool = sqlx::query_scalar(
-                "SELECT bool_and(has_column_privilege($1::name,'public.account',c,'SELECT'))
-                FROM unnest($2::text[]) AS t(c)",
+            if role == self.dm {
+                rdi_account_store::check_dm_permissions(&mut *c, Some(role)).await?;
+                continue;
+            }
+            let readonly: bool = sqlx::query_scalar(
+                "SELECT (SELECT bool_and(has_column_privilege($1::name,'public.account',col,'SELECT'))
+                    FROM unnest(ARRAY['id','name','qq','skin','is_slim','msid','legacy_oid','cape']) col)
+                AND has_column_privilege($1::name,'public.account','id','REFERENCES')
+                AND NOT has_column_privilege($1::name,'public.account','pwd','SELECT')
+                AND NOT has_any_column_privilege($1::name,'public.account','INSERT,UPDATE')
+                AND NOT has_table_privilege($1::name,'public.account','DELETE,TRUNCATE,TRIGGER')
+                AND NOT EXISTS (
+                    SELECT 1 FROM unnest(ARRAY['public.auth_log','public.receipt','public.account_crypto_meta']) t
+                    WHERE has_any_column_privilege($1::name,t,'SELECT,INSERT,UPDATE')
+                       OR has_table_privilege($1::name,t,'DELETE,TRUNCATE,TRIGGER')
+                )",
             )
             .bind(role)
-            .bind(if role == self.dm {
-                vec!["id", "name", "qq", "skin", "is_slim"]
-            } else {
-                vec![
-                    "id",
-                    "name",
-                    "qq",
-                    "skin",
-                    "is_slim",
-                    "msid",
-                    "legacy_oid",
-                    "cape",
-                ]
-            })
             .fetch_one(&mut *c)
             .await?;
-            ensure!(readable, "missing read permissions for {role}");
-            let auth = role == self.auth;
-            ensure!(
-                pwd == auth && write == auth && secret == auth && !change_id && !destroy,
-                "unexpected effective permissions for {role}"
-            );
+            ensure!(readonly, "invalid legacy Master account privileges");
         }
         if final_state {
             let count:i64=sqlx::query_scalar("SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace

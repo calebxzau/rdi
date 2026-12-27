@@ -24,15 +24,17 @@ per-player limit. The limit must be greater than zero.
 ## Account service
 
 Apply and verify the offline [account migration](../../plans/account-migration.md)
-before enabling account routes. Run dm-master with the usual DM database role
-and a separate account role on the same PostgreSQL database. The regular SQLx
-startup migration handles DM tables. The account service checks both roles'
-effective privileges and verifies the password key against the database canary.
+before enabling account routes. Hosts and accounts share the PostgreSQL login
+from `config.toml` and the same SQLx pool. SQLx startup migrations handle DM tables.
+The offline migration grants the login access to encrypted passwords and account
+writes. Account startup checks the effective grants and verifies the password
+key against the database canary. Give the gateway a configuration without the
+`[database]` section.
 
 Create a private file based on [secrets.example.toml](../dm-deploy/secrets.example.toml).
 Give the dm-master service identity exclusive read access (Unix mode 0600).
-Supply the account role's credentials and the same password key used by the
-importer. For each of `jwt` and `ticket`, generate a separate Ed25519 seed and
+Remove any old `[database]` section from this file. Use the same password key
+as the importer. For each of `jwt` and `ticket`, generate a separate Ed25519 seed and
 set `private_key` to standard Base64 of its raw 32 bytes. Publish the corresponding
 raw public keys in standard Base64 before changing signers. The JWT key must
 appear under its `kid` in `jwt.public_keys` and in the legacy Master verifier.

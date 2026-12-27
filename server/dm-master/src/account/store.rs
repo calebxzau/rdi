@@ -1,59 +1,10 @@
 use super::{Error, Result, Service};
-use anyhow::ensure;
 use rdi_account_store::new_ids;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub(super) const DEFAULT_SKIN: &str = "https://littleskin.cn/textures/526fe866ed25a7ee1cf894b81a2199aaa03f139803623a25a793f6ae57e22f02";
-
-pub(super) async fn check_permissions(account: &PgPool, dm: &PgPool) -> anyhow::Result<()> {
-    // Check effective privileges, including grants inherited from group roles or PUBLIC.
-    let restricted = "
-        NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole OR rolbypassrls))
-        AND NOT EXISTS (
-            SELECT 1 FROM pg_class WHERE oid IN (
-                'public.account'::regclass, 'public.account_crypto_meta'::regclass,
-                'public.auth_log'::regclass, 'public.receipt'::regclass
-            ) AND pg_has_role(relowner, 'MEMBER')
-        )";
-    let query = format!(
-        "SELECT {restricted}
-        AND has_table_privilege('public.account','SELECT')
-        AND has_table_privilege('public.account','INSERT')
-        AND NOT has_table_privilege('public.account','DELETE,TRUNCATE,TRIGGER')
-        AND NOT has_column_privilege('public.account','id','UPDATE')
-        AND NOT has_column_privilege('public.account','legacy_oid','UPDATE')
-        AND (SELECT bool_and(has_column_privilege('public.account', col, 'UPDATE'))
-             FROM unnest(ARRAY['name','qq','pwd','msid','is_slim','skin','cape']) col)
-        AND has_table_privilege('public.account_crypto_meta','SELECT')
-        AND NOT has_any_column_privilege('public.account_crypto_meta','UPDATE,INSERT')
-        AND NOT has_table_privilege('public.account_crypto_meta','DELETE,TRUNCATE,TRIGGER')
-        AND has_table_privilege('public.auth_log','SELECT')
-        AND has_table_privilege('public.auth_log','INSERT')
-        AND has_table_privilege('public.auth_log','DELETE')
-        AND NOT has_any_column_privilege('public.auth_log','UPDATE')
-        AND NOT has_table_privilege('public.auth_log','TRUNCATE,TRIGGER')
-        AND has_table_privilege('public.receipt','SELECT')
-        AND has_table_privilege('public.receipt','INSERT')
-        AND has_table_privilege('public.receipt','UPDATE')
-        AND NOT has_table_privilege('public.receipt','DELETE,TRUNCATE,TRIGGER')"
-    );
-    let valid: bool = sqlx::query_scalar(&query).fetch_one(account).await?;
-    ensure!(valid, "invalid account role privileges");
-    let query = format!("SELECT {restricted}
-        AND NOT has_column_privilege('public.account','pwd','SELECT')
-        AND NOT has_any_column_privilege('public.account','INSERT,UPDATE')
-        AND NOT has_table_privilege('public.account','DELETE,TRUNCATE,TRIGGER')
-        AND NOT EXISTS (
-            SELECT 1 FROM unnest(ARRAY['public.auth_log','public.receipt','public.account_crypto_meta']) t
-            WHERE has_any_column_privilege(t,'SELECT,INSERT,UPDATE')
-               OR has_table_privilege(t,'DELETE,TRUNCATE,TRIGGER')
-        )");
-    let valid: bool = sqlx::query_scalar(&query).fetch_one(dm).await?;
-    ensure!(valid, "invalid DM role privileges");
-    Ok(())
-}
 
 #[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,8 +45,8 @@ impl Cloth {
 }
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
-    let length = rdi_account_store::name_units(name)
-        .ok_or(Error::Invalid("昵称只能包含字母数字汉字_"))?;
+    let length =
+        rdi_account_store::name_units(name).ok_or(Error::Invalid("昵称只能包含字母数字汉字_"))?;
     if !(3..=24).contains(&length) {
         return Err(Error::Invalid("昵称长度应在3~24（一个汉字算两个）"));
     }

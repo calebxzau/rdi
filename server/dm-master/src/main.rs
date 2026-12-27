@@ -65,13 +65,9 @@ async fn run() -> Result<()> {
             )
         }
     };
-    let database = config
-        .database
-        .clone()
-        .context("missing database configuration")?;
     let mut state = AppState::new(config).await?;
     if let Some(path) = secrets {
-        state.enable_accounts(&path, database).await?;
+        state.enable_accounts(&path).await?;
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     #[cfg(unix)]

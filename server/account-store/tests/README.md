@@ -20,8 +20,13 @@ The rehearsal checks read-only audit, the explicit freeze flag, concurrent
 apply refusal, rollback after a late source edit or a forced constraint
 failure, migration, verification, repeat-write refusal,
 effective role permissions and restoration of a pre-cutover dump to a separate
-database. After MongoDB stops, dm-master serves login, renewal, tickets,
-existing host access, a legacy receipt and game textures over loopback HTTP.
+database. It runs the startup grants before and after the migration. The single
+dm-master login gains password reads and account writes at cutover. The legacy
+Master then has read-only access to non-password columns. Verification must
+reject identity updates and membership of the legacy role in the dm-master
+role, even with inheritance disabled. After MongoDB stops, dm-master serves
+login, renewal, tickets, existing host access, a legacy receipt and game
+textures over loopback HTTP.
 The harness checks that login retries and renewal leave one login record.
 It changes the password, tests renewal with both passwords and checks that
 an existing JWT can still request a ticket. Finally, it stops dm-master,
