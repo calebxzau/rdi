@@ -2,8 +2,6 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import net.minecraft.world.level.chunk.storage.RegionFileVersion
 import java.io.DataInputStream
 import java.io.IOException
@@ -101,7 +99,7 @@ object DmSnapshotArchive {
         val bounded = LimitedInputStream(decompressed, MAX_RECORD_BYTES)
         return decompressed.use {
             DataInputStream(bounded).use { data ->
-                val tag = NbtIo.read(data, NbtAccounter.create(MAX_RECORD_BYTES))
+                val tag = DmNbtIo.read(data, MAX_RECORD_BYTES)
                 if (data.read() != -1) throw IOException("NBT record contains trailing bytes")
                 tag
             }

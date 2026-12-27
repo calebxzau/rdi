@@ -3,8 +3,6 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.*
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import net.minecraft.util.DirectoryLock
 import org.slf4j.LoggerFactory
 import java.nio.channels.FileChannel
@@ -267,7 +265,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
                     val recoverable = meta?.confirmed == id && Files.isRegularFile(world.resolve("level.dat"))
                     check(expected == null || recoverable) { "本机存档已变化" }
                     if (recoverable && confirmChoice(Choice.DamagedWorld) == Decision.RescueLocal) {
-                        val data = NbtIo.readCompressed(world.resolve("level.dat"), NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES))
+                        val data = DmNbtIo.readCompressed(world.resolve("level.dat"), DmWorldDataCapture.MAX_LEVEL_DATA_BYTES)
                         require(data.contains("Data", 10))
                         pool.active()
                         DmWorldCache.removeLevelPlayer(world).getOrThrow()
