@@ -16,3 +16,5 @@ config = "rdi.v20.client.mixins.json"
 config = "rdi.l2.client.mixins.json"
 [[mixins]]
 config = "rdi.chunkcache.client.mixins.json"
+[[mixins]]
+config = "rdi.dm.client.mixins.json"

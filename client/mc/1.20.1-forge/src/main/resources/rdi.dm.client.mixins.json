@@ -1,0 +1,41 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "calebxzau.rdi.mc.client.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "rdi.mixins.refmap.json",
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "client": [
+    "AccessorChunkMap",
+    "AccessorDmAdvancements",
+    "AccessorDmStats",
+    "AccessorDmWorker",
+    "AccessorEntityStorage",
+    "AccessorPersistentEntitySectionManager",
+    "AccessorSectionStorage",
+    "AccessorServerLevel",
+    "DmIntegratedPauseAccessor",
+    "mDmAdvancements",
+    "mDmBlockEntity",
+    "mDmChunkMap",
+    "mDmClientLifecycle",
+    "mDmEntities",
+    "mDmForgeCaps",
+    "mDmForgeEntities",
+    "mDmLevel",
+    "mDmPlayer",
+    "mDmPlayerLimit",
+    "mDmRegionFileStorage",
+    "mDmReplace",
+    "mDmSavedData",
+    "mDmSections",
+    "mDmSerializer",
+    "mDmServer",
+    "mDmServerLifecycle",
+    "mDmStats",
+    "mDmWorker",
+    "mDmWorldData"
+  ]
+}

@@ -6,6 +6,13 @@
     "defaultRequire": 1
   },
   "client": [
+    "mDmConnection20",
+    "mDmHandshake20",
+    "mDmServerLogin20",
+    "mDmIntegratedLogin20",
+    "mDmChannel20",
+    "mDmPauseScreen20",
+    "mDmPacketEncoder20",
     "mUser",
     "mClientIntentionPacket",
     "mServerboundHelloPacket",

@@ -242,6 +242,7 @@ sourceSets.named('main') {
     kotlin.srcDir '../../../mc/dm/src/main/kotlin'
     kotlin.srcDir '../../../mc/dm/src/2021Client/kotlin'
     java.srcDir '../../../mc/dm/src/2021Client/java'
+    resources.srcDir '../../../mc/dm/src/2021Client/resources'
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/21/kotlin'
     java.srcDir '../../../mc/chunkcache/src/client/java'
