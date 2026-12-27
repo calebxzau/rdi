@@ -114,8 +114,8 @@ def prepare(options):
     if legacy_mc:
         require(os.environ.get("RDI_DM_LIVE_DEFAULT") == os.environ.get("RDI_DM_LIVE_TUNNEL") == "1",
                 "1.20.1 requires the managed writer and tunnel")
-        require(not (options.capture or options.inspect or marker_race or os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
-                     or os.environ.get("RDI_DM_LIVE_CHUNKS") or os.environ.get("RDI_DM_LIVE_MODPACK_V2")),
+        require(not (options.capture or options.inspect or os.environ.get("RDI_DM_LIVE_ROLLBACK_CORE")
+                     or os.environ.get("RDI_DM_LIVE_MODPACK_V2")),
                 "requested probe needs NeoForge")
     module = REPO / f"client/mc/{mc}-{loader}"
     descriptor = {"neoforge": "META-INF/neoforge.mods.toml", "forge": "META-INF/mods.toml",
@@ -153,6 +153,9 @@ def prepare(options):
         "injectors": {"defaultRequire": 1},
     }))
     cp = [core.as_posix(), *read_classpath(options.classpath, embedded, loader)]
+    if loader == "forge":
+        # Forge reads fields.csv and methods.csv as resources to remap access transformers and coremods.
+        cp.append((module / "build/moddev/artifacts/intermediateToNamed.zip").resolve(strict=True).as_posix())
     properties = dict(line.split("=", 1) for line in (module / "gradle.properties").read_text().splitlines()
                       if "=" in line and not line.startswith("#"))
     version = properties[{"neoforge": "neo_version", "forge": "forge_version", "fabric": "fabric_loader_version"}[loader]].strip()
@@ -175,9 +178,9 @@ def prepare(options):
     (root / "classes").mkdir()
     subprocess.run(["javac.exe", "-proc:none", "-encoding", "UTF-8", "@classpath.txt",
                     "-d", "classes", TOOLS / "LocalBind.java", TOOLS / "WorldProbe.java", TOOLS / "GroupProbe.java",
-                    TOOLS / "RecoveryProbe.java",
+                    TOOLS / "RecoveryProbe.java", TOOLS / "ChunkProbe.java",
                     *([TOOLS / "v20" / name for name in ("ClientProbe.java", "ServerProbe.java", "ProbePlatform.java")]
-                      if legacy_mc else [TOOLS / "FrameProbe.java", TOOLS / "ChunkProbe.java", TOOLS / "ProbePlatform.java"]),
+                      if legacy_mc else [TOOLS / "FrameProbe.java", TOOLS / "ProbePlatform.java"]),
                     TOOLS / "PayloadCodec.java", TOOLS / "NoLanBroadcast.java", TOOLS / "IdleProbe.java",
                     TOOLS / "BlockAutoStart.java", TOOLS / "LocalTickets.java",
                     *([TOOLS / "CaptureMarker.java", TOOLS / "DelayedMarker.java"] if marker_race else []),
@@ -190,7 +193,9 @@ def prepare(options):
         # Loom's launch configuration supplies a remapped development classpath and native libraries.
         cfg = (module / ".gradle/loom-cache/launch.cfg").read_text().splitlines()
         keys = [line.strip() for line in cfg[1:cfg.index("clientArgs")]]
-        vm = ["-D" + line.replace("\\", "/") for line in keys if not line.startswith("fabric.classPathGroups=")]
+        vm = ["-D" + line.replace("\\", "/") for line in keys
+              if not line.startswith(("fabric.classPathGroups=", "log4j.configurationFile="))]
+        vm.append("-Dlog4j.configurationFile=" + (module / ".gradle/loom-cache/log4j.xml").as_uri())
         vm += ["--enable-native-access=ALL-UNNAMED", "-Drdi.media.path=" + (REPO / "common/media-rs/target/release/rdi_media.dll").as_posix()]
         args = ["net.fabricmc.loader.impl.launch.knot.KnotClient", "--version", mc, "--gameDir", ".",
                 "--width", "960", "--height", "540"]
@@ -284,8 +289,6 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
     ]
     if runtime[0] == "1.20.1":
         jvm = [arg for arg in jvm if not arg.startswith("-Dfml.modFolders=")]
-        if runtime[1] == "forge":
-            jvm.insert(-1, "-Dfml.modFolders=rdi%%" + str(root / "core"))
     if tls_issuer:
         jvm = [arg for arg in jvm if not arg.startswith("-Drdi.dm.ticketPublicKey=")]
         jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
@@ -338,6 +341,8 @@ def isolated_environment(root):
                  "CLASSPATH", "POSTGRES_PASSWORD", "DATABASE_URL"):
         env.pop(name, None)
     env["RDI_DM_LIVE_DIR"] = str(root)
+    if json.loads((root / "prepared.json").read_text()).get("runtime") == ["1.20.1", "forge"]:
+        env["MOD_CLASSES"] = "rdi%%" + str(root / "core")
     if env.get("RDI_DM_LIVE_DEFAULT") == "1":
         for key in ("RDI_DM_PREFETCH_GAME_DIR", "RDI_DM_MANAGED_GAME_DIR", "RDI_DM_TUNNEL", "RDI_DM_BACKEND"):
             env.pop(key, None)
@@ -540,6 +545,27 @@ def crash_and_reopen(root, args, env):
     print("crash released game in", round((time.monotonic() - start) * 1000), "ms", flush=True)
     journal.rename(root / "crashed-games.json")
     return subprocess.run(args, cwd=root, env={**env, "RDI_DM_LIVE_CASE": "rust-reopen"})
+
+
+def check_marker_race(requests):
+    # Checkpoint scheduling also refreshes this list before periodic and final saves.
+    markers = [r for r in requests if r["endpoint"] == "sync-chunks"]
+    changes = [r for r in markers if r["method"] != "GET"]
+    require(all(r["status"] == 200 for r in markers) and
+            [(r["method"], r.get("result")) for r in changes] == [("PUT", "Added"), ("DELETE", "Removed")],
+            f"unexpected marker requests {markers}")
+    added, removed = changes
+    reads = [r for r in markers if r["method"] == "GET"]
+    uploads = [r for r in requests if r.get("type") == "DMUP"]
+    require(len(uploads) >= 2 and any(r["endMs"] <= added["startMs"] for r in reads),
+            "missing initial list or checkpoint uploads")
+    require(added["endMs"] <= uploads[0]["startMs"] and
+            any(uploads[0]["endMs"] <= r["startMs"] and r["endMs"] <= removed["startMs"] for r in reads),
+            "expected the new binding to reload the marker after the first capture and before removal")
+    leaving = next(r for r in requests if r["endpoint"] == "leaving")
+    require(removed["endMs"] <= leaving["startMs"] and
+            any(leaving["startMs"] <= r["startMs"] and r["endMs"] <= uploads[-1]["startMs"] for r in reads),
+            "missing final marker refresh after removal")
 
 
 def run(options):
@@ -806,12 +832,7 @@ port={gateway}
                         "wrong original gateway session for held marker")
                 require((root / "host/late-marker").is_file(), "old marker callback was not checked")
                 requests = [json.loads(line) for line in (root / "http.jsonl").read_text().splitlines()]
-                markers = [r for r in requests if r["endpoint"] == "sync-chunks"]
-                require([r.get("result", r["method"]) for r in markers] == ["GET", "Added", "GET", "Removed"],
-                        f"unexpected marker requests {markers}")
-                periodic = next(r for r in requests if r.get("type") == "DMUP")
-                require(markers[1]["endMs"] <= periodic["startMs"] <= markers[2]["startMs"],
-                        "marker did not overlap the original capture")
+                check_marker_race(requests)
                 require(sql("SELECT sync_chunk_revision,(SELECT count(*) FROM sync_chunk) FROM host;") == "2|0",
                         "wrong marker revision or count after replacement")
             if active_download:

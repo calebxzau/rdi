@@ -1,6 +1,6 @@
 # 本机DM实机测试
 
-从仓库根目录用Windows PowerShell 7运行。需要JDK 25、Python 3.13、Windows Cargo、已缓存的NeoForge 21.1.265和Create 6.0.10依赖，以及本机Docker镜像`postgres:18`。每次测试新建工作目录。测试使用临时账号和签票程序、独立PG18、本机dm-master与dm-gateway。启动器用Windows debug测试程序运行真实的进程守卫、会话、IPC和退出流程，未启动Slint界面。
+从仓库根目录用Windows PowerShell 7运行。需要JDK 25、Python 3.13、Windows Cargo、目标客户端的Gradle依赖和本机Docker镜像`postgres:18`。默认客户端为NeoForge 21.1.265，使用Create 6.0.10。每次测试新建工作目录。测试使用临时账号和签票程序、独立PG18、本机dm-master与dm-gateway。启动器用Windows debug测试程序运行真实的进程守卫、会话、IPC和退出流程，未启动Slint界面。
 
 ## 构建和导出运行时依赖
 
@@ -34,6 +34,44 @@ $caseArgs = @('--ignored', '--exact', 'play::tests::dm_live::managed_neoforge_dm
 ```
 
 导出脚本读取实际Mod和NeoForge运行库以及`client2LegacyClasspath.txt`的依赖版本。准备时核对类路径及运行参数与客户端当前的`neo_version`一致。准备工具过滤共享构建目录和Core内嵌依赖，把探针加入私有Core副本。要验证打包版本，在NeoForge目录执行`.\gradlew.bat :packCore`并将上面的`$core`改为`build/core-release/rdi-core-1.21.1-neoforge.jar`的绝对路径。
+
+## 1.20.1 Forge和Fabric
+
+沿用上面的工具路径、临时目录、启动器测试程序和`$caseArgs`。可以跳过NeoForge构建。以下示例第一次运行时编译仅绑定回环地址的服务，第二端复用同一批二进制。两个加载器分别使用自己的开发命名JAR和类路径，测试目录互相独立。
+
+```powershell
+$env:RDI_DM_LIVE_DEFAULT = '1'
+$env:RDI_DM_LIVE_TUNNEL = '1'
+$env:RDI_DM_LIVE_CASE = 'rust-takeover'
+$serviceArgs = @('--build-services')
+foreach ($loader in @('forge', 'fabric')) {
+    $cp = Join-Path $base "$loader-classpath.txt"
+    $work = Join-Path $base "$loader-$env:RDI_DM_LIVE_CASE"
+    Push-Location "client/mc/1.20.1-$loader"
+    try {
+        [string[]]$tasks = if ($loader -eq 'forge') {
+            @(':prepareClientRun', ':writeClientLegacyClasspath')
+        } else {
+            @(':generateDLIConfig')
+        }
+        .\gradlew.bat --offline --no-configuration-cache -I $init "-PdmClasspath=$cp" :jar @tasks :exportDmClasspath
+        if ($LASTEXITCODE) { throw "$loader build failed" }
+        $jar = if ($loader -eq 'forge') { 'forge.jar' } else { 'fabric-dev.jar' }
+        $core = (Resolve-Path "build/devlibs/rdi-5-mc-client-1.20.1-$jar").Path
+    } finally {
+        Pop-Location
+    }
+    python.exe -B $tool prepare --workspace $work --loader $loader --core $core --classpath $cp @serviceArgs
+    if ($LASTEXITCODE) { throw "$loader probe preparation failed" }
+    python.exe -B $tool run --workspace $work -- $test @caseArgs
+    if ($LASTEXITCODE) { throw "$loader live test failed" }
+    $serviceArgs = @('--services', (Join-Path $work 'target/debug'))
+}
+```
+
+1.20.1要求启动器同时管理写入和隧道。测试名`managed_neoforge_dm`沿用旧名，实际MC版本和加载器读取自`prepared.json`。Forge通过`MOD_CLASSES`加载探针和Core，开发映射提供给Forge的访问转换器。Fabric通过Loom的启动配置运行KnotClient。检查正式重映射产物时另行运行`:packCore`，开发命名类路径无法直接加载正式JAR。
+
+两个加载器都可运行`rust-takeover`、`rust-title`、`rust-rotation`及下方的网关故障用例。双人接管可加`RDI_DM_LIVE_CHUNKS=1`检查标记归属和配额。三人测试用`RDI_DM_LIVE_ROUNDS=1`跑一轮换主，使用青金石块验证近处方块，另检查未标记的远处方块。NeoForge专属的采集探针、Kotlin回退和Modpack V2用例仍用原客户端运行。
 
 ## P7和P8默认路径
 

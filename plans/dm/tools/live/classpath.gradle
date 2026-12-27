@@ -19,7 +19,7 @@ gradle.projectsEvaluated {
             def add = { File file ->
                 if (!file.name.endsWith('.jar') || (!fabric && !forge && file.name.startsWith('hash4j-')) ||
                         file.toPath().startsWith(shared)) return
-                def key = file.name.startsWith('kotlin-stdlib-') ? 'kotlin-stdlib' : file.name
+                def key = file.name ==~ /kotlin-stdlib-[0-9].*/ ? 'kotlin-stdlib' : file.name
                 jars[key] = file
             }
             runtime.each(add)

@@ -155,6 +155,7 @@ public class WorldProbe {
 
     public static void onServer(net.minecraft.server.MinecraftServer server) {
         if (checkingLan) return;
+        ChunkProbe.tick(server);
         if (HOST) IdleProbe.host(server);
         if (Files.exists(Path.of("check-alive")) && !Files.exists(Path.of("alive"))) {
             report("alive", Integer.toString(server.getTickCount()));

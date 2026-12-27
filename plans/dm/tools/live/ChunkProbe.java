@@ -5,13 +5,9 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.server.level.ServerPlayer;
-import net.neoforged.api.distmarker.Dist;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.minecraft.server.MinecraftServer;
 
 /** Drive the actual server-thread controller, including two rejected operations. */
-@EventBusSubscriber(modid="rdi", value=Dist.CLIENT)
 public class ChunkProbe {
     private static int phase;
     private static volatile UUID capturing;
@@ -36,8 +32,7 @@ public class ChunkProbe {
         returned.countDown();
     }
 
-    private static void race(ServerTickEvent.Post event) {
-        var server = event.getServer();
+    private static void race(MinecraftServer server) {
         var chunks = SyncChunkService.INSTANCE;
         var player = server.getPlayerList().getPlayerByName("LocalProbe");
         if (player == null || !chunks.isReady(player) || phase >= 9) return;
@@ -61,14 +56,12 @@ public class ChunkProbe {
         }
     }
 
-    @SubscribeEvent
-    public static void tick(ServerTickEvent.Post event) {
+    public static void tick(MinecraftServer server) {
         if (capturing != null) {
-            race(event);
+            race(server);
             return;
         }
         if (!Boolean.getBoolean("probe.chunks") || phase == 2) return;
-        var server = event.getServer();
         var chunks = SyncChunkService.INSTANCE;
         ServerPlayer owner = server.getPlayerList().getPlayerByName("LocalProbe");
         ServerPlayer guest = server.getPlayerList().getPlayerByName("GuestProbe");
