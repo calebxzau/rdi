@@ -315,8 +315,8 @@ impl HttpPublishApi {
     }
 
     async fn call<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<Option<T>> {
-        let jwt = self.server.jwt().filter(|j| !j.trim().is_empty()).context("必须登录后才能上传整合包")?;
-        let request = request.bearer_auth(jwt.trim()).build()?;
+        let jwt = self.server.current_jwt().await?;
+        let request = request.bearer_auth(&jwt).build()?;
         let put = request.method() == reqwest::Method::PUT;
         let path = request.url().path().to_owned();
         let unreachable = |error: reqwest::Error| {
@@ -325,6 +325,11 @@ impl HttpPublishApi {
         };
         let response = self.server.http.execute(request).await.map_err(unreachable)?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.server.renew_after_401(&jwt).await?;
+            anyhow::bail!("登录已恢复，请重新执行操作");
+        }
+        anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
         tracing::info!(%path, status = status.as_u16(), "服务器请求");
         let bytes = response.bytes().await.map_err(unreachable)?;
         if put && status.as_u16() >= 500 {

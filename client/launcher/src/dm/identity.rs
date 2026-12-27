@@ -1,4 +1,4 @@
-use crate::{api::server::ServerApi, play::room::uuid_of};
+use crate::api::server::ServerApi;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{StatusCode, Url};
@@ -36,10 +36,9 @@ pub(crate) struct Identity {
 // the same cache and issuance functions with its own signed-in client.
 #[allow(dead_code)]
 impl Identity {
-    pub fn new(server: &ServerApi, uid: &str) -> Result<Self> {
-        ensure!(usable_jwt(server).is_some(), LoginExpired);
+    pub fn new(server: &ServerApi) -> Result<Self> {
         Ok(Self {
-            account_id: Uuid::parse_str(&uuid_of(uid)?)?,
+            account_id: server.account_uuid()?,
             origin: format!("{}/", server.dm_base()?),
             server: server.at(&server.base()),
             prefetch_host: None,
@@ -86,6 +85,20 @@ impl Identity {
         self.tickets.invalidate(rejected).await;
     }
 
+    // The game has its own API cache and invalidates on 401. Always obtain a
+    // fresh ticket so its cache never extends an older launcher's lifetime.
+    pub(super) async fn game_ticket(&self, aud: &str, host: Option<Uuid>) -> Result<String> {
+        let audience = match (aud, host) {
+            ("api", None) => Audience::Api,
+            ("tunnel", Some(id)) => Audience::Tunnel(id),
+            ("join", Some(id)) => Audience::Join(id),
+            _ => bail!("DM票据用途或房间不符"),
+        };
+        let ticket = issue(&self.server, audience).await?;
+        check_ticket(&ticket, self.account_id, aud, host)?;
+        Ok(ticket)
+    }
+
     pub async fn tunnel_ticket(&self, host: Uuid) -> Result<String> {
         issue(&self.server, Audience::Tunnel(host)).await
     }
@@ -98,6 +111,10 @@ impl Identity {
 /// A mismatched login must not populate another player's local cache. The
 /// service still authenticates the ticket before returning any world data.
 fn check_account_ticket(ticket: &str, account: Uuid) -> Result<()> {
+    check_ticket(ticket, account, "api", None)
+}
+
+fn check_ticket(ticket: &str, account: Uuid, aud: &str, host: Option<Uuid>) -> Result<()> {
     let (claims, signature) = ticket.split_once('.').context("DM票据格式无效")?;
     ensure!(
         !signature.is_empty() && !signature.contains('.'),
@@ -106,7 +123,7 @@ fn check_account_ticket(ticket: &str, account: Uuid) -> Result<()> {
     let bytes = URL_SAFE_NO_PAD.decode(claims).context("DM票据格式无效")?;
     let payload: Value = serde_json::from_slice(&bytes).context("DM票据格式无效")?;
     ensure!(
-        payload["aud"] == "api" && payload["room"].is_null(),
+        payload["aud"] == aud && payload["room"] == json!(host),
         "DM票据用途不符"
     );
     ensure!(
@@ -200,13 +217,6 @@ impl std::fmt::Display for LoginExpired {
 
 impl std::error::Error for LoginExpired {}
 
-fn usable_jwt(server: &ServerApi) -> Option<&str> {
-    server
-        .jwt()
-        .map(str::trim)
-        .filter(|token| !token.is_empty() && *token != "0")
-}
-
 async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
     #[derive(Deserialize)]
     struct Response {
@@ -215,16 +225,31 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
         data: Option<String>,
     }
 
-    let jwt = usable_jwt(server).ok_or(LoginExpired)?;
     let url = Url::parse(&server.api_url("/player/dm-ticket"))?;
-    let mut response = server
-        .http
-        .post(url.clone())
-        .bearer_auth(jwt)
-        .json(&audience.body())
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
+    let payload = audience.body();
+    let send = |token: String| {
+        server
+            .http
+            .post(url.clone())
+            .bearer_auth(token)
+            .json(&payload)
+            .timeout(Duration::from_secs(10))
+            .send()
+    };
+    let jwt = server.current_jwt().await.map_err(|_| LoginExpired)?;
+    ensure!(!jwt.trim().is_empty() && jwt != "0", LoginExpired);
+    let mut response = send(jwt.clone()).await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        server
+            .renew_after_401(&jwt)
+            .await
+            .map_err(|_| LoginExpired)?;
+        response = send(server.current_jwt().await.map_err(|_| LoginExpired)?).await?;
+    }
+    ensure!(
+        !response.status().is_redirection(),
+        "DM票据签发地址被重定向"
+    );
     ensure!(response.url() == &url, "DM票据签发地址被重定向");
     let status = response.status();
     ensure!(status != StatusCode::UNAUTHORIZED, LoginExpired);
@@ -253,8 +278,7 @@ mod tests {
     use super::*;
     use crate::api::server::tests::mock;
 
-    const FIRST: &str = "66a000000000000000000001";
-    const SECOND: &str = "66a000000000000000000002";
+    const SECOND: &str = "6b36ec80c0804a2bd5000001";
 
     #[tokio::test]
     async fn concurrent_api_calls_share_a_ticket_from_the_startup_account() {
@@ -265,7 +289,7 @@ mod tests {
             None,
         )
         .await;
-        let identity = Identity::new(&server, FIRST).unwrap();
+        let identity = Identity::new(&server).unwrap();
         let (other, second_request) = mock(
             "200 OK",
             Some("application/json"),
@@ -273,15 +297,19 @@ mod tests {
             None,
         )
         .await;
-        let other = ServerApi::with_token(&other.base(), "second-account-token");
-        let next = Identity::new(&other, SECOND).unwrap();
+        let uuid = Uuid::parse_str("01a2ce8b-d541-7345-8abc-5f23ac19105f").unwrap();
+        let other = ServerApi::with_token(&other.base(), "second-account-token")
+            .with_dm_origin(&other.base())
+            .with_identity(SECOND, uuid);
+        let next = Identity::new(&other).unwrap();
         server.switch_base(&other.base());
 
         let (a, b) = tokio::join!(identity.api_ticket(), identity.api_ticket());
         assert_eq!(a.unwrap(), "first");
         assert_eq!(b.unwrap(), "first");
         assert_eq!(next.api_ticket().await.unwrap(), "second");
-        assert_eq!(identity.origin, "http://127.0.0.1:15566/");
+        assert_eq!(identity.origin, format!("{}/", server.dm_base().unwrap()));
+        assert_eq!(next.account_id, uuid);
         assert_ne!(identity.account_id, next.account_id);
         assert!(
             request
@@ -343,7 +371,7 @@ mod tests {
                 None,
             )
             .await;
-            let identity = Identity::new(&server, FIRST).unwrap();
+            let identity = Identity::new(&server).unwrap();
             let ticket = if aud == "tunnel" {
                 identity.tunnel_ticket(host).await
             } else {

@@ -12,7 +12,6 @@ import calebxzhou.rdi.common.model.Host.Companion.getGameModeText
 import calebxzhou.rdi.common.util.ioScope
 import calebxzhou.rdi.common.util.str
 import calebxzhou.rdi.common.util.validateName
-import calebxzhou.rdi.common.util.toUUID
 import calebxzhou.rdi.master.HOSTS_DIR
 import calebxzhou.rdi.master.service.*
 import calebxzhou.rdi.master.service.modpack.ModpackInstallService.installToHost

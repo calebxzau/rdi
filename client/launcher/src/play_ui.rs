@@ -66,7 +66,7 @@ impl PackUi {
             ui.set_action_error(error.to_string().into());
             return;
         }
-        let online = self.api.as_ref().is_some_and(|a| a.has_msid);
+        let online = self.api.as_ref().is_some_and(|a| a.has_msid());
         let mode = match info.last_account_mode.as_deref() {
             Some("Online") if online => "Online",
             _ => "Offline",
@@ -74,7 +74,7 @@ impl PackUi {
         let nickname = info
             .last_offline_name
             .clone()
-            .unwrap_or_else(|| self.api.as_ref().map(|a| a.account_name.clone()).unwrap_or_default());
+            .unwrap_or_else(|| self.api.as_ref().map(|a| a.account_name()).unwrap_or_default());
         self.native_play = Some(NativePlay {
             version_id: version_id.into(),
             name: info.name.clone(),
@@ -155,7 +155,7 @@ impl PackUi {
             ui.set_play_error("请先登录".into());
             return;
         };
-        let Some(msid) = api.msid.clone() else {
+        let Some(msid) = api.msid() else {
             ui.set_play_error("请先在玩家信息里绑定微软账号".into());
             return;
         };
@@ -303,19 +303,13 @@ impl PackUi {
         let data = crate::paths::data_dir();
         let config = data.join("config.toml");
         let server = api.server().clone();
-        let headers_server = server.clone();
         Some(crate::play::Deps {
             sessions: self.play.clone(),
             runtime: self.runtime.clone(),
             install: crate::mc_install::Deps {
                 downloader: crate::download::Downloader { http: api.http.clone() },
                 server_base: Some(server.file_url("")),
-                auth_headers: std::sync::Arc::new(move |url| {
-                    headers_server.auth_headers(url).unwrap_or_else(|error| {
-                        tracing::warn!(%error, "无法生成下载请求头");
-                        Default::default()
-                    })
-                }),
+                auth_server: Some(server.clone()),
                 prefer_mirror: crate::mc_install::config_bool(&config, "preferMcMirror", true),
                 mc_dir: data.join("mc"),
                 java: PathBuf::new(),
@@ -331,8 +325,7 @@ impl PackUi {
     /// deps off the UI thread. Also makes the last room game's end stop the room connection.
     pub fn room_deps(&self, primary: &str) -> Option<impl FnOnce() -> crate::play::room::RoomDeps + Send + 'static> {
         let api = self.api.as_ref()?;
-        let uid = api.uid().ok()?;
-        let account_name = api.account_name.clone();
+        let account_name = api.account_name();
         let install = self.install_deps()?;
         let play = self.play_deps()?;
         let runtime = self.runtime.clone();
@@ -347,7 +340,6 @@ impl PackUi {
             runtime_dir: crate::play::runtime::default_dir(),
             tools: crate::paths::data_dir().join("tools"),
             account_name,
-            uid,
         })
     }
 

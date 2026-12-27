@@ -21,7 +21,7 @@ pub(super) async fn rejoin(
     first: &Value,
 ) -> Result<()> {
     let account = game.account()?;
-    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    let mut identity = Identity::new(account.server())?;
     identity.origin.clone_from(&game.origin);
     if game.origin.starts_with("https://") {
         crate::dm::launch::bind_loopback_tls(&mut identity, &game.cwd)?;
@@ -97,7 +97,7 @@ pub(super) async fn open(root: &Path, games: &Sessions, host: Uuid) -> Result<()
     ensure!(guest.account_id == next.account_id && guest.origin == next.origin);
     ensure!(guest.cwd.canonicalize()? != next.cwd.canonicalize()?);
     let account = next.account()?;
-    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    let mut identity = Identity::new(account.server())?;
     identity.origin.clone_from(&next.origin);
     let elector = identity.clone();
     let (mut lease, mut http, version) =
@@ -172,7 +172,7 @@ pub(super) async fn open(root: &Path, games: &Sessions, host: Uuid) -> Result<()
 /// recovery screen handle ESC. A fresh session set represents a manual relaunch.
 pub(super) async fn cancel(root: &Path, game: &Instance, host: Uuid, base: Version) -> Result<()> {
     let account = game.account()?;
-    let mut identity = Identity::new(account.server(), &account.uid()?)?;
+    let mut identity = Identity::new(account.server())?;
     identity.origin.clone_from(&game.origin);
     registration::offline(identity.clone(), host, base).await?;
     let paths = CachePaths::new(&game.cwd, &game.origin, game.account_id, host)?;

@@ -11,8 +11,6 @@ import calebxzhou.rdi.master.service.modpack.ModpackUploadService.preflight
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.canUploadVersion
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.requireCanUploadVersion
 import calebxzhou.rdi.master.service.modpack.ModpackVersionService.requireUploadAccount
-import com.auth0.jwt.JWT
-import com.auth0.jwt.algorithms.Algorithm
 import com.mongodb.kotlin.client.coroutine.FindFlow
 import com.mongodb.kotlin.client.coroutine.MongoCollection
 import io.ktor.client.request.bearerAuth
@@ -22,9 +20,9 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
+import calebxzau.rdi.server.account.accountJwt
+import calebxzau.rdi.server.account.TestAccountJwt
 import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.routing
@@ -149,8 +147,8 @@ class ModpackServiceUploadAccountTest {
 
     @Test
     fun `upload routes reject missing msid before reading bodies or resolving sessions`() = testApplication {
-        val algorithm = Algorithm.HMAC256("modpack-upload-account-test")
-        val token = JWT.create().withClaim("uid", player._id.toHexString()).sign(algorithm)
+
+        val token = TestAccountJwt.issue(player._id)
         application {
             install(StatusPages) {
                 exception<RequestError> { call, cause ->
@@ -158,12 +156,9 @@ class ModpackServiceUploadAccountTest {
                 }
             }
             install(Authentication) {
-                jwt("test") {
-                    verifier(JWT.require(algorithm).build())
-                    validate { JWTPrincipal(it.payload) }
-                }
+                accountJwt(TestAccountJwt.verifier()) { true }
             }
-            routing { authenticate("test") { modpackRoutes() } }
+            routing { authenticate("auth-jwt") { modpackRoutes() } }
         }
         val endpoints = listOf(
             HttpMethod.Post to "/modpack/upload-sessions",

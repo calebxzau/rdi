@@ -16,7 +16,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Kotlin `Modpack.BriefVo`; the server leaves out fields equal to their defaults.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Brief {
     pub id: String,
@@ -80,8 +80,6 @@ pub struct RoomDeps {
     /// `<data>/tools`: thinning cache and media natives, shared with Compose.
     pub tools: PathBuf,
     pub account_name: String,
-    /// The account's ObjectId.
-    pub uid: String,
 }
 
 pub struct ExpectedPack {
@@ -119,10 +117,10 @@ pub enum RoomOutcome {
     Admitted(Admitted),
 }
 
-/// `ObjectId.toUUID`: the twelve id bytes, then four zero bytes.
+/// Legacy modpack IDs only. Player UUIDs are supplied by the account service.
 pub fn uuid_of(uid: &str) -> Result<String> {
     let uid = uid.trim().to_lowercase();
-    ensure!(uid.len() == 24 && uid.chars().all(|c| c.is_ascii_hexdigit()), "账号信息无效");
+    ensure!(uid.len() == 24 && uid.chars().all(|c| c.is_ascii_hexdigit()), "整合包ID无效");
     let hex = format!("{uid}00000000");
     Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
 }
@@ -243,10 +241,10 @@ pub struct MarkingStart {
 /// game's user with them, so they must be the marking identity: with the RDI account's, the game
 /// saves the copy's `Data.Player` under that account and `check_identity` refuses the copy.
 /// (Kotlin `markingLaunch` passes the RDI account here and has this bug.)
-pub(crate) fn marking_play_identity(uid: &str, account_name: &str, overrides: &LaunchOverrides) -> Result<(String, String)> {
+pub(crate) fn marking_play_identity(uid: uuid::Uuid, account_name: &str, overrides: &LaunchOverrides) -> Result<(String, String)> {
     match &overrides.account {
         Some(account) => Ok((account.uuid.clone(), account.name.clone())),
-        None => Ok((uuid_of(uid)?, account_name.to_owned())),
+        None => Ok((uid.to_string(), account_name.to_owned())),
     }
 }
 
@@ -255,7 +253,7 @@ pub(crate) fn marking_play_identity(uid: &str, account_name: &str, overrides: &L
 pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Admitted> {
     let pack = host_pack(deps, &request.host_id).await?;
     ensure_installed(&pack.state)?;
-    let (uuid, name) = marking_play_identity(&deps.uid, &deps.account_name, &request.overrides)?;
+    let (uuid, name) = marking_play_identity(deps.install.server.account_uuid()?, &deps.account_name, &request.overrides)?;
     let server = deps.install.server.base();
     let play_arg = play_arg(&server, "127.0.0.1:55667", &pack.detail.name, pack.detail.port, &uuid, &name);
     let title = format!("标记要保留的区块 {}", pack.detail.name);
@@ -339,7 +337,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
         crate::pack_install::State::Missing => bail!("请先安装整合包"),
     }
     let pack_id = detail.modpack.id.clone();
-    let uuid = uuid_of(&deps.uid)?;
+    let uuid = deps.install.server.account_uuid()?.to_string();
     if let Some(expected) = &request.expected {
         ensure!(
             detail.id.eq_ignore_ascii_case(host) && detail.pack_ver == version_name,
@@ -546,8 +544,8 @@ pub async fn start_solo(deps: &RoomDeps, request: SoloStart) -> Result<Admitted>
         let m = install::installed(&dir)?.context("请先安装整合包")?;
         return start_revision(deps, request, &m, None).await;
     }
-    let (pack_id, _) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
-    let pack = pack_brief(&deps.install.server, &pack_id).await?;
+    let (pack_id, version) = crate::local_packs::remote_name(&request.version_id).context("请选择RDI整合包")?;
+    let pack = installed_brief(&deps.install.server, &deps.install.versions, &pack_id, &version).await?;
     prepare_solo(deps, request, pack, None, None).await
 }
 
@@ -583,7 +581,7 @@ pub async fn enter_dm(
     }
     let pack_id = dm_pack_id(&host)?;
     let version = host.pack_ver.clone();
-    let pack = pack_brief(api.server(), &pack_id).await?;
+    let pack = installed_brief(api.server(), versions, &pack_id, &version).await?;
     check_dm_play(&pack, &host)?;
     if let Some(expected) = &request.expected {
         expected.check(tasks, &pack_id, &version)?;
@@ -618,6 +616,18 @@ pub(crate) async fn pack_brief(server: &ServerApi, pack_id: &str) -> Result<Brie
     packs.into_iter().find(|pack| pack.id.eq_ignore_ascii_case(pack_id)).context("整合包在服务器不存在")
 }
 
+pub(crate) async fn installed_brief(server: &ServerApi, versions: &Path, id: &str, version: &str) -> Result<Brief> {
+    use crate::pack_install::dm_cache;
+    match pack_brief(server, id).await {
+        Err(error) if dm_cache::unavailable(&error) => {
+            let (versions, id, version) = (versions.to_owned(), id.to_owned(), version.to_owned());
+            let source = dm_cache::source(server)?;
+            tokio::task::spawn_blocking(move || dm_cache::lookup(&versions, &source, &id, &version).map(|p| p.0)).await?
+        }
+        result => result,
+    }
+}
+
 fn check_dm_play(pack: &Brief, host: &Host) -> Result<()> {
     let capabilities = capabilities::for_pack(pack);
     ensure!(capabilities.join, "该整合包的游戏版本或加载器不支持DM房间");
@@ -637,7 +647,7 @@ pub async fn start_dm(deps: &RoomDeps, host: Host, window: (u32, u32), allow_dup
     let pack_id = dm_pack_id(&host)?;
     let version_id = crate::pack_install::version_id(&pack_id, &host.pack_ver);
     ensure!(deps.install.versions.join(&version_id).is_dir(), "请先安装房间所需的整合包版本");
-    let pack = pack_brief(&deps.install.server, &pack_id).await?;
+    let pack = installed_brief(&deps.install.server, &deps.install.versions, &pack_id, &host.pack_ver).await?;
     check_dm_play(&pack, &host)?;
     prepare_solo(deps, SoloStart { version_id, window, allow_duplicate }, pack, Some((host.id, host.name)), None).await
 }
@@ -662,12 +672,37 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     let Some((mc_version, loader)) = supported(&pack) else {
         bail!("暂不支持这个整合包的游戏版本: {} {}", pack.mc_ver, pack.modloader);
     };
-    let uuid = uuid_of(&deps.uid)?;
+    let uuid = deps.install.server.account_uuid()?.to_string();
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
     let active = if manifest.is_none() && kotlin_migration::supported(mc_version, loader) {
         let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
         match server.get::<Version>(&path).await {
-            Ok(version) => version.mods,
+            Ok(version) => {
+                ensure!(version.name == version_name, "整合包版本与请求不匹配");
+                if capabilities::for_pack(&pack).join {
+                    let root = deps.install.versions.join(&request.version_id);
+                    let source = crate::pack_install::dm_cache::source(&server)?;
+                    let (p, v) = (pack.clone(), version_name.clone());
+                    let mods = version.mods.clone();
+                    let result = tokio::task::spawn_blocking(move || crate::pack_install::dm_cache::remember(&root, source, &p, &v, &mods)).await?;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "无法保存DM启动记录");
+                    }
+                }
+                version.mods
+            }
+            Err(error) if capabilities::for_pack(&pack).join && crate::pack_install::dm_cache::unavailable(&error) => {
+                use crate::pack_install::dm_cache;
+                let versions = deps.install.versions.clone();
+                let root = versions.join(&request.version_id);
+                let source = dm_cache::source(&server)?;
+                let (id, version) = (pack_id.clone(), version_name.clone());
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (_, installed) = dm_cache::lookup(&versions, &source, &id, &version)?;
+                    dm_cache::verify_mods(&root, &installed)?;
+                    Ok(installed.launch_mods)
+                }).await??
+            }
             Err(error) if dm_host.is_none() => {
                 crate::pack_install::retired_solo_mods(&deps.install, &pack_id, &version_name)
                     .await.with_context(|| format!("获取整合包版本信息失败，{error}"))?
@@ -935,12 +970,12 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     }
     crate::dm::launch::clear_overrides(&mut jvm, &deps.install.server)?;
     jvm.push(dm_jvm_arg(&deps.install.server)?);
-    let signed_in = deps.install.server.jwt().is_some_and(|jwt| !matches!(jwt.trim(), "" | "0"));
+    let signed_in = deps.install.server.account_uuid().is_ok();
     let dm = signed_in && p.room.is_none() && p.overrides.account.is_none() && capabilities::for_game(p.mc_version, p.loader, true).join;
     ensure!(p.dm_host.is_none() || dm, "加入房间需要已登录的账号和支持DM的游戏");
     let mut dm_identity = None;
     if dm {
-        let mut identity = Identity::new(&deps.install.server, &deps.uid)?;
+        let mut identity = Identity::new(&deps.install.server)?;
         let backend = crate::dm::launch::configure(
             &mut identity, &p.version_dir, mods_dir.join(rdi_update_format::core::FILE),
             p.dm_host.as_ref().map(|(host, _)| *host), &mut jvm,
@@ -974,8 +1009,8 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         Some(account) => account.clone(),
         None => Account {
             name: deps.account_name.clone(),
-            uuid: uuid_of(&deps.uid)?,
-            access_token: deps.install.server.jwt().unwrap_or_default().to_owned(),
+            uuid: deps.install.server.account_uuid()?.to_string(),
+            access_token: "0".into(),
             user_type: "msa".into(),
         },
     };

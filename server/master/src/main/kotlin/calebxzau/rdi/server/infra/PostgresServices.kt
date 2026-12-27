@@ -1,12 +1,10 @@
 package calebxzau.rdi.server.infra
 
-import calebxzau.rdi.server.account.AccountMirrorService
 import calebxzau.rdi.server.account.PgAccountRepo
 import calebxzau.rdi.server.service.baseworld.BaseWorldService
 import calebxzau.rdi.server.service.baseworld.PgBaseWorldRepo
 import calebxzau.rdi.server.service.hostworldimport.HostWorldImportService
 import calebxzhou.rdi.master.CONF
-import calebxzhou.rdi.master.DB
 import calebxzhou.rdi.master.infra.postgres.DatabaseProvider
 import calebxzhou.rdi.master.lgr
 import calebxzhou.rdi.master.service.PlayerService
@@ -35,38 +33,19 @@ fun Application.configurePostgresServices() {
     }
 
     val koin = getKoin()
-    val accountMirrorService = koin.get<AccountMirrorService>()
     val baseWorldService = koin.get<BaseWorldService>()
     val hostWorldImportService = koin.get<HostWorldImportService>()
-    PlayerService.configureAccountMirror(accountMirrorService)
+    PlayerService.configure(databaseProvider, koin.get())
     val worker = launch(Dispatchers.IO) {
-        var recoveryStarted = false
-        var lastScan: kotlin.time.TimeMark? = null
         while (isActive) {
             try {
                 databaseProvider.checkReady()
-                if (!recoveryStarted) {
-                    baseWorldService.startRecovery()
-                    try {
-                        accountMirrorService.ensureQueueIndex()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        lgr.warn(error) { "Account mirror queue will run without a due index" }
-                    }
-                    recoveryStarted = true
-                }
-                accountMirrorService.retryPending(PlayerService::getById)
-                if (lastScan == null || lastScan.elapsedNow().inWholeHours >= 1) {
-                    val summary = accountMirrorService.scan(PlayerService.accountCol.find()).getOrThrow()
-                    lgr.info { "Account mirror full scan $summary" }
-                    lastScan = kotlin.time.TimeSource.Monotonic.markNow()
-                }
-                delay(2000)
+                baseWorldService.startRecovery()
+                break
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                lgr.error(error) { "PostgreSQL or account mirror unavailable, retrying in 15s" }
+                lgr.error(error) { "PostgreSQL unavailable, retrying in 15s" }
                 delay(15000)
             }
         }
@@ -88,6 +67,5 @@ private fun postgresModule(databaseProvider: DatabaseProvider) = module {
     single { PgAccountRepo() }
     single { PgBaseWorldRepo() }
     single { BaseWorldService(get(), get(), accounts = get()) }
-    single { AccountMirrorService(get(), get()) { DB.getCollection("account_mirror_pending") } }
     single { HostWorldImportService() }
 }

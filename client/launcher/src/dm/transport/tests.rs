@@ -40,7 +40,7 @@ fn canonical_origin_and_ticket_issuer_are_independent_of_acceleration() -> Resul
     );
     assert_eq!(
         identity.server.api_url("/player/dm-ticket"),
-        "https://backup.example/api/player/dm-ticket"
+        "https://primary.example:15566/player/dm-ticket"
     );
     assert_eq!(
         route.url("/info")?.as_str(),

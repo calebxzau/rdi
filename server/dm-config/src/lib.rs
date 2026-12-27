@@ -8,7 +8,8 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub database: Database,
+    /// Required by dm-master. Omit from the gateway configuration.
+    pub database: Option<Database>,
     pub master: Master,
     #[serde(default)]
     pub modpack: Modpack,
@@ -224,15 +225,16 @@ impl Settings {
             }),
             "invalid modpack.admins UUID"
         );
-        let db = &s.database;
-        ensure!(
-            !db.host.trim().is_empty()
-                && db.port != 0
-                && !db.name.trim().is_empty()
-                && !db.username.trim().is_empty()
-                && !db.password.is_empty(),
-            "incomplete database settings"
-        );
+        if let Some(db) = &s.database {
+            ensure!(
+                !db.host.trim().is_empty()
+                    && db.port != 0
+                    && !db.name.trim().is_empty()
+                    && !db.username.trim().is_empty()
+                    && !db.password.is_empty(),
+                "incomplete database settings"
+            );
+        }
         ensure!(
             s.master.port != 0
                 && s.gateway.port != 0
@@ -372,9 +374,30 @@ mod tests {
     }
 
     #[test]
+    fn gateway_can_omit_database_but_partial_credentials_are_invalid() {
+        let config = example();
+        let mut gateway = config.clone();
+        gateway.replace_range(
+            gateway.find("[database]").unwrap()..gateway.find("[master]").unwrap(),
+            "",
+        );
+        let settings = Settings::parse(&gateway).unwrap();
+        assert!(settings.database.is_none());
+        assert_eq!(
+            settings.master_url(),
+            Settings::parse(&config).unwrap().master_url()
+        );
+        assert!(Settings::parse(&config.replace("a@b:#%", "")).is_err());
+    }
+
+    #[test]
     fn raw_password_and_paths() {
         assert_eq!(
-            Settings::parse(&example()).unwrap().database.password,
+            Settings::parse(&example())
+                .unwrap()
+                .database
+                .unwrap()
+                .password,
             "a@b:#%"
         );
         assert_eq!(

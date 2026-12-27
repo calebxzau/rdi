@@ -30,7 +30,7 @@ pub struct Deps {
     pub downloader: Downloader,
     /// RDI server base URL for the last-resort library source, and its token for that host only.
     pub server_base: Option<String>,
-    pub auth_headers: std::sync::Arc<dyn Fn(&str) -> reqwest::header::HeaderMap + Send + Sync>,
+    pub auth_server: Option<crate::api::server::ServerApi>,
     pub prefer_mirror: bool,
     /// `<data dir>/mc`.
     pub mc_dir: PathBuf,
@@ -201,7 +201,7 @@ pub async fn download_verified(
     progress: &(dyn Fn(crate::download::Progress) + Sync),
 ) -> Result<()> {
     ensure!(!urls.is_empty(), "{}下载链接为空", target.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
-    let sources: Vec<Source> = urls.iter().map(|u| Source { url: u.clone(), headers: (deps.auth_headers)(u) }).collect();
+    let sources: Vec<Source> = urls.iter().map(|u| Source { url: u.clone(), server: deps.auth_server.clone(), ..Default::default() }).collect();
     let expected = sha1.trim().to_ascii_lowercase();
     let validate = move |path: &Path| -> Result<()> {
         if !expected.is_empty() {

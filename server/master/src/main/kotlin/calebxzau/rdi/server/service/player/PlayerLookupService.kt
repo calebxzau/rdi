@@ -30,7 +30,7 @@ class PlayerLookupService(
         if (uuids.size > MAX_MSID_BATCH) throw ParamError("一次最多查询${MAX_MSID_BATCH}个玩家")
         if (uuids.isEmpty()) return emptyList()
         return findByMsids(uuids.distinct()).mapNotNull { account ->
-            account.msid?.let { SavePlayerMsidMatchVo(it, account._id, account.name) }
+            account.msid?.let { SavePlayerMsidMatchVo(it, account._id, account.name, requireNotNull(account.uuid)) }
         }
     }
 

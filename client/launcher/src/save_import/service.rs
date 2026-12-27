@@ -14,7 +14,7 @@ use rdi_anvilrw::{
     RemapError, SYNC_CHUNKS_RELATIVE_PATH, SaveLoaderDetection, SavePlayerKind, SaveScanResult, SaveSnapshot, SaveSourceLock, SaveUuidRemapper,
     UnhandledFile, parse_sync_chunks, scan_save,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub struct Preparation {
     /// Online players whose Microsoft profile is bound to an RDI account.
     pub msid_matches: HashMap<Uuid, MsidMatchVo>,
     /// RDI players of the save whose accounts still exist.
-    pub existing_rdi_players: HashSet<Uuid>,
+    pub existing_rdi_players: HashMap<Uuid, String>,
 }
 
 /// Everything the owner confirmed; the import task runs from this alone.
@@ -85,15 +85,6 @@ pub fn loader_name(detection: SaveLoaderDetection) -> Result<&'static str> {
     })
 }
 
-/// `UUID.toObjectId`: the first twelve bytes of an ObjectId-derived UUID, whose last four are zero.
-pub fn object_id_of(uuid: Uuid) -> Result<String> {
-    let bytes = uuid.as_bytes();
-    if bytes[12..].iter().any(|b| *b != 0) {
-        bail!("UUID {uuid} is not an ObjectId-derived UUID: trailing bytes must be zero");
-    }
-    Ok(bytes[..12].iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// The scan of the copy and the lookups the mapping step needs (`prepare`).
 pub async fn prepare<A: ImportApi>(api: &A, marking: &MarkingService, record: &MarkingRecord) -> Result<Preparation> {
     let (m, r) = (marking.clone(), record.clone());
@@ -109,7 +100,12 @@ pub async fn prepare<A: ImportApi>(api: &A, marking: &MarkingService, record: &M
     };
     // Keep the scan's actual Data.Player identity for remapping, but show the original owner badge.
     let mut scan = actual;
+    let ids = scan.players.iter().map(|p| p.uuid).collect::<Vec<_>>();
+    let existing_rdi_players = api.existing_accounts(&ids).await?;
     for player in &mut scan.players {
+        if existing_rdi_players.contains_key(&player.uuid) {
+            player.kind = SavePlayerKind::Rdi;
+        }
         player.is_singleplayer_host = Some(player.uuid) == original_owner;
     }
     let online: Vec<Uuid> = scan.players.iter().filter(|p| p.kind == SavePlayerKind::Online).map(|p| p.uuid).collect();
@@ -123,15 +119,12 @@ pub async fn prepare<A: ImportApi>(api: &A, marking: &MarkingService, record: &M
         }
     }
     let mut matches = HashMap::new();
-    for found in api.msid_match(&online).await? {
-        if let Ok(uuid) = Uuid::parse_str(&found.msid) {
-            matches.insert(uuid, found);
+    for batch in online.chunks(64) {
+        for found in api.msid_match(batch).await? {
+            let uuid = Uuid::parse_str(&found.msid).context("正版匹配结果无效")?;
+            anyhow::ensure!(batch.contains(&uuid) && matches.insert(uuid, found).is_none(), "正版匹配结果不一致");
         }
     }
-    let rdi: Vec<Uuid> = scan.players.iter().filter(|p| p.kind == SavePlayerKind::Rdi).map(|p| p.uuid).collect();
-    let ids = rdi.iter().map(|u| object_id_of(*u)).collect::<Result<Vec<_>>>()?;
-    let existing = api.existing_accounts(&ids).await?;
-    let existing_rdi_players = rdi.into_iter().zip(ids).filter(|(_, id)| existing.contains(id)).map(|(u, _)| u).collect();
     Ok(Preparation { scan, mojang_names: names, msid_matches: matches, existing_rdi_players })
 }
 

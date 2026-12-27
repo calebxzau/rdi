@@ -50,7 +50,7 @@ class SavePlayerScannerTest {
             assertEquals(72000L, it.playTimeTicks)
             assertFalse(it.isSingleplayerHost)
         }
-        assertEquals(SavePlayerKind.Rdi, players.getValue(rdi).kind)
+        assertEquals(SavePlayerKind.Unknown, players.getValue(rdi).kind)
         players.getValue(pcl).let {
             assertEquals(SavePlayerKind.Offline, it.kind)
             assertTrue(it.isSingleplayerHost)

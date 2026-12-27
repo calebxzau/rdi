@@ -41,13 +41,34 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
         Ok(None) => crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()),
         _ => None,
     }).collect();
+    let mut cached = HashMap::new();
     let packs: Vec<crate::play::room::Brief> = if ids.is_empty() {
         Vec::new()
     } else {
-        api.post("/modpack/infos", &serde_json::json!(ids)).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "DM房间整合包信息加载失败");
-            Vec::new()
-        })
+        match api.post("/modpack/infos", &serde_json::json!(ids)).await {
+            Ok(packs) => packs,
+            Err(error) if crate::pack_install::dm_cache::unavailable(&error) => {
+                // A V1 publisher outage must not skip the V2 manifest lookup below.
+                let source = crate::pack_install::dm_cache::source(api.server())?;
+                let legacy: Vec<_> = hosts.iter().filter_map(|host| {
+                    if !matches!(host.revision(), Ok(None)) { return None; }
+                    Some((host.id, crate::play::room::dm_pack_id(host).ok()?, host.pack_ver.clone()))
+                }).collect();
+                cached = tokio::task::spawn_blocking(move || {
+                    let versions = crate::local_packs::versions_dir();
+                    legacy.into_iter().filter_map(|(host, id, version)| {
+                        crate::pack_install::dm_cache::lookup(&versions, &source, &id, &version)
+                            .map(|(pack, _)| (host, pack))
+                            .map_err(|error| tracing::warn!(%error, "本机缺少已核验的DM启动记录")).ok()
+                    }).collect()
+                }).await?;
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "DM房间整合包信息加载失败");
+                Vec::new()
+            }
+        }
     };
     let packs: HashMap<_, _> = packs.into_iter().map(|pack| (pack.id.to_ascii_lowercase(), pack)).collect();
     let mut result = Vec::with_capacity(hosts.len());
@@ -55,7 +76,9 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
         let pack = match host.revision() {
             Ok(Some(revision)) => crate::rooms_ui::v2_room_pack(api, &host, revision).await
                 .map_err(|error| tracing::warn!(%error, "DM房间整合包信息加载失败")).ok(),
-            Ok(None) => crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned()),
+            Ok(None) => cached.remove(&host.id).or_else(|| {
+                crate::rooms_ui::uuid_object_id(&host.modpack_id.to_string()).and_then(|id| packs.get(&id).cloned())
+            }),
             Err(error) => {
                 tracing::warn!(%error, "DM房间修订信息无效");
                 None
@@ -66,13 +89,6 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
     Ok(result)
 }
 
-struct Loaded {
-    api: Client,
-    player: PlayerInfo,
-    head: image::RgbaImage,
-    mine: Vec<HostBrief>,
-    packs: Vec<crate::packs::InstalledPack>,
-}
 struct Art {
     owner: Option<image::RgbaImage>,
     heads: Vec<image::RgbaImage>,
@@ -96,7 +112,7 @@ enum ArtJob {
     People(ArtSource),
 }
 enum Event {
-    Loaded(u64, Result<Loaded>),
+    DmPlayers(u64, u64, Result<HashMap<uuid::Uuid, String>>),
     DmHosts(u64, u64, Result<DmHosts>),
     Started(Result<serde_json::Value>),
     /// J4c: a room's pack is not ready; `Ok(run)` is a running install, `Err(prompt)` the dialog data.
@@ -355,6 +371,7 @@ pub struct App {
     hosts: Hosts,
     dm_hosts: DmHosts,
     dm_list_failed: bool,
+    dm_players: HashMap<uuid::Uuid, String>,
     packs: Vec<crate::packs::InstalledPack>,
     api: Option<Client>,
     /// The signed-in session, also while the menu is still loading and `api` is empty.
@@ -379,7 +396,6 @@ pub struct App {
     people: PeopleCache,
     jobs: HashMap<String, JoinHandle<()>>,
     page_job: Option<JoinHandle<()>>,
-    login_job: Option<JoinHandle<()>>,
     poll_job: Option<JoinHandle<()>>,
     next_online_poll: Option<Instant>,
     mine_job: Option<JoinHandle<()>>,
@@ -463,6 +479,7 @@ impl App {
             hosts: Hosts::default(),
             dm_hosts: Vec::new(),
             dm_list_failed: false,
+            dm_players: HashMap::new(),
             packs: vec![],
             api: None,
             session: None,
@@ -486,7 +503,6 @@ impl App {
             people: lru::LruCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap()),
             jobs: HashMap::new(),
             page_job: None,
-            login_job: None,
             poll_job: None,
             next_online_poll: None,
             mine_job: None,
@@ -800,6 +816,9 @@ impl App {
         self.hosts = Hosts::default();
         self.dm_hosts.clear();
         self.dm_list_failed = false;
+        self.dm_players.clear();
+        self.heads = HeadCache::default();
+        ui.set_host_notice("".into());
         self.host_list_rows.clear();
         ui.set_page_error("".into());
         ui.set_loading_more(false);
@@ -839,7 +858,6 @@ impl App {
             j.abort();
         }
         for job in [
-            &mut self.login_job,
             &mut self.page_job,
             &mut self.poll_job,
             &mut self.mine_job,
@@ -879,6 +897,8 @@ impl App {
         self.hosts = Hosts::default();
         self.dm_hosts.clear();
         self.dm_list_failed = false;
+        self.dm_players.clear();
+        self.heads = HeadCache::default();
         self.packs.clear();
         self.pack_ui.borrow_mut().connect(None);
         self.api = None;
@@ -887,41 +907,34 @@ impl App {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        ui.set_loading(true);
+        ui.set_loading(false);
         ui.set_error("".into());
         ui.set_page_error("".into());
+        ui.set_host_notice("".into());
         ui.set_loading_more(false);
         self.host_list_rows.clear();
         for model in &self.tiles {
             model.clear();
         }
-        let tx = self.tx.clone();
-        let epoch = self.epoch;
-        let heads = self.heads.clone();
-        self.login_job = Some(self.runtime.spawn(async move {
-            let result = async {
-                let uid = api.uid()?;
-                let player: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
-                let mine = api.get("/host/my").await?;
-                let packs = Vec::new();
-                let head = match heads.get(&api, &uid).await {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!(error=?e,"Account head fallback");
-                        images::steve()?
-                    }
-                };
-                Ok(Loaded {
-                    api,
-                    player,
-                    head,
-                    mine,
-                    packs,
-                })
-            }
-            .await;
-            let _ = tx.send(Event::Loaded(epoch, result));
+        // The signed-in profile already contains everything needed to show the menu.
+        ui.set_player_name(api.account_name().as_str().into());
+        ui.set_player_head(self.fallback.clone());
+        self.api = Some(api.clone());
+        self.pack_ui.borrow_mut().connect(Some(api.clone()));
+        self.fetch_mine(false);
+        let (server, endpoint) = (api.server().clone(), crate::route::Endpoint::new(&self.config.server));
+        self.runtime.spawn(async move {
+            let _ = crate::route::refresh(&server, &endpoint).await;
+        });
+        let (tx, epoch) = (self.tx.clone(), self.epoch);
+        self.appearance_job = Some(self.runtime.spawn(async move {
+            let result = images::background_appearance(&api.http, api.server().profile().cloth).await;
+            let _ = tx.send(Event::Appearance(epoch, result));
         }));
+        self.refresh();
+        if ui.get_host_list_near_end() {
+            self.load_page();
+        }
     }
     fn pack_version(&self, id: &str) -> String {
         self.packs
@@ -943,7 +956,7 @@ impl App {
                 art: ArtSource {
                     id: host.id.to_string(),
                     url: pack.as_ref().and_then(|pack| pack.icon.clone()),
-                    owner: crate::rooms_ui::uuid_object_id(&host.creator_id.to_string()),
+                    owner: self.dm_players.get(&host.creator_id).cloned(),
                     heads: Vec::new(),
                 },
                 status: host.state.indicator(),
@@ -1426,6 +1439,10 @@ impl App {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
+        let expired = self.session.as_ref().is_some_and(|api| api.server().reauth_required());
+        if ui.get_session_expired() != expired {
+            ui.set_session_expired(expired);
+        }
         crate::closing::refresh_prompt(&ui, &self.pack_ui.borrow().play);
         // Served before anything that waits for focus: the agent works while the player looks away.
         let requests = self.mcp_ui.borrow().take_requests();
@@ -1536,56 +1553,17 @@ impl App {
                         }
                     }
                 }
-                Event::Loaded(epoch, result) if epoch == self.epoch => {
-                    self.login_job = None;
-                    ui.set_loading(false);
+                Event::DmPlayers(epoch, seq, result) if epoch == self.epoch && seq == self.mine_seq => {
                     match result {
-                        Ok(data) => {
-                            ui.set_error("".into());
-                            if self.player_enabled() && !self.crowd_enabled() {
-                                let http = data.api.http.clone();
-                                let cloth = data.player.cloth;
-                                let tx = self.tx.clone();
-                                let epoch = self.epoch;
-                                self.appearance_job = Some(self.runtime.spawn(async move {
-                                    let result = images::background_appearance(&http, cloth).await;
-                                    let _ = tx.send(Event::Appearance(epoch, result));
-                                }));
-                            }
-                            ui.set_player_name(data.player.name.into());
-                            ui.set_player_head(images::to_slint(&data.head));
-                            self.hosts.merge(data.mine);
-                            self.mine_refresh.sent(Instant::now());
-                            self.packs = data.packs;
-                            self.api = Some(data.api.clone());
-                            self.fetch_mine(false);
-                            self.pack_ui.borrow_mut().connect(Some(data.api.clone()));
-                            // J5b B3: the node entry at sign-in; a failure keeps the current route.
-                            let (server, endpoint) = (data.api.server().clone(), crate::route::Endpoint::new(&self.config.server));
-                            self.runtime.spawn(async move {
-                                let _ = crate::route::refresh(&server, &endpoint).await;
-                            });
-                            if ui.get_host_list_visible() {
-                                self.refresh();
-                            }
-                            if ui.get_host_list_near_end() {
-                                self.load_page();
-                            }
-                            tracing::info!(
-                                hosts = self.hosts.items.len(),
-                                modpacks = self.packs.len(),
-                                "Menu data loaded"
-                            );
+                        Ok(ids) if ids != self.dm_players => {
+                            self.dm_players = ids;
                             dirty = true;
                         }
-                        Err(error) => {
-                            tracing::error!(error=?error,"Menu login/load failed");
-                            ui.set_error(format!("{error:#}").into());
-                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "DM房间创建者查询失败"),
                     }
                 }
-                Event::Appearance(epoch, result)
-                    if epoch == self.epoch && self.player_enabled() =>
+                Event::Appearance(epoch, result) if epoch == self.epoch =>
                 {
                     self.appearance_job = None;
                     match result {
@@ -1595,7 +1573,12 @@ impl App {
                                 cape = appearance.cape.is_some(),
                                 "Account player appearance ready"
                             );
-                            self.player_appearance = Some(appearance);
+                            if let Ok(head) = images::head(&appearance.skin.pixels) {
+                                ui.set_player_head(images::to_slint(&head));
+                            }
+                            if self.player_enabled() && !self.crowd_enabled() {
+                                self.player_appearance = Some(appearance);
+                            }
                             ui.window().request_redraw();
                         }
                         Err(error) => {
@@ -1672,7 +1655,22 @@ impl App {
                     let changed_availability = self.dm_list_failed != result.is_err();
                     self.dm_list_failed = result.is_err();
                     match result {
-                        Ok(hosts) => {
+                        Ok(mut hosts) => {
+                            if let Some(api) = self.api.clone() {
+                                let creators: Vec<_> = hosts.iter().map(|(host, _)| host.creator_id).collect();
+                                let tx = self.tx.clone();
+                                self.runtime.spawn(async move {
+                                    let result = api.player_ids(creators).await;
+                                    let _ = tx.send(Event::DmPlayers(epoch, seq, result));
+                                });
+                            }
+                            for (host, pack) in &mut hosts {
+                                if pack.is_none() {
+                                    *pack = self.dm_hosts.iter()
+                                        .find(|(old, _)| old.modpack_id == host.modpack_id)
+                                        .and_then(|(_, cached)| cached.clone());
+                                }
+                            }
                             if changed_availability {
                                 tracing::info!("DM房间列表已恢复");
                             }
@@ -1689,6 +1687,7 @@ impl App {
                 }
                 Event::Mine { epoch, seq, reset, result } if epoch == self.epoch && seq == self.mine_seq => {
                     self.mine_job = None;
+                    ui.set_host_notice(if result.is_ok() { "".into() } else { "旧房间暂时不可用".into() });
                     match result {
                         Ok(mine) if !reset => {
                             if self.hosts.replace_mine(mine) {
@@ -1844,7 +1843,6 @@ impl Drop for App {
             job.abort();
         }
         for j in [
-            &self.login_job,
             &self.page_job,
             &self.poll_job,
             &self.appearance_job,

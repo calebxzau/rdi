@@ -34,7 +34,7 @@ pub use remapper::{
 pub use scanner::{
     DualIdentity, DualIdentityKeep, NameHint, NameHintSource, SaveMarkingPlayer, SavePlayer,
     SavePlayerKind, SavePlayerPosition, SaveScanResult, build_identity_mapping, classify,
-    find_dual_identities, is_rdi_uuid, marking_players, offline_uuid, prepare_marking_identity,
+    find_dual_identities, marking_players, offline_uuid, prepare_marking_identity,
     scan_save,
 };
 pub use snapshot::{FileState, SESSION_LOCK, SaveSnapshot, SaveSourceLock};

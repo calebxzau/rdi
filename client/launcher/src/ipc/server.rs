@@ -19,6 +19,7 @@ const FEATURES: &[&str] = &[
     "screenshot.v1",
     "dm.v1",
     "dm.session.v1",
+    "dm.ticket.v1",
 ];
 
 #[derive(Deserialize)]
@@ -213,7 +214,8 @@ async fn handshake(mut stream: TcpStream, registry: Weak<Registry>) -> Result<()
     let features: Vec<_> = FEATURES
         .iter()
         .copied()
-        .filter(|feature| *feature != "dm.session.v1" || (has_handler && hello.features.iter().any(|f| f == "dm.v1")))
+        .filter(|feature| !matches!(*feature, "dm.session.v1" | "dm.ticket.v1") || (has_handler && hello.features.iter().any(|f| f == "dm.v1")))
+        .filter(|feature| *feature != "dm.ticket.v1" || hello.features.iter().any(|f| f == "dm.session.v1"))
         .filter(|feature| hello.features.iter().any(|offered| offered == feature))
         .collect();
     ensure!(features.contains(&"lifecycle.v1"), "missing IPC lifecycle support");

@@ -33,13 +33,21 @@ async fn run() -> Result<()> {
         return dm_master::db::PgHostRepo::migrate(&url).await;
     }
     let maintenance = args.next_if(|a| matches!(a.as_str(), "modpack-backup" | "modpack-verify"));
-    let Some(path) = dm_config::config_path(args)? else {
+    let mut args: Vec<_> = args.collect();
+    let secrets = if let Some(pos) = args.iter().position(|a| a == "--secrets") {
+        anyhow::ensure!(pos + 1 < args.len(), "--secrets requires a path");
+        args.remove(pos);
+        Some(PathBuf::from(args.remove(pos)))
+    } else {
+        None
+    };
+    let Some(path) = dm_config::config_path(args.into_iter())? else {
         println!(
-            "dm-master [modpack-backup|modpack-verify] [--config PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL)"
+            "dm-master [--config PATH] [--secrets PATH] (default config.toml) or dm-master migrate (DM_MIGRATION_URL) or dm-master <modpack-backup|modpack-verify> [--config PATH]"
         );
         return Ok(());
     };
-    let mut config = tokio::task::spawn_blocking(move || {
+    let config = tokio::task::spawn_blocking(move || {
         Config::from_settings(dm_config::Settings::load(&path)?)
     })
     .await??;
@@ -47,9 +55,10 @@ async fn run() -> Result<()> {
         return modpack_maintenance(config, &command).await;
     }
     let listen = config.http_listen;
-    let tls = match config.tls.take() {
+    let tls = match &config.tls {
         None => None,
         Some((cert, key)) => {
+            #[allow(deprecated)] // This crate intentionally uses the ring provider.
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .map_err(|_| anyhow::anyhow!("TLS provider already configured"))?;
@@ -60,7 +69,10 @@ async fn run() -> Result<()> {
             )
         }
     };
-    let state = AppState::new(config).await?;
+    let mut state = AppState::new(config).await?;
+    if let Some(path) = secrets {
+        state.enable_accounts(&path).await?;
+    }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -135,7 +147,10 @@ fn init_logging() -> Result<WorkerGuard> {
         .build(&dir)
         .with_context(|| format!("failed to open log directory {}", dir.display()))?;
     let (file, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // IMAP transport tracing contains raw messages and authentication commands.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive("async_imap=off".parse()?);
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer())

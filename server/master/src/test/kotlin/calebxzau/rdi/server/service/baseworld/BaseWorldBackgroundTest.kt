@@ -12,6 +12,8 @@ import calebxzhou.rdi.common.model.Task2
 import calebxzhou.rdi.common.model.Task2Context
 import calebxzhou.rdi.master.infra.postgres.DatabaseProvider
 import io.ktor.utils.io.ByteReadChannel
+import calebxzau.rdi.server.account.PgAccountRepo
+import calebxzhou.rdi.common.model.RAccount
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -39,6 +41,10 @@ import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 
 class BaseWorldBackgroundTest {
+    private val accounts = mockk<PgAccountRepo>().also { repo ->
+        every { repo.findById(any()) } returns RAccount.DEFAULT
+    }
+
     @Test
     fun `validation semaphore admits two worlds and then the third`() = runTest {
         val root = Files.createTempDirectory("base-world-background-capacity").toFile()
@@ -297,6 +303,7 @@ class BaseWorldBackgroundTest {
 
                 val processingScheduler = Scheduler()
                 val processingService = BaseWorldService(
+                    accounts = accounts,
                     database = processingFixture.database,
                     repository = processingFixture.repository,
                     uploads = BaseWorldUploadStore(processingRoot, partSize = 11),
@@ -334,6 +341,7 @@ class BaseWorldBackgroundTest {
 
             val recoveredScheduler = Scheduler()
             val recovered = BaseWorldService(
+                accounts = accounts,
                 database = fixture.database,
                 repository = fixture.repository,
                 uploads = BaseWorldUploadStore(root, partSize = 11),
@@ -370,6 +378,7 @@ class BaseWorldBackgroundTest {
 
             val recoveredScheduler = Scheduler()
             val recovered = BaseWorldService(
+                accounts = accounts,
                 database = fixture.database,
                 repository = fixture.repository,
                 uploads = BaseWorldUploadStore(root, partSize = 11),
@@ -510,6 +519,7 @@ class BaseWorldBackgroundTest {
             firstArg<JdbcTransaction.() -> Any?>().invoke(mockk(relaxed = true))
         }
         fun createService() = BaseWorldService(
+            accounts = accounts,
             database = database,
             repository = repository,
             uploads = BaseWorldUploadStore(root, partSize = 11),
@@ -528,6 +538,7 @@ class BaseWorldBackgroundTest {
             { root.resolve("base-worlds").resolve(it.id.toString()) },
         ) { scheduler, mail, customNotifier ->
             BaseWorldService(
+                accounts = accounts,
                 database = database,
                 repository = repository,
                 uploads = BaseWorldUploadStore(root, partSize = 11),
@@ -563,6 +574,7 @@ class BaseWorldBackgroundTest {
         }
         return MultiWorldFixture(
             service = BaseWorldService(
+                accounts = accounts,
                 database = database,
                 repository = repository,
                 uploads = BaseWorldUploadStore(root, partSize = 11),

@@ -48,6 +48,7 @@ impl std::error::Error for ValidationFailure {}
 pub struct Source {
     pub url: String,
     pub headers: HeaderMap,
+    pub server: Option<crate::api::server::ServerApi>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Progress {
@@ -190,8 +191,8 @@ impl Downloader {
     ) -> Result<LimitedResponse> {
         let _global = TRANSFERS.acquire().await?;
         let _permit = host_limit(&source.url).acquire_owned().await?;
-        let mut request = self
-            .http
+        let http = source.server.as_ref().map_or(&self.http, |server| &server.http);
+        let mut request = http
             .request(method, &source.url)
             .headers(source.headers.clone())
             .header("Accept-Encoding", "identity")
@@ -205,10 +206,26 @@ impl Downloader {
         if let Some(v) = if_range {
             request = request.header("If-Range", v);
         }
+        let jwt = if let Some(server) = &source.server {
+            let jwt = server.download_jwt(&source.url).await?;
+            if let Some(jwt) = &jwt {
+                request = request.bearer_auth(jwt);
+            }
+            jwt
+        } else {
+            None
+        };
         let response = request.send().await.map_err(|_| {
             download_policy::failure(&source.url, true, None);
             std::io::Error::other("下载连接失败")
         })?;
+        if let (Some(server), Some(jwt)) = (&source.server, jwt) {
+            anyhow::ensure!(!response.status().is_redirection(), "服务器拒绝重定向");
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                server.renew_after_401(&jwt).await?;
+                anyhow::bail!("登录已恢复，请重试下载");
+            }
+        }
         if response.status() == 403
             && response
                 .headers()

@@ -38,6 +38,7 @@ fn source(item: &Item, url: String) -> Result<Source> {
     );
     Ok(Source {
         url,
+        server: None,
         headers: Default::default(),
     })
 }

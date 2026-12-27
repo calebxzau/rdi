@@ -28,6 +28,15 @@ struct Attach {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GameTicket {
+    account_id: Uuid,
+    origin: String,
+    aud: String,
+    host_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Detach {
     dm_session_id: Uuid,
 }
@@ -507,8 +516,43 @@ impl Session {
         !state.closed && state.current.as_ref().is_some_and(|b| !b.leaving)
     }
 
+    // Joining and listing hosts can require a ticket before dm.attach. The
+    // process-bound IPC link is already authenticated at that point.
+    async fn ticket(&self, request: GameTicket) -> Result<Value> {
+        self.verify_identity(request.account_id, &request.origin)?;
+        if let Some(host) = request.host_id {
+            ensure!(!host.is_nil(), "房间标识无效");
+            if let Some(expected) = self.identity.prefetch_host {
+                ensure!(host == expected, "房间与启动时不符");
+            }
+        }
+        let check = || -> Result<Option<Uuid>> {
+            let state = self.state.lock().unwrap();
+            ensure!(!state.closed && !state.paused, "游戏通信已中断");
+            if let Some(binding) = state.current.as_ref() {
+                ensure!(!binding.leaving, "房间会话已切换");
+                if let (Some(host), Some(expected)) = (request.host_id, binding.request.host_id) {
+                    ensure!(host == expected, "房间与当前会话不符");
+                }
+            }
+            Ok(state.current.as_ref().map(|b| b.request.dm_session_id))
+        };
+        let binding = check()?;
+        let result = self
+            .identity
+            .game_ticket(&request.aud, request.host_id)
+            .await;
+        ensure!(binding == check()?, "取票期间房间已切换");
+        match result {
+            Ok(ticket) => Ok(json!({"ticket":ticket})),
+            Err(e) if e.is::<super::identity::LoginExpired>() => Ok(json!({"loginExpired":true})),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn control(&self, method: &str, body: &[u8]) -> Result<Value> {
         match method {
+            "dm.ticket" => self.ticket(serde_json::from_slice(body)?).await,
             "dm.attach" => self.attach(serde_json::from_slice(body)?),
             "dm.detach" => {
                 self.detach(serde_json::from_slice::<Detach>(body)?.dm_session_id)
@@ -793,7 +837,7 @@ mod tests {
 
     fn session() -> Arc<Session> {
         let server = ServerApi::with_token("http://127.0.0.1:65331", "test-token");
-        let account = Identity::new(&server, "66a000000000000000000001").unwrap();
+        let account = Identity::new(&server).unwrap();
         Arc::new(Session::new(
             account,
             capabilities::for_game("1.21.1", "neoforge", true),
@@ -802,6 +846,43 @@ mod tests {
 
     async fn call(dm: &Session, method: &str, body: &Value) -> Result<Value> {
         dm.control(method, &serde_json::to_vec(body)?).await
+    }
+
+    #[tokio::test]
+    async fn ticket_uses_only_the_launch_identity_and_origin() -> Result<()> {
+        use crate::api::server::tests::mock;
+        let uuid = Uuid::now_v7();
+        let value = crate::dm::prefetch::tests::ticket(uuid, "test");
+        let body = json!({"code":0, "data":value}).to_string();
+        let (api, request) = mock("200 OK", Some("application/json"), &body, None).await;
+        let api = api.with_identity("6b36ec80c0804a2bd5000001", uuid);
+        let account = Identity::new(&api)?;
+        let payload = json!({"accountId":uuid,"origin":account.origin,"aud":"api"});
+        let dm = Session::new(account, capabilities::for_game("1.21.1", "neoforge", true));
+        for (key, wrong) in [
+            ("accountId", json!(Uuid::now_v7())),
+            ("origin", json!("https://example.invalid/")),
+            ("hostId", json!(Uuid::now_v7())),
+            ("aud", json!("join")),
+            ("jwt", json!("forbidden")),
+        ] {
+            let mut bad = payload.clone();
+            bad[key] = wrong;
+            assert!(call(&dm, "dm.ticket", &bad).await.is_err());
+        }
+        assert_eq!(
+            call(&dm, "dm.ticket", &payload).await?,
+            json!({"ticket":value})
+        );
+        assert!(
+            request
+                .await?
+                .to_lowercase()
+                .contains("authorization: bearer fake-token")
+        );
+        dm.close();
+        assert!(call(&dm, "dm.ticket", &payload).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

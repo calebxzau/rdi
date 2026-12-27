@@ -71,11 +71,15 @@ class RMcSessionService : MinecraftSessionService {
     override fun fetchProfile(profileId: UUID, requireSecure: Boolean): ProfileResult? {
         try {
             val url = HttpAuthenticationService.constantURL(
-                RDI.IHQ_URL + "/session/minecraft/profile/" + UndashedUuid.toString(profileId)
+                RDI.getAccountServiceUrl() + "/session/minecraft/profile/" + UndashedUuid.toString(profileId)
             )
             val response = client.get<MinecraftProfilePropertiesResponse>(url, MinecraftProfilePropertiesResponse::class.java)
-            if (response == null) {
-                LGR.debug("NO PROFILE {} ", profileId)
+            // A DM-only endpoint can return a JSON error envelope with HTTP 200.
+            // Authlib deserializes it into a record with null fields.
+            if (response == null || response.id() != profileId || response.name().isNullOrBlank() ||
+                response.properties() == null
+            ) {
+                LGR.warn("No matching Minecraft profile for {}", profileId)
                 return null
             }
             val profile = response.toProfile()

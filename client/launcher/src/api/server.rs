@@ -1,4 +1,6 @@
 //! Direct server access. Never expose response bodies or authentication headers in diagnostics.
+mod auth;
+pub(crate) use auth::INVALID_PASSWORD;
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -10,7 +12,11 @@ pub struct ServerApi {
     pub http: Client,
     primary: String,
     base: Base,
-    jwt: Option<String>,
+    auth: std::sync::Arc<auth::Auth>,
+    dm_origin: String,
+    // The local game fixture runs a separate per-player ticket stub.
+    #[cfg(test)]
+    pub(crate) test_game_origin: Option<String>,
     dm_list_enabled: bool,
     pub(super) dm_routes: super::dm_route::Routes,
 }
@@ -33,6 +39,12 @@ pub struct Session {
     pub account: Value,
 }
 impl Session {
+    pub fn uuid(&self) -> Result<uuid::Uuid> {
+        let value = self.account["uuid"].as_str().context("服务器数据格式不兼容")?;
+        let uuid = uuid::Uuid::parse_str(value).context("账号UUID格式错误")?;
+        anyhow::ensure!(!uuid.is_nil() && uuid.to_string() == value, "账号UUID格式错误");
+        Ok(uuid)
+    }
     pub fn uid(&self) -> Result<&str> {
         self.account["_id"].as_str().context("服务器数据格式不兼容")
     }
@@ -129,66 +141,132 @@ pub(crate) fn http_client_with_redirects(directory: &Path, redirect: reqwest::re
     };
     client(config.proxy.as_ref(), redirect)
 }
+const PRIMARY: &str = "https://rdi.calebxzhou.cn:65331";
+const DM_PRIMARY: &str = "https://rdi.calebxzhou.cn:15566";
+
+fn direct_origin(value: &str) -> Result<String> {
+    let url = reqwest::Url::parse(value).context("服务器地址无效")?;
+    let local = url.host_str() == Some("localhost") || url.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    });
+    anyhow::ensure!(
+        (url.scheme() == "https" || (local && url.scheme() == "http"))
+        && url.username().is_empty() && url.password().is_none()
+        && url.query().is_none() && url.fragment().is_none() && url.path() == "/"
+        && url.port() != Some(0), "服务器地址无效，必须使用HTTPS或本机回环地址"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
 impl ServerApi {
     pub fn new(base: String) -> Result<Self> {
         Self::from_dir(base, &crate::paths::data_dir())
     }
     pub fn from_dir(base: String, directory: &Path) -> Result<Self> {
+        let primary = direct_origin(&base)?;
+        let dm_origin = match std::env::var("RDI_DM_SERVER") {
+            Ok(value) => direct_origin(&value)?,
+            Err(std::env::VarError::NotPresent) if primary == PRIMARY => DM_PRIMARY.into(),
+            Err(std::env::VarError::NotPresent) => {
+                let mut url = reqwest::Url::parse(&primary)?;
+                url.set_port(Some(15566)).map_err(|_| anyhow::anyhow!("DM服务器地址无效"))?;
+                direct_origin(url.as_str())?
+            }
+            Err(_) => bail!("RDI_DM_SERVER格式错误"),
+        };
         Ok(Self {
-            http: http_client(directory)?,
-            primary: base.trim_end_matches('/').to_owned(),
-            base: base.into(),
-            jwt: None,
+            http: http_client_with_redirects(directory, reqwest::redirect::Policy::none())?,
+            primary: primary.clone(),
+            base: primary.into(),
+            auth: Default::default(),
+            dm_origin,
+            #[cfg(test)]
+            test_game_origin: None,
             dm_list_enabled: true,
             dm_routes: Default::default(),
         })
     }
-    /// A token-holding API for tests against a local server.
+
+    pub fn store(&self) -> crate::credentials::Store {
+        crate::credentials::Store::current(format!("{}|{}", self.primary, self.dm_origin))
+    }
+
+    pub fn import_legacy(&self) -> Result<()> {
+        let path = crate::paths::data_dir().join("local_credentials.json");
+        if path.try_exists()? {
+            anyhow::ensure!(self.primary == PRIMARY && self.dm_origin == DM_PRIMARY,
+                "历史账号缺少服务环境信息，请在原服务环境中导入");
+            self.store().import_legacy(&path)?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn with_token(base: &str, jwt: &str) -> Self {
-        Self {
-            http: Client::new(),
+        let mut url = reqwest::Url::parse(base).unwrap();
+        url.set_port(Some(15566)).unwrap();
+        let mut server = Self {
+            http: client(None, reqwest::redirect::Policy::none()).unwrap(),
             primary: base.trim_end_matches('/').to_owned(),
             base: base.to_owned().into(),
-            jwt: Some(jwt.into()),
+            auth: Default::default(),
+            dm_origin: url.origin().ascii_serialization(),
+            test_game_origin: None,
             dm_list_enabled: true,
             dm_routes: Default::default(),
-        }
+        };
+        server.set_test_token(jwt);
+        server
     }
+    #[cfg(test)]
+    pub fn with_dm_origin(mut self, origin: &str) -> Self {
+        self.dm_origin = direct_origin(origin).unwrap();
+        self
+    }
+
     /// The current server address, such as `https://rdi.calebxzhou.cn:65331`.
     pub fn base(&self) -> String {
         self.base.to_string()
     }
     /// DM storage and local world identity must survive game node switches.
     pub fn dm_base(&self) -> Result<String> {
-        let url = reqwest::Url::parse(&self.primary)?;
-        let host = url.host_str().context("RDI服务器地址缺少主机名")?;
-        Ok(format!("{}://{host}:15566", url.scheme()))
+        #[cfg(test)]
+        if let Some(origin) = &self.test_game_origin {
+            return Ok(origin.clone());
+        }
+        Ok(self.dm_origin.clone())
     }
-    /// The primary server sets this flag at login for the current session.
+    /// The authentication service sets this flag at login for the current session.
     pub fn dm_list_enabled(&self) -> bool {
         self.dm_list_enabled
     }
     /// Moves every clone of this API to another address; requests already sent keep theirs.
     pub fn switch_base(&self, base: &str) {
         let base = base.trim_end_matches('/');
+        if !cfg!(test) && base != self.primary && !(self.primary == PRIMARY && base == "https://bkrdi.calebxzhou.cn:443") {
+            tracing::warn!("忽略未经授权的备用服务器地址");
+            return;
+        }
         let mut current = self.base.0.write().unwrap();
         if *current != base {
             tracing::info!(from = %*current, to = %base, "切换服务器地址");
             *current = base.to_owned();
         }
     }
-    /// A copy at another address with its own, unshared address (the node lookup always asks
-    /// the primary server, whatever address requests currently use).
+    /// Use an independent address for node discovery. Only the configured primary is trusted.
     pub fn at(&self, base: &str) -> Self {
+        let base = if cfg!(test) || base.trim_end_matches('/') == self.primary { base } else { &self.primary };
         Self { base: base.to_owned().into(), ..self.clone() }
     }
-    /// The login token; a room game uses it as its access token, as Kotlin's `loggedAccount.jwt`.
-    pub fn jwt(&self) -> Option<&str> {
-        self.jwt.as_deref()
-    }
-    /// JSON requests and SSE follow the current API route.
     pub fn api_url(&self, path: &str) -> String {
+        if (path.starts_with("/player/") && path != "/player/crash-report")
+            || path.starts_with("/receipt/")
+            || path.starts_with("/session/minecraft/profile/")
+            || path.starts_with("/mc-profile/")
+            || path.starts_with("/minecraft/profile/")
+        {
+            return format!("{}{path}", self.dm_origin);
+        }
         format!("{}{path}", self.base)
     }
     /// RDI file transfers always use the configured primary, including local test servers.
@@ -212,71 +290,40 @@ impl ServerApi {
             .timeout(Duration::from_secs(600))
     }
 
-    /// Download sources also include third-party mirrors. Only the primary gets the token.
-    pub fn auth_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
+    pub async fn current_auth_headers(&self, url: &str) -> Result<reqwest::header::HeaderMap> {
         let mut headers = reqwest::header::HeaderMap::new();
-        if url.starts_with(&format!("{}/", self.primary))
-            && let Some(jwt) = self.jwt.as_deref().filter(|j| !j.trim().is_empty())
-        {
+        if let Some(jwt) = self.download_jwt(url).await? {
             let mut value: reqwest::header::HeaderValue = format!("Bearer {jwt}").parse()?;
             value.set_sensitive(true);
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
         Ok(headers)
     }
-    async fn send(&self, request: reqwest::RequestBuilder, path: &str) -> Result<Value> {
-        let response = request.send().await.map_err(connection_error)?;
-        let status = response.status();
-        tracing::info!(path, status = status.as_u16(), "服务器请求");
-        decode(response).await
+
+    pub async fn download_jwt(&self, url: &str) -> Result<Option<String>> {
+        if url.starts_with(&format!("{}/", self.primary)) && self.account_uuid().is_ok() {
+            return Ok(Some(self.current_jwt().await?));
+        }
+        Ok(None)
     }
-    pub async fn login(&mut self, usr: &str, pwd: &str, spec: Option<Value>) -> Result<Session> {
-        anyhow::ensure!(
-            !usr.trim().is_empty() && !pwd.trim().is_empty(),
-            "未填写完整"
-        );
-        let mut body = json!({"usr":usr,"pwd":pwd});
-        if let Some(spec) = spec {
-            body["spec"] = json!(spec.to_string());
-        }
-        let response = self
-            .http
-            .post(self.api_url("/player/login"))
-            .json(&body)
-            .send()
-            .await
-            .map_err(connection_error)?;
-        tracing::info!(
-            path = "/player/login",
-            status = response.status().as_u16(),
-            "服务器请求"
-        );
-        let jwt = response
-            .headers()
-            .get("jwt")
-            .and_then(|h| h.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        // Older servers omit the header. Only an explicit false pauses automatic listing.
-        let dm_list_enabled = response.headers().get("X-RDI-DM-List-Enabled")
-            .is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"false"));
-        let envelope = decode(response).await?;
-        let account = envelope
-            .get("data")
-            .filter(|v| !v.is_null())
-            .context(message(&envelope))?
-            .clone();
-        for key in ["_id", "qq", "name", "pwd"] {
-            anyhow::ensure!(account[key].is_string(), "服务器数据格式不兼容");
-        }
-        let id = account["_id"].as_str().unwrap_or_default();
-        anyhow::ensure!(
-            id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "服务器数据格式不兼容"
-        );
-        self.jwt = Some(jwt.context("登录凭据缺失")?);
-        self.dm_list_enabled = dm_list_enabled;
-        Ok(Session { account })
+
+    async fn send(&self, request: reqwest::RequestBuilder, path: &str, authenticated: bool, retry_read: bool) -> Result<Value> {
+        let response = if authenticated {
+            let jwt = self.current_jwt().await?;
+            let retry = if retry_read { request.try_clone() } else { None };
+            let response = request.bearer_auth(&jwt).send().await.map_err(connection_error)?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                self.renew_after_401(&jwt).await?;
+                let request = retry.context("登录已恢复，请重新执行操作")?;
+                self.authorize(request).await?.send().await.map_err(connection_error)?
+            } else {
+                response
+            }
+        } else {
+            request.send().await.map_err(connection_error)?
+        };
+        tracing::info!(path, status = response.status().as_u16(), "服务器请求");
+        decode(response).await
     }
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.get_query(path, &[]).await
@@ -286,16 +333,8 @@ impl ServerApi {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let jwt = self.jwt.as_deref().context("请先登录")?;
-        let envelope = self
-            .send(
-                self.http
-                    .get(self.api_url(path))
-                    .query(query)
-                    .bearer_auth(jwt),
-                path,
-            )
-            .await?;
+        let request = self.http.get(self.api_url(path)).query(query);
+        let envelope = self.send(request, path, true, true).await?;
         let data = match envelope.get("data").filter(|v| !v.is_null()) {
             Some(data) => data.clone(),
             None if path == "/host/my" || path.starts_with("/host/list/") => json!([]),
@@ -343,13 +382,10 @@ impl ServerApi {
         authenticated: bool,
     ) -> Result<T> {
         let mut request = self.http.request(method, self.api_url(path));
-        if authenticated {
-            request = request.bearer_auth(self.jwt.as_deref().context("请先登录")?);
-        }
         if let Some(body) = body {
             request = request.json(body);
         }
-        let envelope = self.send(request, path).await?;
+        let envelope = self.send(request, path, authenticated, path == "/player/dm-ticket").await?;
         match envelope.get("data").filter(|v| !v.is_null()) {
             Some(data) => serde_json::from_value(data.clone())
                 .map_err(|_| anyhow::anyhow!("服务器数据格式不兼容")),
@@ -358,8 +394,9 @@ impl ServerApi {
     }
 }
 fn connection_error(error: reqwest::Error) -> anyhow::Error {
-    tracing::warn!(error = %error.without_url(), "服务器连接失败");
-    anyhow::anyhow!("无法连接服务器 请检查网络连接")
+    let error = error.without_url();
+    tracing::warn!(%error, "服务器连接失败");
+    anyhow::Error::new(error).context("无法连接服务器 请检查网络连接")
 }
 fn message(envelope: &Value) -> String {
     envelope["msg"]
@@ -369,6 +406,7 @@ fn message(envelope: &Value) -> String {
 }
 async fn decode(response: Response) -> Result<Value> {
     let status = response.status();
+    anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -470,14 +508,7 @@ pub(crate) mod tests {
             request
         });
         (
-            ServerApi {
-                http: client(None, Default::default()).unwrap(),
-                primary: base.trim_end_matches('/').to_owned(),
-                base: base.into(),
-                jwt: Some("fake-token".into()),
-                dm_list_enabled: true,
-                dm_routes: Default::default(),
-            },
+            ServerApi { dm_origin: base.clone(), ..ServerApi::with_token(&base, "fake-token") },
             task,
         )
     }
@@ -520,7 +551,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn core_manifest_and_authenticated_download_use_primary() -> Result<()> {
+    async fn core_manifest_and_anonymous_download_use_primary() -> Result<()> {
         use crate::{content_store::Store, download::Downloader, play::core, test_dir::TestDir};
         let root = TestDir::new("core-routes");
         let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -533,12 +564,12 @@ pub(crate) mod tests {
         let manifest = json!({"schema":1,"slug":slug,"encoding":"zstd","file":"rdi-core.jar",
             "sha1":rdi_update_format::sha1_hex(raw),"size":raw.len(),"compressedSha1":digest,"compressedSize":blob.len()}).to_string();
         api.clone().switch_base("http://127.0.0.1:1");
-        assert!(api.auth_headers(&format!("{base}.example/x"))?.is_empty());
+        assert!(api.current_auth_headers(&format!("{base}.example/x")).await?.is_empty());
         let files = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = primary.accept().await.unwrap();
                 let request = read_request(&mut socket).await.to_lowercase();
-                assert!(request.contains("authorization: bearer fake-token"));
+                assert!(!request.contains("authorization:"));
                 let is_manifest = request.contains(&format!(" /update/mc/{slug}/manifest "));
                 assert!(is_manifest || request.contains(&format!(" /update/mc/blob/{digest} ")));
                 let body = if is_manifest { manifest.as_bytes() } else { &blob };
@@ -649,14 +680,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let api = ServerApi {
-            http: client(None, Default::default()).unwrap(),
-            primary: format!("http://{addr}"),
-            base: format!("http://{addr}").into(),
-            jwt: Some("fake".into()),
-            dm_list_enabled: true,
-            dm_routes: Default::default(),
-        };
+        let api = ServerApi::with_token(&format!("http://{addr}"), "fake");
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),
             "无法连接服务器 请检查网络连接"
@@ -664,14 +688,14 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn dm_list_switch_is_read_at_login_and_defaults_to_enabled() {
-        let body = r#"{"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家","pwd":"fake-server"}}"#;
+        let body = login_response();
         for (header, enabled) in [
             ("", true),
             ("X-RDI-DM-List-Enabled: true\r\n", true),
             ("X-RDI-DM-List-Enabled: false\r\n", false),
             ("X-RDI-DM-List-Enabled: unknown\r\n", true),
         ] {
-            let (mut api, task) = mock_with_headers("200 OK", Some("application/json"), body, Some("fake-jwt"), header).await;
+            let (mut api, task) = mock_with_headers("200 OK", Some("application/json"), &body, Some("fake-jwt"), header).await;
             let dm_base = api.dm_base().unwrap();
             api.login("typed", "fake-typed", None).await.unwrap();
             task.await.unwrap();
@@ -682,8 +706,29 @@ pub(crate) mod tests {
         }
     }
 
+    fn login_response() -> String {
+        json!({"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家",
+            "uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f",
+            "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+3600}}).to_string()
+    }
+    #[test]
+    fn authentication_is_direct_and_does_not_follow_the_game_node() {
+        let api = ServerApi::with_token("https://primary.example:65331", "test")
+            .with_dm_origin("http://127.0.0.1:23456");
+        api.switch_base("https://backup.example:443");
+        for path in ["/player/login", "/player/dm-ticket", "/player/profile", "/receipt/test"] {
+            assert_eq!(api.api_url(path), format!("http://127.0.0.1:23456{path}"));
+        }
+        assert_eq!(api.api_url("/player/crash-report"), "https://backup.example:443/player/crash-report");
+        for value in ["http://example.test", "https://user@example.test", "https://example.test/auth",
+            "https://example.test/?q", "https://example.test/#bad"] {
+            assert!(direct_origin(value).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn login_contract() {
+        let good = login_response();
         for (body, jwt, expected) in [
             (r#"{"code":0,"msg":"无账号"}"#, Some("fake"), Some("无账号")),
             (
@@ -692,12 +737,12 @@ pub(crate) mod tests {
                 Some("服务器数据格式不兼容"),
             ),
             (
-                r#"{"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家","pwd":"fake-server"}}"#,
+                good.as_str(),
                 None,
                 Some("登录凭据缺失"),
             ),
             (
-                r#"{"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家","pwd":"fake-server"}}"#,
+                good.as_str(),
                 Some("fake-jwt"),
                 None,
             ),
@@ -710,11 +755,16 @@ pub(crate) mod tests {
                 Some(expected) => assert_eq!(result.err().unwrap().to_string(), expected),
                 None => {
                     let session = result.unwrap();
-                    assert_eq!(session.account["pwd"], "fake-server");
+                    assert!(session.account.get("pwd").is_none());
                 }
             }
             let request = task.await.unwrap();
             assert!(request.starts_with("POST /player/login "));
+            let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["pwd"], "fake-typed");
+            assert_eq!(body["spec"], r#"{"model":"test"}"#);
+            assert_eq!(body["loginId"].as_str().unwrap().parse::<uuid::Uuid>().unwrap().get_version_num(), 7);
+            assert!(body.get("renew").is_none());
         }
     }
     #[tokio::test]
@@ -768,18 +818,8 @@ pub(crate) mod tests {
             let (_socket, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
-        let api = ServerApi {
-            http: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_millis(30))
-                .build()
-                .unwrap(),
-            primary: base.trim_end_matches('/').to_owned(),
-            base: base.into(),
-            jwt: Some("fake".into()),
-            dm_list_enabled: true,
-            dm_routes: Default::default(),
-        };
+        let mut api = ServerApi::with_token(&base, "fake");
+        api.http = Client::builder().no_proxy().timeout(Duration::from_millis(30)).build().unwrap();
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),
             "无法连接服务器 请检查网络连接"
@@ -834,7 +874,7 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&bytes[..n]).into_owned()
         });
         // The address never resolves, so only a proxied request can reach the listener.
-        let api = ServerApi::from_dir("http://rdi.invalid".into(), &dir).unwrap();
+        let api = ServerApi::from_dir("https://rdi.invalid".into(), &dir).unwrap();
         let response = api.http.get("http://rdi.invalid/x").send().await.unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert!(task.await.unwrap().starts_with("GET http://rdi.invalid/x "));

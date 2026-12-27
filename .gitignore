@@ -23,5 +23,7 @@ __pycache__/
 /.rdi-deploy.key
 
 /server/dm-*/config.toml
+/server/dm-*/gateway.toml
+/server/dm-*/secrets.toml
 /server/dm-config/target/
 /server/dm-*/dm.env

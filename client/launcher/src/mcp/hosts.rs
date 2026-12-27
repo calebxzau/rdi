@@ -81,7 +81,7 @@ async fn traditional_get_host(context: &Context, id: &str) -> Result<Value> {
     let account = tools::signed_in(context).await?;
     let detail = requests::detail(account.api.server(), id).await.context("获取房间信息失败")?;
     let uid = account.api.uid()?;
-    let me = Me { id: &uid, is_dav: account.api.is_dav };
+    let me = Me { id: &uid, is_dav: account.api.is_dav() };
     let role = if detail.owner_id == uid {
         Role::Owner
     } else {
@@ -172,7 +172,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
     let check = match host {
         HostId::Traditional(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
         HostId::Dm(id) => {
-            let (host, pack) = dm_pack(&kit.api, id).await?;
+            let (host, pack) = dm_pack(&kit.api, &deps.versions, id).await?;
             ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
             if let Some(r) = host.revision()? {
                 ensure!(!include_extras && update == pack_install::Update::default(), "DM修订不支持迁移单人存档或替换其他版本");
@@ -292,19 +292,19 @@ async fn dm_list(api: &Client) -> Result<Value> {
     Ok(json!({"hosts": rows, "warnings": warnings}))
 }
 
-async fn dm_pack(api: &Client, id: Uuid) -> Result<(dm::Host, Brief)> {
+async fn dm_pack(api: &Client, versions: &std::path::Path, id: Uuid) -> Result<(dm::Host, Brief)> {
     let host = api.dm_host(id).await.context("获取DM房间信息失败")?;
     ensure!(host.id == id, "DM房间编号与请求不符");
     let pack_id = room::dm_pack_id(&host)?;
     let pack = if let Some(r) = host.revision()? {
         room::v2_brief(&modpack_v2::manifest(api, r, Some(host.id)).await?)
-    } else { room::pack_brief(api.server(), &pack_id).await? };
+    } else { room::installed_brief(api.server(), versions, &pack_id, &host.pack_ver).await? };
     Ok((host, pack))
 }
 
 async fn dm_detail(context: &Context, id: Uuid) -> Result<Value> {
     let account = tools::signed_in(context).await?;
-    let (host, pack) = dm_pack(&account.api, id).await?;
+    let (host, pack) = dm_pack(&account.api, &context.versions, id).await?;
     let state = if let Some(r) = host.revision()? {
         if let Some(task) = context.tasks.active(&dm_task(r)) { pack_install::State::Installing(task) }
         else if instances::installed(&instances::select(&context.versions,r,true)?)?.is_some_and(|m| m.revision==r) {pack_install::State::Installed}

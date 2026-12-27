@@ -8,7 +8,7 @@ fn deps(root: &Path, os: &str) -> Deps {
     Deps {
         downloader: Downloader { http: reqwest::Client::new() },
         server_base: None,
-        auth_headers: std::sync::Arc::new(|_| Default::default()),
+        auth_server: None,
         prefer_mirror: false,
         mc_dir: root.join("mc"),
         java: "java".into(),

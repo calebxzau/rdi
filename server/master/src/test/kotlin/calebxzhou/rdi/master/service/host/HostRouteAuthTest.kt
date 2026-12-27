@@ -1,7 +1,5 @@
 package calebxzhou.rdi.master.service.host
 
-import com.auth0.jwt.JWT
-import com.auth0.jwt.algorithms.Algorithm
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.get
@@ -9,9 +7,9 @@ import io.ktor.client.request.post
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
+import calebxzau.rdi.server.account.accountJwt
+import calebxzau.rdi.server.account.TestAccountJwt
 import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.jwt.JWTPrincipal
-import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.response.respond
 import io.ktor.server.routing.routing
@@ -35,10 +33,7 @@ class HostRouteAuthTest {
             install(WebSockets)
             install(SSE)
             install(Authentication) {
-                jwt("auth-jwt") {
-                    verifier(JWT.require(Algorithm.HMAC256("test")).build())
-                    validate { JWTPrincipal(it.payload) }
-                }
+                accountJwt(TestAccountJwt.verifier()) { true }
             }
             install(StatusPages) {
                 exception<Throwable> { call, _ -> call.respond(HttpStatusCode.BadRequest) }

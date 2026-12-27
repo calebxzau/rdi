@@ -1,7 +1,6 @@
 use super::tools::{Context, HostId, parse_host_id, signed_in, string_arg};
 use crate::{
     api::{Client, dm},
-    play::room::uuid_of,
     rooms::{
         model::{Friend, HostDetail, Member, Role},
         permissions::{self, Me, Pane},
@@ -37,7 +36,7 @@ fn qq(arguments: &Value) -> Result<&str> {
 }
 
 fn player(friend: Friend) -> Result<Value> {
-    Ok(json!({"name": friend.name, "player_id": friend.id, "dm_player_id": uuid_of(&friend.id)?}))
+    Ok(json!({"name": friend.name, "player_id": friend.id, "dm_player_id": friend.uuid}))
 }
 
 pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Value> {
@@ -102,7 +101,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
 
 async fn require_manager(api: &Client, id: &str) -> Result<HostDetail> {
     let host = requests::detail(api.server(), id).await?;
-    let me = Me { id: &api.uid()?, is_dav: api.is_dav };
+    let me = Me { id: &api.uid()?, is_dav: api.is_dav() };
     ensure!(permissions::can_manage(&host, me), "Only the host owner or an admin can do this.");
     Ok(host)
 }
@@ -135,9 +134,12 @@ fn dm_member(member: dm::Member) -> Value {
     json!({"player_id": member.id, "name": member.name, "role": role})
 }
 
-fn dm_player_id(id: &str) -> Result<Uuid> {
+async fn dm_player_id(api: &Client, id: &str) -> Result<Uuid> {
     if id.len() == 24 {
-        return Ok(Uuid::parse_str(&uuid_of(id)?)?);
+        ensure!(id.bytes().all(|b| b.is_ascii_hexdigit()), "Expected a player ObjectId.");
+        let id = id.to_ascii_lowercase();
+        let profiles: Vec<Friend> = api.get_query("/player/infos", &[("ids", id.clone())]).await?;
+        return profiles.into_iter().find(|p| p.id == id).map(|p| p.uuid).context("Player not found.");
     }
     Uuid::parse_str(id).context("Expected a DM player UUID or a player ObjectId.")
 }
@@ -150,13 +152,13 @@ async fn remove(api: &Client, host: HostId<'_>, player_id: &str) -> Result<()> {
             ensure!(target.len() == 24 && target.bytes().all(|b| b.is_ascii_hexdigit()), "Expected a player ObjectId.");
             let host = require_manager(api, id).await?;
             let members = requests::members(api.server(), id).await?;
-            check_kick(&host, &members, Me { id: &uid, is_dav: api.is_dav }, &target)?;
+            check_kick(&host, &members, Me { id: &uid, is_dav: api.is_dav() }, &target)?;
             requests::kick(api.server(), id, &target).await
         }
         HostId::Dm(id) => {
-            let target = dm_player_id(player_id)?;
+            let target = dm_player_id(api, player_id).await?;
             // DM's DELETE route also lets a member leave by supplying their own UUID.
-            ensure!(target != dm_player_id(&uid)?, "You cannot remove yourself.");
+            ensure!(target != api.account_uuid()?, "You cannot remove yourself.");
             let host = require_owner(api, id).await?;
             ensure!(target != host.creator_id, "You cannot remove the host owner.");
             let members = api.dm_members(id).await?;
@@ -201,16 +203,20 @@ pub(super) fn render(name: &str, value: &Value) -> String {
 mod tests {
     use super::*;
 
-    const ID: &str = "66a000000000000000000002";
-    const UUID: &str = "66a00000-0000-0000-0000-000200000000";
+    const ID: &str = "6b36ec80c0804a2bd5000001";
+    const UUID: &str = "01a2ce8b-d541-7345-8abc-5f23ac19105f";
 
-    #[test]
-    fn lookup_and_dm_member_table_ids_work_for_removal() {
-        let profile = player(Friend { id: ID.into(), name: "Player".into() }).unwrap();
+    #[tokio::test]
+    async fn lookup_and_dm_member_table_ids_work_for_removal() {
+        let body = json!({"code":0,"data":[{"id":ID,"uuid":UUID,"name":"Player"}]}).to_string();
+        let (server, request) = crate::api::server::tests::mock("200 OK", Some("application/json"), &body, None).await;
+        let api = Client::for_test(server, "66a000000000000000000001", "Me");
+        let profile = player(Friend { id: ID.into(), uuid: UUID.parse().unwrap(), name: "Player".into() }).unwrap();
         assert_eq!(profile["player_id"], ID);
         assert_eq!(profile["dm_player_id"], UUID);
-        let id = dm_player_id(ID).unwrap();
-        assert_eq!(id, dm_player_id(UUID).unwrap());
+        let id = dm_player_id(&api, ID).await.unwrap();
+        assert!(request.await.unwrap().starts_with(&format!("GET /player/infos?ids={ID} ")));
+        assert_eq!(id, dm_player_id(&api, UUID).await.unwrap());
         let member = dm_member(dm::Member {
             id, name: "Player".into(), role: dm::Role::Member, skin: "private".into(), is_slim: false,
         });
@@ -218,7 +224,7 @@ mod tests {
         assert!(table.contains("player_id | name | role"));
         assert!(table.contains(&format!("{UUID} | Player | MEMBER")));
         assert!(!table.contains("private"));
-        assert!(dm_player_id("../member").is_err());
+        assert!(dm_player_id(&api, "../member").await.is_err());
     }
 
     #[test]

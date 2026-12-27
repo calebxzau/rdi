@@ -1,0 +1,25 @@
+[package]
+name = "rdi-account-store"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+migration = ["dep:mongodb", "dep:tokio", "dep:futures-util"]
+
+[[bin]]
+name = "account-migration"
+path = "src/main.rs"
+required-features = ["migration"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bson = "2"
+hex = "0.4"
+ring = "0.17"
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "json"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+mongodb = { version = "3", optional = true }
+futures-util = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["macros","rt-multi-thread"], optional = true }

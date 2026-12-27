@@ -2,7 +2,6 @@ package calebxzhou.rdi.common.model
 
 import calebxzhou.rdi.common.UNKNOWN_PLAYER_ID
 import calebxzhou.rdi.common.UUIDSerializer
-import calebxzhou.rdi.common.util.toUUID
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -26,6 +25,9 @@ data class RAccount(
     val inviter: ObjectId?=null,
     val allowUploadModpack: Boolean? = null,
     var cloth: Cloth = Cloth(),
+    // Historical MongoDB documents have no UUID. Only the importer can derive it.
+    @Serializable(with = UUIDSerializer::class)
+    val uuid: UUID? = null,
 ) {
     @Transient
     var jwt: String? = null
@@ -58,7 +60,9 @@ data class RAccount(
         @Contextual
         val id: ObjectId,
         val name: String,
-        val cloth: Cloth
+        val cloth: Cloth,
+        @Serializable(with = UUIDSerializer::class)
+        val uuid: UUID? = null,
     )
     companion object {
         val DEFAULT = RAccount(UNKNOWN_PLAYER_ID, "未知", "123456", "12345", 0)
@@ -82,8 +86,7 @@ data class RAccount(
 
     }
 
-    val uuid get() = _id.toUUID()
-    val dto get() = Dto(_id, name, cloth)
+    val dto get() = Dto(_id, name, cloth, uuid)
     val hasMsid get() = msid != null
 }
 val RAccount.isDav get() = name == "davickk"

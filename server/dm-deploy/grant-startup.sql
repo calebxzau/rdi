@@ -5,7 +5,7 @@ GRANT USAGE, CREATE ON SCHEMA public TO rdi_dm;
 GRANT REFERENCES (id) ON public.account TO rdi_dm;
 GRANT SELECT (id, name, qq, skin, is_slim) ON public.account TO rdi_dm;
 
--- The view owner reads the binding. DM only receives a boolean.
+-- Pack queries read the binding flag through the same view before and after account migration.
 CREATE OR REPLACE VIEW public.modpack_upload_eligibility AS
     SELECT id, msid IS NOT NULL AS has_msid FROM public.account;
 GRANT SELECT ON public.modpack_upload_eligibility TO rdi_dm;
@@ -25,12 +25,28 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'rdi_dm must own the existing DM tables and _sqlx_migrations';
     END IF;
-    IF has_column_privilege('rdi_dm', 'public.account', 'pwd', 'SELECT')
+    IF has_table_privilege('rdi_dm', 'public.account', 'DELETE,TRUNCATE,TRIGGER')
+       OR has_column_privilege('rdi_dm', 'public.account', 'id', 'UPDATE')
+       OR pg_has_role('rdi_dm', (SELECT relowner FROM pg_class WHERE oid = 'public.account'::regclass), 'MEMBER')
+    THEN
+        RAISE EXCEPTION 'rdi_dm must not own, delete or reassign accounts';
+    END IF;
+
+    -- Only account-migration grants account writes. Reapplying this script must
+    -- also work after cutover, when the same login runs both services.
+    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'public.account'::regclass
+               AND attname = 'legacy_oid' AND NOT attisdropped) THEN
+        IF has_column_privilege('rdi_dm', 'public.account', 'legacy_oid', 'UPDATE')
+           OR has_any_column_privilege('rdi_dm', 'public.account_crypto_meta', 'INSERT,UPDATE')
+           OR has_table_privilege('rdi_dm', 'public.account_crypto_meta', 'DELETE,TRUNCATE,TRIGGER')
+        THEN
+            RAISE EXCEPTION 'rdi_dm must not modify account identifiers or key metadata';
+        END IF;
+    ELSIF has_column_privilege('rdi_dm', 'public.account', 'pwd', 'SELECT')
        OR has_column_privilege('rdi_dm', 'public.account', 'msid', 'SELECT')
        OR has_any_column_privilege('rdi_dm', 'public.account', 'INSERT,UPDATE')
-       OR has_table_privilege('rdi_dm', 'public.account', 'DELETE,TRUNCATE')
     THEN
-        RAISE EXCEPTION 'rdi_dm has excessive account privileges, check role memberships and PUBLIC grants';
+        RAISE EXCEPTION 'rdi_dm must only read public account fields before migration';
     END IF;
 END $$;
 COMMIT;

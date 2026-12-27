@@ -16,7 +16,6 @@ import calebxzhou.rdi.master.infra.postgres.DatabaseProvider
 import calebxzhou.rdi.master.service.MailService
 import calebxzhou.rdi.master.service.ServerTaskManager
 import calebxzhou.rdi.master.service.modpack.ModpackServiceKernel
-import calebxzhou.rdi.common.util.toObjectId
 import calebxzau.rdi.server.service.upload.ChunkedUploadService
 import calebxzau.rdi.server.account.PgAccountRepo
 import calebxzhou.rdi.common.util.validateModpackName
@@ -61,11 +60,13 @@ class BaseWorldService(
         ServerTaskManager.submit(task, dedupeKey, autoStart = false)
     },
     private val taskStarter: (String) -> Unit = ServerTaskManager::start,
+    private val accounts: PgAccountRepo = PgAccountRepo(),
     private val notifier: suspend (UUID, String, String) -> Unit = { receiver, title, content ->
-        MailService.sendSystemMail(receiver.toObjectId().getOrThrow(), title, content)
+        val recipient = database.transaction { accounts.findById(receiver) }
+            ?: throw RequestError("玩家不存在")
+        MailService.sendSystemMail(recipient._id, title, content)
     },
     private val taskCanceller: suspend (String) -> Unit = { runId -> ServerTaskManager.cancelAndJoin(runId) },
-    private val accounts: PgAccountRepo = PgAccountRepo(),
     validationConcurrency: Int = 2,
     internal val restoreQueuedForRecovery: suspend (UUID, UUID, UUID) -> Unit = { ownerId, worldId, uploadId ->
         uploads.restoreQueued(ownerId, worldId, uploadId)
@@ -120,10 +121,7 @@ class BaseWorldService(
                     Files.createFile(marker.toPath())
                     createdMarker = true
                     val created = database.transaction {
-                        if (!accounts.lock(ownerId)) throw RequestError("玩家不存在")
-                        if(!owner.isDav){
-                            if (repository.countByOwner(ownerId) >= 3) throw RequestError("每位玩家最多拥有3个地图模板")
-                        }
+                        checkCreator(ownerId, owner)
                         repository.create(id, ownerId, name, levelType, generatorSettings, size)
                     }
                     inserted = true
@@ -141,10 +139,15 @@ class BaseWorldService(
             }
         }
         database.transaction {
-            if (!accounts.lock(ownerId)) throw RequestError("玩家不存在")
-            if (!owner.isDav && repository.countByOwner(ownerId) >= 3) throw RequestError("每位玩家最多拥有3个地图模板")
+            checkCreator(ownerId, owner)
             repository.create(ownerId, name, levelType, generatorSettings, size)
         }
+    }
+
+    private fun checkCreator(ownerId: UUID, owner: RAccount) {
+        val account = accounts.lockForBaseWorldCreate(ownerId) ?: throw RequestError("玩家不存在")
+        if (account._id != owner._id) throw RequestError("玩家身份不一致")
+        if (!account.isDav && repository.countByOwner(ownerId) >= 3) throw RequestError("每位玩家最多拥有3个地图模板")
     }
 
     suspend fun findById(ownerId: UUID, id: UUID): Result<BaseWorld?> = resultOf {
@@ -442,7 +445,7 @@ class BaseWorldService(
         if (current.status != BaseWorldUploadStatus.Uploading) return@resultOf current
         withWorldLock(worldId) {
             val lockedWorld = requireWorld(ownerId, worldId)
-            ownerId.toObjectId().getOrThrow()
+            if (database.transaction { accounts.findById(ownerId) } == null) throw RequestError("玩家不存在")
             val lockedSession = uploads.statusFast(ownerId, worldId, uploadId)
             if (lockedSession.status != BaseWorldUploadStatus.Uploading) return@withWorldLock lockedSession
             val session = uploads.acceptForCompletion(ownerId, worldId, uploadId)

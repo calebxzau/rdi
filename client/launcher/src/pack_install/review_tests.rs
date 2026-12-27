@@ -474,7 +474,7 @@ fn guarded_host_start_checks_version_account_task_and_lease_before_post() {
             install: crate::mc_install::Deps {
                 downloader: e.deps.store.downloader.clone(),
                 server_base: None,
-                auth_headers: Arc::new(|_| Default::default()),
+                auth_server: None,
                 prefer_mirror: false,
                 mc_dir: e.data.join("mc"),
                 java: Default::default(),
@@ -489,7 +489,6 @@ fn guarded_host_start_checks_version_account_task_and_lease_before_post() {
         runtime_dir: e.data.join("runtime"),
         tools: e.data.join("tools"),
         account_name: "player".into(),
-        uid: PACK.into(),
     };
     let attempt = |version: &str, task: &str, cancelled: bool| {
         let cancel = Cancellation::default();
@@ -683,7 +682,7 @@ fn stopped_host_keeps_version_until_post_returns() {
             install: crate::mc_install::Deps {
                 downloader: e.deps.store.downloader.clone(),
                 server_base: None,
-                auth_headers: Arc::new(|_| Default::default()),
+                auth_server: None,
                 prefer_mirror: false,
                 mc_dir: e.data.join("mc"),
                 java: Default::default(),
@@ -698,7 +697,6 @@ fn stopped_host_keeps_version_until_post_returns() {
         runtime_dir: e.data.join("runtime"),
         tools: e.data.join("tools"),
         account_name: "player".into(),
-        uid: PACK.into(),
     };
     let v = version_id(PACK, "A");
     let root = e.deps.versions.join(&v);

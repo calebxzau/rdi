@@ -41,7 +41,18 @@ data class SaveScanResult(
     /** `data/rdi_sync_chunks.dat`, or null when the save has none. */
     val syncChunks: List<SaveSyncChunk>?,
     val totalBytes: Long,
-)
+) {
+    /** Apply a successful account lookup to the full scan, including players with offline or online hints. */
+    fun withConfirmedAccounts(confirmedAccounts: Set<UUID>): SaveScanResult = copy(
+        players = players.map { player ->
+            if (player.uuid in confirmedAccounts) {
+                player.copy(kind = SavePlayerKind.Rdi, verifiedName = null)
+            } else {
+                player
+            }
+        },
+    )
+}
 
 /**
  * Finds the players of a save and the facts the import prechecks need. Pure file I/O: no network
@@ -167,11 +178,8 @@ class SavePlayerScanner {
         private val JSON_NAME = Regex(""""name"\s*:\s*"((?:[^"\\]|\\.)*)"""")
         private val JSON_UUID = Regex(""""uuid"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"""")
 
-        /** RDI identities are ObjectId-derived: 12 id bytes followed by 4 zero bytes. */
-        fun isRdiUuid(uuid: UUID): Boolean = (uuid.leastSignificantBits and 0xffffffffL) == 0L
-
+        /** Offline scan hints cannot establish account ownership. */
         fun classify(uuid: UUID): SavePlayerKind = when {
-            isRdiUuid(uuid) -> SavePlayerKind.Rdi
             uuid.version() == 4 -> SavePlayerKind.Online
             uuid.version() == 3 -> SavePlayerKind.Offline
             else -> SavePlayerKind.Unknown

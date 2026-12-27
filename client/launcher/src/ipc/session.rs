@@ -410,7 +410,9 @@ impl Session {
         let Some(handler) = self.0.handler.clone() else {
             return state.reject(req_id, "METHOD_NOT_FOUND", "Unknown launcher method");
         };
-        if method.starts_with("dm.") && (!self.supports("dm.v1") || (method != "dm.inspect" && !self.supports("dm.session.v1"))) {
+        if method.starts_with("dm.") && (!self.supports("dm.v1")
+            || (method != "dm.inspect" && !self.supports("dm.session.v1"))
+            || (method == "dm.ticket" && !self.supports("dm.ticket.v1"))) {
             return state.reject(req_id, "METHOD_NOT_FOUND", "DM method not negotiated");
         }
         if !self.0.status.borrow().responsive {

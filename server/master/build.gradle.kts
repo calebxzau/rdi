@@ -54,7 +54,6 @@ dependencies {
     implementation(libs.bundles.docker.java)
     implementation(libs.commons.compress)
     implementation(libs.bouncycastle.bcpkix)
-    implementation(libs.jakarta.mail)
     implementation(libs.ip2region)
     implementation(libs.zstd.jni)
     implementation(libs.koin.core)
@@ -114,6 +113,9 @@ tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin"
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    val accountFixture = layout.projectDirectory.file("../../common/account-vectors/jwt.json")
+    inputs.file(accountFixture)
+    systemProperty("rdi.account.fixture", accountFixture.asFile.absolutePath)
     workingDir = runDir
     doFirst {
         workingDir.mkdirs()
@@ -188,13 +190,15 @@ tasks.register<Test>("hostWorldImportTest") {
     useJUnitPlatform()
 }
 
-tasks.register<Test>("dmTicketTest") {
+tasks.register<Test>("accountCompatibilityTest") {
     group = "verification"
-    description = "Runs focused DM ticket signing tests."
+    description = "Runs account verification and legacy host authorization tests."
     dependsOn(tasks.named("testClasses"))
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
-    include("**/calebxzau/rdi/server/service/dmticket/*Test.class")
+    include("**/calebxzau/rdi/server/account/*Test.class")
+    include("**/calebxzhou/rdi/master/service/host/HostRouteAuthTest.class")
+    systemProperty("net.bytebuddy.experimental", "true")
     useJUnitPlatform()
 }
 
@@ -265,17 +269,6 @@ tasks.register<Test>("mongoConfigTest") {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     include("**/calebxzau/rdi/server/infra/MongoClientConfigTest.class")
-    useJUnitPlatform()
-}
-
-tasks.register<Test>("accountMirrorTest") {
-    group = "verification"
-    description = "Runs the focused PostgreSQL account mirror tests."
-    dependsOn(tasks.named("testClasses"))
-    testClassesDirs = sourceSets["test"].output.classesDirs
-    classpath = sourceSets["test"].runtimeClasspath
-    include("**/calebxzau/rdi/master/account/**/*Test.class")
-    inputs.property("mirrorPort", providers.environmentVariable("RDI_MIRROR_TEST_PORT").orElse(""))
     useJUnitPlatform()
 }
 

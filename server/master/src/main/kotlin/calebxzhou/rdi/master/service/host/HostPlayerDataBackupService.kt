@@ -5,8 +5,8 @@ import calebxzhou.rdi.common.model.Host
 import calebxzhou.rdi.common.model.HostStatus
 import calebxzhou.rdi.common.util.sha1
 import calebxzhou.rdi.common.util.str
-import calebxzhou.rdi.common.util.toUUID
-import calebxzhou.rdi.master.WORLD_BACKUP_DIR
+import calebxzhou.rdi.master.service.PlayerService
+import java.util.UUID
 import calebxzhou.rdi.master.service.WorldService
 import calebxzhou.rdi.master.service.host.HostControlService.status
 import kotlinx.coroutines.Job
@@ -18,8 +18,6 @@ import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.CancellationException as KxCancellationException
@@ -61,24 +59,26 @@ object HostPlayerDataBackupService {
         val worldId = worldId ?: return
         val playerIds = with(HostPresenceService) { host.fetchOnlinePlayersNow() }
         if (playerIds.isEmpty()) return
-        playerIds.forEach { playerId ->
-            backupPlayerData(worldId, playerId).onFailure { error ->
+        PlayerService.getByIds(playerIds).forEach { account ->
+            val playerId = account._id
+            backupPlayerData(worldId, playerId, requireNotNull(account.uuid)).onFailure { error ->
                 if (error is KxCancellationException) throw error
                 lgr.warn { "备份玩家数据失败: host=${_id.str}, world=${worldId.str}, player=${playerId.str}, ${error.message}" }
             }
         }
     }
 
-    private fun backupPlayerData(worldId: ObjectId, playerId: ObjectId): Result<Unit> = runCatching {
-        val playerUuid = playerId.toUUID().toString()
-        val source = WorldService.getLevelDir(worldId)
-            .resolve("playerdata")
-            .resolve("$playerUuid.dat")
+    internal fun backupPlayerData(
+        worldId: ObjectId,
+        playerId: ObjectId,
+        playerUuid: UUID,
+        levelDir: File = WorldService.getLevelDir(worldId),
+        backupRoot: File = WorldService.getBackupDir(worldId),
+    ): Result<Unit> = runCatching {
+        val source = levelDir.resolve("playerdata").resolve("$playerUuid.dat")
         if (!source.isFile || source.length() <= 0) return@runCatching
 
-        val backupDir = WorldService.getBackupDir(worldId)
-            .resolve("playerdata")
-            .resolve(playerId.str)
+        val backupDir = backupRoot.resolve("playerdata").resolve(playerId.str)
         backupDir.mkdirs()
 
         val sourceHash = source.sha1

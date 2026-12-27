@@ -1,0 +1,574 @@
+use super::{
+    Accounts, Error, Result, Service, ok,
+    store::{Cloth, Registration, validate_qq},
+    valid_oid,
+};
+use crate::model::Response;
+use anyhow::{Context, ensure};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::TryStreamExt;
+use mail_parser::{Message, MessageParser, PartType, decoders::html::html_to_text};
+use ring::aead;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
+use std::{fmt::Debug, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Imap {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    folder: String,
+    #[serde(default)]
+    trusted_qq_inbox: bool,
+}
+
+impl Imap {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.trusted_qq_inbox,
+            "QQ receiver requires a verified sender-only folder"
+        );
+        ensure!(
+            self.host.eq_ignore_ascii_case("imap.qq.com") && self.port == 993,
+            "QQ IMAP requires imap.qq.com:993"
+        );
+        ensure!(
+            !self.username.trim().is_empty()
+                && !self.password.is_empty()
+                && !self.folder.trim().is_empty(),
+            "incomplete QQ IMAP settings"
+        );
+        Ok(())
+    }
+
+    fn mailbox(&self) -> String {
+        format!("{}/{}", self.username.to_ascii_lowercase(), self.folder)
+    }
+}
+
+pub(super) async fn start(service: Accounts, imap: Imap) -> anyhow::Result<()> {
+    // A dedicated connection holds the advisory lock for the worker lifetime.
+    let mut lock = PgConnection::connect_with(&service.pool.connect_options()).await?;
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended('rdi:qq-receiver',0))")
+            .fetch_one(&mut lock)
+            .await?;
+    ensure!(acquired, "QQ mail receiver already running");
+    tokio::spawn(async move {
+        loop {
+            if lock.ping().await.is_err() {
+                tracing::error!("QQ receiver lost database lock, stopping collection");
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(60), poll(&service, &imap)).await,
+                Ok(Ok(()))
+            ) {
+                // Transport and parser diagnostics may include mail content and credentials.
+                tracing::warn!("QQ collection failed, unread messages will be retried");
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    Ok(())
+}
+
+async fn poll(service: &Service, imap: &Imap) -> anyhow::Result<()> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)] // This crate intentionally uses the ring provider.
+    let tls = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let socket = TcpStream::connect((imap.host.as_str(), imap.port)).await?;
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(ServerName::try_from(imap.host.clone())?, socket)
+        .await?;
+    let mut client = async_imap::Client::new(stream);
+    client
+        .read_response()
+        .await?
+        .context("missing IMAP greeting")?;
+    let mut session = client
+        .login(&imap.username, &imap.password)
+        .await
+        .map_err(|_| anyhow::anyhow!("IMAP authentication failed"))?;
+    collect(service, &imap.mailbox(), &imap.folder, &mut session).await?;
+    session.logout().await?;
+    Ok(())
+}
+
+async fn collect<T: AsyncRead + AsyncWrite + Debug + Unpin + Send>(
+    service: &Service,
+    mailbox: &str,
+    folder: &str,
+    session: &mut async_imap::Session<T>,
+) -> anyhow::Result<()> {
+    let validity = session
+        .select(folder)
+        .await?
+        .uid_validity
+        .filter(|n| *n > 0)
+        .context("missing UIDVALIDITY")?;
+    let mut uids: Vec<_> = session
+        .uid_search("UNSEEN SUBJECT \"rdi-opr-\"")
+        .await?
+        .into_iter()
+        .collect();
+    uids.sort_unstable();
+    for uid in uids {
+        let messages: Vec<_> = session
+            .uid_fetch(uid.to_string(), "(UID RFC822.SIZE BODY.PEEK[]<0.65537>)")
+            .await?
+            .try_collect()
+            .await?;
+        let Some(message) = messages.iter().find(|msg| msg.uid == Some(uid)) else {
+            continue;
+        };
+        let raw = message.body().context("missing IMAP body")?;
+        let Some(mail) = MessageParser::default().parse(raw) else {
+            continue;
+        };
+        let Some(id) = receipt_id(&mail) else {
+            continue;
+        };
+        let op = if message.size == Some(raw.len() as u32) && raw.len() <= 65536 {
+            operation(&mail)
+        } else {
+            Err("邮件内容过长或不完整")
+        };
+        if service
+            .process_mail(&id, mailbox, validity, uid, op)
+            .await
+            .is_err()
+        {
+            tracing::error!(uid, validity, "QQ operation not committed");
+            continue;
+        }
+        // The fetch stream does not surface a tagged NO for STORE.
+        session
+            .run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)"))
+            .await?;
+    }
+    Ok(())
+}
+
+fn receipt_id(mail: &Message<'_>) -> Option<String> {
+    let id = mail
+        .subject()?
+        .trim()
+        .strip_prefix("rdi-opr-")?
+        .trim()
+        .to_ascii_lowercase();
+    valid_oid(&id).then_some(id)
+}
+
+fn sender(mail: &Message<'_>) -> Option<String> {
+    if mail.header_values("From").count() != 1 || mail.header_values("Return-Path").count() > 1 {
+        return None;
+    }
+    let [from] = mail.from()?.as_list()? else {
+        return None;
+    };
+    let address = from.address()?.to_ascii_lowercase();
+    let qq = address.strip_suffix("@qq.com")?;
+    validate_qq(qq).ok()?;
+    // The operator must restrict the folder to authenticated QQ senders at delivery.
+    // Never use arbitrary Authentication-Results headers as proof of authenticity.
+    if let Some(path) = mail.header("Return-Path") {
+        if !path
+            .as_text()?
+            .trim_matches(['<', '>'])
+            .eq_ignore_ascii_case(&address)
+        {
+            return None;
+        }
+    }
+    Some(qq.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "opr", content = "data")]
+enum Operation {
+    #[serde(rename = "register")]
+    Register(Registration),
+    #[serde(rename = "resetPwd")]
+    Reset {
+        qq: String,
+        #[serde(rename = "newPwd")]
+        pwd: String,
+    },
+}
+
+fn decode(encoded: &str) -> Option<Operation> {
+    // The launcher mail format uses its own fixed key. Account encryption uses the database key.
+    let mut data = STANDARD.decode(encoded).ok()?;
+    if data.len() < 12 + aead::AES_256_GCM.tag_len() {
+        return None;
+    }
+    let nonce = aead::Nonce::assume_unique_for_key(data[..12].try_into().ok()?);
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, &Sha256::digest(b"rdiRDIrdi")).ok()?;
+    let plain = aead::LessSafeKey::new(key)
+        .open_in_place(nonce, aead::Aad::empty(), &mut data[12..])
+        .ok()?;
+    serde_json::from_slice(plain).ok()
+}
+
+fn operation(mail: &Message<'_>) -> std::result::Result<Operation, &'static str> {
+    let qq = sender(mail).ok_or("只允许通过验证的QQ邮箱发件人")?;
+    let mut code = None;
+    for part in mail.text_bodies().chain(mail.html_bodies()) {
+        if part.is_encoding_problem {
+            return Err("邮件编码错误");
+        }
+        let text = match &part.body {
+            PartType::Text(text) => text.to_string(),
+            PartType::Html(html) => html_to_text(html),
+            _ => continue,
+        };
+        let mut candidate = String::new();
+        for line in text.lines() {
+            let line = line.trim().trim_matches(['"', '\'', '>', '|']);
+            if line.is_empty() {
+                continue;
+            }
+            if !line.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || b"+/=".contains(&c) || c.is_ascii_whitespace()
+            }) {
+                if !candidate.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            candidate.extend(line.chars().filter(|c| !c.is_ascii_whitespace()));
+        }
+        if candidate.len() < 40 {
+            continue;
+        }
+        if code.as_ref().is_some_and(|prev| prev != &candidate) {
+            return Err("邮件包含多个操作码");
+        }
+        code = Some(candidate);
+    }
+    let op = code.as_deref().and_then(decode).ok_or("无效的操作内容")?;
+    let target = match &op {
+        Operation::Register(req) => &req.qq,
+        Operation::Reset { qq, .. } => qq,
+    };
+    if target != &qq {
+        return Err("邮件发件人QQ与目标QQ不一致");
+    }
+    Ok(op)
+}
+
+impl Service {
+    async fn process_mail(
+        &self,
+        id: &str,
+        mailbox: &str,
+        validity: u32,
+        uid: u32,
+        op: std::result::Result<Operation, &'static str>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO public.receipt(receipt_id,mailbox,uidvalidity,imap_uid,status)
+            VALUES($1,$2,$3,$4,'processing') ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(mailbox)
+        .bind(i64::from(validity))
+        .bind(i64::from(uid))
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT receipt_id,status FROM public.receipt WHERE receipt_id=$1 OR (mailbox=$2 AND uidvalidity=$3 AND imap_uid=$4)")
+                .bind(id).bind(mailbox).bind(i64::from(validity)).bind(i64::from(uid)).fetch_all(&mut *tx).await?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].0 == id
+                    && matches!(rows[0].1.as_str(), "success" | "failed"),
+                "receipt identity conflict or incomplete processing"
+            );
+            tx.commit().await?;
+            return Ok(());
+        }
+        let (operation, result) = match op {
+            Ok(Operation::Register(req)) => (
+                "register",
+                self.register(&mut tx, &req, None, &Cloth::default())
+                    .await
+                    .map(|_| "注册完成"),
+            ),
+            Ok(Operation::Reset { qq, pwd }) => (
+                "resetPwd",
+                self.reset(&mut tx, Some(&qq), None, &pwd)
+                    .await
+                    .map(|_| "密码重置完成"),
+            ),
+            Err(msg) => ("invalid", Err(Error::Invalid(msg))),
+        };
+        let (status, msg) = match result {
+            Ok(message) => ("success", message),
+            Err(Error::Invalid(message) | Error::Missing(message)) => ("failed", message),
+            Err(_) => anyhow::bail!("temporary account failure"),
+        };
+        sqlx::query("UPDATE public.receipt SET operation=$1,status=$2,msg=$3,finished_at=now(),expires_at=now()+interval '30 days' WHERE receipt_id=$4")
+            .bind(operation).bind(status).bind(msg).bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn receipt(
+    State(service): State<Accounts>,
+    Path(id): Path<String>,
+) -> Result<Json<Response<String>>> {
+    let id = id.to_ascii_lowercase();
+    if !valid_oid(&id) {
+        return Err(Error::Invalid("回执ID格式错误"));
+    }
+    let msg = sqlx::query_scalar("SELECT msg FROM public.receipt WHERE receipt_id=$1 AND msg IS NOT NULL AND (expires_at IS NULL OR expires_at > now())")
+        .bind(id).fetch_optional(&service.pool).await?.ok_or(Error::Missing("无此回执"))?;
+    Ok(ok(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Kotlin-compatible launcher's encrypted register request. No real credentials.
+    const CODE: &str = "a0ZkUN7Lhn56rWd3mCak1MTOyf/mxqrFgWLiL67A4SimyCubZv3md1Xj5ADaeMXMqBWmafYk+LLGV0K4yIXrHASHLeLvvfqqyNiFnjwe3EYIiHtiuCF5zk0C2RaV1rGWs9WINDbyjMLs4RbgyCK1iLOF";
+    const ID: &str = "6650a1b2c3d4e5f601234567";
+
+    fn mail(from: &str, body: &str) -> String {
+        format!("From: Player <{from}>\r\nSubject: rdi-opr-{ID}\r\nMIME-Version: 1.0\r\n{body}\r\n")
+    }
+
+    #[test]
+    fn qq_sender_and_mime_encodings() {
+        let quoted = CODE.replace("=", "=3D");
+        let bodies = [
+            format!(
+                "Content-Type: text/plain; charset=UTF-8\r\n\r\n{}\r\n{}",
+                &CODE[..60],
+                &CODE[60..]
+            ),
+            format!(
+                "Content-Type: text/html; charset=gb18030\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<div>{quoted}</div>"
+            ),
+            format!(
+                "Content-Type: text/plain; charset=GBK\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                STANDARD.encode(CODE)
+            ),
+            format!(
+                "Content-Type: multipart/alternative; boundary=part\r\n\r\n--part\r\nContent-Type: text/plain\r\n\r\n{CODE}\r\n--part\r\nContent-Type: text/html\r\n\r\n<div>{CODE}</div>\r\n--part--"
+            ),
+        ];
+        for body in bodies {
+            let raw = mail("12345@qq.com", &body);
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            assert_eq!(receipt_id(&parsed).as_deref(), Some(ID));
+            let Operation::Register(req) = operation(&parsed).unwrap() else {
+                panic!("wrong operation")
+            };
+            assert_eq!(req.name, "玩家_01");
+            assert_eq!(req.qq, "12345");
+        }
+        for address in [
+            "12346@qq.com",
+            "12345@qq.com.example",
+            "other@example.test",
+            "abc@qq.com",
+        ] {
+            let raw = mail(address, &format!("\r\n{CODE}"));
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            assert!(operation(&parsed).is_err());
+        }
+        for header in [
+            "From: Other <99999@qq.com>",
+            "Return-Path: <other@example.test>",
+        ] {
+            let raw = mail("12345@qq.com", &format!("{header}\r\n\r\n{CODE}"));
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            assert!(operation(&parsed).is_err());
+        }
+    }
+
+    #[test]
+    fn trusted_delivery_must_be_explicit() {
+        let imap = Imap {
+            username: "test@qq.com".into(),
+            password: "test".into(),
+            host: "imap.qq.com".into(),
+            port: 993,
+            folder: "INBOX".into(),
+            trusted_qq_inbox: false,
+        };
+        assert!(imap.validate().is_err());
+        assert!(
+            Imap {
+                trusted_qq_inbox: true,
+                ..imap
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    async fn imap_mock(service: &Service, seen: bool) -> anyhow::Result<()> {
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            let mut socket = BufReader::new(server);
+            let mut request = String::new();
+            let raw = mail("12345@qq.com", &format!("\r\n{CODE}"));
+            let length = raw.len();
+            for (command, data) in [
+                ("LOGIN", String::new()),
+                (
+                    "SELECT",
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 20] mailbox\r\n".into(),
+                ),
+                ("UID SEARCH", "* SEARCH 34\r\n".into()),
+                (
+                    "UID FETCH 34 (UID RFC822.SIZE BODY.PEEK[]",
+                    format!(
+                        "* 1 FETCH (UID 34 RFC822.SIZE {length} BODY[]<0> {{{length}}}\r\n{raw})\r\n"
+                    ),
+                ),
+                ("UID STORE 34 +FLAGS.SILENT (\\Seen)", String::new()),
+            ] {
+                request.clear();
+                socket.read_line(&mut request).await.unwrap();
+                assert!(request.contains(command), "wrong IMAP command");
+                let tag = request.split_whitespace().next().unwrap();
+                let result = if command.starts_with("UID STORE") && !seen {
+                    "NO"
+                } else {
+                    "OK"
+                };
+                socket
+                    .write_all(format!("{data}{tag} {result} done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("mock", "test")
+            .await
+            .map_err(|_| anyhow::anyhow!("login"))?;
+        let result = collect(service, "mock/INBOX", "INBOX", &mut session).await;
+        task.await?;
+        result
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn mail_retries_and_expiration(pool: sqlx::PgPool) {
+        let service = super::super::tests::service(pool).await;
+        sqlx::query("UPDATE account SET qq='12349' WHERE qq='12345'")
+            .execute(&service.pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE receipt ADD CONSTRAINT test_rollback CHECK (status <> 'success')")
+            .execute(&service.pool)
+            .await
+            .unwrap();
+        let register = || {
+            Ok(Operation::Register(Registration {
+                name: "Player_1".into(),
+                qq: "12345".into(),
+                pwd: "new-pass".into(),
+            }))
+        };
+        assert!(
+            service
+                .process_mail(ID, "mock/INBOX", 20, 34, register())
+                .await
+                .is_err()
+        );
+        let count: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM account WHERE qq='12345') + (SELECT count(*) FROM receipt)")
+            .fetch_one(&service.pool).await.unwrap();
+        assert_eq!(count, 0);
+        sqlx::query("ALTER TABLE receipt DROP CONSTRAINT test_rollback")
+            .execute(&service.pool)
+            .await
+            .unwrap();
+        assert!(imap_mock(&service, false).await.is_err());
+        let row: (String, String) =
+            sqlx::query_as("SELECT status,msg FROM receipt WHERE receipt_id=$1")
+                .bind(ID)
+                .fetch_one(&service.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("success".into(), "注册完成".into()));
+        imap_mock(&service, true).await.unwrap();
+        let other_id = "6650a1b2c3d4e5f601234568";
+        let op = |pwd: &str| {
+            Ok(Operation::Reset {
+                qq: "12345".into(),
+                pwd: pwd.into(),
+            })
+        };
+        service
+            .process_mail(other_id, "mock/INBOX", 20, 35, op("new-only"))
+            .await
+            .unwrap();
+        service
+            .process_mail(other_id, "mock/INBOX", 21, 35, op("must-not-apply"))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .process_mail(other_id, "mock/INBOX", 20, 34, op("must-not-apply"))
+                .await
+                .is_err()
+        );
+        let (id, pwd): (uuid::Uuid, String) =
+            sqlx::query_as("SELECT id,pwd FROM account WHERE qq='12345'")
+                .fetch_one(&service.pool)
+                .await
+                .unwrap();
+        assert!(service.matches_password(id, &pwd, "new-only").unwrap());
+        sqlx::query("UPDATE receipt SET expires_at=now()-interval '30 days'")
+            .execute(&service.pool)
+            .await
+            .unwrap();
+        service.cleanup().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM receipt WHERE msg IS NULL")
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        service
+            .process_mail(other_id, "mock/INBOX", 20, 35, op("must-not-apply"))
+            .await
+            .unwrap();
+        let encrypted: String = sqlx::query_scalar("SELECT pwd FROM account WHERE id=$1")
+            .bind(id)
+            .fetch_one(&service.pool)
+            .await
+            .unwrap();
+        assert_eq!(encrypted, pwd);
+    }
+}

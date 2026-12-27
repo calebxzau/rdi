@@ -27,6 +27,7 @@ struct Instance {
     args: Vec<String>,
     cwd: PathBuf,
     account_id: Uuid,
+    legacy_oid: String,
     origin: String,
     ticket_url: String,
     qq: Option<String>,
@@ -59,7 +60,10 @@ impl Instance {
             .ticket_url
             .strip_suffix("/player/dm-ticket")
             .context("ticket URL")?;
-        let mut server = ServerApi::with_token(base, "local-test-only");
+        let mut server = ServerApi::with_token(base, "local-test-only")
+            .with_dm_origin(base)
+            .with_identity(&self.legacy_oid, self.account_id);
+        server.test_game_origin = Some(self.origin.trim_end_matches('/').to_owned());
         server.http = if self.origin.starts_with("https://") {
             let ca = self
                 .cwd
@@ -73,9 +77,7 @@ impl Instance {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
         };
-        let uid = self.account_id.simple().to_string();
-        ensure!(uid.ends_with("00000000"));
-        let mut client = Client::for_test(server, &uid[..24], "LocalProbe");
+        let mut client = Client::for_test(server, &self.legacy_oid, "LocalProbe");
         client.test_dm_base = Some(self.origin.trim_end_matches('/').to_owned());
         Ok(client)
     }
@@ -85,7 +87,7 @@ impl Instance {
             .admit_room(label, label, false)?
             .context("duplicate game")?;
         let account = self.account()?;
-        let mut identity = Identity::new(account.server(), &account.uid()?)?;
+        let mut identity = Identity::new(account.server())?;
         // The isolated dm-master uses an ephemeral port instead of port 15566.
         identity.origin.clone_from(&self.origin);
         let mut command = vec![self.program.clone()];
@@ -225,7 +227,7 @@ fn check_writer(status: &Value, managed: bool) -> Result<()> {
 }
 
 async fn query(games: &Sessions, id: &str, link: &ipc::Session) -> Result<Value> {
-    ensure!(link.supports("dm.session.v1"));
+    ensure!(link.supports("dm.session.v1") && link.supports("dm.ticket.v1"));
     let (codec, body) = link
         .call(
             "dm.query",

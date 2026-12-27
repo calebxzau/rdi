@@ -356,7 +356,7 @@ pub(super) mod tests {
     };
 
     pub(in crate::dm) fn account(server: &ServerApi) -> Identity {
-        Identity::new(server, "66a000000000000000000001").unwrap()
+        Identity::new(server).unwrap()
     }
 
     pub(in crate::dm) fn ticket(account: Uuid, label: &str) -> String {
@@ -445,7 +445,7 @@ pub(super) mod tests {
         let root = TestDir::new("dm-wrong-account");
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}/", listener.local_addr()?);
-        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
         identity.origin = origin;
         identity.select_visitor(Uuid::now_v7(), &root, &root)?;
         let (sender, request) = tokio::join!(
@@ -472,7 +472,7 @@ pub(super) mod tests {
         let root = TestDir::new("dm-401");
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}/", listener.local_addr()?);
-        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
         identity.origin = origin;
         let host = Uuid::now_v7();
         identity.select_visitor(host, &root, &root)?;
@@ -520,7 +520,7 @@ pub(super) mod tests {
         let root = TestDir::new("dm-ticket-cancel");
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}/", listener.local_addr()?);
-        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
         identity.origin = origin;
         let host = Uuid::now_v7();
         identity.select_visitor(host, &root, &root)?;
@@ -560,7 +560,7 @@ pub(super) mod tests {
         let root = TestDir::new("dm-http");
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}/", listener.local_addr()?);
-        let mut identity = account(&ServerApi::with_token(&origin, "login"));
+        let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
         identity.origin = origin.clone();
         let host = Uuid::now_v7();
         let candidate = Uuid::now_v7();

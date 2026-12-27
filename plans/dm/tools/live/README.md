@@ -37,7 +37,7 @@ $caseArgs = @('--ignored', '--exact', 'play::tests::dm_live::managed_neoforge_dm
 
 ## P7和P8默认路径
 
-在下面的`rust-host`、`rust-title`、`rust-fault-restart`或`rust-rotation`用例中，准备和运行前同时设置`$env:RDI_DM_LIVE_DEFAULT = '1'`和`$env:RDI_DM_LIVE_TUNNEL = '1'`。前者让测试启动器走实际Core标记选择逻辑，后者告诉探针预期的隧道归属。工具保留原始JAR供启动器读取，在解包副本安装游戏探针，并清除旧的写入、预下载和后端环境变量。传入旧版回退JAR时也实际检查它的标记。普通用例不设置`RDI_DM_LIVE_DEFAULT`即可复现此前的显式选择。
+在下面的`rust-host`、`rust-title`、`rust-fault-restart`或`rust-rotation`用例中，准备和运行前同时设置`$env:RDI_DM_LIVE_DEFAULT = '1'`和`$env:RDI_DM_LIVE_TUNNEL = '1'`。前者让测试启动器走实际Core标记选择逻辑，后者告诉探针预期的隧道归属。工具保留原始JAR供启动器读取，在解包副本安装游戏探针，并清除旧的写入、预下载和后端环境变量。回退用JAR也必须支持游戏通过IPC取票，缺少能力的历史Core将被启动器拒绝。普通用例不设置`RDI_DM_LIVE_DEFAULT`即可复现此前的显式选择。
 
 以下命令使用带标记的`$core`、同一测试程序和OpenSSL 3。工具在`127.0.0.2:15566`和同一回环地址的随机端口启动两个临时HTTPS服务。每次新建CA，只有该测试进程信任。检查签票API前缀、两条加速线路、房间读取、504后直连、规范存档地址和`RDI_DM_BACKEND=kotlin`。票据使用合成声明，服务端签名验收由真实游戏用例覆盖。
 
@@ -46,7 +46,7 @@ python.exe -B plans/dm/tools/live/https.py --test $test --core $core --openssl '
 if ($LASTEXITCODE) { throw "HTTPS test failed" }
 ```
 
-在隔离的单房主用例中还可以让真实游戏使用HTTPS。启动器测试程序和游戏只信任本次生成的CA。测试工具在本机转发TLS至临时签票服务及dm-master，dm-gateway使用原TCP协议。游戏从启动账号读取测试访问令牌，移除开发JWT和测试公钥。该模式支持`rust-host`和`rust-title`，只验证房主和手动重开。多人测试使用默认回环HTTP与测试公钥。
+在隔离的单房主用例中还可以让真实游戏使用HTTPS。启动器测试程序和游戏只信任本次生成的CA。测试工具在本机转发TLS至临时签票服务及dm-master，dm-gateway使用原TCP协议。启动器持有合成登录令牌并通过IPC交付短期票据，游戏的RDI登录参数使用占位值。该模式支持`rust-host`和`rust-title`，只验证房主和手动重开。多人测试使用默认回环HTTP与测试公钥。
 
 ```powershell
 $env:RDI_DM_LIVE_DEFAULT = '1'

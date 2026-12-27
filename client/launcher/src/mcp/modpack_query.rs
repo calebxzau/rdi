@@ -149,7 +149,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
             ensure!(pack_id(id), "modpack_id must be an ObjectId or V2 UUID.");
             let api = signed_in(context).await?.api;
             let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await?;
-            version_result(context, id, &detail, &api.uid()?, api.is_dav)
+            version_result(context, id, &detail, &api.uid()?, api.is_dav())
         }
         _ => unreachable!("unknown modpack query"),
     }

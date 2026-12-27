@@ -132,6 +132,9 @@ pub(super) fn children(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
         let entry = entry?;
         let kind = entry.file_type()?;
         if !kind.is_symlink() {
+            if kind.is_file() {
+                crate::data_db::check_pack_file(&entry.path())?;
+            }
             out.push((entry.path(), kind.is_dir()));
         }
     }

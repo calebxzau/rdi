@@ -45,14 +45,14 @@ async fn load(context: &Context, arguments: &Value) -> Result<Target> {
     let api = signed_in(context).await?.api;
     let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await.context("读取整合包失败")?;
     let uid = api.uid()?;
-    let is_author = api.is_dav || detail.author_id == uid;
+    let is_author = api.is_dav() || detail.author_id == uid;
     let version = detail
         .versions
         .iter()
         .find(|v| v.name == name && visible(v, &uid, is_author))
         .with_context(|| format!("整合包{}没有版本{name}", detail.name))?;
     Ok(Target {
-        manager: can_manage(version, &uid, api.is_dav, &detail.author_id),
+        manager: can_manage(version, &uid, api.is_dav(), &detail.author_id),
         status: version.status.clone(),
         mods: version.mods.clone(),
         version: version.name.clone(),
@@ -270,7 +270,7 @@ pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
     let id = pack_id(a)?;
     let api = signed_in(context).await?.api;
     let detail: Detail = api.get(&format!("/modpack/{id}/detail")).await?;
-    ensure!(is_author(&detail, &api.uid()?, api.is_dav), "无权修改整合包信息");
+    ensure!(is_author(&detail, &api.uid()?, api.is_dav()), "无权修改整合包信息");
     let mut form = InfoDraft::of(&detail);
     let original = form.clone();
     for (field, slot) in [("name", &mut form.name), ("icon_url", &mut form.icon_url), ("source_url", &mut form.source_url), ("info", &mut form.info)]

@@ -1,5 +1,4 @@
-//! Verifies the DM tickets signed by the RDI master. dm-master holds the public keys only, so it
-//! can tell who a player is but can never issue a ticket or see the account token.
+//! Verifies DM tickets independently of the account JWT.
 
 use base64::{
     Engine,
@@ -49,6 +48,10 @@ pub struct TicketKeys {
 }
 
 impl TicketKeys {
+    pub(crate) fn contains(&self, key: &VerifyingKey) -> bool {
+        self.keys.contains(key)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -118,7 +121,7 @@ impl TicketKeys {
         if payload.aud != audience {
             return Err(TicketError::WrongAudience);
         }
-        if room.is_some() && payload.room != room {
+        if payload.room != room {
             return Err(TicketError::WrongRoom);
         }
         if now > payload.exp.saturating_add(CLOCK_LEEWAY_SECONDS) {
@@ -230,7 +233,11 @@ mod tests {
     fn a_ticket_only_works_for_its_audience_and_room() {
         let room = Uuid::now_v7();
         let tunnel = ticket(AUDIENCE_TUNNEL, TEST_PLAYER, Some(room), NOW + 60);
-        assert!(keys().verify_at(&tunnel, AUDIENCE_TUNNEL, Some(room), NOW).is_ok());
+        assert!(
+            keys()
+                .verify_at(&tunnel, AUDIENCE_TUNNEL, Some(room), NOW)
+                .is_ok()
+        );
         assert_eq!(
             keys().verify_at(&tunnel, AUDIENCE_API, None, NOW),
             Err(TicketError::WrongAudience)
@@ -249,11 +256,18 @@ mod tests {
     #[test]
     fn an_expired_ticket_is_refused_after_the_leeway() {
         let expiring = ticket(AUDIENCE_API, TEST_PLAYER, None, NOW);
-        assert!(keys()
-            .verify_at(&expiring, AUDIENCE_API, None, NOW + CLOCK_LEEWAY_SECONDS)
-            .is_ok());
+        assert!(
+            keys()
+                .verify_at(&expiring, AUDIENCE_API, None, NOW + CLOCK_LEEWAY_SECONDS)
+                .is_ok()
+        );
         assert_eq!(
-            keys().verify_at(&expiring, AUDIENCE_API, None, NOW + CLOCK_LEEWAY_SECONDS + 1),
+            keys().verify_at(
+                &expiring,
+                AUDIENCE_API,
+                None,
+                NOW + CLOCK_LEEWAY_SECONDS + 1
+            ),
             Err(TicketError::Expired)
         );
     }

@@ -125,7 +125,7 @@ fn port(listener: &TcpListener) -> NonZeroU16 {
 
 fn identity(issuer: &TcpListener) -> Identity {
     let origin = format!("http://{}/", issuer.local_addr().unwrap());
-    let mut identity = account(&ServerApi::with_token(&origin, "login"));
+    let mut identity = account(&ServerApi::with_token(&origin, "login").with_dm_origin(&origin));
     identity.origin = origin;
     identity.managed = true;
     identity

@@ -352,7 +352,7 @@ pub async fn install(downloader: &crate::download::Downloader, cancel: &crate::t
             progress(format!("下载Java25 {}", crate::packs::human_file_size(p.bytes)));
         }
     };
-    let source = crate::download::Source { url: JDK25_DOWNLOAD_URL.into(), headers: Default::default() };
+    let source = crate::download::Source { url: JDK25_DOWNLOAD_URL.into(), ..Default::default() };
     downloader.download(&[source], &installer, None, cancel, &|_| Ok(()), &report).await.context("Java25下载失败")?;
     progress("下载完成，请允许管理员授权，随后将自动安装Java25".into());
     let code = tokio::task::spawn_blocking(move || run_msi(&installer, &log)).await??;

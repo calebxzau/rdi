@@ -1,0 +1,15 @@
+{
+  "identities": [
+    {"id":"66a000000000000000000001","uuid":"66a00000-0000-0000-0000-000100000000","name":"Old_1"},
+    {"id":"6b36ec80c0804a2bd5000001","uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f","name":"New_1"}
+  ],
+  "jwt": {
+    "alg":"EdDSA", "typ":"JWT", "kid":"test-1",
+    "iss":"dm-master", "aud":["dm-master","server-master"],
+    "sub":"01a2ce8b-d541-7345-8abc-5f23ac19105f", "uid":"6b36ec80c0804a2bd5000001",
+    "iat":1798761600, "exp":1798765200
+  },
+  "login":{"usr":"New_1","pwd":"testonly","loginId":"01a2ce8b-d541-7345-8abc-5f23ac191060"},
+  "renew":{"uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f","pwd":"testonly","renew":true},
+  "response":{"code":0,"msg":"","data":{"_id":"6b36ec80c0804a2bd5000001","uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f","name":"New_1","qq":"12345","msid":null,"cloth":{"isSlim":true,"skin":"https://example.test/skin","cape":null},"expiresAt":1798765200}}
+}
