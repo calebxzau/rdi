@@ -498,7 +498,7 @@ fn real_join_test() {
     let prefer_mirror = std::env::var("RDI_PREFER_MIRROR").map_or(true, |value| value != "0");
     let data = crate::paths::data_dir();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
-    crate::java_runtime::start(runtime.handle());
+    crate::java_runtime::start(runtime.handle(), crate::tasks::Manager::default());
     let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
     let tasks = crate::tasks::Manager::default();
     let downloader = crate::download::Downloader { http: http.clone() };

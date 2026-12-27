@@ -191,7 +191,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
             let size = value["size"].as_str().map(|size| format!(" ({size})")).unwrap_or_default();
             format!("{} {} needs installation{size}. Next: ask the player before calling modpack_install.", value["modpack"], value["version"])
         }
-        ("modpack_play", "java_missing") => "Java 25 is missing. Next: ask the player to install a full 64-bit JDK 25.".into(),
+        ("modpack_play", "java_missing") => "Java 25 setup failed. Check the download task and retry play in the launcher.".into(),
         ("modpack_play", "duplicate") => "This version is already running. Next: retry with allow_duplicate=true only if the player accepts the risk to shared saves and configs.".into(),
         ("modpack_play", "started") => format!("Starting single-player, session={}. Next: check launcher_status_get.", field("session")),
         _ => "Unknown modpack action result. Check launcher_status_get.".into(),

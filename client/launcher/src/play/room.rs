@@ -2,7 +2,7 @@
 //! `McPlayController.startSession` with `withRdiCore = true`, for Forge 1.20.1, NeoForge 1.21.1
 //! (J5b), Fabric 1.20.1 and GTNH (J5c).
 //! Console lines keep the Kotlin wording. No Slint types, so the planned launcher MCP can call it.
-use super::{Admitted, Deps, JavaMissing, is_window_jvm_arg, kotlin_migration, mods_sync, root_message};
+use super::{Admitted, Deps, is_window_jvm_arg, kotlin_migration, mods_sync, root_message};
 use crate::api::{dm::Host, server::ServerApi};
 use crate::dm::{capabilities, identity::Identity};
 use crate::download::Progress;
@@ -877,7 +877,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     let stopped = || sessions.stop_requested(session);
     let cancel = sessions.cancel(session).context("该游戏已结束")?;
     let (database, version_id) = (deps.play.database.clone(), p.version_id.clone());
-    let snapshot = tokio::task::spawn_blocking(move || crate::pack_options::snapshot(&database, &version_id)).await??;
+    let mut snapshot = tokio::task::spawn_blocking(move || crate::pack_options::snapshot(&database, &version_id)).await??;
     cancel.check()?;
     ensure!(p.version_dir.exists(), "未找到整合包目录: {}", p.version_dir.display());
     let mods_dir = p.version_dir.join("mods");
@@ -912,7 +912,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         return Ok(());
     }
 
-    let jdk = crate::java_runtime::resolved().await.ok_or(JavaMissing)?;
+    let jdk = super::game_java(sessions, session, &cancel, &mut snapshot).await?;
     let mut install = deps.play.install.clone();
     install.java = jdk.java();
     sessions.append(session, "[RDI] 检查游戏安装...");

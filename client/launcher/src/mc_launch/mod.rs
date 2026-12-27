@@ -121,6 +121,12 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+pub(crate) fn selected_collector(extra: &[String]) -> Option<&str> {
+    extra.iter().map(String::as_str).find(|arg| {
+        matches!(*arg, "-XX:+UseZGC" | "-XX:+UseShenandoahGC" | "-XX:+UseG1GC" | "-XX:+UseParallelGC" | "-XX:+UseSerialGC" | "-XX:+UseEpsilonGC")
+    })
+}
+
 fn heap_args(max_memory: u64, java_major: Option<u32>, extra: &[String]) -> Vec<String> {
     let mut args = vec![
         format!("-Xmx{max_memory}M"),
@@ -132,9 +138,7 @@ fn heap_args(max_memory: u64, java_major: Option<u32>, extra: &[String]) -> Vec<
         args.push("-XX:+UseCompactObjectHeaders".into());
     }
     // A player's collector selection is appended later. HotSpot rejects two enabled collectors.
-    let selected = extra.iter().map(String::as_str).find(|arg| {
-        matches!(*arg, "-XX:+UseZGC" | "-XX:+UseShenandoahGC" | "-XX:+UseG1GC" | "-XX:+UseParallelGC" | "-XX:+UseSerialGC" | "-XX:+UseEpsilonGC")
-    });
+    let selected = selected_collector(extra);
     let collector = selected.unwrap_or(if modern { "-XX:+UseShenandoahGC" } else { "-XX:+UseZGC" });
     if selected.is_none() {
         args.push(collector.into());
@@ -153,6 +157,14 @@ fn heap_args(max_memory: u64, java_major: Option<u32>, extra: &[String]) -> Vec<
     } else if collector == "-XX:+UseZGC" {
         args.push("-XX:ZUncommitDelay=60".into());
     }
+    args
+}
+
+/// Exercise the actual defaults without committing 512MiB for every parallel probe.
+pub(crate) fn shenandoah_probe_args() -> Vec<String> {
+    let mut args = heap_args(256, Some(25), &[]);
+    args.retain(|a| !a.starts_with("-Xms"));
+    args.extend(["-Xms16M", JAVA4SHELL_MITIGATION, "-Xlog:gc", "-XshowSettings:properties", "-version"].map(String::from));
     args
 }
 

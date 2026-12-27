@@ -925,7 +925,28 @@ pub fn root_message(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
-/// No Java 25 was found; the UI offers the automatic download before starting.
+async fn game_java(
+    sessions: &Sessions,
+    session: &str,
+    cancel: &crate::tasks::Cancellation,
+    snapshot: &mut crate::pack_options::Snapshot,
+) -> Result<crate::java_runtime::Jdk> {
+    if crate::java_runtime::state() == crate::java_runtime::State::Searching {
+        sessions.append(session, "[RDI] 正在准备Java25，如需下载可在任务列表查看进度...");
+    }
+    crate::download::cancellable(cancel, async {
+        let jdk = crate::java_runtime::resolved().await.ok_or(JavaMissing)?;
+        if let Some(path) = &snapshot.java_path
+            && std::path::Path::new(path) != jdk.java()
+            && !crate::java_runtime::usable_override(path, &snapshot.custom_jvm_args).await?
+        {
+            sessions.append(session, "[RDI] 指定的Java25不支持分代Shenandoah，本次使用自动选择的Java25");
+            snapshot.java_path = None;
+        }
+        Ok(jdk)
+    }).await
+}
+
 #[derive(Debug)]
 pub struct JavaMissing;
 impl std::fmt::Display for JavaMissing {
@@ -940,12 +961,12 @@ async fn run(deps: &Deps, session: &str, request: &LocalStart, account: &Account
     let cancel = sessions.cancel(session).context("该游戏已结束")?;
     let stopped = || sessions.stop_requested(session);
     let (database, version_id) = (deps.database.clone(), request.version_id.clone());
-    let snapshot = tokio::task::spawn_blocking(move || crate::pack_options::snapshot(&database, &version_id)).await??;
+    let mut snapshot = tokio::task::spawn_blocking(move || crate::pack_options::snapshot(&database, &version_id)).await??;
     if stopped() {
         return Ok(());
     }
     // The installer and, without a per-pack Java, the game both need the Java 25 found at startup.
-    let jdk = crate::java_runtime::resolved().await.ok_or(JavaMissing)?;
+    let jdk = game_java(sessions, session, &cancel, &mut snapshot).await?;
     let mut install = deps.install.clone();
     install.java = jdk.java();
     sessions.append(session, "[RDI] 检查游戏安装...");

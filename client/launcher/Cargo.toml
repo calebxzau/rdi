@@ -20,6 +20,8 @@ release-layout = []
 
 [dependencies]
 filetime = "0.2"
+flate2 = "1"
+tempfile = "3"
 bashkit = { version = "=0.24.0", default-features = false, features = ["realfs", "jq"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate", "zstd"] }
 sha1 = "=0.10.7"

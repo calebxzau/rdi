@@ -450,8 +450,7 @@ impl App {
             pack_ui.borrow_mut().report(ui, report);
             play.recover();
         }
-        // J5 D5: look for Java 25 once, in the background, as the updater does.
-        crate::java_runtime::start(&runtime);
+        crate::java_runtime::start(&runtime, pack_ui.borrow().tasks());
         let plaza = crate::plaza::Plaza::wire(ui, runtime.clone(), &pack_ui);
         let login_ui = crate::login::LoginUi::wire(ui, runtime.clone(), config.server.clone());
         let rooms = crate::rooms_ui::RoomsUi::wire(ui, runtime.clone(), config.renderer == "femtovg-wgpu");
@@ -1037,14 +1036,7 @@ impl App {
         let Some(api) = self.api.clone() else {
             return;
         };
-        if crate::java_runtime::state() == crate::java_runtime::State::Missing {
-            if cfg!(windows) {
-                ui.set_java_missing(true);
-            } else {
-                ui.set_action_error(format!("{}，请安装后重新启动启动器", crate::java_runtime::MISSING_MESSAGE).into());
-            }
-            return;
-        }
+        crate::java_runtime::start(&self.runtime, self.pack_ui.borrow().tasks());
         let (builder, tasks) = {
             let packs = self.pack_ui.borrow();
             (packs.room_deps(&self.config.server), packs.tasks())

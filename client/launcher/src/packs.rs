@@ -1018,7 +1018,6 @@ impl PackUi {
                 ui.set_play_busy(false);
                 self.cancel_native_play();
             }
-            "java.install" => self.install_java(),
             "play.start" | "play.duplicate" => self.start_native_play(&ui, action == "play.duplicate"),
             "tasks.subscribe" => {
                 self.merge_tasks();

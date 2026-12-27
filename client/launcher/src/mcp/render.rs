@@ -265,7 +265,7 @@ fn entered(v: &Value) -> String {
             )
         }
         "installing" => format!("The modpack is downloading, task_id={}.\nNext: call host_play once the task is done.", s(&v["task_id"])),
-        "java_missing" => "Java 25 (a full 64-bit JDK) is missing. Ask the player to enter the host in the launcher, which offers to download and install it.".into(),
+        "java_missing" => "Java 25 setup failed. Check the download task and retry play in the launcher.".into(),
         _ => "The launcher returned an unknown play outcome. Check launcher_status_get.".into(),
     }
 }

@@ -231,12 +231,11 @@ export component AppWindow inherits Window {
     callback toggle-task(int);
     out property <bool> dialog-focused: dialog.contains-focus;
     out property <bool> gallery-password-revealed: gallery-view.password-revealed;
-    out property <bool> modal-open: root.host-guide != "" || root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.java-missing || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.share-open || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
+    out property <bool> modal-open: root.host-guide != "" || root.update-restart != "" || root.login-register || root.action-error != "" || root.duplicate-host != "" || root.confirm-exit || root.game-confirm != "" || root.gallery-dialog || root.share-open || root.local-play || root.pack-menu || root.pack-delete || root.discard-options || root.install-missing || root.install-prompt || root.picked-candidates.length > 0 || root.upload-guide || Rooms.modal || RoomPages.modal || SaveImport.modal || Account.modal || Inbox.modal || Settings.modal || Content.modal || PlazaEdit.modal || Worlds.modal || Closet.modal;
     in-out property <string> action-error;
     in-out property <string> duplicate-host;
     callback confirm-duplicate();
     // J5a: no usable Java 25 was found; confirming starts the automatic install.
-    in-out property <bool> java-missing;
     in property <bool> game-running;
     in property <bool> tasks-running;
     /// The 游戏 menu under the title bar's gamepad (src/app.rs `render_games`).
@@ -862,16 +861,16 @@ export component AppWindow inherits Window {
         // Leave the upper-right setup steps visible even at the minimum window height.
         y: max((parent.height - self.height) / 2, root.host-guide != "" && root.mcp-menu ? (root.mcp-hint ? 300px : 256px) : 0px);
         visible: root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
-        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.java-missing ? "缺少Java25" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
-        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.java-missing ? "没找到可用的完整版64位JDK25，游戏需要它才能启动。是否自动下载安装？安装时需要允许管理员授权。" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
-        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? "关闭并退出" : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.java-missing ? "自动下载安装" : root.login-visible ? "明白" : "确定";
+        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
+        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? "关闭并退出" : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.login-visible ? "明白" : "确定";
         cancel-visible: root.update-restart == "" && root.action-error == "" && root.host-guide == "";
         dismissed => {
             if root.update-restart == "" {
-                root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.java-missing = false; root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;
+                root.confirm-exit = false; root.game-confirm = ""; root.duplicate-host = ""; root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;
             }
         }
-        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else if root.java-missing {root.java-missing = false; root.pack-action("java.install", "");} else {root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;} }
+        confirmed => {if root.update-restart != "" {root.update-restart = ""; root.restart-launcher();} else if root.confirm-exit {root.window-action(4);} else if root.game-confirm != "" {root.game-action(root.game-confirm, root.game-confirm-id); root.game-confirm = "";} else if root.duplicate-host != "" {root.confirm-duplicate();} else {root.action-error = ""; root.host-guide = ""; root.gallery-dialog = false;} }
     }
     if Rooms.modal: RoomDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if RoomPages.modal: RoomPageDialogs { x: 0px; y: 0px; width: parent.width; height: parent.height; }

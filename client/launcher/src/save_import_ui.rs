@@ -354,7 +354,7 @@ impl SaveImportUi {
     /// The room launch's checks before the deps are built, as `App::start_room`.
     fn launch_check(&mut self) -> bool {
         let error = if crate::java_runtime::state() == crate::java_runtime::State::Missing {
-            Some(format!("{}，请先进入房间游玩一次安装Java后再标记", crate::java_runtime::MISSING_MESSAGE))
+            Some(crate::java_runtime::MISSING_MESSAGE.to_owned())
         } else if self.api.is_none() {
             Some("请先登录".to_owned())
         } else {

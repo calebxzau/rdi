@@ -103,16 +103,7 @@ impl PackUi {
             self.native_play = None;
             return;
         }
-        if crate::java_runtime::state() == crate::java_runtime::State::Missing {
-            ui.set_play_busy(false);
-            ui.set_local_play(false);
-            if cfg!(windows) {
-                ui.set_java_missing(true);
-            } else {
-                ui.set_action_error(format!("{}，请安装后重新启动启动器", crate::java_runtime::MISSING_MESSAGE).into());
-            }
-            return;
-        }
+        crate::java_runtime::start(&self.runtime, self.tasks());
         if ui.get_play_online() && !native.rdi {
             // Checked before the login, so a second copy does not ask for one first.
             if !allow_duplicate && self.play.alive_count(&native.version_id) > 0 {
@@ -341,22 +332,6 @@ impl PackUi {
             tools: crate::paths::data_dir().join("tools"),
             account_name,
         })
-    }
-
-    /// `java.install`: the updater's automatic Java 25 install as a launcher task.
-    pub(super) fn install_java(&mut self) {
-        let Some(api) = self.api.as_ref() else {
-            return;
-        };
-        let downloader = crate::download::Downloader { http: api.http.clone() };
-        let runtime = self.runtime.clone();
-        let run = self.native_tasks.submit(&self.runtime, "安装Java25".into(), "java25-install".into(), move |context| {
-            let progress = |message: String| context.progress(message, None);
-            runtime.block_on(crate::java_runtime::install(&downloader, &context.cancel, &progress)).map(|jdk| {
-                context.progress(format!("已安装 {}", jdk.java_home.display()), Some(1.0));
-            })
-        });
-        self.open_task(&run);
     }
 
     /// `console.subscribe`/`console.select`/`console.clear` over the Rust sessions.

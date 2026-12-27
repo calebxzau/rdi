@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_DIRECTORY_DEPTH: usize = 6;
 const MAX_DIRECTORIES: usize = 4096;
+#[cfg(windows)]
 const MAX_REGISTRY_KEYS: usize = 512;
+#[cfg(windows)]
 const MAX_REGISTRY_DEPTH: usize = 5;
 
 /// Returns plausible installed JDK executable paths. Callers still need to run
@@ -47,7 +49,34 @@ pub fn candidate_paths() -> Vec<PathBuf> {
         }
     }
 
+    // Portable JDKs commonly live on a second drive outside Program Files.
+    // Avoid walking unrelated game, download and document trees.
+    #[cfg(windows)]
+    match sysinfo::Disks::new_with_refreshed_list() {
+        Ok(disks) => {
+            for disk in disks.iter().filter(|disk| !disk.is_removable()) {
+                scan_portable_jdks(disk.mount_point(), &mut candidates);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "无法枚举本地磁盘上的JDK目录"),
+    }
     deduplicate(candidates)
+}
+
+#[cfg(any(windows, test))]
+fn scan_portable_jdks(root: &Path, candidates: &mut Vec<PathBuf>) {
+    scan_named_children(
+        root,
+        |name| {
+            let name = name.to_ascii_lowercase();
+            matches!(name.as_str(), "java" | "jdks" | "jdk" | "openjdk")
+                || ["jdk-25", "jdk25", "openjdk-25", "temurin-25", "graalvm-jdk-25", "zulu25"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+        },
+        &mut 0,
+        candidates,
+    );
 }
 
 fn add_direct_candidate(path: &Path, candidates: &mut Vec<PathBuf>) {
@@ -420,6 +449,18 @@ mod tests {
             fs::write(bin.join(file), b"fixture").unwrap();
         }
         bin.join("java.exe")
+    }
+
+    #[test]
+    fn portable_scan_limits_search_to_jdk_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let direct = create_jdk(&root.path().join("jdk-25.0.5.1+2"));
+        let nested = create_jdk(&root.path().join("Java/temurin"));
+        create_jdk(&root.path().join("Downloads/jdk-25"));
+        let mut candidates = Vec::new();
+        scan_portable_jdks(root.path(), &mut candidates);
+        assert!(candidates.contains(&direct) && candidates.contains(&nested));
+        assert_eq!(candidates.len(), 2);
     }
 
     #[test]

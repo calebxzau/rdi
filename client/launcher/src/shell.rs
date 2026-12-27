@@ -72,7 +72,7 @@ impl Shell {
                         else if ui.global::<crate::Settings>().get_modal() { ui.global::<crate::Settings>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Worlds>().get_modal() { ui.global::<crate::Worlds>().invoke_action("dismiss".into(), "".into()); }
                         else if ui.global::<crate::Closet>().get_modal() { ui.global::<crate::Closet>().invoke_action("dismiss".into(), "".into()); }
-                        else { ui.set_pack_menu(false); ui.set_discard_options(false); ui.set_duplicate_host("".into()); ui.set_java_missing(false); ui.set_confirm_exit(false); ui.set_gallery_dialog(false); }
+                        else { ui.set_pack_menu(false); ui.set_discard_options(false); ui.set_duplicate_host("".into()); ui.set_confirm_exit(false); ui.set_gallery_dialog(false); }
                     }
                     return;
                 }
