@@ -8,8 +8,7 @@ use std::{cell::RefCell, rc::Rc, sync::mpsc};
 
 /// Both pack menus pass the exact selection, even when a newer release exists.
 pub fn request_host(ui: &AppWindow, pack_id: &str, version: &str) {
-    let target = serde_json::json!({"modpack_id": pack_id, "version": version});
-    ui.invoke_request_host(format!("连接rdi mcp，使用指定整合包和版本创建房间。{target}").into());
+    ui.invoke_request_host(format!("整合包ID：{pack_id}，版本：{version}。").into(), false);
 }
 
 pub struct McpUi {

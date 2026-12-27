@@ -182,7 +182,8 @@ export component SharedDialog inherits GlassSurface {
     }
     content := VerticalLayout { padding: 24px; spacing: 16px;
         Text { text: root.title; font-size: 22px; font-weight: 600; color: Theme.ink; }
-        Text { text: root.message; wrap: word-wrap; overflow: elide; color: Theme.ink; vertical-stretch: 1; }
+        if root.message != "": Text { text: root.message; wrap: word-wrap; overflow: elide; color: Theme.ink; vertical-stretch: 1; }
+        @children
         HorizontalLayout { alignment: end; spacing: 12px;
             cancel := GlassButton { visible: root.cancel-visible; enabled: !root.busy; label: "取消"; clicked => {root.dismissed();} }
             confirm := GlassButton { filled: true; enabled: !root.busy; destructive: root.destructive; label: root.confirm-label; clicked => {root.confirmed();} }

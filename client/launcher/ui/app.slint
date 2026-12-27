@@ -309,6 +309,7 @@ export component AppWindow inherits Window {
     in property <bool> mcp-connected;
     in property <bool> mcp-configured;
     private property <string> host-guide;
+    private property <bool> host-guide-ready;
     in property <bool> mcp-hint;
     in property <[image]> mcp-brand-icons;
     /// Starts the assistant; true when it runs and the prompt should be copied now.
@@ -329,11 +330,13 @@ export component AppWindow inherits Window {
             root.mcp-menu = true;
         }
     }
-    public function request-host(request: string) {
+    public function request-host(request: string, dm: bool) {
         if root.mcp-state != 1 && !root.mcp-start(false) { return; }
-        if root.mcp-configured {
-            root.copy-to-ai(request);
-            root.host-guide = "已复制提示词。请将提示词粘贴到AI助手的对话框中并发送，开始创建房间。";
+        root.host-guide-ready = root.mcp-configured;
+        if root.host-guide-ready {
+            root.host-guide = "请通过RDI自定义连接器（MCP）帮我建房。" + request
+                + (dm ? "请指导我打开单人存档或创建新世界，再从游戏内的DM菜单创建房间。"
+                      : "用host_query（action=creation_options）查询建房选项，和我确认后调用host_create。");
         } else {
             root.host-guide = "请按右上角的指示配置AI助手。配置完成后，请再次点击建房按钮。";
             root.mcp-menu = true;
@@ -558,7 +561,7 @@ export component AppWindow inherits Window {
             glyph: "\u{f067}";
             accessible-label: "创建房间";
             enabled: first-shortcut.enabled;
-            clicked => {root.request-host("连接rdi mcp开始创建房间流程");}
+            clicked => {root.request-host("先帮我选整合包和版本。", false);}
             accessible-action-default => {if self.enabled {self.clicked();}}
             surface: true;
             hint: "创建房间";
@@ -855,14 +858,31 @@ export component AppWindow inherits Window {
         }
     }
     if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
+    private property <bool> show-host-request: root.host-guide != "" && root.host-guide-ready
+        && root.update-restart == "" && !root.confirm-exit && root.game-confirm == ""
+        && root.duplicate-host == "" && root.action-error == "";
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
         x: (parent.width - self.width) / 2;
         // Leave the upper-right setup steps visible even at the minimum window height.
         y: max((parent.height - self.height) / 2, root.host-guide != "" && root.mcp-menu ? (root.mcp-hint ? 300px : 256px) : 0px);
         visible: root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal && !root.login-register && !root.local-play && !root.pack-menu && !root.pack-delete && !root.discard-options && !root.install-missing && !root.install-prompt && root.picked-candidates.length == 0;
-        title: root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
-        message: root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        title: root.show-host-request ? "打开AI软件" : root.update-restart != "" ? "启动器已更新" : root.confirm-exit ? "退出启动器" : root.game-confirm != "" ? root.game-confirm-heading : root.duplicate-host != "" ? "重复启动" : root.action-error != "" ? "错误" : root.host-guide != "" ? "创建房间" : "与朋友一起冒险";
+        message: root.show-host-request ? "" : root.update-restart != "" ? root.update-restart : root.confirm-exit ? (root.tasks-running ? "任务仍在进行，退出前将等待游戏保存并结束任务。是否继续？" : "游戏仍在运行，退出前将等待游戏关闭。是否继续？") : root.game-confirm != "" ? root.game-confirm-text : root.duplicate-host != "" ? "该整合包已在运行。再次启动可能造成存档、配置、日志或Mod缓存冲突。是否继续？" : root.action-error != "" ? root.action-error : root.host-guide != "" ? root.host-guide : "准备好探索Minecraft世界了吗？这段较长的中文说明会自动换行。";
+        if root.show-host-request: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout { spacing: 6px; alignment: start;
+                Text { text: "1."; font-size: 15px; color: Theme.ink; vertical-alignment: center; }
+                CopyLink {
+                    label: "复制以下内容"; font-size: 15px;
+                    clicked => { root.copy-to-ai(root.host-guide); root.mcp-copied(); }
+                }
+            }
+            HorizontalLayout { padding-left: 20px;
+                Text { text: root.host-guide; font-size: 14px; color: Theme.ink; wrap: word-wrap; }
+            }
+            Text { text: "2. 在AI软件的对话框里粘贴并发送"; font-size: 15px; color: Theme.ink; }
+        }
         confirm-label: root.update-restart != "" ? "立即重启" : root.confirm-exit ? "关闭并退出" : root.game-confirm != "" ? root.game-confirm-label : root.duplicate-host != "" ? "继续启动" : root.login-visible ? "明白" : "确定";
         cancel-visible: root.update-restart == "" && root.action-error == "" && root.host-guide == "";
         dismissed => {

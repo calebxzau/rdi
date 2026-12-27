@@ -571,11 +571,15 @@ impl Plaza {
             // U4c1: the pack card on a room's details page.
             "pack" if pack_id(value) || v2::pack_id(value).is_some() => self.show_detail(&ui, value.to_owned()),
             // Pass the selected release to the AI assistant unchanged.
-            "create-room" if ui.get_pack_screen() == 5 && self.v2.selected.is_some() => {
-                ui.invoke_notify("请打开单人存档或创建新世界，再从游戏内的DM菜单创建房间".into());
-            }
             "create-room" if ui.get_pack_screen() == 5 => {
-                if let Some((name, true)) = self.shown_version.as_ref() {
+                if let Some(manifest) = self.v2.selected.as_ref() {
+                    let revision = manifest.revision;
+                    let target = format!(
+                        "整合包ID：{}，版本：{}，修订号：{}。",
+                        revision.modpack_id, manifest.version_name, revision.rev_id,
+                    );
+                    ui.invoke_request_host(target.into(), true);
+                } else if let Some((name, true)) = self.shown_version.as_ref() {
                     crate::mcp_ui::request_host(&ui, &self.detail_id, name);
                 }
             }
