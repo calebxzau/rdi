@@ -5,10 +5,26 @@ import net.minecraft.client.server.IntegratedServer
 import net.minecraft.core.registries.Registries
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.level.chunk.LevelChunk
+
+internal interface DmTerrainCacheAccess {
+    fun clear()
+    fun evict(key: SyncChunkKey)
+    fun retain(keep: Set<SyncChunkKey>)
+    fun prepare(level: ServerLevel, key: SyncChunkKey)
+    fun beginCapture(keep: Set<SyncChunkKey>)
+    fun serialize(level: ServerLevel, chunk: LevelChunk): CompoundTag
+    fun hits(): Int
+    fun bytes(): Long
+}
 
 /** A speculative pass. Only the first checkpoint can wait for it, and only for one window. */
-internal class DmTerrainPreparation(private val clock: () -> Long = System::nanoTime) {
-    val cache = DmTerrainCache()
+internal class DmTerrainPreparation(
+    val cache: DmTerrainCacheAccess,
+    private val clock: () -> Long = System::nanoTime,
+) {
     private var initial = true
     private var pending: Iterator<SyncChunkKey>? = null
     private var deadline = 0L

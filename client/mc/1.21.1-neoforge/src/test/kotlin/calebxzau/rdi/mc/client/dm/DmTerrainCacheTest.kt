@@ -117,7 +117,7 @@ class DmTerrainCacheTest {
 
     @Test
     fun initialWaitIsBoundedAndRetriesCannotRestartIt() {
-        val prep = DmTerrainPreparation { 0L }
+        val prep = DmTerrainPreparation(DmTerrainCache()) { 0L }
         val end = 10L + DmTerrainPreparation.WINDOW_NANOS
         assertFalse(prep.inWindow(5, 10))
         assertTrue(prep.needsScope(10, 10))
@@ -135,7 +135,7 @@ class DmTerrainCacheTest {
     @Test
     fun initialCompletionCanBeEarlyAndPeriodicPreparationNeverDelaysCapture() {
         var clock = 0L
-        val prep = DmTerrainPreparation { clock }
+        val prep = DmTerrainPreparation(DmTerrainCache()) { clock }
         prep.start(0, 0, setOf(keys.first()))
         assertFalse(prep.ready(0, 0) { clock += 2_000_000 })
         assertTrue(prep.ready(50_000_000, 0) { error("finished") })

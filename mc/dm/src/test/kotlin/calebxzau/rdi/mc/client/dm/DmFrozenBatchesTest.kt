@@ -16,8 +16,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -123,11 +121,11 @@ class DmFrozenBatchesTest {
             })
         }
         val names = listOf("level.dat", "level.dat_old")
-        names.forEach { NbtIo.writeCompressed(levelData, world.resolve(it)) }
+        names.forEach { DmNbtIo.writeCompressed(levelData, world.resolve(it)) }
         val before = names.associateWith { Files.readAllBytes(world.resolve(it)) }
         val dataDir = Files.createDirectory(world.resolve("data"))
-        NbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat"))
-        NbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat_old"))
+        DmNbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat"))
+        DmNbtIo.writeCompressed(CompoundTag(), dataDir.resolve("mod.dat_old"))
         GZIPOutputStream(Files.newOutputStream(dataDir.resolve("opaque.dat"))).use { it.write(42) }
         val capture = DmWorldDataCapture.capture(
             world, staged, DmWorldSyncPolicy.EMPTY, deadlineNanos = System.nanoTime() + 10_000_000_000L,
@@ -144,7 +142,7 @@ class DmFrozenBatchesTest {
                 val payload = incoming.resolve(entry.getValue("file").jsonPrimitive.content)
                 assertContentEquals(Files.readAllBytes(staged.resolve(path)), Files.readAllBytes(payload))
                 if (path in names) {
-                    val data = NbtIo.readCompressed(payload, NbtAccounter.create(1024 * 1024L)).getCompound("Data")
+                    val data = DmNbtIo.readCompressed(payload, 1024 * 1024L).getCompound("Data")
                     assertFalse(data.contains("Player"))
                     assertEquals("probe", data.getString("LevelName"))
                     assertContentEquals(before.getValue(path), Files.readAllBytes(world.resolve(path)))

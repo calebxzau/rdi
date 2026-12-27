@@ -1,8 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.mixin.AccessorChunkMap
-import calebxzau.rdi.mc.client.mixin.AccessorDmStorage
-import calebxzau.rdi.mc.client.mixin.AccessorEntityStorage
 import calebxzau.rdi.mc.client.mixin.AccessorPersistentEntitySectionManager
 import calebxzau.rdi.mc.client.mixin.AccessorSectionStorage
 import calebxzau.rdi.mc.client.mixin.AccessorServerLevel
@@ -15,6 +13,7 @@ import net.minecraft.nbt.IntArrayTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.NbtOps
 import net.minecraft.nbt.NbtUtils
+import net.minecraft.resources.RegistryOps
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ChunkHolder
@@ -22,14 +21,10 @@ import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.ai.village.poi.PoiSection
 import net.minecraft.world.level.ChunkPos
-import net.minecraft.world.level.chunk.ChunkAccess
 import net.minecraft.world.level.chunk.ImposterProtoChunk
 import net.minecraft.world.level.chunk.LevelChunk
-import net.minecraft.world.level.chunk.status.ChunkStatus
 import net.minecraft.world.level.chunk.storage.ChunkSerializer
-import net.minecraft.world.level.chunk.storage.SimpleRegionStorage
-import net.neoforged.neoforge.common.NeoForge
-import net.neoforged.neoforge.event.level.ChunkDataEvent
+import net.minecraft.world.level.chunk.storage.IOWorker
 import java.util.Optional
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
@@ -106,9 +101,9 @@ object DmSnapshotMemoryCapture {
         val entityLoaded: Boolean,
         val entityStored: Boolean,
         val entitySections: List<net.minecraft.world.level.entity.EntitySection<Entity>>,
-        val entityStorage: SimpleRegionStorage?,
+        val entityStorage: IOWorker?,
         val poi: DmPoiSections<PoiSection>,
-        val poiStorage: SimpleRegionStorage?,
+        val poiStorage: IOWorker?,
     )
 
     private data class TerrainResolution(
@@ -121,7 +116,7 @@ object DmSnapshotMemoryCapture {
         val levels = HashMap<String, ServerLevel>()
         for (column in columns) {
             levels.getOrPut(column.dimensionId) {
-                val key = ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(column.dimensionId))
+                val key = ResourceKey.create(Registries.DIMENSION, requireNotNull(ResourceLocation.tryParse(column.dimensionId)))
                 owner.getLevel(key) ?: error("维度不存在：${column.dimensionId}")
             }
         }
@@ -153,9 +148,9 @@ object DmSnapshotMemoryCapture {
             val key = pos.toLong()
             val chunkMap = level.chunkSource.chunkMap
             val mapAccessor = chunkMap as AccessorChunkMap
-            val visible = chunkMap.getVisibleChunkIfPresent(key)
+            val visible = mapAccessor.`rdi$getVisibleChunkIfPresent`(key)
             val updating = mapAccessor.`rdi$getUpdatingChunkMap`()[key]
-            val pending = mapAccessor.`rdi$getPendingUnloads`().containsKey(key)
+            val pending = mapAccessor.`rdi$getPendingUnloads`().containsKey(key) || key in mapAccessor.`rdi$getToDrop`()
             val terrain = resolveTerrain(level, column, visible, updating, pending)
             when (terrain.source) {
                 DmSnapshotTerrainSource.Wait -> wait += ReadinessBlocker(describe(column), terrain.reason)
@@ -188,7 +183,7 @@ object DmSnapshotMemoryCapture {
         cancelled: () -> Boolean,
         transformExecutor: Executor,
         tick: DmTickCapture? = null,
-        terrainCache: DmTerrainCache? = null,
+        terrainCache: DmTerrainCacheAccess? = null,
     ): Batch {
         val buffer = DmNbtBuffer()
         val flatten = tick != null || !java.lang.Boolean.getBoolean("rdi.dm.snapshot.copy")
@@ -214,8 +209,8 @@ object DmSnapshotMemoryCapture {
             val key = pos.toLong()
             val chunkMap = level.chunkSource.chunkMap
             val chunkAccessor = chunkMap as AccessorChunkMap
-            val pending = chunkAccessor.`rdi$getPendingUnloads`().containsKey(key)
-            val visible = chunkMap.getVisibleChunkIfPresent(key)
+            val pending = chunkAccessor.`rdi$getPendingUnloads`().containsKey(key) || key in chunkAccessor.`rdi$getToDrop`()
+            val visible = chunkAccessor.`rdi$getVisibleChunkIfPresent`(key)
             val updating = chunkAccessor.`rdi$getUpdatingChunkMap`()[key]
             val terrain = resolveTerrain(level, column, visible, updating, pending)
             if (terrain.source == DmSnapshotTerrainSource.Wait) wait += ReadinessBlocker(describe(column), terrain.reason)
@@ -229,11 +224,11 @@ object DmSnapshotMemoryCapture {
             val resident = entitySections.any { !it.isEmpty }
             val entityKind = DmSnapshotMemoryHelpers.classifyEntities(entityLoaded, statusKnown, unloading, resident)
             if (entityKind == "wait") wait += ReadinessBlocker(describe(column), "entities not ready")
-            var entityStorage: SimpleRegionStorage? = null
+            var entityStorage: IOWorker? = null
             if (entityKind == "stored") {
                 val storage = entityAccessor.`rdi$getPermanentStorage`() as? net.minecraft.world.level.chunk.storage.EntityStorage
                     ?: error("实体存储适配器不受支持：${entityAccessor.`rdi$getPermanentStorage`().javaClass.name}")
-                entityStorage = (storage as AccessorEntityStorage).`rdi$getSimpleRegionStorage`()
+                entityStorage = DmCapturePlatform.entityWorker(storage)
             }
             val poiStorageAccessor = level.poiManager as AccessorSectionStorage
             val poiMap = poiStorageAccessor.`rdi$getStorage`()
@@ -243,14 +238,14 @@ object DmSnapshotMemoryCapture {
             ColumnState(
                 column, level, pos, visible ?: updating, terrain.chunk, terrain.source == DmSnapshotTerrainSource.Stored,
                 entityKind == "memory", entityKind == "stored", entitySections, entityStorage, poi,
-                if (poi.needsDisk) poiStorageAccessor.`rdi$getSimpleRegionStorage`() else null,
+                if (poi.needsDisk) DmCapturePlatform.poiWorker(level.poiManager) else null,
             )
         }
         if (wait.isNotEmpty()) {
             val blockers = compactBlockers(wait)
             throw Deferred(blockers, "选中列仍在过渡状态：${blockers.joinToString()}")
         }
-        val opsByLevel = levels.values.associateWith { it.registryAccess().createSerializationContext(NbtOps.INSTANCE) }
+        val opsByLevel = levels.values.associateWith { RegistryOps.create(NbtOps.INSTANCE, it.registryAccess()) }
         states.forEach { state ->
             check(!cancelled()) { "快照测试已取消" }
             var terrain: CompoundTag? = null
@@ -264,7 +259,7 @@ object DmSnapshotMemoryCapture {
                 val chunk = state.terrainChunk ?: error("捕获期间terrain未就绪：${describe(state.column)}")
                 val started = System.nanoTime()
                 val serialized = terrainCache?.serialize(state.level, chunk) ?: ChunkSerializer.write(state.level, chunk)
-                NeoForge.EVENT_BUS.post(ChunkDataEvent.Save(chunk, state.level, serialized))
+                DmCaptureHooks.chunkSaving(state.level, chunk, serialized)
                 validateTerrain(serialized, state.column)
                 if (flatten) {
                     terrainBytes = buffer.freeze(serialized)
@@ -293,8 +288,8 @@ object DmSnapshotMemoryCapture {
                 entityNanos += System.nanoTime() - started
             } else {
                 entitiesRead = dispatchRead(
-                    tick?.read((state.entityStorage!! as AccessorDmStorage).`rdi$worker`(), state.column, "entities")
-                        ?: state.entityStorage!!.read(state.pos), transformExecutor, budget, "entities ${describe(state.column)}")
+                    tick?.read(state.entityStorage!!, state.column, "entities")
+                        ?: state.entityStorage!!.loadAsync(state.pos), transformExecutor, budget, "entities ${describe(state.column)}")
                 entitiesAbsent = false
             }
             var poiRead: CompletableFuture<Optional<CompoundTag>>? = null
@@ -306,8 +301,8 @@ object DmSnapshotMemoryCapture {
                 encoded.copy()
             }
             if (state.poiStorage != null) poiRead = dispatchRead(
-                    tick?.read((state.poiStorage as AccessorDmStorage).`rdi$worker`(), state.column, "poi", allowReuse = poiOverlays.isEmpty())
-                        ?: state.poiStorage.read(state.pos), transformExecutor, budget, "poi ${describe(state.column)}")
+                    tick?.read(state.poiStorage, state.column, "poi", allowReuse = poiOverlays.isEmpty())
+                        ?: state.poiStorage.loadAsync(state.pos), transformExecutor, budget, "poi ${describe(state.column)}")
             poiNanos += System.nanoTime() - startedPoi
             when (DmSnapshotMemoryHelpers.classifyColumn(state.terrainStored, state.entityStored, state.poi.needsDisk)) {
                 "memory" -> memory++
@@ -346,15 +341,10 @@ object DmSnapshotMemoryCapture {
     ): TerrainResolution {
         val holder = visible ?: updating
         val holdersAgree = visible == null || updating == null || visible === updating
-        val saveFuture = holder?.getSaveSyncFuture()
-        val saveFailed = saveFuture?.isCompletedExceptionally == true || saveFuture?.isCancelled == true
-        var retained: ChunkAccess? = null
-        var retainedError: Throwable? = null
-        try {
-            retained = holder?.getLatestChunk()
-        } catch (error: Throwable) {
-            retainedError = error
-        }
+        val saveFuture = holder?.let(DmCapturePlatform::saveFuture)
+        val saveFailed = saveFuture?.isCompletedExceptionally == true
+        val ready = holder != null && DmCapturePlatform.readyForSaving(holder)
+        val retained = if (holder != null && ready && !saveFailed) DmCapturePlatform.retained(holder) else null
         val normalized = when (retained) {
             is LevelChunk -> retained
             is ImposterProtoChunk -> retained.getWrapped()
@@ -362,48 +352,19 @@ object DmSnapshotMemoryCapture {
         }
         val coordinateMatches = normalized?.pos == ChunkPos(column.chunkX, column.chunkZ)
         val levelMatches = normalized?.getLevel() === level
-        val retainedStatus = normalized?.takeIf { coordinateMatches && levelMatches }?.persistedStatus
+        val full = normalized != null && coordinateMatches && levelMatches && DmCapturePlatform.isFull(normalized)
         val decision = DmSnapshotMemoryHelpers.decideTerrainSource(
             hasResidentHolder = holder != null,
             holdersAgree = holdersAgree,
             pendingUnload = pendingUnload,
-            readyForSaving = holder?.isReadyForSaving() == true,
+            readyForSaving = ready,
             saveFailed = saveFailed,
-            hasRetainedFullChunk = retainedStatus == ChunkStatus.FULL,
+            hasRetainedFullChunk = full,
             retainedDirty = normalized?.isUnsaved == true,
         )
-        val futureReason = if (decision.source == DmSnapshotTerrainSource.Memory || decision.source == DmSnapshotTerrainSource.Stored) {
-            "fullFuture=not-required"
-        } else {
-            val fullFuture = holder?.getFullChunkFuture()
-            when {
-                fullFuture == null -> "fullFuture=notReady"
-                fullFuture.isCancelled -> "fullFuture=cancelled"
-                fullFuture.isCompletedExceptionally -> {
-                    val error = fullFuture.handle { _, failure -> failure?.cause?.message ?: failure?.message }
-                        .getNow(null)
-                    "fullFuture=notSuccessful error=${error ?: "unknown"}"
-                }
-                else -> runCatching {
-                    val result = fullFuture.getNow(null)
-                    when {
-                        result == null -> "fullFuture=notReady"
-                        !result.isSuccess -> "fullFuture=notSuccessful error=${result.error ?: "unknown"}"
-                        result.orElse(null) == null -> "fullFuture=unloaded"
-                        else -> "fullFuture=accessible"
-                    }
-                }.getOrElse { "fullFuture=unavailable error=${it.message ?: it.javaClass.simpleName}" }
-            }
-        }
-        val reason = when {
-            decision.source == DmSnapshotTerrainSource.Failure ->
-                "${decision.reason}; $futureReason; retainedError=${retainedError?.message ?: "none"}; saveSyncDone=${saveFuture?.isDone}"
-            decision.source == DmSnapshotTerrainSource.Wait ->
-                    "${decision.reason}; $futureReason; ticketStatus=${holder?.getFullStatus()}; generationRefs=${holder?.generationRefCount}; " +
-                    "retained=${normalized?.javaClass?.simpleName ?: "missing"}; retainedError=${retainedError?.message ?: "none"}; persistedStatus=${retainedStatus ?: normalized?.persistedStatus ?: "missing"}; " +
-                    "coordinateMatches=$coordinateMatches levelMatches=$levelMatches saveReady=${holder?.isReadyForSaving()}"
-            else -> decision.reason
-        }
+        val reason = "${decision.reason}; ticketStatus=${holder?.fullStatus}; " +
+            "retained=${normalized?.javaClass?.simpleName ?: "missing"}; coordinateMatches=$coordinateMatches " +
+            "levelMatches=$levelMatches saveReady=$ready"
         return TerrainResolution(decision.source, normalized?.takeIf { decision.source == DmSnapshotTerrainSource.Memory }, reason)
     }
 
