@@ -4,7 +4,6 @@ import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.DoubleTag
 import net.minecraft.nbt.ListTag
-import net.minecraft.nbt.NbtIo
 import java.nio.file.Files
 import java.util.UUID
 import kotlin.test.Test
@@ -29,7 +28,7 @@ class DmPlayerPositionsTest {
         val root = Files.createTempDirectory("dm-player-positions")
         val directory = Files.createDirectories(root.resolve("playerdata"))
         val id = UUID.randomUUID()
-        NbtIo.writeCompressed(player(100.0, 200.0), directory.resolve("$id.dat"))
+        DmNbtIo.writeCompressed(player(100.0, 200.0), directory.resolve("$id.dat"))
         Files.writeString(directory.resolve("not-a-uuid.dat"), "ignored")
         val positions = DmPlayerPositions()
         assertEquals(1, positions.load(root).getOrThrow())

@@ -1,7 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
 import net.minecraft.nbt.NbtIo
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -90,7 +89,7 @@ class DmCaptureOptimizationTest {
         try {
             val world = Files.createDirectories(root.resolve("world"))
             val level = CompoundTag().apply { put("Data", CompoundTag()) }
-            NbtIo.writeCompressed(level, world.resolve("level.dat"))
+            DmNbtIo.writeCompressed(level, world.resolve("level.dat"))
             Files.createDirectories(world.resolve("stats"))
             Files.createDirectories(world.resolve("advancements"))
             val ids = (1..9).map { UUID(0L, it.toLong()) }
@@ -123,10 +122,10 @@ class DmCaptureOptimizationTest {
                     assertContentEquals(json.encodeToByteArray(), Files.readAllBytes(staging.resolve(path)))
                 }
                 for (id in ids.take(count)) {
-                    val tag = NbtIo.readCompressed(staging.resolve("playerdata/$id.dat"), NbtAccounter.unlimitedHeap())
+                    val tag = DmNbtIo.readCompressed(staging.resolve("playerdata/$id.dat"), DmWorldDataCapture.MAX_LEVEL_DATA_BYTES)
                     assertEquals(id, tag.getUUID("UUID"))
                 }
-                assertEquals(level, NbtIo.readCompressed(staging.resolve("level.dat"), NbtAccounter.unlimitedHeap()))
+                assertEquals(level, DmNbtIo.readCompressed(staging.resolve("level.dat"), DmWorldDataCapture.MAX_LEVEL_DATA_BYTES))
             }
         } finally {
             calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()

@@ -2,8 +2,6 @@ package calebxzau.rdi.mc.client.dm
 
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -18,11 +16,11 @@ class DmWorldCacheTest {
             putString("LevelName", "room")
             if (withPlayer) put("Player", CompoundTag().apply { putFloat("Health", 7f) })
         }
-        NbtIo.writeCompressed(CompoundTag().apply { put("Data", data) }, file)
+        DmNbtIo.writeCompressed(CompoundTag().apply { put("Data", data) }, file)
     }
 
     private fun readData(file: Path): CompoundTag =
-        NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap()).getCompound("Data")
+        DmNbtIo.readCompressed(file, DmWorldDataCapture.MAX_LEVEL_DATA_BYTES).getCompound("Data")
 
     @Test
     fun removesPreviousHostPlayerFromBothLevelFiles(): Unit {

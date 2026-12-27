@@ -1,8 +1,6 @@
 package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtAccounter
-import net.minecraft.nbt.NbtIo
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
@@ -40,6 +38,19 @@ class DmWorldDataCaptureTest {
             assertEquals(1L, result.files.single { it.path == "playerdata/new.dat" }.bytes)
         } finally {
             calebxzau.rdi.mc.client.dm.v3.removeTree(root).getOrThrow()
+        }
+    }
+
+    @Test
+    fun compressedLevelDataMustRespectTheNbtBudget() {
+        val file = Files.createTempFile("dm-level-budget-", ".dat")
+        try {
+            val tag = CompoundTag().apply { putByteArray("payload", ByteArray(4096)) }
+            DmNbtIo.writeCompressed(tag, file)
+            assertFails { DmNbtIo.readCompressed(file, 1024) }
+            assertEquals(tag, DmNbtIo.readCompressed(file, 8192))
+        } finally {
+            Files.deleteIfExists(file)
         }
     }
 
@@ -185,9 +196,9 @@ class DmWorldDataCaptureTest {
                 cancelled = { false },
             ).getOrThrow()
             assertContentEquals(before, Files.readAllBytes(source))
-            val staged = NbtIo.readCompressed(
+            val staged = DmNbtIo.readCompressed(
                 root.resolve("staging/level.dat"),
-                NbtAccounter.create(DmWorldDataCapture.MAX_LEVEL_DATA_BYTES),
+                DmWorldDataCapture.MAX_LEVEL_DATA_BYTES,
             )
             assertFalse((staged.get("Data") as CompoundTag).contains("Player"))
             assertEquals(Files.size(root.resolve("staging/level.dat")), capture.files.single { it.path == "level.dat" }.bytes)
@@ -230,6 +241,6 @@ class DmWorldDataCaptureTest {
             put("Player", CompoundTag().apply { putInt("XpLevel", 3) })
             putString("WorldName", "test")
         }
-        NbtIo.writeCompressed(CompoundTag().apply { put("Data", data) }, path)
+        DmNbtIo.writeCompressed(CompoundTag().apply { put("Data", data) }, path)
     }
 }

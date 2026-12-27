@@ -3,7 +3,6 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.*
 import com.sun.net.httpserver.HttpServer
 import net.minecraft.nbt.CompoundTag
-import net.minecraft.nbt.NbtIo
 import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.file.Files
@@ -48,7 +47,7 @@ class DmV3RecoveryTest {
             val cache = DmWorldCache(root, host, DmConfig(URI("http://127.0.0.1/")), account)
             Files.createDirectories(cache.world)
             val level = cache.world.resolve("level.dat")
-            NbtIo.writeCompressed(CompoundTag().apply { put("Data", CompoundTag()) }, level)
+            DmNbtIo.writeCompressed(CompoundTag().apply { put("Data", CompoundTag()) }, level)
             val raw = Files.readAllBytes(level)
             val item = "new".encodeToByteArray()
             val old = mapOf("level.dat" to FileOp.Raw(ObjectRef(raw)))

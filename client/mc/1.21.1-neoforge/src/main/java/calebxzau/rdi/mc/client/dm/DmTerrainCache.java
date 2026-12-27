@@ -38,7 +38,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 /** One DM binding, server thread only. No live chunks escape to the checkpoint worker. */
-public final class DmTerrainCache {
+public final class DmTerrainCache implements DmTerrainCacheAccess {
     private static final Logger LOGGER = LoggerFactory.getLogger(DmTerrainCache.class);
     private static final ThreadLocal<Lookup> ACTIVE = new ThreadLocal<>();
     private static final int BLOCKS = 4096;
@@ -126,6 +126,11 @@ public final class DmTerrainCache {
                 iterator.remove();
             }
         }
+    }
+
+    @Override
+    public void evict(SyncChunkKey key) {
+        remove(key);
     }
 
     Column remove(SyncChunkKey key) {

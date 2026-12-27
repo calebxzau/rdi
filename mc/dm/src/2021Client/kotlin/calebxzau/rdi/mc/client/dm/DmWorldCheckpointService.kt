@@ -57,7 +57,7 @@ object DmWorldCheckpointService {
         @Volatile var syncChunkCount: Int? = null
         @Volatile var intervalNanos = config.worldSyncIntervalNanos
         var nextDue = System.nanoTime()
-        @Volatile var preparation = if (System.getProperty("rdi.dm.terrainCache", "true").toBoolean()) DmTerrainPreparation() else null
+        @Volatile var preparation = if (System.getProperty("rdi.dm.terrainCache", "true").toBoolean()) DmCapturePlatform.terrainPreparation() else null
         val invalidateTerrain = AtomicBoolean()
         @Volatile var running: Job? = null
         @Volatile var status = "等待首次世界同步"
@@ -286,7 +286,7 @@ object DmWorldCheckpointService {
     fun onChunkUnload(level: ServerLevel, pos: ChunkPos) {
         val current = binding?.takeIf { it.owner === level.server } ?: return
         if (current.owner.isSameThread) {
-            current.preparation?.cache?.remove(SyncChunkKey(level.dimension().location().toString(), pos.x, pos.z))
+            current.preparation?.cache?.evict(SyncChunkKey(level.dimension().location().toString(), pos.x, pos.z))
         } else {
             current.invalidateTerrain.set(true)
         }
