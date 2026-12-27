@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.client.dm
 
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.ConnectScreen
+import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
 import net.minecraft.client.multiplayer.ServerData
@@ -24,6 +25,12 @@ internal object DmGame {
     const val requiresLauncher = false
 
     fun serverPaused(server: IntegratedServer): Boolean = server.isPaused
+
+    fun clearLevel(minecraft: Minecraft) {
+        minecraft.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
+    }
+
+    fun signedIn(minecraft: Minecraft, data: ServerData): Boolean = minecraft.currentServer === data
 
     fun openWorld(minecraft: Minecraft, directory: Path, onFailure: () -> Unit) {
         WorldOpenFlows(minecraft, LevelStorageSource.createDefault(directory))

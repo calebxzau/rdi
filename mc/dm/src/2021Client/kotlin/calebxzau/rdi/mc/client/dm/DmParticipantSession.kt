@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
+import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.network.Connection
 import net.minecraft.network.chat.Component
@@ -41,6 +42,7 @@ object DmParticipantSession {
         val address: String,
         var joinTicket: String?,
         val downloadBps: Long?,
+        val serverData: ServerData? = null,
     )
 
     private var expected: Expected? = null
@@ -55,6 +57,14 @@ object DmParticipantSession {
         discardPending()
         helloTicket = null
         expected = Expected(hostId, config, address, joinTicket, downloadBps)
+    }
+
+    /** The 1.20.1 login listener owns the ticket together with its exact server data. */
+    @Synchronized
+    internal fun expect(target: DmJoinTarget, serverData: ServerData) {
+        discardPending()
+        helloTicket = null
+        expected = Expected(target.hostId, target.config, target.address, null, target.downloadBps, serverData)
     }
 
     /**
@@ -127,6 +137,7 @@ object DmParticipantSession {
         active = null
         // A failed DM connection must not activate a later login that never sent this ticket.
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
+        if (joining.serverData != null && !DmGame.signedIn(minecraft, joining.serverData)) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
         if (DmPrefetchMode.requested) {
             try {

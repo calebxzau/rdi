@@ -1,6 +1,7 @@
 package calebxzhou.rdi.mc.client.mixin;
 
 import calebxzhou.rdi.mc.common.RDI;
+import calebxzau.rdi.mc.client.dm.DmLifecycle20;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.ServerList;
 import net.minecraft.client.gui.components.Button;
@@ -36,6 +37,7 @@ public class mMultiScreen extends Screen {
             )
     )
     private void RDI$UseLocalServerList(CallbackInfo ci) {
+        if (!DmLifecycle20.useLegacyHost()) return;
         while (this.servers.size() > 0) {
             this.servers.remove(this.servers.get(0));
         }
@@ -45,6 +47,7 @@ public class mMultiScreen extends Screen {
 
     @Inject(method = "init",at=@At("HEAD"))
     private void RDI$JoinButton(CallbackInfo ci){
+        if (!DmLifecycle20.useLegacyHost()) return;
         int bottom = this.height - 64;
         if (bottom <= 0) {
             return;

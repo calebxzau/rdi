@@ -8,7 +8,6 @@ import kotlinx.serialization.json.put
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.DisconnectedScreen
-import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
@@ -202,7 +201,7 @@ object DmHostService {
         runCatching { minecraft.level?.disconnect() }
             .onFailure { logger.error("Failed to disconnect the DM level", it) }
         runCatching {
-            minecraft.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
+            DmGame.clearLevel(minecraft)
             minecraft.setScreen(DisconnectedScreen(TitleScreen(), Component.literal("房间已关闭"), Component.literal(message)))
         }.onFailure { error ->
             logger.error("Failed to close the published DM world", error)
@@ -411,7 +410,19 @@ object DmHostService {
     /** Server thread, after the final checkpoint: closes the session so the room goes offline. */
     fun finishLeaving(server: IntegratedServer) {
         val current = active?.takeIf { it.leaving && it.owner === server } ?: return
-        current.closeTunnel()
+        closeAfterStop(current)
+    }
+
+    /** Unexpected exit before the client received the login/logout transition. */
+    internal fun abortStoppedHost(server: IntegratedServer) {
+        val current = active?.takeIf { it.owner === server } ?: return
+        DmIpc.failure(current.ipc, "房间服务器异常停止，最终存档未同步", terminal = true)
+        DmIpc.progress("finished", "failed")
+        closeAfterStop(current)
+    }
+
+    private fun closeAfterStop(current: Hosting) {
+        runCatching { current.closeTunnel() }.onFailure { logger.error("Failed to close DM tunnel", it) }
         DmIpc.leave(current.ipc)
         Minecraft.getInstance().execute { if (active === current) stop() }
     }

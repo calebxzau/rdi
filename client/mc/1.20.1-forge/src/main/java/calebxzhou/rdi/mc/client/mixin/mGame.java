@@ -1,6 +1,7 @@
 package calebxzhou.rdi.mc.client.mixin;
 
 import calebxzau.mc.common2021.RdiWindow;
+import calebxzau.rdi.mc.client.dm.DmLifecycle20;
 import calebxzau.rdi.mc.ipc.GameIpc;
 import net.minecraft.CrashReport;
 import calebxzau.rdi.media.MediaLibrary;
@@ -67,12 +68,12 @@ public class mGame {
 
     @Inject(method = "destroy", at = @At("HEAD"))
     private void rdi$beginShutdown(CallbackInfo ci) {
-        GameIpc.progress("saving_world", "not_applicable", 0);
+        DmLifecycle20.beginShutdown();
     }
 
     @Inject(method = "close", at = @At("TAIL"))
     private void rdi$finishShutdown(CallbackInfo ci) {
-        GameIpc.progress("finished", "not_applicable", 0);
+        DmLifecycle20.finishShutdown();
     }
 
     @Inject(method = "createTitle", at = @At("HEAD"), cancellable = true)

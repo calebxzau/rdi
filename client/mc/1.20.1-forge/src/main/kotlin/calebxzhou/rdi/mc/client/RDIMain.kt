@@ -1,5 +1,9 @@
 package calebxzhou.rdi.mc.client
 
+import calebxzau.rdi.mc.client.dm.DmIpc
+import calebxzau.rdi.mc.client.dm.DmLifecycle20
+import calebxzau.rdi.mc.client.dm.DmWorldCheckpointService
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkNetwork
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.mc.ipc.GameIpc
 import calebxzau.mc.common2021.mcp.GameSnapshots
@@ -25,7 +29,15 @@ import net.minecraftforge.api.distmarker.Dist
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent
 import net.minecraftforge.client.event.RegisterClientReloadListenersEvent
+import net.minecraft.commands.Commands
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.server.level.ServerPlayer
+import net.minecraftforge.event.RegisterCommandsEvent
 import net.minecraftforge.event.TagsUpdatedEvent
+import net.minecraftforge.event.entity.player.PlayerEvent
+import net.minecraftforge.event.level.ChunkEvent
+import net.minecraftforge.event.level.LevelEvent
+import net.minecraftforge.event.server.ServerAboutToStartEvent
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext
 import net.minecraftforge.event.TickEvent
 import net.minecraftforge.eventbus.api.SubscribeEvent
@@ -50,12 +62,13 @@ class RDIMain {
         IdleChannel.register()
         calebxzau.rdi.mc.client.chunkcache.ChunkCacheClientNetwork.register()
         calebxzau.rdi.mc.client.syncchunk.SyncChunkForgeClient.register()
+        DmSyncChunkNetwork.register()
         calebxzau.rdi.mc.client.syncchunk.SyncChunkIntegratedForge.register()
         McpNetwork.register()
         FMLJavaModLoadingContext.get().modEventBus.addListener { event: RegisterClientReloadListenersEvent ->
             event.registerReloadListener(ResourceManagerReloadListener { GameSnapshots.invalidate() })
         }
-        GameIpc.start(McpGameImpl, "forge")
+        GameIpc.start(McpGameImpl, "forge", DmIpc::hosting, DmIpc::query, DmIpc::health)
         LogManager.getLogger("rdi").info("❄❄❄❄❄❄❄❄RDI客户端核心模块已加载❄❄❄❄❄❄❄❄")
     }
 
@@ -80,6 +93,7 @@ class RDIMain {
             RClientBatching.onJoin(event.connection)
             RClientPacketRefs.onJoin(event.connection)
             RClientZstdStream.onJoin(event.connection)
+            DmLifecycle20.onLoggingIn(event.connection)
             /* RdiChunkCacheClientHandler.clearDeferredPackets()
             RdiChunkCacheClient.open(
                 Minecraft.getInstance().gameDirectory.toPath(),
@@ -92,6 +106,7 @@ class RDIMain {
         @JvmStatic
         fun onClientTick(event: TickEvent.ClientTickEvent) {
             if (event.phase != TickEvent.Phase.END) return
+            DmLifecycle20.onClientTick()
             val minecraft = Minecraft.getInstance()
             val supported = minecraft.connection?.connection?.let(IdleChannel::isSupported) == true
             RClientIdle.onClientTick(minecraft, supported, IdleChannel::sendToServer)
@@ -100,6 +115,7 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientLeaveServer(event: ClientPlayerNetworkEvent.LoggingOut) {
+            DmLifecycle20.onLoggingOut(event.connection)
             McpGameImpl.disconnect()
             RecipeProcessIndex.clear()
             GameSnapshots.invalidate()
@@ -117,6 +133,42 @@ class RDIMain {
         @JvmStatic
         fun onTagsUpdated(event: TagsUpdatedEvent) {
             GameSnapshots.invalidate()
+            if (event.updateCause == TagsUpdatedEvent.UpdateCause.SERVER_DATA_LOAD) DmWorldCheckpointService.invalidateTerrain()
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onRegisterCommands(event: RegisterCommandsEvent) {
+            if (event.commandSelection != Commands.CommandSelection.DEDICATED) DmLifecycle20.registerCommands(event.dispatcher)
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onServerStart(event: ServerAboutToStartEvent) = DmLifecycle20.onServerStart(event.server)
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onServerTick(event: TickEvent.ServerTickEvent) {
+            if (event.phase == TickEvent.Phase.END) DmWorldCheckpointService.onServerTickPost(event.server)
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onServerPlayerLogout(event: PlayerEvent.PlayerLoggedOutEvent) {
+            (event.entity as? ServerPlayer)?.let(DmWorldCheckpointService::onPlayerLoggedOut)
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onChunkUnload(event: ChunkEvent.Unload) {
+            val level = event.level as? ServerLevel ?: return
+            DmWorldCheckpointService.onChunkUnload(level, event.chunk.pos)
+        }
+
+        @SubscribeEvent
+        @JvmStatic
+        fun onLevelUnload(event: LevelEvent.Unload) {
+            if (event.level is ServerLevel) DmWorldCheckpointService.invalidateTerrain()
         }
     }
 }

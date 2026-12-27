@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.v20.client
 
 import calebxzhou.rdi.mc.common.RDI
+import calebxzau.rdi.mc.client.dm.DmLifecycle20
 import com.google.common.net.HostAndPort
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.components.Button
@@ -19,6 +20,10 @@ object RoomJoinUi20 {
 
     @JvmField
     val JOIN_BUTTON: Button = createRoomButton(TitleScreen()).size(500, 50).build()
+
+    @JvmStatic
+    fun roomButton(parent: Screen): Button.Builder? =
+        if (DmLifecycle20.useLegacyHost()) createRoomButton(parent) else DmLifecycle20.joinButton(parent)
 
     @JvmStatic
     fun createRoomButton(parent: Screen): Button.Builder =

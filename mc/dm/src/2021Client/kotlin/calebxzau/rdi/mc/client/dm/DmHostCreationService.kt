@@ -6,7 +6,6 @@ import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import com.google.gson.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import net.minecraft.client.gui.screens.GenericMessageScreen
 import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.Minecraft
 import net.minecraft.client.server.IntegratedServer
@@ -375,10 +374,14 @@ object DmHostCreationService {
             }
             DmIpc.opening(current.ipc, cache.hostId, version)
             mc.level?.disconnect()
-            mc.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
-            DmGame.openWorld(mc, cache.directory) {
+            DmGame.clearLevel(mc)
+            val failed = {
                 DmIpc.leave(current.ipc)
                 mc.setScreen(TitleScreen())
+            }
+            runCatching { DmGame.openWorld(mc, cache.directory, failed) }.onFailure { error ->
+                logger.error("Cannot open new DM world {}", cache.directory, error)
+                failed()
             }
         }
     }
