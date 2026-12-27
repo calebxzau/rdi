@@ -94,6 +94,12 @@ impl Instance {
         identity.origin.clone_from(&self.origin);
         let mut command = vec![self.program.clone()];
         games.ipc_args(&id, &mut command).await?;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .map_or(("1.21.1", "neoforge"), |(mc, loader)| {
+                (mc.as_str(), loader.as_str())
+            });
         let rollback = label == "rollback";
         let managed =
             !rollback && env::var("RDI_DM_LIVE_CASE").is_ok_and(|case| case.starts_with("rust-"));
@@ -104,9 +110,17 @@ impl Instance {
             } else {
                 "core.jar"
             });
-            let backend =
-                crate::dm::launch::configure(&mut identity, &self.cwd, core, visitor, &mut command)
-                    .await?;
+            let local = crate::dm::capabilities::for_game(runtime.0, runtime.1, true);
+            let backend = crate::dm::launch::configure_for_game(
+                local,
+                &mut identity,
+                &self.cwd,
+                core,
+                visitor,
+                &mut command,
+            )
+            .await?
+            .context("DM was disabled for the isolated game")?;
             ensure!(identity.managed == managed && identity.launcher_tunnel == managed);
             if self.origin.starts_with("https://") {
                 ensure!(
@@ -149,12 +163,6 @@ impl Instance {
         }
         games.bind_dm(&id, identity)?;
         games.expect_game_tools(&id);
-        let runtime = self
-            .runtime
-            .as_ref()
-            .map_or(("1.21.1", "neoforge"), |(mc, loader)| {
-                (mc.as_str(), loader.as_str())
-            });
         spawn_and_watch(games, &id, &command, &self.cwd, label, None, Some(runtime))?;
         println!("{label} started {id}");
         Ok(id)

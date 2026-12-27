@@ -153,13 +153,11 @@ async fn configure_service(
     } else {
         Route::default()
     };
-    let args = route.jvm_args();
+    jvm.extend(route.jvm_args());
     if rollback {
-        jvm.extend(args);
         return Ok("Kotlin");
     }
     enable(identity, game, route)?;
-    jvm.extend(args);
     Ok(arguments(identity, jvm))
 }
 
@@ -260,16 +258,24 @@ mod tests {
                 let local = crate::dm::capabilities::for_game("1.20.1", loader, true);
                 let mut identity = account(&server);
                 let mut args = Vec::new();
-                let solo = configure_for_game(local, &mut identity, &game, core.clone(), None, &mut args).await?;
+                let solo =
+                    configure_for_game(local, &mut identity, &game, core.clone(), None, &mut args)
+                        .await?;
                 assert_eq!(solo, None);
                 assert!(!identity.managed && !identity.launcher_tunnel && args.is_empty());
                 let err = configure_for_game(
-                    local, &mut identity, &game, core.clone(), Some(Uuid::now_v7()), &mut args,
+                    local,
+                    &mut identity,
+                    &game,
+                    core.clone(),
+                    Some(Uuid::now_v7()),
+                    &mut args,
                 )
                 .await
                 .unwrap_err();
                 assert!(
-                    err.to_string().contains("RDI核心") || err.to_string().contains("RDI_DM_BACKEND=kotlin")
+                    err.to_string().contains("RDI核心")
+                        || err.to_string().contains("RDI_DM_BACKEND=kotlin")
                 );
                 assert!(!identity.managed && !identity.launcher_tunnel && args.is_empty());
             }
@@ -291,14 +297,23 @@ mod tests {
             let mut identity = account(&server);
             let mut args = Vec::new();
             let result = configure_for_game(
-                local, &mut identity, &game, core.clone(), Some(Uuid::now_v7()), &mut args,
-            ).await;
+                local,
+                &mut identity,
+                &game,
+                core.clone(),
+                Some(Uuid::now_v7()),
+                &mut args,
+            )
+            .await;
             if std::env::var("RDI_DM_BACKEND").as_deref() == Ok("kotlin") {
                 assert!(result.is_err() && args.is_empty() && !identity.managed);
             } else {
                 assert_eq!(result?, Some("Rust存档和隧道"));
                 assert!(identity.managed && identity.launcher_tunnel);
-                assert_eq!(args, ["-Drdi.dm.writer=launcher", "-Drdi.dm.tunnel=launcher"]);
+                assert_eq!(
+                    args,
+                    ["-Drdi.dm.writer=launcher", "-Drdi.dm.tunnel=launcher"]
+                );
             }
         }
         Ok(())
