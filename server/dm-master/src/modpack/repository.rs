@@ -154,6 +154,7 @@ pub struct Revision {
 pub struct PgModpackRepo {
     pool: PgPool,
     admins: HashSet<Uuid>,
+    host_admins: std::sync::Arc<HashSet<Uuid>>,
 }
 
 struct Manifest<'a> {
@@ -458,7 +459,16 @@ impl PgModpackRepo {
     }
 
     pub fn new(pool: PgPool, admins: HashSet<Uuid>) -> Self {
-        Self { pool, admins }
+        Self {
+            pool,
+            admins,
+            host_admins: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_host_admins(mut self, admins: std::sync::Arc<HashSet<Uuid>>) -> Self {
+        self.host_admins = admins;
+        self
     }
 
     async fn authorize(
@@ -1155,8 +1165,9 @@ impl PgModpackRepo {
             JOIN host h ON h.modpack_id = v.modpack_id AND h.modpack_version_id = v.id AND h.modpack_rev_id = r.id
             {HOST_ACCESS_JOIN}
             WHERE h.id = $1 AND {HOST_ACCESS}
-              AND (r.status = 'ready' OR (r.status = 'yanked' AND m.account_id IS NOT NULL))"))
-            .bind(host).bind(actor).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
+              AND (r.status = 'ready' OR (r.status = 'yanked' AND ($3 OR m.account_id IS NOT NULL)))"))
+            .bind(host).bind(actor).bind(self.host_admins.contains(&actor))
+            .fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
     }
 
     pub async fn content(

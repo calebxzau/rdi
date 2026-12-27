@@ -13,17 +13,21 @@ use uuid::Uuid;
 pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Value> {
     if name == "host_list" {
         let account = tools::signed_in(context).await?;
-        if arguments["scope"] == "public" {
+        if matches!(arguments["scope"].as_str(), Some("public" | "directory")) {
             let before = tools::optional_string(arguments, "before")?
-                .map(Uuid::parse_str).transpose().context("Invalid public host cursor.")?;
+                .map(Uuid::parse_str).transpose().context("Invalid DM host cursor.")?;
             let limit = arguments["limit"].as_u64().unwrap_or(20);
             ensure!((1..=50).contains(&limit), "Expected a page size from 1 to 50.");
-            let page = account.api.dm_public_hosts(before, limit as u32).await?;
+            let page = if arguments["scope"] == "directory" {
+                account.api.dm_directory(before, limit as u32).await?
+            } else {
+                account.api.dm_public_hosts(before, limit as u32).await?.into()
+            };
             let mut list = dm_rows(&account.api, page.items).await;
             list["next_before"] = json!(page.next_before);
             return Ok(list);
         }
-        ensure!(arguments.get("before").is_none() && arguments.get("limit").is_none(), "Pagination requires scope=public.");
+        ensure!(arguments.get("before").is_none() && arguments.get("limit").is_none(), "Pagination requires scope=public or directory.");
         let (cloud, dm) = tokio::join!(cloud_list_hosts(&account.api), dm_list(&account.api));
         return combine_lists(cloud, dm);
     }
@@ -247,21 +251,41 @@ fn dm_summary(host: &dm::Host, pack: Option<&Brief>) -> Value {
 }
 
 async fn dm_list(api: &Client) -> Result<Value> {
-    Ok(dm_rows(api, api.dm_hosts().await?).await)
+    let rows = api.dm_hosts().await?.into_iter().map(dm::DirectoryEntry::Accessible).collect();
+    Ok(dm_rows(api, rows).await)
 }
 
-async fn dm_rows(api: &Client, hosts: Vec<dm::Host>) -> Value {
-    let hosts = hosts.into_iter().map(|host| {
-        let id = match room::dm_pack_id(&host) {
+async fn dm_rows(api: &Client, entries: Vec<dm::DirectoryEntry>) -> Value {
+    // Locked rows carry no pack or player data and must never trigger follow-up requests.
+    let mut ids = HashSet::new();
+    let mut revisions = HashMap::new();
+    let mut accessible = 0;
+    let mut hosts = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let dm::DirectoryEntry::Accessible(host) = &entry else {
+            hosts.push((entry, None));
+            continue;
+        };
+        accessible += 1;
+        let id = match room::dm_pack_id(host) {
             Ok(id) => Some(id),
             Err(error) => {
                 tracing::warn!(host_id = %host.id, %error, "Invalid DM modpack");
                 None
             }
         };
-        (host, id)
-    }).collect::<Vec<_>>();
-    let ids: HashSet<_> = hosts.iter().filter(|(h,_)| h.modpack_source==rdi_modpack::Source::V1).filter_map(|(_, id)| id.as_ref()).collect();
+        if let Some(id) = &id {
+            match host.revision() {
+                Ok(None) => { ids.insert(id.clone()); }
+                Ok(Some(r)) => match modpack_v2::manifest(api, r, Some(host.id)).await {
+                    Ok(m) => { revisions.insert(host.id, room::v2_brief(&m)); }
+                    Err(e) => tracing::warn!(%e,host=%host.id,"Cannot load DM revision"),
+                },
+                Err(e) => tracing::warn!(%e,host=%host.id,"Invalid DM revision"),
+            }
+        }
+        hosts.push((entry, id));
+    }
     let mut packs = HashMap::new();
     if !ids.is_empty() {
         match api.post::<Vec<Brief>>("/modpack/infos", &json!(ids)).await {
@@ -269,18 +293,14 @@ async fn dm_rows(api: &Client, hosts: Vec<dm::Host>) -> Value {
             Err(error) => tracing::warn!(%error, "Cannot load DM modpacks"),
         }
     }
-    // Installation access and the pinned revision both depend on the host.
-    let mut revisions = HashMap::new();
-    for (host,id) in &hosts {
-        if let (Ok(Some(r)),Some(_)) = (host.revision(),id) {
-            match modpack_v2::manifest(api,r,Some(host.id)).await {
-                Ok(m) => { revisions.insert(host.id, room::v2_brief(&m)); }
-                Err(e) => tracing::warn!(%e,host=%host.id,"Cannot load DM revision"),
-            }
-        }
-    }
     let mut missing = 0;
-    let rows = hosts.into_iter().map(|(host, id)| {
+    let rows = hosts.into_iter().map(|(entry, id)| {
+        let host = match entry {
+            dm::DirectoryEntry::Accessible(host) => host,
+            dm::DirectoryEntry::Locked { id, name } => return json!({
+                "type":"dm", "host_id":id, "name":name, "role":"locked", "is_public":false, "can_play":false
+            }),
+        };
         let pack = match host.modpack_source {
             rdi_modpack::Source::V1 => id.as_ref().and_then(|id| packs.get(id)),
             rdi_modpack::Source::V2 => revisions.get(&host.id),
@@ -303,7 +323,7 @@ async fn dm_rows(api: &Client, hosts: Vec<dm::Host>) -> Value {
         row
     }).collect::<Vec<_>>();
     let warnings = if missing > 0 {
-        vec![format!("Missing modpack information for {missing} of {} DM hosts.", rows.len())]
+        vec![format!("Missing modpack information for {missing} of {accessible} DM hosts.")]
     } else {
         Vec::new()
     };

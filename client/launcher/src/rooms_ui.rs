@@ -174,6 +174,17 @@ fn dm_member_key(member: &crate::api::dm::Member) -> String {
     member.id.to_string()
 }
 
+fn dm_member_menu(member: &crate::api::dm::Member, owner: bool, me: Option<uuid::Uuid>) -> Vec<MenuEntry> {
+    if member.role != crate::api::dm::Role::Member {
+        return Vec::new();
+    }
+    match (owner, me == Some(member.id)) {
+        (true, false) => vec![MenuEntry::Kick],
+        (false, true) => vec![MenuEntry::Quit],
+        _ => Vec::new(),
+    }
+}
+
 fn cached_player(players: &HashMap<String, (String, slint::Image)>, uid: &str, fallback: &slint::Image) -> (String, slint::Image) {
     if uid.trim().is_empty() {
         return ("未知玩家".into(), fallback.clone());
@@ -464,7 +475,8 @@ impl RoomsUi {
             "menu" => {
                 let (entries, member_id) = if g.get_info().is_dm {
                     let Some(member) = self.dm_members.iter().find(|member| dm_member_key(member) == value) else { return };
-                    let entries = self.dm_member_menu(member, g.get_info().is_owner);
+                    let me = self.api.as_ref().and_then(|api| api.account_uuid().ok());
+                    let entries = dm_member_menu(member, g.get_info().is_owner, me);
                     (entries, member.id.to_string())
                 } else {
                     let Some(((me, dav), detail)) = self.me().zip(self.detail.as_ref()) else { return };
@@ -691,22 +703,10 @@ impl RoomsUi {
         self.render_dm_members(ui);
     }
 
-    fn dm_member_menu(&self, member: &crate::api::dm::Member, owner: bool) -> Vec<MenuEntry> {
-        let me = self.api.as_ref().and_then(|api| api.account_uuid().ok());
-        if member.role == crate::api::dm::Role::Owner {
-            Vec::new()
-        } else if owner {
-            vec![MenuEntry::Kick]
-        } else if me == Some(member.id) {
-            vec![MenuEntry::Quit]
-        } else {
-            Vec::new()
-        }
-    }
-
     fn render_dm_members(&mut self, ui: &AppWindow) {
         let g = rooms(ui);
         let owner = g.get_info().is_owner;
+        let me = self.api.as_ref().and_then(|api| api.account_uuid().ok());
         g.set_can_invite(owner && self.dm_members.len() < 20);
         g.set_members_note("".into());
         let drawn: HashMap<_, _> = self.member_rows.iter().filter(|row| row.has_figure).map(|row| (row.id, row.figure)).collect();
@@ -718,7 +718,7 @@ impl RoomsUi {
             let role = if member.role == crate::api::dm::Role::Owner { Role::Owner } else { Role::Member };
             RoomMember {
                 id, name: member.name.as_str().into(), head, role: role.level(), label: role.label().into(),
-                menu: !self.dm_member_menu(member, owner).is_empty(),
+                menu: !dm_member_menu(member, owner, me).is_empty(),
                 has_figure: figure.is_some(), figure: figure.unwrap_or_default(),
             }
         }).collect::<Vec<_>>();
@@ -1559,6 +1559,20 @@ fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_admin_manages_members_without_kicking_self_or_creator() {
+        use crate::api::dm::{Member, Role};
+        let me = uuid::Uuid::now_v7();
+        let mut member = Member { id: me, role: Role::Member, name: String::new(), skin: String::new(), is_slim: false };
+        assert!(dm_member_menu(&member, true, Some(me)).is_empty());
+        assert_eq!(dm_member_menu(&member, false, Some(me)), [MenuEntry::Quit]);
+        member.id = uuid::Uuid::now_v7();
+        assert_eq!(dm_member_menu(&member, true, Some(me)), [MenuEntry::Kick]);
+        assert!(dm_member_menu(&member, false, Some(me)).is_empty());
+        member.role = Role::Owner;
+        assert!(dm_member_menu(&member, true, Some(me)).is_empty());
+    }
 
     fn world(owner: &str) -> BaseWorld {
         BaseWorld { id: "w1".into(), owner_id: owner.into(), name: "空岛模板".into(), level_type: "minecraft:flat".into(), size: 0 }

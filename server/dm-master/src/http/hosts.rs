@@ -3,8 +3,8 @@ use crate::store::validate_name;
 use crate::{
     config::MAX_MEMBERS_PER_HOST,
     model::{
-        AddMemberRequest, HostBriefData, HostData, HostRecord, PresenceState, PublicHostsPage,
-        PublicHostsQuery, UpdateHostRequest,
+        AddMemberRequest, HostBriefData, HostData, HostListItem, HostPage, HostPageQuery,
+        PresenceState, UpdateHostRequest,
     },
 };
 use axum::extract::Query;
@@ -23,10 +23,27 @@ pub(super) async fn list_my_hosts(
 pub(super) async fn list_public_hosts(
     State(state): State<AppState>,
     Extension(player): Extension<TicketPlayer>,
-    query: Result<Query<PublicHostsQuery>, axum::extract::rejection::QueryRejection>,
+    query: Result<Query<HostPageQuery>, axum::extract::rejection::QueryRejection>,
+) -> HttpResponse {
+    host_page(&state, player.id, query, true).await
+}
+
+pub(super) async fn list_directory(
+    State(state): State<AppState>,
+    Extension(player): Extension<TicketPlayer>,
+    query: Result<Query<HostPageQuery>, axum::extract::rejection::QueryRejection>,
+) -> HttpResponse {
+    host_page(&state, player.id, query, false).await
+}
+
+async fn host_page(
+    state: &AppState,
+    player: Uuid,
+    query: Result<Query<HostPageQuery>, axum::extract::rejection::QueryRejection>,
+    public_only: bool,
 ) -> HttpResponse {
     let Ok(Query(query)) = query else {
-        return error("公开房间分页参数无效");
+        return error("房间分页参数无效");
     };
     let limit = query.limit.unwrap_or(20);
     if !(1..=50).contains(&limit) {
@@ -34,7 +51,7 @@ pub(super) async fn list_public_hosts(
     }
     let mut records = match state
         .repo
-        .list_public(player.id, query.before, limit + 1)
+        .list_directory(player, query.before, limit + 1, public_only)
         .await
     {
         Ok(records) => records,
@@ -46,20 +63,26 @@ pub(super) async fn list_public_hosts(
     } else {
         None
     };
-    json(Response::ok(PublicHostsPage {
-        items: brief_hosts(&state, records).await,
+    json(Response::ok(HostPage {
+        items: brief_hosts(state, records).await,
         next_before,
     }))
 }
 
-async fn brief_hosts(
-    state: &AppState,
-    records: Vec<(HostRecord, HostRole, i64)>,
-) -> Vec<HostBriefData> {
+async fn brief_hosts(state: &AppState, records: Vec<crate::db::HostListRow>) -> Vec<HostListItem> {
     let mut hosts = Vec::with_capacity(records.len());
     for (record, role, member_count) in records {
+        let Some(role) = role else {
+            hosts.push(HostListItem::Locked {
+                id: record.id,
+                name: record.name,
+                is_public: false,
+                role: "LOCKED",
+            });
+            continue;
+        };
         let (presence, _) = state.presence.state_for(record.id).await;
-        hosts.push(HostBriefData {
+        hosts.push(HostListItem::Accessible(HostBriefData {
             id: record.id,
             name: record.name,
             is_public: record.is_public,
@@ -76,7 +99,7 @@ async fn brief_hosts(
             modpack_version_id: record.modpack_version_id,
             modpack_rev_id: record.modpack_rev_id,
             member_count,
-        });
+        }));
     }
     hosts
 }
@@ -89,7 +112,7 @@ pub(super) async fn delete_host(
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(_) => return error("只有房间创建者才能删除房间"),
+        Ok(_) => return error("只有房主或系统管理员才能删除房间"),
         Err(response) => return response,
     }
     let _upload = match idle_host(&state, id, "删除").await {
@@ -226,7 +249,7 @@ pub(super) async fn update_host(
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(_) => return error("只有房间创建者才能修改房间设置"),
+        Ok(_) => return error("只有房主或系统管理员才能修改房间设置"),
         Err(response) => return response,
     }
     let name = request.name.as_deref().map(str::trim);
@@ -282,7 +305,7 @@ pub(super) async fn add_member(
     let _gate = state.host_gate(id).await;
     match require_role(&state, id, player.id).await {
         Ok(HostRole::Owner) => {}
-        Ok(_) => return error("只有房间创建者才能邀请好友"),
+        Ok(_) => return error("只有房主或系统管理员才能邀请好友"),
         Err(response) => return response,
     }
     match state

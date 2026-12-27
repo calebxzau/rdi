@@ -24,7 +24,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
     let dm = "0193d3a4-1111-7000-8000-000000000001";
     let d = "draft-id";
     let (hint, example) = match op {
-        HostList => ("Default mine includes cloud and DM memberships. For public DM hosts, pass next_before as before on the next page.", json!({"scope":"public","limit":20})),
+        HostList => ("Default mine includes cloud and DM memberships. Use public for public DM hosts or directory for all DM hosts. Pass next_before as before. Locked hosts require an invitation. DM system admins have the owner role.", json!({"scope":"directory","limit":20})),
         HostGet => ("Use the exact host_id from list.", json!({"host_id":host})),
         HostCreationOptionsGet => (
             "Use a built version, never latest. Default to cloud even on 1.21.1. Only use host_type=dm for explicit DM or self-hosting requests. Check existing hosts and keep the same type for host_create. Only the player can create DM hosts in game.",

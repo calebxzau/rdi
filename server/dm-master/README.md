@@ -117,7 +117,7 @@ its content returns HTTP 409. A player can create one host per modpack, within
 `master.max_hosts_per_player` (default 5).
 
 Migration 0005 makes existing and new hosts private by default. Both details
-and list entries include `isPublic`. The creator can change the name or
+and list entries include `isPublic`. The owner can change the name or
 visibility with `PATCH /hosts/{hostId}`, for example `{"isPublic":true}`.
 Visibility changes require an idle offline host with no registration, takeover
 or upload in progress. Changing back to private cannot recall downloaded copies.
@@ -132,8 +132,24 @@ recovery even for the last player to run the host.
 Omit `before` on the first request. The page contains `items` and an optional
 `nextBefore` cursor. The limit ranges from 1 to 50. A public visitor receives
 role `GUEST` without a membership row or access to the member list. Public
-visitors can install a ready pinned V2 revision. A yanked revision still
-requires membership.
+visitors can install a ready pinned V2 revision. A yanked revision requires
+membership or host administrator access.
+
+`GET /hosts/directory?limit=20&before=<uuid>` uses the same pagination for
+all hosts. Accessible hosts have the same fields as in `GET /hosts`. A private
+host that the player cannot enter returns only
+`{"id":"<uuid>","name":"Example","isPublic":false,"role":"LOCKED"}`.
+
+List RDI account UUIDs in `master.host_admins` to grant owner permissions across
+all DM hosts. The default is an empty list. Both DM services parse the shared
+configuration strictly. Update both binaries before adding the key, then
+restart dm-master to apply changes.
+An authenticated administrator receives role `OWNER` and can manage the host,
+play, take over, and install its pinned V2 revision. The normal session,
+checkpoint and takeover rules apply. This setting is independent of
+`modpack.admins`. Cloud hosts retain their existing `isDav` rules.
+The creator, membership roster, creation limits and
+`GET /hosts` membership filter continue to use stored account relationships.
 
 The owner can invite by QQ via `POST /hosts/{hostId}/members` and remove
 members. A member can leave. A member currently hosting must save and exit
@@ -144,7 +160,7 @@ after errors or restarts.
 
 Each guest login verifies current join access through
 `GET /hosts/{hostId}/session/members/{accountId}` with the current
-`X-DM-Session`. The boolean includes public guest access.
+`X-DM-Session`. The boolean includes public guest and host administrator access.
 
 Takeover candidates may report `downloadBps` in bytes per second from a
 successful checkpoint or initial world download during this join. A cache hit
@@ -178,7 +194,7 @@ at capacity. The persisted chunk schema uses `ownerId`.
 
 The ordinary session route trusts the running game to identify the player
 making each request and only removes marks registered to that player. The
-creator can independently list and remove anyone's marks using an API ticket
+creator and DM system admins can list and remove anyone's marks using an API ticket
 with `GET` and `DELETE /hosts/{hostId}/owner/sync-chunks`. This works offline
 and while someone else runs the game. The DELETE body carries only
 `expectedRevision` and `chunk` from the example above. On revision conflict,

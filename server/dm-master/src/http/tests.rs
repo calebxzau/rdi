@@ -839,7 +839,7 @@ async fn only_the_creator_may_delete_a_room(pool: sqlx::PgPool) {
     assert_eq!(refused["msg"], NO_HOST_ACCESS);
     state.repo.test_invite(room, other_id).await;
     let refused = player_call(&app, "DELETE", &uri, &other).await;
-    assert_eq!(refused["msg"], "只有房间创建者才能删除房间");
+    assert_eq!(refused["msg"], "只有房主或系统管理员才能删除房间");
     assert!(state.repo.get(room).await.unwrap().is_some());
 }
 

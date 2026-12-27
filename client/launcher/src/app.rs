@@ -30,25 +30,34 @@ const GAME_TIMES_REFRESH: Duration = Duration::from_secs(30);
 type DmHost = (dm::Host, Option<crate::play::room::Brief>);
 type DmHosts = Vec<DmHost>;
 
+enum DirectoryItem {
+    Accessible(DmHost),
+    Locked(String),
+}
+
+type DirectoryRows = BTreeMap<uuid::Uuid, DirectoryItem>;
+
 #[derive(Default)]
-struct PublicHosts {
-    rows: BTreeMap<uuid::Uuid, DmHost>,
+struct Directory {
+    rows: DirectoryRows,
     before: Option<uuid::Uuid>,
     ended: bool,
 }
 
-impl PublicHosts {
-    fn page(&mut self, rows: DmHosts, next_before: Option<uuid::Uuid>) {
+impl Directory {
+    fn page(&mut self, rows: DirectoryRows, next_before: Option<uuid::Uuid>) {
         self.before = next_before;
         self.ended = next_before.is_none();
-        for (host, pack) in rows {
-            self.rows.insert(host.id, (host, pack));
-        }
+        self.rows.extend(rows);
     }
 
-    fn discovered<'a>(&'a self, mine: &[DmHost]) -> impl Iterator<Item = &'a DmHost> {
+    fn locked(&self, id: uuid::Uuid) -> bool {
+        matches!(self.rows.get(&id), Some(DirectoryItem::Locked(_)))
+    }
+
+    fn discovered<'a>(&'a self, mine: &[DmHost]) -> impl Iterator<Item = &'a DirectoryItem> {
         let ids: HashSet<_> = mine.iter().map(|(host, _)| host.id).collect();
-        self.rows.values().rev().filter(move |(host, _)| !ids.contains(&host.id))
+        self.rows.iter().rev().filter_map(move |(id, item)| (!ids.contains(id)).then_some(item))
     }
 }
 
@@ -59,11 +68,35 @@ async fn fetch_dm_hosts(api: &Client) -> Result<DmHosts> {
     dm_briefs(api, api.dm_hosts().await?).await
 }
 
-async fn fetch_public_page(api: &Client, before: Option<uuid::Uuid>) -> Result<(DmHosts, Option<uuid::Uuid>)> {
-    let page = api.dm_public_hosts(before, 20).await?;
-    anyhow::ensure!(!page.items.iter().any(|host| !host.is_public), "公共房间列表包含私人房间");
-    anyhow::ensure!(page.next_before.is_none_or(|next| before.is_none_or(|old| next < old)), "公开房间分页游标无效");
-    Ok((dm_briefs(api, page.items).await?, page.next_before))
+fn missing_directory(error: &anyhow::Error) -> bool {
+    // Older DM masters interpret an unknown /hosts/* route as a host UUID.
+    error.to_string() == "房间或玩家ID格式无效"
+        || error.downcast_ref::<reqwest::Error>().is_some_and(|e| e.status() == Some(reqwest::StatusCode::NOT_FOUND))
+}
+
+async fn fetch_directory_page(api: &Client, before: Option<uuid::Uuid>) -> Result<(DirectoryRows, Option<uuid::Uuid>)> {
+    let page = match api.dm_directory(before, 20).await {
+        Ok(page) => page,
+        Err(error) if missing_directory(&error) => {
+            let page = api.dm_public_hosts(before, 20).await?;
+            anyhow::ensure!(page.items.iter().all(|host| host.is_public), "公共房间列表包含私人房间");
+            anyhow::ensure!(page.next_before.is_none_or(|next| before.is_none_or(|old| next < old)), "公共房间分页游标无效");
+            page.into()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut rows = DirectoryRows::new();
+    let mut hosts = Vec::new();
+    for entry in page.items {
+        match entry {
+            dm::DirectoryEntry::Locked { id, name } => { rows.insert(id, DirectoryItem::Locked(name)); }
+            dm::DirectoryEntry::Accessible(host) => hosts.push(host),
+        }
+    }
+    for row in dm_briefs(api, hosts).await? {
+        rows.insert(row.0.id, DirectoryItem::Accessible(row));
+    }
+    Ok((rows, page.next_before))
 }
 
 async fn dm_briefs(api: &Client, hosts: Vec<dm::Host>) -> Result<DmHosts> {
@@ -154,7 +187,7 @@ enum Event {
     CrowdSkin(u64, String, Option<Skin>),
     OnlineSkinsFinished(u64),
     Page(u64, u64, Result<Vec<HostBrief>>),
-    PublicPage(u64, u64, Result<(DmHosts, Option<uuid::Uuid>)>),
+    DirectoryPage(u64, u64, Result<(DirectoryRows, Option<uuid::Uuid>)>),
     Online(u64, Result<Vec<String>>),
     Art(u64, String, Art),
     Icon(u64, String, Option<image::RgbaImage>),
@@ -197,6 +230,10 @@ struct Entry {
     initial: NameInitial,
     art: ArtSource,
     status: i32,
+}
+enum ListEntry {
+    Accessible(Entry),
+    Locked(String),
 }
 #[derive(Clone)]
 struct ArtSource {
@@ -405,7 +442,7 @@ pub struct App {
     config: Config,
     hosts: Hosts,
     dm_hosts: DmHosts,
-    public_hosts: PublicHosts,
+    directory: Directory,
     host_list_open: bool,
     dm_list_failed: bool,
     dm_players: HashMap<uuid::Uuid, String>,
@@ -433,11 +470,11 @@ pub struct App {
     people: PeopleCache,
     jobs: HashMap<String, JoinHandle<()>>,
     page_job: Option<JoinHandle<()>>,
-    public_job: Option<JoinHandle<()>>,
+    directory_job: Option<JoinHandle<()>>,
     page_seq: u64,
-    public_seq: u64,
+    directory_seq: u64,
     page_failed: bool,
-    public_failed: bool,
+    directory_failed: bool,
     poll_job: Option<JoinHandle<()>>,
     next_online_poll: Option<Instant>,
     mine_job: Option<JoinHandle<()>>,
@@ -519,7 +556,7 @@ impl App {
             config,
             hosts: Hosts::default(),
             dm_hosts: Vec::new(),
-            public_hosts: PublicHosts::default(),
+            directory: Directory::default(),
             host_list_open: false,
             dm_list_failed: false,
             dm_players: HashMap::new(),
@@ -546,11 +583,11 @@ impl App {
             people: lru::LruCache::new(NonZeroUsize::new(ART_CACHE_MIN).unwrap()),
             jobs: HashMap::new(),
             page_job: None,
-            public_job: None,
+            directory_job: None,
             page_seq: 0,
-            public_seq: 0,
+            directory_seq: 0,
             page_failed: false,
-            public_failed: false,
+            directory_failed: false,
             poll_job: None,
             next_online_poll: None,
             mine_job: None,
@@ -596,7 +633,7 @@ impl App {
             if let Some(a) = weak.upgrade() {
                 let mut a = a.borrow_mut();
                 a.page_failed = false;
-                a.public_failed = false;
+                a.directory_failed = false;
                 a.load_page();
             }
         });
@@ -894,10 +931,10 @@ impl App {
         self.login_ui.borrow_mut().sign_out(session);
     }
     fn stop_jobs(&mut self) {
-        self.public_hosts = PublicHosts::default();
+        self.directory = Directory::default();
         self.host_list_open = false;
         self.page_failed = false;
-        self.public_failed = false;
+        self.directory_failed = false;
         self.enter_cancel.borrow().cancel();
         self.pending_enter.borrow_mut().take();
         self.epoch += 1;
@@ -910,7 +947,7 @@ impl App {
         }
         for job in [
             &mut self.page_job,
-            &mut self.public_job,
+            &mut self.directory_job,
             &mut self.poll_job,
             &mut self.mine_job,
             &mut self.appearance_job,
@@ -995,32 +1032,38 @@ impl App {
             .map(|p| p.version.clone())
             .unwrap_or_default()
     }
-    fn dm_entries(&self, include_public: bool) -> impl Iterator<Item = Entry> + '_ {
-        let public = include_public.then(|| self.public_hosts.discovered(&self.dm_hosts));
-        self.dm_hosts.iter().chain(public.into_iter().flatten()).map(|(host, pack)| {
-            let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
-            Entry {
-                latest: String::new(),
-                visibility: if host.is_public { "公共" } else { "私人" },
-                name: format!("{}.dm", host.name),
-                detail: format!("{pack_name} · {}", host.state.label()),
-                version: crate::rooms_ui::dm_version(host),
-                playable: pack.as_ref().is_some_and(|p| crate::dm::capabilities::for_pack(p).can_play(host.state)),
-                initial: host_placeholder(&host.name, pack_name),
-                art: ArtSource {
-                    id: host.id.to_string(),
-                    url: pack.as_ref().and_then(|pack| pack.icon.clone()),
-                    owner: self.dm_players.get(&host.creator_id).cloned(),
-                    heads: Vec::new(),
-                },
-                status: host.state.indicator(),
-            }
-        })
+    fn dm_entry(&self, (host, pack): &DmHost) -> Entry {
+        let pack_name = pack.as_ref().map_or("未知整合包", |pack| pack.name.as_str());
+        Entry {
+            latest: String::new(),
+            visibility: if host.is_public { "公共" } else { "私人" },
+            name: format!("{}.dm", host.name),
+            detail: format!("{pack_name} · {}", host.state.label()),
+            version: crate::rooms_ui::dm_version(host),
+            playable: pack.as_ref().is_some_and(|p| crate::dm::capabilities::for_pack(p).can_play(host.state)),
+            initial: host_placeholder(&host.name, pack_name),
+            art: ArtSource {
+                id: host.id.to_string(),
+                url: pack.as_ref().and_then(|pack| pack.icon.clone()),
+                owner: self.dm_players.get(&host.creator_id).cloned(),
+                heads: Vec::new(),
+            },
+            status: host.state.indicator(),
+        }
+    }
+
+    fn dm_list_entries(&self) -> impl Iterator<Item = ListEntry> + '_ {
+        let mine = self.dm_hosts.iter().map(|row| ListEntry::Accessible(self.dm_entry(row)));
+        let others = self.directory.discovered(&self.dm_hosts).map(|item| match item {
+            DirectoryItem::Accessible(row) => ListEntry::Accessible(self.dm_entry(row)),
+            DirectoryItem::Locked(name) => ListEntry::Locked(name.clone()),
+        });
+        mine.chain(others)
     }
 
     fn entries(&self, tab: usize) -> Vec<Entry> {
         if tab == 0 {
-            self.dm_entries(false)
+            self.dm_hosts.iter().map(|row| self.dm_entry(row))
                 .chain(self.hosts.shown(false).into_iter().cloned().map(|h| Entry {
                     latest: String::new(),
                     visibility: "",
@@ -1153,7 +1196,7 @@ impl App {
             return;
         };
         if reset {
-            self.reset_public_hosts();
+            self.reset_directory();
             self.load_page();
         }
         if let Some(job) = self.mine_job.take() {
@@ -1186,13 +1229,13 @@ impl App {
             );
         }));
     }
-    fn reset_public_hosts(&mut self) {
-        self.public_seq += 1;
-        if let Some(job) = self.public_job.take() {
+    fn reset_directory(&mut self) {
+        self.directory_seq += 1;
+        if let Some(job) = self.directory_job.take() {
             job.abort();
         }
-        self.public_hosts = PublicHosts::default();
-        self.public_failed = false;
+        self.directory = Directory::default();
+        self.directory_failed = false;
     }
 
     fn load_page(&mut self) {
@@ -1216,22 +1259,22 @@ impl App {
                 let _ = tx.send(Event::Page(epoch, seq, result));
             }));
         }
-        if api.server().dm_list_enabled() && !self.public_hosts.ended && !self.public_failed && self.public_job.is_none() {
+        if api.server().dm_list_enabled() && !self.directory.ended && !self.directory_failed && self.directory_job.is_none() {
             let tx = self.tx.clone();
-            let before = self.public_hosts.before;
-            let seq = self.public_seq;
-            self.public_job = Some(self.runtime.spawn(async move {
-                let result = fetch_public_page(&api, before).await;
-                let _ = tx.send(Event::PublicPage(epoch, seq, result));
+            let before = self.directory.before;
+            let seq = self.directory_seq;
+            self.directory_job = Some(self.runtime.spawn(async move {
+                let result = fetch_directory_page(&api, before).await;
+                let _ = tx.send(Event::DirectoryPage(epoch, seq, result));
             }));
         }
         self.show_page_status(&ui);
     }
 
     fn show_page_status(&self, ui: &AppWindow) {
-        let loading = self.page_job.is_some() || self.public_job.is_some();
+        let loading = self.page_job.is_some() || self.directory_job.is_some();
         ui.set_loading_more(loading);
-        ui.set_page_error(if !loading && (self.page_failed || self.public_failed) {
+        ui.set_page_error(if !loading && (self.page_failed || self.directory_failed) {
             "房间加载失败".into()
         } else {
             "".into()
@@ -1240,7 +1283,7 @@ impl App {
 
     fn page_finished(&mut self, ui: &AppWindow) {
         self.refresh();
-        // A public page may consist entirely of rooms already in /hosts.
+        // A directory page may consist entirely of rooms already in /hosts.
         if ui.get_host_list_near_end() {
             self.load_page();
         } else {
@@ -1256,9 +1299,12 @@ impl App {
         let mut wanted = HashSet::new();
         let mut pending = vec![];
         let list_visible = ui.get_host_list_visible();
-        if list_visible && !self.host_list_open {
-            self.reset_public_hosts();
-            self.load_page();
+        if list_visible != self.host_list_open {
+            // A later invitation must not be hidden by a locked row from a closed list.
+            self.reset_directory();
+            if list_visible {
+                self.load_page();
+            }
         }
         self.host_list_open = list_visible;
         if list_visible {
@@ -1267,8 +1313,8 @@ impl App {
             // What each room showed, kept while its new art loads.
             let shown: HashMap<_, _> = self.host_list_rows.iter().map(|row| (row.id.clone(), row)).collect();
             let entries: Vec<_> = self
-                .dm_entries(true)
-                .chain(self.hosts.shown(true).into_iter().map(|host| Entry {
+                .dm_list_entries()
+                .chain(self.hosts.shown(true).into_iter().map(|host| ListEntry::Accessible(Entry {
                     latest: String::new(),
                     visibility: "",
                     name: host.name.clone(),
@@ -1283,12 +1329,21 @@ impl App {
                         owner: None,
                         heads: host.online_player_ids.iter().take(5).cloned().collect(),
                     },
-                }))
+                })))
                 .collect();
             let rows = entries
                 .into_iter()
                 .enumerate()
                 .map(|(index, entry)| {
+                    let entry = match entry {
+                        ListEntry::Accessible(entry) => entry,
+                        ListEntry::Locked(name) => return HostListRow {
+                            name: format!("{name}.dm").into(),
+                            visibility: "私人".into(),
+                            locked: true,
+                            ..Default::default()
+                        },
+                    };
                     let mut row = HostListRow {
                         id: entry.art.id.as_str().into(),
                         name: entry.name.into(),
@@ -1736,13 +1791,16 @@ impl App {
                     }
                     self.page_finished(&ui);
                 }
-                Event::PublicPage(epoch, seq, result) if epoch == self.epoch && seq == self.public_seq => {
-                    self.public_job = None;
+                Event::DirectoryPage(epoch, seq, result) if epoch == self.epoch && seq == self.directory_seq => {
+                    self.directory_job = None;
                     match result {
-                        Ok((rows, next_before)) => self.public_hosts.page(rows, next_before),
+                        Ok((rows, next_before)) => {
+                            self.directory.page(rows, next_before);
+                            self.dm_hosts.retain(|(host, _)| !self.directory.locked(host.id));
+                        }
                         Err(error) => {
-                            tracing::warn!(%error, "公共房间列表加载失败");
-                            self.public_failed = true;
+                            tracing::warn!(%error, "DM房间目录加载失败");
+                            self.directory_failed = true;
                         }
                     }
                     self.page_finished(&ui);
@@ -1762,6 +1820,7 @@ impl App {
                     self.dm_list_failed = result.is_err();
                     match result {
                         Ok(mut hosts) => {
+                            hosts.retain(|(host, _)| !self.directory.locked(host.id));
                             if let Some(api) = self.api.clone() {
                                 let creators: Vec<_> = hosts.iter().map(|(host, _)| host.creator_id).collect();
                                 let tx = self.tx.clone();
@@ -1952,7 +2011,7 @@ impl Drop for App {
         }
         for j in [
             &self.page_job,
-            &self.public_job,
+            &self.directory_job,
             &self.poll_job,
             &self.appearance_job,
             &self.crowd_job,
@@ -1970,8 +2029,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_pages_deduplicate_memberships_and_follow_the_server_cursor() {
-        let row = |id, role| {
+    fn directory_pages_deduplicate_memberships_and_keep_locked_rows_separate() {
+        let row = |id, role| -> DmHost {
             let host = serde_json::from_value(serde_json::json!({
                 "id": uuid::Uuid::from_u128(id), "creatorId": uuid::Uuid::nil(),
                 "name": "world", "state": "Offline", "role": role, "isPublic": true,
@@ -1979,19 +2038,27 @@ mod tests {
             })).unwrap();
             (host, None)
         };
-        let mut public = PublicHosts::default();
+        let mut directory = Directory::default();
         let mine = vec![row(4, "OWNER"), row(3, "MEMBER")];
         let before = uuid::Uuid::from_u128(3);
-        public.page(mine.clone(), Some(before));
-        assert_eq!(public.before, Some(before));
-        assert!(!public.ended);
-        assert_eq!(public.discovered(&mine).count(), 0);
+        let first = mine.iter().cloned().map(|row| (row.0.id, DirectoryItem::Accessible(row))).collect();
+        directory.page(first, Some(before));
+        assert_eq!(directory.before, Some(before));
+        assert!(!directory.ended);
+        assert_eq!(directory.discovered(&mine).count(), 0);
 
-        public.page(vec![row(2, "GUEST"), row(1, "GUEST"), row(1, "GUEST")], None);
-        assert!(public.ended);
-        let ids = public.discovered(&mine).map(|(host, _)| host.id.as_u128()).collect::<Vec<_>>();
-        assert_eq!(ids, [2, 1]);
-        assert_eq!(public.discovered(&[row(2, "MEMBER")]).count(), 3);
+        let locked = uuid::Uuid::from_u128(1);
+        let guest = row(2, "GUEST");
+        directory.page(BTreeMap::from([
+            (guest.0.id, DirectoryItem::Accessible(guest)),
+            (locked, DirectoryItem::Locked("私人房间".into())),
+        ]), None);
+        assert!(directory.ended);
+        assert!(directory.locked(locked));
+        let rows: Vec<_> = directory.discovered(&mine).collect();
+        assert!(matches!(rows.as_slice(), [DirectoryItem::Accessible((host, _)), DirectoryItem::Locked(name)]
+            if host.id.as_u128() == 2 && name == "私人房间"));
+        assert_eq!(directory.discovered(&[row(2, "MEMBER")]).count(), 3);
     }
 
     fn room(id: &str, url: Option<&str>, heads: &[&str]) -> ArtSource {

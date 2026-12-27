@@ -3,6 +3,7 @@ use crate::play::room::uuid_of;
 
 const ID: &str = "0193d3a4-1111-7000-8000-000000000001";
 const OTHER: &str = "0193d3a4-1111-7000-8000-000000000002";
+const LOCKED: &str = "0193d3a4-1111-7000-8000-000000000003";
 const PLAYER: &str = "01a2ce8b-d541-7345-8abc-5f23ac19105f";
 
 fn fixture(snapshot: Value) -> (FakeServer, Live) {
@@ -17,6 +18,9 @@ fn fixture(snapshot: Value) -> (FakeServer, Live) {
         ("/player/dm-ticket".into(), json!("local-test")),
         ("/modpack/infos".into(), json!([{"id":PACK, "name":"甲包","mcVer":"V211","modloader":"neoforge"}])),
         ("/hosts/public".into(), json!({"items":[guest], "nextBefore":OTHER})),
+        ("/hosts/directory".into(), json!({"items":[
+            {"id":LOCKED, "name":"私人世界", "isPublic":false, "role":"LOCKED"}, guest
+        ], "nextBefore":OTHER})),
         (format!("/hosts/{ID}"), host),
         (format!("/hosts/{OTHER}"), guest),
         (format!("/hosts/{ID}/owner/sync-chunks"), snapshot),
@@ -24,6 +28,36 @@ fn fixture(snapshot: Value) -> (FakeServer, Live) {
     let (context, ui) = context_with_ui();
     signed_in(&ui, &server);
     (server, Live::with_context(context))
+}
+
+#[test]
+fn directory_preserves_locked_rows_without_fetching_private_data() {
+    let (server, live) = fixture(json!({}));
+    let page = live.wire("host_query", json!({"action":"list","scope":"directory","limit":2}), false);
+    let locked = page.lines().find(|line| line.contains(LOCKED)).unwrap();
+    assert!(locked.contains("私人世界") && locked.contains("locked | false") && !locked.contains(PACK), "{locked}");
+    assert!(page.find(LOCKED) < page.find(OTHER) && page.contains(&format!("next_before={OTHER}")), "{page}");
+    assert!(!page.contains("Missing modpack"));
+    let hits = server.hits.lock().unwrap();
+    assert!(hits.iter().any(|path| path == "/hosts/directory"));
+    assert!(!hits.iter().any(|path| path.contains(LOCKED) || path.starts_with("/host/")));
+}
+
+#[test]
+fn effective_owner_can_manage_a_private_host_without_owning_it() {
+    let server = FakeServer::new(vec![
+        ("/player/dm-ticket".into(), json!("local-test")),
+        (format!("/hosts/{ID}"), json!({"id":ID, "name":"私人世界", "state":"Offline", "isPublic":false,
+            "creatorId":PLAYER, "role":"OWNER", "modpackId":uuid_of(PACK).unwrap(), "packVer":"1.0"})),
+    ]);
+    let (context, ui) = context_with_ui();
+    signed_in(&ui, &server);
+    let live = Live::with_context(context);
+    live.wire("host_manage", json!({"action":"set_public","host_id":ID,"is_public":false}), false);
+    live.wire("host_manage", json!({"action":"member_remove","host_id":ID,"player_id":PLAYER}), true);
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.iter().any(|r| r.starts_with(&format!("PATCH /hosts/{ID} "))));
+    assert!(!requests.iter().any(|r| r.starts_with("DELETE ")));
 }
 
 #[test]

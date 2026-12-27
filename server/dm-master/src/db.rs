@@ -5,16 +5,22 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions, types::Json};
+use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct PgHostRepo(PgPool);
+pub struct PgHostRepo(PgPool, Arc<HashSet<Uuid>>);
 
-/// Shared by host access and pinned installations. $2 is the requesting account.
+/// Shared by host access and pinned installations. $2 is the requesting account,
+/// $3 is the server's configured host-admin check for that account.
 pub(crate) const HOST_ACCESS_JOIN: &str = "
     JOIN account a ON a.id = $2
     LEFT JOIN host_member m ON m.host_id = h.id AND m.account_id = a.id";
-pub(crate) const HOST_ACCESS: &str = "(h.is_public OR m.account_id IS NOT NULL)";
+pub(crate) const HOST_ACCESS: &str = "($3 OR h.is_public OR m.account_id IS NOT NULL)";
+const EFFECTIVE_ROLE: &str = "CASE WHEN $3 THEN 'OWNER' WHEN m.role IS NOT NULL THEN m.role
+                                  WHEN h.is_public THEN 'GUEST' END";
+
+pub(crate) type HostListRow = (HostRecord, Option<HostRole>, i64);
 
 #[derive(sqlx::FromRow)]
 struct ChunkRow {
@@ -26,6 +32,11 @@ struct ChunkRow {
 }
 
 impl PgHostRepo {
+    pub(crate) fn with_host_admins(mut self, admins: Arc<HashSet<Uuid>>) -> Self {
+        self.1 = admins;
+        self
+    }
+
     pub(crate) fn pool(&self) -> &PgPool {
         &self.0
     }
@@ -37,7 +48,7 @@ impl PgHostRepo {
             .await
             .context("connect DM PostgreSQL")?;
         Self::apply_migrations(&pool).await?;
-        Ok(Self(pool))
+        Ok(Self(pool, Default::default()))
     }
 
     pub async fn migrate(url: &str) -> Result<()> {
@@ -80,50 +91,49 @@ impl PgHostRepo {
         account: Uuid,
     ) -> Result<Option<HostRole>, sqlx::Error> {
         sqlx::query_scalar(&format!(
-            "SELECT COALESCE(m.role, 'GUEST') FROM host h {HOST_ACCESS_JOIN}
+            "SELECT {EFFECTIVE_ROLE} FROM host h {HOST_ACCESS_JOIN}
              WHERE h.id = $1 AND {HOST_ACCESS}"
         ))
         .bind(host)
         .bind(account)
+        .bind(self.1.contains(&account))
         .fetch_optional(&self.0)
         .await
     }
 
-    pub async fn list(
-        &self,
-        account: Uuid,
-    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
-        let rows = sqlx::query("SELECT h.*, m.role, (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
+    pub(crate) async fn list(&self, account: Uuid) -> Result<Vec<HostListRow>, sqlx::Error> {
+        let rows = sqlx::query("SELECT h.*, CASE WHEN $2 THEN 'OWNER' ELSE m.role END AS role,
+             (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
              FROM host_member m JOIN host h ON h.id = m.host_id WHERE m.account_id = $1 ORDER BY h.id DESC")
-            .bind(account).fetch_all(&self.0).await?;
+            .bind(account).bind(self.1.contains(&account)).fetch_all(&self.0).await?;
         Self::brief_rows(&rows)
     }
 
-    pub async fn list_public(
+    pub(crate) async fn list_directory(
         &self,
         account: Uuid,
         before: Option<Uuid>,
         limit: u32,
-    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT h.*, COALESCE(m.role, 'GUEST') AS role,
+        public_only: bool,
+    ) -> Result<Vec<HostListRow>, sqlx::Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT h.*, {EFFECTIVE_ROLE} AS role,
                     (SELECT count(*) FROM host_member WHERE host_id = h.id) AS member_count
-             FROM host h
-             LEFT JOIN host_member m ON m.host_id = h.id AND m.account_id = $1
-             WHERE h.is_public AND ($2::uuid IS NULL OR h.id < $2)
-             ORDER BY h.id DESC LIMIT $3",
-        )
-        .bind(account)
+             FROM host h {HOST_ACCESS_JOIN}
+             WHERE ($1::uuid IS NULL OR h.id < $1) AND (NOT $4 OR h.is_public)
+             ORDER BY h.id DESC LIMIT $5"
+        ))
         .bind(before)
+        .bind(account)
+        .bind(self.1.contains(&account))
+        .bind(public_only)
         .bind(i64::from(limit))
         .fetch_all(&self.0)
         .await?;
         Self::brief_rows(&rows)
     }
 
-    fn brief_rows(
-        rows: &[sqlx::postgres::PgRow],
-    ) -> Result<Vec<(HostRecord, HostRole, i64)>, sqlx::Error> {
+    fn brief_rows(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<HostListRow>, sqlx::Error> {
         rows.iter()
             .map(|row| {
                 Ok((
@@ -435,6 +445,7 @@ impl PgHostRepo {
             PgPoolOptions::new()
                 .connect_lazy("postgres://unused@127.0.0.1/unused")
                 .unwrap(),
+            Default::default(),
         )
     }
 
@@ -446,7 +457,7 @@ impl PgHostRepo {
         .await
         .unwrap();
         Self::apply_migrations(&pool).await.unwrap();
-        Self(pool)
+        Self(pool, Default::default())
     }
 
     pub(crate) async fn test_account(&self, id: Uuid) {

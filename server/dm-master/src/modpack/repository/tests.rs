@@ -712,6 +712,20 @@ async fn host_binding_blocks_purge(pool: PgPool) {
     let updated = publish(&repo, owner, &update(&receipt, &first)).await;
     assert_eq!(updated.rev_id, 2);
     assert!(repo.host_installation(host, admin).await.is_err());
+    let host_admin = account(&pool).await;
+    let elevated = repo
+        .clone()
+        .with_host_admins(HashSet::from([host_admin]).into());
+    assert!(!elevated.is_admin(host_admin));
+    assert!(repo.host_installation(host, host_admin).await.is_err());
+    assert_eq!(
+        elevated
+            .host_installation(host, host_admin)
+            .await
+            .unwrap()
+            .rev_id,
+        1
+    );
     sqlx::query("UPDATE host SET is_public = true WHERE id = $1")
         .bind(host)
         .execute(&pool)
@@ -728,7 +742,17 @@ async fn host_binding_blocks_purge(pool: PgPool) {
     .unwrap();
     assert_eq!(repo.host_installation(host, owner).await.unwrap().rev_id, 1);
     assert!(repo.host_installation(host, admin).await.is_err());
+    assert_eq!(
+        elevated
+            .host_installation(host, host_admin)
+            .await
+            .unwrap()
+            .rev_id,
+        1
+    );
+    assert!(repo.host_installation(host, host_admin).await.is_err());
     repo.block(admin, target).await.unwrap();
+    assert!(elevated.host_installation(host, host_admin).await.is_err());
     assert!(repo.host_installation(host, owner).await.is_err());
     assert!(repo.host_installation(host, admin).await.is_err());
     assert!(matches!(

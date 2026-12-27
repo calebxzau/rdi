@@ -1,7 +1,8 @@
 use crate::tickets::TicketKeys;
 use anyhow::{Context, Result, bail};
 use sqlx::postgres::PgConnectOptions;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::HashSet, net::SocketAddr, path::PathBuf, sync::Arc};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +49,7 @@ pub struct Config {
     /// The shared secret dm-gateway presents on `/gateway/*`.
     pub gateway_token: Option<String>,
     pub max_hosts_per_player: usize,
+    pub host_admins: Arc<HashSet<Uuid>>,
 }
 
 impl Default for Config {
@@ -67,6 +69,7 @@ impl Default for Config {
             ticket_keys: TicketKeys::default(),
             gateway_token: None,
             max_hosts_per_player: 5,
+            host_admins: Default::default(),
         }
     }
 }
@@ -106,6 +109,13 @@ impl Config {
             max_upload_bytes,
             sync_chunk_max_total,
             max_hosts_per_player,
+            host_admins: Arc::new(
+                master
+                    .host_admins
+                    .iter()
+                    .map(|id| Uuid::parse_str(id))
+                    .collect::<Result<_, _>>()?,
+            ),
             world_checkpoint: WorldCheckpointLimits {
                 max_upload_bytes,
                 max_world_bytes: mib(master.max_world_mib.unwrap_or(8192).min(8192))?,

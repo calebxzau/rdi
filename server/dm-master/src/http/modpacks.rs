@@ -20,14 +20,18 @@ pub(super) struct Service {
 }
 
 impl Service {
-    pub(super) fn open(pool: PgPool, settings: &dm_config::Modpack) -> anyhow::Result<Arc<Self>> {
+    pub(super) fn open(
+        pool: PgPool,
+        settings: &dm_config::Modpack,
+        host_admins: Arc<std::collections::HashSet<Uuid>>,
+    ) -> anyhow::Result<Arc<Self>> {
         let admins = settings
             .admins
             .iter()
             .map(|s| Uuid::parse_str(s))
             .collect::<Result<_, _>>()?;
         Ok(Arc::new(Self {
-            repo: db::PgModpackRepo::new(pool.clone(), admins),
+            repo: db::PgModpackRepo::new(pool.clone(), admins).with_host_admins(host_admins),
             store: BlobStore::open(pool.clone(), settings)?,
             pool,
             transfers: Arc::new(Semaphore::new(8)),

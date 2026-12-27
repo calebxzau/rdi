@@ -329,6 +329,10 @@ fn public_takeover() -> bool {
     env::var("RDI_DM_LIVE_PUBLIC").as_deref() == Ok("1")
 }
 
+fn admin_takeover() -> bool {
+    env::var("RDI_DM_LIVE_ADMIN").as_deref() == Ok("1")
+}
+
 async fn managed_visitor(
     root: &Path,
     host: &Instance,
@@ -337,7 +341,23 @@ async fn managed_visitor(
 ) -> Result<(Instance, String, Value)> {
     let mut guest = Instance::load(root, "guest")?;
     ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
-    if public_takeover() {
+    if admin_takeover() {
+        use crate::api::dm::{DirectoryEntry, Role};
+        let client = guest.account()?;
+        let page = client.dm_directory(None, 1).await?;
+        let [DirectoryEntry::Accessible(entry)] = page.items.as_slice() else {
+            anyhow::bail!("expected a private host accessible to the configured DM admin");
+        };
+        ensure!(entry.id == host_id && !entry.is_public && entry.role == Role::Owner);
+        ensure!(entry.creator_id == host.account_id && entry.member_count == Some(1));
+        ensure!(client.dm_hosts().await?.is_empty() && client.dm_public_hosts(None, 1).await?.items.is_empty());
+        let members = client.dm_members(host_id).await?;
+        ensure!(members.len() == 1 && members[0].id == host.account_id);
+        client.dm_rename(host_id, "Admin managed").await?;
+        ensure!(host.account()?.dm_host(host_id).await?.name == "Admin managed");
+        client.dm_rename(host_id, &entry.name).await?;
+        println!("uninvited system admin managed a private DM host");
+    } else if public_takeover() {
         let client = guest.account()?;
         let page = client.dm_public_hosts(None, 1).await?;
         ensure!(page.items.len() == 1 && page.items[0].id == host_id);
@@ -622,6 +642,11 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
         ensure!(games.awaiting_games());
         let visitor = guest.account()?;
         check_handoff(games, guest, guest_id, session, host_id).await?;
+        if admin_takeover() {
+            let detail = visitor.dm_host(host_id).await?;
+            ensure!(!detail.is_public && detail.creator_id == host.account_id);
+            ensure!(detail.role == crate::api::dm::Role::Owner && visitor.dm_hosts().await?.is_empty());
+        }
         if public_takeover() {
             let owner = host.account()?;
             ensure!(owner.dm_members(host_id).await?.len() == 1);
@@ -634,6 +659,9 @@ async fn scenario(root: &Path, games: &Sessions, case: &str) -> Result<()> {
             owner.dm_set_public(host_id, false).await?;
             ensure!(visitor.dm_host(host_id).await.is_err());
             ensure!(visitor.dm_public_hosts(None, 1).await?.items.is_empty());
+            let page = visitor.dm_directory(None, 1).await?;
+            ensure!(matches!(page.items.as_slice(),
+                [crate::api::dm::DirectoryEntry::Locked { id, .. }] if *id == host_id));
             println!("private again, former guest no longer has access");
         }
     }

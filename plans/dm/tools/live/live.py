@@ -588,6 +588,11 @@ def run(options):
         master, gateway = port(), port()
         require(master != gateway, "duplicate service port")
         chunks = os.environ.get("RDI_DM_LIVE_CHUNKS") == "1"
+        admin = os.environ.get("RDI_DM_LIVE_ADMIN") == "1"
+        if admin:
+            require(case == "rust-takeover" and os.environ.get("RDI_DM_LIVE_PUBLIC") != "1",
+                    "admin validation requires a private rust-takeover host")
+        admin_config = f"host_admins=['{account['guest']}']" if admin else ""
         config.write_text(f"""[database]
 host='127.0.0.1'
 port={pg_port}
@@ -596,6 +601,7 @@ username='postgres'
 password='{password}'
 [master]
 port={master}
+{admin_config}
 max_sync_chunks={1 if chunks else 256}
 data_dir='./data'
 [gateway]
@@ -696,6 +702,12 @@ port={gateway}
                     "missing periodic or final server receipt")
             final = sql("SELECT id,checkpoint_sequence,checkpoint_cycle_id,manifest_sha1,upload_sha1 FROM host;")
             (root / "final.txt").write_text(final + "\n")
+            if admin:
+                row = sql("""SELECT is_public,creator_id,last_host_id,
+                             (SELECT count(*) FROM host_member) FROM host;""")
+                require(row == f"f|{account['host']}|{account['guest']}|1",
+                        "private admin takeover changed visibility, owner or membership")
+                (root / "admin.txt").write_text(row + "\n")
             if modpack_v2:
                 pinned = sql("""SELECT h.modpack_id,h.modpack_version_id,h.modpack_rev_id,
                                     (SELECT max(id) FROM modpack_rev WHERE version_id=h.modpack_version_id

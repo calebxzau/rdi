@@ -245,9 +245,9 @@ impl InternalOp {
             TaskCancel => task_id_schema(),
             PlayerGet => super::host_members::schema("player_get"),
             HostList => json!({"type":"object", "properties":{
-                "scope":{"type":"string","enum":["mine","public"],"default":"mine","description":"Mine includes cloud and DM memberships. Public lists DM hosts."},
-                "before":{"type":"string","description":"Public only. Cursor from next_before."},
-                "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Public only. Defaults to 20."}
+                "scope":{"type":"string","enum":["mine","public","directory"],"default":"mine","description":"Mine includes cloud and DM memberships. Public lists public DM hosts. Directory includes locked private DM hosts."},
+                "before":{"type":"string","description":"Public or directory cursor from next_before."},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Public or directory page size. Defaults to 20."}
             }, "additionalProperties":false}),
             HostGet => host_id_schema(),
             HostCreationOptionsGet => super::host_creation::schema("host_creation_options_get"),

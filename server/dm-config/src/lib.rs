@@ -71,6 +71,8 @@ pub struct Master {
     pub max_journal_mib: Option<u64>,
     pub max_sync_chunks: Option<usize>,
     pub max_hosts_per_player: Option<usize>,
+    #[serde(default)]
+    pub host_admins: Vec<String>,
     pub public_url: Option<String>,
     pub acceleration: Option<Acceleration>,
 }
@@ -305,15 +307,25 @@ impl Settings {
             "empty modpack.data_dir"
         );
         s.modpack.min_free_bytes()?;
+        let valid_uuid = |id: &String| {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                })
+        };
         ensure!(
-            s.modpack.admins.iter().all(|id| {
-                id.len() == 36
-                    && id.bytes().enumerate().all(|(i, b)| match i {
-                        8 | 13 | 18 | 23 => b == b'-',
-                        _ => b.is_ascii_hexdigit(),
-                    })
-            }),
+            s.modpack.admins.iter().all(valid_uuid),
             "invalid modpack.admins UUID"
+        );
+        let mut host_admins = std::collections::HashSet::new();
+        ensure!(
+            s.master.host_admins.iter().all(|id| {
+                valid_uuid(id)
+                    && id != "00000000-0000-0000-0000-000000000000"
+                    && host_admins.insert(id.to_ascii_lowercase())
+            }),
+            "master.host_admins requires distinct, non-nil account UUIDs"
         );
         if let Some(db) = &s.database {
             ensure!(
@@ -474,6 +486,29 @@ pollIntervalSeconds = 2
         assert!(Settings::parse(&config.replace("id = 1", "id = 0")).is_err());
         assert!(Settings::parse(&config.replace("22, 23", "22, 24")).is_err());
         assert!(Settings::parse(&config.replace("provinces = []", "provinces = ['']")).is_err());
+    }
+
+    #[test]
+    fn host_admins_are_optional_and_independent_of_modpack_admins() {
+        let config = example();
+        let old = config.replace("host_admins = []", "");
+        assert!(Settings::parse(&old).unwrap().master.host_admins.is_empty());
+        let admin = "12345678-9abc-7def-8123-456789abcdef";
+        let with_admins = |value: &str| {
+            Settings::parse(&config.replace("host_admins = []", &format!("host_admins = {value}")))
+        };
+        let settings = with_admins(&format!("['{admin}']")).unwrap();
+        assert_eq!(settings.master.host_admins, [admin]);
+        assert!(settings.modpack.admins.is_empty());
+        for invalid in [
+            "['invalid']",
+            "['123456789abc7def8123456789abcdef']",
+            "['00000000-0000-0000-0000-000000000000']",
+            "['12345678-9abc-7def-8123-456789abcdef','12345678-9ABC-7DEF-8123-456789ABCDEF']",
+            "[1]",
+        ] {
+            assert!(with_admins(invalid).is_err());
+        }
     }
 
     #[test]

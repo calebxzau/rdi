@@ -74,6 +74,63 @@ pub struct PublicHostPage {
     pub next_before: Option<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub items: Vec<DirectoryEntry>,
+    pub next_before: Option<Uuid>,
+}
+
+impl From<PublicHostPage> for DirectoryPage {
+    fn from(page: PublicHostPage) -> Self {
+        Self {
+            items: page.items.into_iter().map(DirectoryEntry::Accessible).collect(),
+            next_before: page.next_before,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "DirectoryRow")]
+pub enum DirectoryEntry {
+    Accessible(Host),
+    Locked { id: Uuid, name: String },
+}
+
+impl DirectoryEntry {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Accessible(host) => host.id,
+            Self::Locked { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DirectoryRow {
+    Accessible(Host),
+    Locked {
+        id: Uuid,
+        name: String,
+        #[serde(rename = "isPublic")]
+        is_public: bool,
+        role: String,
+    },
+}
+
+impl TryFrom<DirectoryRow> for DirectoryEntry {
+    type Error = &'static str;
+
+    fn try_from(row: DirectoryRow) -> Result<Self, Self::Error> {
+        match row {
+            DirectoryRow::Accessible(host) if host.is_public || host.role != Role::Guest => Ok(Self::Accessible(host)),
+            DirectoryRow::Locked { id, name, is_public: false, role } if role == "LOCKED" => Ok(Self::Locked { id, name }),
+            _ => Err("房间目录权限信息无效"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct HostDetail {
     #[serde(flatten)]
@@ -198,11 +255,23 @@ impl Client {
     }
 
     pub async fn dm_public_hosts(&self, before: Option<Uuid>, limit: u32) -> Result<PublicHostPage> {
-        let mut path = format!("/hosts/public?limit={limit}");
+        self.dm_page("public", before, limit).await
+    }
+
+    pub async fn dm_directory(&self, before: Option<Uuid>, limit: u32) -> Result<DirectoryPage> {
+        let page: DirectoryPage = self.dm_page("directory", before, limit).await?;
+        anyhow::ensure!(page.next_before.is_none_or(|next| before.is_none_or(|old| next < old)), "房间目录分页游标无效");
+        let mut ids = std::collections::HashSet::new();
+        anyhow::ensure!(page.items.iter().all(|item| ids.insert(item.id())), "房间目录出现重复房间");
+        Ok(page)
+    }
+
+    async fn dm_page<T: DeserializeOwned>(&self, endpoint: &str, before: Option<Uuid>, limit: u32) -> Result<T> {
+        let mut path = format!("/hosts/{endpoint}?limit={limit}");
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }
-        self.dm_request(Method::GET, &path, None).await?.context("公共房间列表缺少数据")
+        self.dm_request(Method::GET, &path, None).await?.context("房间列表缺少数据")
     }
 
     pub async fn dm_host(&self, id: Uuid) -> Result<Host> {
@@ -279,6 +348,35 @@ async fn send<'a>(
 mod tests {
     use super::*;
     use crate::api::server::tests::mock;
+
+    #[tokio::test]
+    async fn directory_keeps_private_placeholders_out_of_host_decoding() {
+        let (server, ticket) = mock("200 OK", None, r#"{"code":0,"data":"ticket"}"#, None).await;
+        let mut api = Client::for_test(server, "66a000000000000000000001", "player");
+        let before = Uuid::from_u128(3);
+        let locked = json!({"id": Uuid::from_u128(2), "name": "hidden", "isPublic": false, "role": "LOCKED"});
+        let owner = json!({
+            "id": Uuid::from_u128(1), "creatorId": Uuid::nil(), "name": "world", "state": "Offline",
+            "role": "OWNER", "isPublic": false, "modpackId": Uuid::nil(), "packVer": "1"
+        });
+        let body = json!({"code": 0, "msg": "", "data": {"items": [locked, owner], "nextBefore": Uuid::from_u128(1)}});
+        let (master, request) = mock("200 OK", None, &body.to_string(), None).await;
+        api.test_dm_base = Some(master.base());
+        let page = api.dm_directory(Some(before), 2).await.unwrap();
+        assert_eq!(page.next_before, Some(Uuid::from_u128(1)));
+        assert!(matches!(&page.items[0], DirectoryEntry::Locked { name, .. } if name == "hidden"));
+        assert!(matches!(&page.items[1], DirectoryEntry::Accessible(host) if host.role == Role::Owner && !host.is_public));
+        assert!(request.await.unwrap().starts_with(&format!("GET /hosts/directory?limit=2&before={before} HTTP/")));
+        ticket.await.unwrap();
+
+        assert!(serde_json::from_value::<Host>(locked.clone()).is_err());
+        let mut invalid = locked;
+        invalid["isPublic"] = json!(true);
+        assert!(serde_json::from_value::<DirectoryEntry>(invalid).is_err());
+        let mut private_guest = owner;
+        private_guest["role"] = json!("GUEST");
+        assert!(serde_json::from_value::<DirectoryEntry>(private_guest).is_err());
+    }
 
     #[tokio::test]
     async fn public_hosts_use_cursor_and_guest_role() {

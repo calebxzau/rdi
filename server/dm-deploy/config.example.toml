@@ -18,6 +18,10 @@ max_world_mib = 8192
 max_journal_mib = 1024
 max_hosts_per_player = 5
 max_sync_chunks = 256
+# Update both DM binaries before adding this key. Restart dm-master after changes.
+# RDI account UUIDs with owner permissions on all DM hosts. Separate from modpack.admins.
+# Example: host_admins = ['12345678-9abc-7def-8123-456789abcdef']
+host_admins = []
 
 public_url = 'https://rdi.calebxzhou.cn:15566'
 

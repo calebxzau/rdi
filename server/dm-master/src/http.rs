@@ -102,7 +102,7 @@ impl AppState {
             .max_connections(8)
             .connect_with(database)
             .await?;
-        let modpacks = modpacks::Service::open(pool, &config.modpack)?;
+        let modpacks = modpacks::Service::open(pool, &config.modpack, config.host_admins.clone())?;
         let data_dir = config.data_dir.clone();
         let store = tokio::task::spawn_blocking(move || HostDiskStore::open(data_dir)).await??;
         let mut state = Self::with_storage(config, repo, store);
@@ -164,7 +164,7 @@ impl AppState {
         Self {
             modpacks: None,
             store,
-            repo,
+            repo: repo.with_host_admins(config.host_admins.clone()),
             config,
             worlds: Registry::default(),
             limits: Arc::default(),
@@ -264,6 +264,7 @@ fn host_router(state: AppState) -> Router {
     let player_routes = Router::new()
         .route("/hosts", get(list_my_hosts).post(create_host))
         .route("/hosts/public", get(list_public_hosts))
+        .route("/hosts/directory", get(list_directory))
         .route(
             "/hosts/{host_id}",
             get(get_host).patch(update_host).delete(delete_host),
@@ -566,10 +567,9 @@ fn business_error(err: anyhow::Error) -> HttpResponse {
 }
 
 async fn require_role(state: &AppState, id: Uuid, player: Uuid) -> Result<HostRole, HttpResponse> {
-    match state.repo.role(id, player).await {
-        Ok(Some(role)) => Ok(role),
-        Ok(None) => Err(error(NO_HOST_ACCESS)),
-        Err(err) => Err(database_error(err)),
+    match require_access(state, id, player).await? {
+        HostRole::Guest => Err(error(NO_HOST_ACCESS)),
+        role => Ok(role),
     }
 }
 

@@ -99,16 +99,29 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublicHostsQuery {
+pub struct HostPageQuery {
     pub limit: Option<u32>,
     pub before: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PublicHostsPage {
-    pub items: Vec<HostBriefData>,
+pub struct HostPage {
+    pub items: Vec<HostListItem>,
     pub next_before: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum HostListItem {
+    Accessible(HostBriefData),
+    #[serde(rename_all = "camelCase")]
+    Locked {
+        id: Uuid,
+        name: String,
+        is_public: bool,
+        role: &'static str,
+    },
 }
 
 #[derive(Debug, Deserialize)]

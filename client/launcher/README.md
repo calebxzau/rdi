@@ -58,17 +58,21 @@ Report errors without switching types. Modpack V2 does not support cloud hosts.
 ### DM host visibility and sync marks
 
 `host_query(action="list")` shows owned and invited hosts. Use
-`host_query(action="list", scope="public")` to discover public DM hosts and pass
-`next_before` as `before` for the next page. A guest can play and take over a
-public save without joining the member list.
+`scope="public"` for public DM hosts or `scope="directory"` for all DM hosts.
+Pass `next_before` as `before` for the next page. Private hosts appear grey
+and disabled for uninvited players. Their directory entries have role `locked`
+and expose only the host ID, name and access flags. A guest can play and
+take over a public save without joining the member list.
 
-New DM hosts are private. Only the creator can use
+New DM hosts are private. The creator and configured DM system admins have
+the effective `owner` role. The actual creator stays listed as `owner_id`.
+Players with the owner role can use
 `host_manage(action="set_public", host_id=..., is_public=true)` while the host
 is offline and idle. Confirm this with the player first. Any signed-in player
 can download and edit a public save. Setting `is_public=false` restricts future
-access to the creator and invited members. Downloaded copies remain.
+access to the creator, invited members and DM system admins. Downloaded copies remain.
 
-The creator can inspect registrations with
+Players with the owner role can inspect registrations with
 `host_query(action="sync_chunk_list", host_id=...)`. Confirm the exact mark
 before calling `host_manage(action="sync_chunk_remove", host_id=...,
 expected_revision=..., dimension_id=..., chunk_x=..., chunk_z=...)`. Use chunk

@@ -37,7 +37,8 @@ async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
         min_free_mib: 0,
         ..Default::default()
     };
-    let service = modpacks::Service::open(pool.clone(), &settings).unwrap();
+    let service =
+        modpacks::Service::open(pool.clone(), &settings, state.config.host_admins.clone()).unwrap();
     state.modpacks = Some(service.clone());
     let unauth = router(state.clone())
         .oneshot(Request::get("/modpacks").body(Body::empty()).unwrap())

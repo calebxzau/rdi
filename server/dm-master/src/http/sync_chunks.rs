@@ -106,11 +106,11 @@ async fn require_owner(
     host_id: Uuid,
     player: &TicketPlayer,
 ) -> Result<(), HttpResponse> {
-    match state.repo.role(host_id, player.id).await {
+    match state.repo.access_role(host_id, player.id).await {
         Ok(Some(HostRole::Owner)) => Ok(()),
         Ok(_) => Err(sync_chunk_error(
             SyncChunkErrorReason::OwnedByOther,
-            "只有房间创建者可以管理其他玩家的区块标记",
+            "只有房主或系统管理员可以管理其他玩家的区块标记",
         )),
         Err(err) => Err(database_error(err)),
     }
