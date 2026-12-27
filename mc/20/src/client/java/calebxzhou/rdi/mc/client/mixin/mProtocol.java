@@ -3,7 +3,7 @@ package calebxzhou.rdi.mc.client.mixin;
 import calebxzau.rdi.mc.client.dm.DmOutgoingHello20;
 import calebxzau.rdi.mc.client.dm.DmOutgoingIntention20;
 import calebxzau.rdi.mc.client.DmHelloTicket;
-import calebxzau.rdi.mc.client.dm.DmJoinTicketVerifier;
+import calebxzau.rdi.mc.client.dm.DmLoginWire20;
 import calebxzhou.rdi.mc.common.RDI;
 import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.FriendlyByteBuf;
@@ -36,12 +36,12 @@ class mServerboundHelloPacket implements DmHelloTicket, DmOutgoingHello20 {
 
     @Inject(method = "write", at = @At("TAIL"))
     private void rdi$writeJoinTicket(FriendlyByteBuf buf, CallbackInfo ci) {
-        if (rdi$joinTicket != null) buf.writeUtf(rdi$joinTicket, DmJoinTicketVerifier.MAX_TICKET_CHARS);
+        DmLoginWire20.writeTicket(buf, rdi$joinTicket);
     }
 
     @Inject(method = "<init>(Lnet/minecraft/network/FriendlyByteBuf;)V", at = @At("TAIL"))
     private void rdi$readJoinTicket(FriendlyByteBuf buf, CallbackInfo ci) {
-        if (buf.isReadable()) rdi$joinTicket = buf.readUtf(DmJoinTicketVerifier.MAX_TICKET_CHARS);
+        rdi$joinTicket = DmLoginWire20.readTicket(buf);
     }
 
     @ModifyConstant(method = {"write", "<init>(Lnet/minecraft/network/FriendlyByteBuf;)V"}, constant = @Constant(intValue = 16))
