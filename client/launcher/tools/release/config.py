@@ -12,17 +12,18 @@ REPO = APP.parents[1]
 SHIP = APP / "target/ship"
 TOOL = SHIP / "release/rdi-release.exe"
 WIN = "windows-x64"
-PLATFORMS = (WIN, "linux-x64", "macos-arm64")
+UNIX = ("linux-x64", "macos-arm64")
+PLATFORMS = (WIN, *UNIX)
 PACKAGE = "client.tar.zst"
 INSTALLER = "rdi-installer.exe"
 INPUTS = """
-LICENSE .github/workflows/launcher-release.yml .github/scripts/package-launcher.py
+LICENSE .github/workflows/launcher-release.yml
 client/launcher/Cargo.toml client/launcher/Cargo.lock client/launcher/.cargo
 client/launcher/build.rs client/launcher/src client/launcher/ui client/launcher/assets client/launcher/nix
-client/launcher/crates client/launcher/third_party client/launcher/tools/release
+client/launcher/crates client/launcher/third_party client/launcher/tools/release client/launcher/protocol/fixtures/game_rules.json
 client/launcher/release.py client/launcher/release.sh client/installer client/local-proxy-rs
-common/media-rs .github/actions/build-media common/session-resume-rs common/anvilrw-rs common/misc common/model common/net common/archive
-common/dm-rs
+common/media-rs .github/actions/build-media common/session-resume-rs common/anvilrw-rs common/pixel-art-rs common/misc common/model common/net common/archive
+common/dm-rs common/game-api common/modpack-rs common/modpack-archive-rs
 """.split()
 
 
@@ -92,7 +93,7 @@ class Paths:
         needed = set()
         if command != "cleanup":
             needed.add("ROOT")
-        if command != "prepare":
+        if command not in ("prepare", "test"):
             needed.add("SERVER")
             if WIN in platforms:
                 needed.add("UPDATER")

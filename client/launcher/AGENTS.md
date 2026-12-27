@@ -5,7 +5,7 @@ Follow the repository AGENTS.md. Paths below are relative to `client/launcher/`.
 ## Build and test
 
 - Build and test `rdi-launcher` here with Windows Cargo through `pwsh.exe`.
-- Check macOS and Linux builds locally with `cargo-zigbuild`. Use GitHub Actions for builds it cannot handle.
+- For local macOS and Linux checks use `cargo-zigbuild`. The release Actions workflow tests prebuilt artifacts.
 - Windows runs `start.exe`. Linux and macOS run `start`.
 
 ## Files
@@ -27,7 +27,10 @@ Follow the repository AGENTS.md. Paths below are relative to `client/launcher/`.
 
 Production operations require explicit owner approval. Follow [N3-RUNBOOK.md](N3-RUNBOOK.md)
 and the repository's rdi6 release restrictions. From WSL, use `./release.sh` for
-`prepare`, `publish`, `rollback` and `cleanup`. It calls `release.py` (Python 3.11+)
-and uses the native Windows `rdi-release.exe`.
+`prepare`, `test`, `publish`, `rollback` and `cleanup`. By default `prepare` uses
+`rdi-build@rdi6` for isolated compilation, packaging and delta generation.
+Use `prepare --builder local` for an explicit local build. Windows-native
+`rdi-release.exe` verifies candidates. Only `rdi-deploy` may perform production
+release operations. `test --confirm` uploads candidates for native Actions tests.
 
 [J6-PLAN.md](J6-PLAN.md) records the 2026-12-09 switch.

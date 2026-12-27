@@ -63,11 +63,17 @@ pub enum PatchOutcome {
 
 mod candidate;
 pub mod server;
-pub use candidate::{prepare, publish_package, publish_prepared};
+pub use candidate::{prepare, prepare_batch, publish_package, publish_prepared};
 
 fn build(package: &Path, installed: &Installed, mirror: &Path, out: &Path, previous: &[Manifest]) -> Result<Report> {
     let mut report = Report { manifest: empty_manifest(installed), new_blobs: vec![], patches: vec![], archived: vec![] };
-    let mut files = Vec::with_capacity(installed.files.len());
+    // Keep the tar reader sequential and bound the uncompressed targets held by each platform.
+    // A SHA-1 can appear in several slots. Keep those writes in different batches so even the
+    // temporary paths for a blob or a (base, target) patch have only one writer at a time.
+    const BATCH_BYTES: usize = 256 * 1024 * 1024;
+    let mut pending = Vec::new();
+    let mut hashes = HashSet::new();
+    let mut pending_bytes = 0;
     let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(File::open(package)?)?);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -80,30 +86,61 @@ fn build(package: &Path, installed: &Installed, mirror: &Path, out: &Path, previ
         entry.read_to_end(&mut bytes)?;
         ensure!(sha1_hex(&bytes) == file.sha1, "{name}与installed.json不符");
 
-        let rel = PathBuf::from(BLOBS_DIR).join(format!("{}.zst", file.sha1));
-        let blob = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
-        if !blob.is_file() {
-            write_atomic(&blob, |out| encode_blob(bytes.as_slice(), out).map(drop))?;
-            report.new_blobs.push(file.path.clone());
+        if pending_bytes >= BATCH_BYTES || hashes.contains(&file.sha1) {
+            build_files(mirror, out, previous, &mut pending, &mut report)?;
+            hashes.clear();
+            pending_bytes = 0;
         }
-        let zst_size = std::fs::metadata(&blob)?.len();
-        let patches = make_patches(mirror, out, previous, file, &bytes, zst_size, &mut report.patches)?;
-        files.push(ManifestFile {
-            path: file.path.clone(),
-            slot: file.slot.clone(),
-            sha1: file.sha1.clone(),
-            size: file.size,
-            zst_size,
-            patches,
-        });
+        hashes.insert(&file.sha1);
+        pending_bytes += bytes.len();
+        pending.push((file, bytes));
     }
+    build_files(mirror, out, previous, &mut pending, &mut report)?;
+    let files = &mut report.manifest.files;
     ensure!(files.len() == installed.files.len(), "安装包有{}个文件，installed.json有{}个", files.len(), installed.files.len());
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let manifest = Manifest { files, ..empty_manifest(installed) };
-    manifest.validate(&installed.platform)?;
-
-    report.manifest = manifest;
+    report.manifest.validate(&installed.platform)?;
     Ok(report)
+}
+
+fn build_files(
+    mirror: &Path,
+    out: &Path,
+    previous: &[Manifest],
+    pending: &mut Vec<(&InstalledFile, Vec<u8>)>,
+    report: &mut Report,
+) -> Result<()> {
+    let results = pending
+        .par_drain(..)
+        .map(|(file, bytes)| {
+            let rel = PathBuf::from(BLOBS_DIR).join(format!("{}.zst", file.sha1));
+            let blob = if mirror.join(&rel).is_file() { mirror.join(&rel) } else { out.join(&rel) };
+            let new_blob = !blob.is_file();
+            if new_blob {
+                write_atomic(&blob, |out| encode_blob(bytes.as_slice(), out).map(drop))?;
+            }
+            let zst_size = std::fs::metadata(&blob)?.len();
+            let mut notes = Vec::new();
+            let patches = make_patches(mirror, out, previous, file, &bytes, zst_size, &mut notes)?;
+            let entry = ManifestFile {
+                path: file.path.clone(),
+                slot: file.slot.clone(),
+                sha1: file.sha1.clone(),
+                size: file.size,
+                zst_size,
+                patches,
+            };
+            Ok((entry, new_blob, notes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (entry, new_blob, notes) in results {
+        if new_blob {
+            report.new_blobs.push(entry.path.clone());
+        }
+        report.patches.extend(notes);
+        report.manifest.files.push(entry);
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -190,16 +227,11 @@ fn make_patches(
             }
         }
     }
-    // Each encoder holds a decoded base and its own level-19 zstd workspace.
-    // The target is shared, and deduplication above gives each job a distinct output path.
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(bases.len());
-    let make = |base: &str| make_patch(mirror, out, file, target, zst_size, base);
-    let outcomes: Vec<PatchOutcome> = if workers > 1 {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
-        pool.install(|| bases.par_iter().copied().map(make).collect::<Result<Vec<_>>>())?
-    } else {
-        bases.iter().copied().map(make).collect::<Result<_>>()?
-    };
+    // Nested Rayon iterators share the same pool across platforms, files and bases.
+    let outcomes = bases
+        .par_iter()
+        .map(|base| make_patch(mirror, out, file, target, zst_size, base))
+        .collect::<Result<Vec<_>>>()?;
 
     // Preserve newest-first order regardless of which worker finished first.
     let mut patches = vec![];

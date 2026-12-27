@@ -20,16 +20,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         embed_windows_resources(&version)?;
     }
-    println!("cargo:rerun-if-changed={DXC_DLL}");
     if env::var("CARGO_CFG_TARGET_OS")? == "windows"
         && env::var("CARGO_CFG_TARGET_ARCH")? == "x86_64"
     {
-        // OUT_DIR is target/<profile>/build/<crate>-<hash>/out, and the app looks next to its own exe.
+        println!("cargo:rerun-if-changed={DXC_DLL}");
+        // Cargo can put intermediates in a separate build directory. Use the
+        // profile containing build/ in either Cargo layout for local runs.
         let out_dir = PathBuf::from(env::var("OUT_DIR")?);
         let profile_dir = out_dir
             .ancestors()
-            .nth(3)
-            .ok_or("OUT_DIR has an unexpected layout")?;
+            .find(|path| path.file_name().is_some_and(|name| name == "build"))
+            .and_then(Path::parent)
+            .ok_or("OUT_DIR has no build directory")?;
         fs::copy(DXC_DLL, profile_dir.join("dxcompiler.dll"))?;
     }
     Ok(())
@@ -42,16 +44,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn write_icon_font(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={ICON_FONT}");
     let target = out_dir.join(ICON_FONT_IMPORT);
-    if env::var_os("CARGO_FEATURE_RELEASE_LAYOUT").is_none() {
-        fs::copy(ICON_FONT, target)?;
-        return Ok(());
+    let source = fs::read(ICON_FONT)?;
+    let font = if env::var_os("CARGO_FEATURE_RELEASE_LAYOUT").is_some() {
+        // Cargo watches every file under a directory given here.
+        for dir in ["ui", "src"] {
+            println!("cargo:rerun-if-changed={dir}");
+        }
+        let uses = rdi_icon_font::collect(&[Path::new("ui"), Path::new("src")])?;
+        rdi_icon_font::subset(&source, &uses)?
+    } else {
+        source
+    };
+    // Slint watches the generated font. Rewriting identical bytes makes the
+    // input newer than Cargo's build-script timestamp on every invocation.
+    match fs::read(&target) {
+        Ok(existing) if existing == font => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    // Cargo watches every file under a directory given here.
-    for dir in ["ui", "src"] {
-        println!("cargo:rerun-if-changed={dir}");
-    }
-    let uses = rdi_icon_font::collect(&[Path::new("ui"), Path::new("src")])?;
-    let font = rdi_icon_font::subset(&fs::read(ICON_FONT)?, &uses)?;
     fs::write(target, font)?;
     Ok(())
 }

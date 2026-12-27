@@ -75,46 +75,103 @@ pub(super) fn read_candidate(out: &Path, platform: Platform, version: &str) -> R
 /// Verify the merged view before writing anything to the mirror. Decode reused
 /// content too, so a truncated cache cannot silently become part of a release.
 pub(super) fn verify_files(manifest: &Manifest, mirror: &Path, out: &Path) -> Result<Vec<PathBuf>> {
-    let mut additions = Vec::new();
-    let mut open = |rel: PathBuf, size: u64| -> Result<File> {
+    let open = |rel: PathBuf, size: u64| -> Result<(File, Option<PathBuf>)> {
         let mut path = mirror.join(&rel);
-        if !path.try_exists()? {
+        let missing = !path.try_exists()?;
+        if missing {
             path = out.join(&rel);
-            additions.push(rel);
         }
         let f = File::open(&path).with_context(|| format!("无法读取{}", path.display()))?;
         ensure!(f.metadata()?.len() == size, "{}的长度不符", path.display());
-        Ok(f)
+        Ok((f, missing.then_some(rel)))
     };
-    for file in &manifest.files {
-        let blob = open(PathBuf::from(BLOBS_DIR).join(format!("{}.zst", file.sha1)), file.zst_size)?;
-        let mut check = HashingWriter::new(std::io::sink());
-        decode_blob(blob, &mut check)?;
-        let (_, sha, size) = check.finish();
-        ensure!(sha == file.sha1 && size == file.size, "{}的完整文件校验失败", file.path);
-        for patch in &file.patches {
-            let mut base = Vec::new();
-            let base_name = format!("{}.zst", patch.from);
-            let mut from = mirror.join(BLOBS_DIR).join(&base_name);
-            if !from.try_exists()? {
-                // A retry after retention can still check the oldest direct patch.
-                from = mirror
-                    .parent()
-                    .context("镜像目录缺少父目录")?
-                    .join(ARCHIVE_DIR)
-                    .join(&manifest.version)
-                    .join(BLOBS_DIR)
-                    .join(base_name);
-            }
-            decode_blob(File::open(&from).with_context(|| format!("缺少补丁基准{}", from.display()))?, &mut base)?;
-            ensure!(sha1_hex(&base) == patch.from, "{}的补丁基准损坏", file.path);
-            let rel = PathBuf::from(PATCHES_DIR).join(format!("{}-{}.zst", patch.from, file.sha1));
+    let files = manifest
+        .files
+        .par_iter()
+        .map(|file| {
+            let (blob, addition) = open(PathBuf::from(BLOBS_DIR).join(format!("{}.zst", file.sha1)), file.zst_size)?;
             let mut check = HashingWriter::new(std::io::sink());
-            decode_patch(&base, open(rel, patch.size)?, &mut check)?;
-            ensure!(check.finish().1 == file.sha1, "{}的补丁还原校验失败", file.path);
+            decode_blob(blob, &mut check)?;
+            let (_, sha, size) = check.finish();
+            ensure!(sha == file.sha1 && size == file.size, "{}的完整文件校验失败", file.path);
+            let patches = file
+                .patches
+                .par_iter()
+                .map(|patch| {
+                    let mut base = Vec::new();
+                    let base_name = format!("{}.zst", patch.from);
+                    let mut from = mirror.join(BLOBS_DIR).join(&base_name);
+                    if !from.try_exists()? {
+                        // A retry after retention can still check the oldest direct patch.
+                        from = mirror
+                            .parent()
+                            .context("镜像目录缺少父目录")?
+                            .join(ARCHIVE_DIR)
+                            .join(&manifest.version)
+                            .join(BLOBS_DIR)
+                            .join(base_name);
+                    }
+                    decode_blob(
+                        File::open(&from).with_context(|| format!("缺少补丁基准{}", from.display()))?,
+                        &mut base,
+                    )?;
+                    ensure!(sha1_hex(&base) == patch.from, "{}的补丁基准损坏", file.path);
+                    let rel = PathBuf::from(PATCHES_DIR).join(format!("{}-{}.zst", patch.from, file.sha1));
+                    let mut check = HashingWriter::new(std::io::sink());
+                    let (encoded, addition) = open(rel, patch.size)?;
+                    decode_patch(&base, encoded, &mut check)?;
+                    ensure!(check.finish().1 == file.sha1, "{}的补丁还原校验失败", file.path);
+                    Ok(addition)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((addition, patches))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut seen = HashSet::new();
+    Ok(files
+        .into_iter()
+        .flat_map(|(blob, patches)| blob.into_iter().chain(patches.into_iter().flatten()))
+        .filter(|rel| seen.insert(rel.clone()))
+        .collect())
+}
+
+pub fn prepare_batch(mirror: &Path, version: &str, root: &Path, platforms: &[Platform]) -> Result<()> {
+    ensure!(!platforms.is_empty(), "请指定至少一个平台");
+    let mut dirs = HashSet::new();
+    let mut seen = HashSet::new();
+    for &platform in platforms {
+        ensure!(seen.insert(platform), "重复的平台: {platform}");
+        let dir = root.join(platform.id());
+        if dir.try_exists()? {
+            ensure!(dirs.insert(dir.canonicalize()?), "重复的候选目录: {}", dir.display());
         }
     }
-    Ok(additions)
+
+    let workers = std::thread::available_parallelism()?.get();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    println!("准备{}个平台的更新包，使用{workers}个工作线程。", platforms.len());
+    // Keep each platform's result even when a sibling fails. The installer is checked on Windows.
+    let results = pool.install(|| {
+        platforms
+            .par_iter()
+            .map(|&platform| {
+                let dir = root.join(platform.id());
+                let package = dir.join("client.tar.zst");
+                let installed = crate::pack::verify_complete(&package)
+                    .with_context(|| format!("安装包校验失败: {}", package.display()))?;
+                prepare_candidate(&package, &installed, mirror, &dir.join("prepared"), platform, version)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut errors = Vec::new();
+    for (platform, result) in platforms.iter().zip(results) {
+        match result {
+            Ok((_, summary)) => println!("{summary}"),
+            Err(error) => errors.push(format!("{platform}更新包准备失败: {error:#}")),
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
 }
 
 pub fn prepare(
@@ -125,6 +182,19 @@ pub fn prepare(
     platform: Platform,
     version: &str,
 ) -> Result<Manifest> {
+    let (manifest, summary) = prepare_candidate(package, installed, mirror, out, platform, version)?;
+    println!("{summary}");
+    Ok(manifest)
+}
+
+fn prepare_candidate(
+    package: &Path,
+    installed: &Installed,
+    mirror: &Path,
+    out: &Path,
+    platform: Platform,
+    version: &str,
+) -> Result<(Manifest, String)> {
     validate_identity(platform, version, &installed.platform, &installed.version)?;
     let mirror = mirror.canonicalize().context("请指定已有本地镜像目录，首次发布可使用空目录")?;
     ensure!(mirror.is_dir(), "镜像路径必须是目录");
@@ -159,11 +229,11 @@ pub fn prepare(
         fs::rename(temp.path(), &out)?;
         m
     };
-    print_summary(&manifest, old, (previous.len() + 1).saturating_sub(KEEP_VERSIONS), &out);
-    Ok(manifest)
+    let summary = summary(&manifest, old, (previous.len() + 1).saturating_sub(KEEP_VERSIONS), &out);
+    Ok((manifest, summary))
 }
 
-fn print_summary(manifest: &Manifest, old: Option<&Manifest>, archive_count: usize, out: &Path) {
+fn summary(manifest: &Manifest, old: Option<&Manifest>, archive_count: usize, out: &Path) -> String {
     let platform = &manifest.platform;
     let version = &manifest.version;
     let full: u64 = manifest.files.iter().map(|f| f.zst_size).sum();
@@ -179,13 +249,15 @@ fn print_summary(manifest: &Manifest, old: Option<&Manifest>, archive_count: usi
         })
         .sum();
     let bases = manifest.files.iter().find(|f| f.slot == "launcher").map_or(0, |f| f.patches.len());
-    println!("{platform}发布准备完成，{} → {version}。", old.map_or("首次发布", |m| m.version.as_str()));
-    println!(
-        "完整下载{:.2}MB，从当前版本更新预计下载{:.2}MB，启动器有{bases}个补丁基准。",
+    format!(
+        "{platform}发布准备完成，{} → {version}。\n\
+         完整下载{:.2}MB，从当前版本更新预计下载{:.2}MB，启动器有{bases}个补丁基准。\n\
+         预计归档本平台{archive_count}个旧版本。候选文件位于{}，本地镜像未修改。",
+        old.map_or("首次发布", |m| m.version.as_str()),
         full as f64 / 1e6,
-        delta as f64 / 1e6
-    );
-    println!("预计归档本平台{}个旧版本。候选文件位于{}，本地镜像未修改。", archive_count, out.display());
+        delta as f64 / 1e6,
+        out.display()
+    )
 }
 
 pub fn publish_prepared(out: &Path, mirror: &Path, platform: Platform, version: &str) -> Result<Report> {

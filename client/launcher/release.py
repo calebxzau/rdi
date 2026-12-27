@@ -1,17 +1,16 @@
 """WSL entry point for launcher releases. All server writes go through rdi-release."""
 import argparse
-import re
 import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 sys.dont_write_bytecode = True
 
-from tools.release import build, ssh
+from tools.release import build, github, remote_build, ssh
 from tools.release.artifact import Candidate
 from tools.release.config import Build, Paths, PLATFORMS, TOOL, WIN, require, run, version, win
-from tools.release.github import Workflow
 
 FAILURES = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError)
 
@@ -20,21 +19,25 @@ def parse(argv):
     parser = argparse.ArgumentParser(prog="./release.sh", allow_abbrev=False,
                                      epilog="示例 ./release.sh prepare windows-x64")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "publish", "rollback", "cleanup"):
+    for name in ("prepare", "test", "publish", "rollback", "cleanup"):
         sub = commands.add_parser(name, allow_abbrev=False)
-        if name in ("prepare", "publish"):
-            sub.add_argument("platforms", nargs="*", metavar="PLATFORM", help="、".join(PLATFORMS))
+        if name in ("prepare", "test", "publish"):
+            sub.add_argument("platforms", nargs="*", metavar="PLATFORM",
+                             help="、".join(PLATFORMS))
+        if name == "prepare":
+            sub.add_argument("--builder", choices=("rdi6", "local"), default="rdi6",
+                             help="默认通过rdi-build在rdi6构建，可显式选择local")
         if name == "rollback":
             sub.add_argument("platforms", nargs=1, choices=PLATFORMS)
             sub.add_argument("version", type=version)
-        if name == "prepare":
-            sub.add_argument("--run-id", help="复用指定GitHub Actions任务")
-        else:
+        if name == "test":
+            sub.add_argument("--confirm", action="store_true", required=True, help="上传安装器或便携包到GitHub临时草稿并测试")
+        elif name != "prepare":
             group = sub.add_mutually_exclusive_group(required=True)
             group.add_argument("--dry-run", action="store_true", help="只读预演")
             group.add_argument("--confirm", action="store_true", help="正式执行")
     args = parser.parse_args(argv)
-    for flag in ("--dry-run", "--confirm", "--run-id"):
+    for flag in ("--dry-run", "--confirm"):
         require(sum(arg.split("=")[0] == flag for arg in argv) <= 1, f"重复参数 {flag}")
     if args.command == "cleanup":
         args.platforms = []
@@ -42,9 +45,6 @@ def parse(argv):
         args.platforms = list(PLATFORMS)
     require(set(args.platforms) <= set(PLATFORMS) and len(set(args.platforms)) == len(args.platforms),
             "平台无效或重复")
-    if args.command == "prepare" and args.run_id is not None:
-        require(re.fullmatch("[1-9][0-9]*", args.run_id) and set(args.platforms) - {WIN},
-                "--run-id仅用于Unix平台，必须为正整数")
     return args
 
 
@@ -66,7 +66,7 @@ def attempt(platform, operation, *args):
 def prepare(paths, identity, args):
     identity.check()
     cache = paths.root / "build-cache" / WIN
-    build.release_tool()
+    build.release_tool(cache)
     paths.mirror.mkdir(parents=True, exist_ok=True)
     candidates = {p: Candidate(paths, identity, p) for p in args.platforms}
     results = {}
@@ -75,7 +75,7 @@ def prepare(paths, identity, args):
         item.folder.parent.mkdir(parents=True, exist_ok=True)
         if item.folder.exists() or item.folder.is_symlink():
             try:
-                item.verify(args.run_id)
+                item.verify()
                 item.prepare(item.folder)
                 print(f"[{p}] REUSED")
                 results[p] = True
@@ -85,25 +85,15 @@ def prepare(paths, identity, args):
                 item.quarantine()
         pending.append(p)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        windows = None
-        if WIN in pending:
-            pending.remove(WIN)
-            windows = pool.submit(attempt, WIN, candidates[WIN].stage, lambda folder: build.windows(folder, cache))
-        if pending:
-            try:
-                ci = Workflow(identity, pending, args.run_id)
-            except FAILURES as error:
-                print(f"CI准备失败 {explain(error)}", file=sys.stderr)
-                results.update(dict.fromkeys(pending, False))
-            else:
-                def stage(platform):
-                    candidates[platform].stage(lambda folder: ci.download(platform, identity.sha, folder), ci)
-
-                for p in pending:
-                    results[p] = attempt(p, stage, p)
-        if windows:
-            results[WIN] = windows.result()
+    if pending and args.builder == "rdi6":
+        with remote_build.session(paths, identity, pending) as remote:
+            for platform in pending:
+                fetch = partial(remote.fetch, platform)
+                results[platform] = attempt(platform, candidates[platform].stage, fetch, True)
+            require(not remote.worker_status or not all(results[p] for p in pending),
+                    f"构建机异常退出 {remote.worker_status}，请检查构建日志")
+    elif pending:
+        build_local(paths, identity, candidates, pending, results, cache)
     identity.check()
     for platform, ok in results.items():
         if ok:
@@ -111,10 +101,29 @@ def prepare(paths, identity, args):
     return results
 
 
+def build_local(paths, identity, candidates, pending, results, cache):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        windows = None
+        if WIN in pending:
+            pending.remove(WIN)
+            windows = pool.submit(attempt, WIN, candidates[WIN].stage, lambda folder: build.windows(folder, cache))
+        for p in pending:
+            def produce(folder, platform=p):
+                build.unix(platform, identity.sha, folder, paths.root / "build-cache" / platform)
+
+            results[p] = attempt(p, candidates[p].stage, produce)
+        if windows:
+            results[WIN] = windows.result()
+
+
 def execute(args):
     paths = Paths.load(args.command, args.platforms)
     if args.command == "prepare":
         return prepare(paths, Build.current(), args)
+    if args.command == "test":
+        identity = Build.current()
+        identity.check()
+        return github.test_candidates(paths, identity, args.platforms)
     mode = "--confirm" if args.confirm else "--dry-run"
     if paths.server is None:
         print(f"通过SSH调用rdi-deploy {mode}", flush=True)
@@ -154,9 +163,9 @@ def main(argv):
     failed = [p for p, ok in results.items() if not ok]
     if failed:
         print("失败 " + "、".join(failed), file=sys.stderr)
-        if args.command in ("prepare", "publish"):
+        if args.command in ("prepare", "test", "publish"):
             if args.command == "prepare":
-                mode = f" --run-id {args.run_id}" if args.run_id and set(failed) - {WIN} else ""
+                mode = " --builder local" if args.builder == "local" else ""
             else:
                 mode = " --confirm" if args.confirm else " --dry-run"
             print(f"重试 ./release.sh {args.command} {' '.join(failed)}{mode}", file=sys.stderr)

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -34,15 +35,52 @@ class ReleaseTest(unittest.TestCase):
         self.enterContext(patch.object(release, "TOOL", Path(__file__)))
         self.enterContext(patch.object(Build, "current", return_value=IDENTITY))
         self.enterContext(patch.object(config, "git", side_effect=lambda *a: IDENTITY.sha if a[0] == "rev-parse" else ""))
+        self.original_tool = release.build.release_tool
         self.tool = self.enterContext(patch.object(release.build, "release_tool"))
         self.original_windows = release.build.windows
         self.windows = self.enterContext(patch.object(release.build, "windows", side_effect=self.local))
         self.command = self.enterContext(patch.object(release, "run"))
         self.rust = self.enterContext(patch.object(artifact, "run", side_effect=self.native))
-        self.ci = self.enterContext(patch.object(release, "Workflow"))
-        self.ci.return_value.id = "10"
-        self.ci.return_value.url = "https://example.invalid/10"
-        self.ci.return_value.download.side_effect = self.download
+        self.original_unix = release.build.unix
+        self.unix = self.enterContext(patch.object(release.build, "unix", side_effect=self.portable))
+        self.ci = self.enterContext(patch.object(github, "test_candidates", wraps=github.test_candidates))
+
+    def test_default_remote_one_session_and_cached_retry(self):
+        with patch.object(release.remote_build, "session") as session:
+            worker = session.return_value.__enter__.return_value
+            worker.worker_status = 0
+
+            def fetch(platform, folder):
+                if platform == WIN:
+                    self.local(folder)
+                else:
+                    self.portable(platform, IDENTITY.sha, folder, None)
+                self.native(None, "prepare", "--out", folder / "prepared")
+
+            worker.fetch.side_effect = fetch
+            self.assertEqual(release.main(["prepare"]), 0)
+            self.assertEqual(release.main(["prepare"]), 0)
+            self.assertEqual(session.call_count, 1)
+            self.assertEqual(worker.fetch.call_count, 3)
+            self.assertEqual(release.parse(["test", "--confirm"]).platforms, list(config.PLATFORMS))
+            self.windows.assert_not_called()
+            self.unix.assert_not_called()
+            for platform in config.PLATFORMS:
+                item = self.item(platform)
+                self.assertIn("source=rdi6", (item.folder / "source.txt").read_text())
+                (item.folder / "prepared/manifest.json").write_text("changed")
+                with self.assertRaises(ValueError):
+                    item.verify()
+
+    def test_remote_missing_candidate_never_builds_locally(self):
+        with patch.object(release.remote_build, "session") as session:
+            worker = session.return_value.__enter__.return_value
+            worker.worker_status = 1
+            worker.fetch.side_effect = lambda platform, folder: self.local(folder)
+            self.assertEqual(release.main(["prepare", WIN]), 1)
+            self.rust.assert_not_called()
+            self.windows.assert_not_called()
+            self.assertFalse(self.item().folder.exists())
 
     def test_deploy_account(self):
         with patch("subprocess.run") as command:
@@ -57,6 +95,8 @@ class ReleaseTest(unittest.TestCase):
         return artifact.Candidate(self.paths, IDENTITY, platform)
 
     def cli(self, args, expected=0):
+        if args.split()[0] == "prepare" and "--builder" not in args:
+            args += " --builder local"
         self.assertEqual(release.main(args.split()), expected, self.messages.getvalue())
 
     @staticmethod
@@ -73,7 +113,7 @@ class ReleaseTest(unittest.TestCase):
         (folder / INSTALLER).write_bytes(b"installer")
 
     @staticmethod
-    def download(platform, sha, folder):
+    def portable(platform, sha, folder, cache):
         portable = f"rdi-{IDENTITY.version}-{platform}.tar.gz"
         meta = dict(platform=platform, gitSha=sha, version=IDENTITY.version,
                     standardPackage=PACKAGE, portableArchive=portable)
@@ -85,7 +125,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_cli_errors(self):
         for args in ["", "nope", "prepare freebsd", f"prepare {WIN} {WIN}", "prepare --confirm",
-                     "prepare --dry-run", f"prepare {WIN} --run-id 2", "prepare --run-id bad",
+                     "test", "prepare --builder other", "prepare --dry-run", f"prepare {WIN} --run-id 2", "prepare --run-id bad",
                      "publish", "publish --confirm --dry-run", "publish --dry-run --dry-run",
                      f"rollback {WIN} --confirm", f"rollback {WIN} 6.8.x --confirm",
                      "cleanup", f"cleanup {MAC} --dry-run"]:
@@ -119,6 +159,9 @@ class ReleaseTest(unittest.TestCase):
             database = Path(repo) / "client/mod-catalog/src/main/resources/mod_catalog.db"
             database.parent.mkdir(parents=True)
             database.write_bytes(b"retired input")
+            fixture = Path(repo) / "client/launcher/protocol/fixtures/game_rules.json"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_bytes(b"dirty")
             script = Path(repo) / "client/launcher/nix/rdi.sh"
             script.parent.mkdir(parents=True)
             script.write_bytes(b"dirty")
@@ -126,6 +169,7 @@ class ReleaseTest(unittest.TestCase):
                                              "--untracked-files=all", "--", *config.INPUTS], text=True)
             self.assertIn("icon.ico", dirty)
             self.assertIn("nix/rdi.sh", dirty)
+            self.assertIn("protocol/fixtures/game_rules.json", dirty)
             self.assertIn(slug_map.name, dirty)
             self.assertNotIn(database.name, dirty)
             with patch.object(config, "git", side_effect=[IDENTITY.sha, dirty]), self.assertRaises(ValueError):
@@ -163,10 +207,11 @@ class ReleaseTest(unittest.TestCase):
         self.rust.assert_not_called()
         self.assertEqual((archive / INSTALLER).read_bytes(), b"conflict")
 
-    def test_cache_dispatch_and_deployment(self):
+    def test_cache_and_deployment(self):
         self.cli("prepare")
         self.cli("prepare")
-        self.ci.assert_called_once_with(IDENTITY, [LINUX, MAC], None)
+        self.ci.assert_not_called()
+        self.assertEqual(self.unix.call_count, 2)
         self.windows.assert_called_once()
         self.assertIn("REUSED", self.messages.getvalue())
         self.rust.reset_mock()
@@ -179,26 +224,44 @@ class ReleaseTest(unittest.TestCase):
                 self.assertIn(flag, call.args)
             for flag in ("--updater", "--installer"):
                 self.assertEqual(flag in call.args, platform == WIN)
-        self.ci.return_value.id = "11"
-        self.cli("prepare linux-x64 --run-id 11")
-        self.item(LINUX).verify("11")
-        self.assertEqual(self.ci.call_count, 2)
+        for p in (LINUX, MAC):
+            self.assertIn("source=local-zigbuild", (self.item(p).folder / "source.txt").read_text())
 
-    def test_builds_overlap_and_only_one_workflow_runs(self):
+    def test_builds_overlap_without_github(self):
         barrier = threading.Barrier(2, timeout=5)
 
         def windows(folder, cache):
             barrier.wait()
             self.local(folder)
 
-        def workflow(*args):
-            barrier.wait()
-            return self.ci.return_value
+        def unix(*args):
+            if args[0] == LINUX:
+                barrier.wait()
+            self.portable(*args)
 
         self.windows.side_effect = windows
-        self.ci.side_effect = workflow
+        self.unix.side_effect = unix
         self.cli("prepare")
-        self.ci.assert_called_once_with(IDENTITY, [LINUX, MAC], None)
+        self.ci.assert_not_called()
+        self.assertEqual(self.unix.call_count, 2)
+
+    def test_verifier_cache_rechecks_exe_sources_and_compiler(self):
+        target = self.base / "tool.exe"
+        with patch.object(release.build, "git", return_value="source") as git, \
+                patch.object(release.build, "output", return_value="compiler") as compiler, \
+                patch.object(release.build, "TOOL", target), \
+                patch.object(release.build, "cargo_script", return_value="cargo"), \
+                patch.object(release.build, "powershell", side_effect=lambda *a: target.write_bytes(b"tool")) as build:
+            self.original_tool(self.base)
+            self.original_tool(self.base)
+            build.assert_called_once()
+            target.write_bytes(b"bad")
+            self.original_tool(self.base)
+            git.return_value = "new source"
+            self.original_tool(self.base)
+            compiler.return_value = "new compiler"
+            self.original_tool(self.base)
+            self.assertEqual(build.call_count, 4)
 
     def test_windows_build_arguments(self):
         with patch.object(release.build, "win", str), patch.object(release.build, "run") as call, \
@@ -207,12 +270,21 @@ class ReleaseTest(unittest.TestCase):
             self.original_windows(self.base, self.base / "cache")
         commands = [args.args[-1] for args in call.call_args_list if args.args[0] == "pwsh.exe"]
         self.assertIn("target-feature=+crt-static", commands[0])
-        self.assertIn("python native/package.py", commands[1])
+        self.assertIn("python native/build.py", commands[1])
+        self.assertIn("python native/package.py", commands[3])
+        for command in [commands[0], commands[2], commands[4]]:
+            self.assertIn("CARGO_BUILD_BUILD_DIR", command)
+            self.assertIn("cargo clean --locked --release", command)
+            self.assertIn("cargo build --locked --release", command)
+            self.assertIn(str(self.base / "cache"), command.split("cargo clean")[1].split(";")[0])
+        self.assertIn("-p rdi-pixel-art", commands[0])
+        self.assertIn("-p rdi-installer", commands[4])
+        self.assertIn("-p rdi-media", commands[2])
         self.assertFalse(any("gradlew" in command for command in commands))
         runtime = next(args.args for args in call.call_args_list if args.args[1] == "runtime")
         self.assertEqual(runtime[runtime.index("--cache") + 1], str(self.base / "cache/zstd"))
-        self.assertIn("RDI_INSTALLER_PACKAGE", commands[2])
-        self.assertIn(str(self.base / PACKAGE), commands[2])
+        self.assertIn("RDI_INSTALLER_PACKAGE", commands[4])
+        self.assertIn(str(self.base / PACKAGE), commands[4])
         pack = next(args.args for args in call.call_args_list if args.args[1] == "pack")
         self.assertEqual(pack[pack.index("--game-runtime") + 1], runtime[runtime.index("--out") + 1])
         self.assertIn("--license", pack)
@@ -270,22 +342,76 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse(cache.exists())
 
     def test_partial_failures_and_recovery(self):
-        self.ci.return_value.download.side_effect = OSError("CI failure")
+        self.unix.side_effect = OSError("cross build failed")
         self.cli("prepare", 2)
         self.item().verify()
-        self.ci.return_value.download.side_effect = self.download
+        self.unix.side_effect = self.portable
         self.cli("prepare linux-x64 macos-arm64")
         self.rust.side_effect = [None, RuntimeError("服务器已切换，后续步骤未完成"), None]
         self.cli("publish --confirm", 2)
         self.assertIn("服务器已切换", self.messages.getvalue())
         self.assertIn("publish linux-x64 --confirm", self.messages.getvalue())
 
-    def test_wrong_run_does_not_leave_stale_candidate(self):
+    def test_corrupt_candidate_is_quarantined_before_retry(self):
         self.cli("prepare linux-x64")
-        self.ci.return_value.download.side_effect = OSError("download failed")
-        self.cli("prepare linux-x64 --run-id 99", 1)
+        (self.item(LINUX).folder / PACKAGE).write_bytes(b"bad")
+        self.unix.side_effect = OSError("build failed")
+        self.cli("prepare linux-x64", 1)
         self.assertFalse(self.item(LINUX).folder.exists())
         self.cli("publish linux-x64 --dry-run", 1)
+
+    def test_unix_media_checks_source_platform_and_contents(self):
+        cache = self.base / "media"
+        src = self.base / "src"
+        (src / "build").mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
+            (src / name).write_bytes(b"initial")
+        jar = src / "build" / f"rdi-media-{MAC}.jar"
+        jar.write_bytes(b"mac")
+        with patch.object(media, "UNIX_INPUT", media.key(src, "v1", "unix")), \
+                patch.dict(media.UNIX_SHA256, {MAC: artifact.digest(jar)}):
+            cached = media.unix_jar(src, cache, MAC)
+            jar.unlink()
+            self.assertEqual(media.unix_jar(src, cache, MAC).read_bytes(), b"mac")
+            with self.assertRaises(ValueError):
+                media.unix_jar(src, cache, LINUX)
+            cached.write_bytes(b"bad")
+            jar.write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                media.unix_jar(src, cache, MAC)
+            jar.write_bytes(b"mac")
+            self.assertEqual(media.unix_jar(src, cache, MAC).read_bytes(), b"mac")
+            (src / "Cargo.lock").write_bytes(b"new")
+            with self.assertRaisesRegex(ValueError, "输入已变更"):
+                media.unix_jar(src, cache, MAC)
+
+    def test_unix_build_arguments(self):
+        cache = self.base / "cache"
+        with patch.object(release.build, "win", str), patch.object(release.build, "run") as call, \
+                patch.object(media, "unix_jar", return_value=self.base / "media.jar"), \
+                patch.object(release.build.portable, "package") as package:
+            with self.assertRaisesRegex(ValueError, "SDK"):
+                self.original_unix(MAC, IDENTITY.sha, self.base, cache)
+            sdk = cache / "MacOSX.sdk/usr/lib/libobjc.tbd"
+            sdk.parent.mkdir(parents=True)
+            sdk.touch()
+            with self.assertRaisesRegex(ValueError, "Framework"):
+                self.original_unix(MAC, IDENTITY.sha, self.base, cache)
+            appkit = cache / "MacOSX.sdk/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit.tbd"
+            appkit.parent.mkdir(parents=True)
+            appkit.touch()
+            for platform, triple in release.build.TARGETS.items():
+                self.original_unix(platform, IDENTITY.sha, self.base, cache)
+                runtime, cargo = call.call_args_list[-2:]
+                self.assertIn(platform, runtime.args)
+                self.assertIn(str(cache / "zstd"), runtime.args)
+                self.assertIn("cargo zigbuild --locked --release", cargo.args[-1])
+                self.assertIn(triple, cargo.args[-1])
+                self.assertEqual("SDKROOT" in cargo.args[-1], platform == MAC)
+                self.assertEqual("darwin-link.cmd" in cargo.args[-1], platform == MAC)
+                self.assertEqual("linker-flavor=ld64.lld" in cargo.args[-1], platform == MAC)
+                self.assertEqual(package.call_args.args[0:3], (platform, IDENTITY.sha, self.base))
+                self.assertEqual(str(package.call_args.args[-1]), runtime.args[-1])
 
     def test_tampering(self):
         self.cli("prepare linux-x64")
@@ -311,53 +437,131 @@ class ReleaseTest(unittest.TestCase):
         self.cli("cleanup --dry-run")
         self.assertEqual(self.command.call_args.args[1:], ("cleanup", "--server", str(self.paths.server), "--dry-run"))
 
-
-class WorkflowTest(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-
-    @patch.object(github, "git", return_value="b" * 40)
+    @patch.object(github, "git", side_effect=["https://github.com/owner/repo.git", "b" * 40])
     @patch.object(github, "run")
-    def test_remote_must_match(self, run, git):
+    @patch.object(github, "output")
+    def test_remote_must_match_before_upload(self, output, run, git):
+        self.cli("prepare")
         with self.assertRaisesRegex(ValueError, "禁止自动推送"):
-            github.dispatch("owner/repo", IDENTITY, [MAC], 1)
+            self.cli("test --confirm")
+        output.assert_not_called()
         run.assert_not_called()
 
-    @patch.object(github, "git", return_value=IDENTITY.sha)
-    @patch.object(github, "run", side_effect=subprocess.CalledProcessError(1, "gh"))
-    @patch.object(github, "output")
-    def test_no_legacy_retry(self, output, dispatch, git):
-        with self.assertRaisesRegex(ValueError, "--run-id"):
-            github.dispatch("owner/repo", IDENTITY, [LINUX], 1)
-        dispatch.assert_called_once()
-        output.assert_not_called()
+    @patch.object(github, "git", return_value="unused")
+    def test_invalid_archive_never_uploaded(self, git):
+        self.cli("prepare linux-x64")
+        next(self.item(LINUX).folder.glob("*.tar.gz")).write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            self.cli("test linux-x64 --confirm")
+        git.assert_not_called()
 
-    @patch.object(github, "git", return_value=IDENTITY.sha)
+    @patch.object(github, "git", side_effect=["git@github.com:owner/repo.git", IDENTITY.sha])
     @patch.object(github, "run")
     @patch.object(github.secrets, "token_hex", return_value="token")
-    def test_select_by_token_only(self, token, run, git):
+    def test_only_selected_candidates_and_correlated_run(self, token, run, git):
+        self.cli("prepare")
+        draft = dict(id=19, draft=True, tag_name="launcher-test-token", assets=[])
         old = dict(headSha=IDENTITY.sha, headBranch="dev", event="workflow_dispatch",
                    displayTitle="old [other]", databaseId=8)
         new = old | dict(displayTitle="new [token]", databaseId=9)
-        with patch.object(github, "output", side_effect=[json.dumps([old]), json.dumps([old, new])]):
-            self.assertEqual(github.dispatch("owner/repo", IDENTITY, [LINUX], 0), "9")
-        with patch.object(github, "output", return_value=json.dumps([new, new])), self.assertRaises(ValueError):
-            github.dispatch("owner/repo", IDENTITY, [LINUX], 0)
+        view = dict(databaseId=9, workflowName=github.TITLE, status="completed", event="workflow_dispatch",
+                    headSha=IDENTITY.sha, url="https://github.com/owner/repo/actions/runs/9",
+                    jobs=[dict(name=f"test {MAC}", conclusion="success")], conclusion="success")
+        with patch.object(github, "output", side_effect=map(json.dumps, [draft, [old, new], view, draft])):
+            self.cli("test macos-arm64 --confirm")
+        upload, dispatch, cleanup = run.call_args_list
+        self.assertEqual(upload.args[-1], next(self.item(MAC).folder.glob("*.tar.gz")))
+        self.assertIn(f"{MAC}=" + self.item(MAC).verify()["portable_sha256"], dispatch.args)
+        self.assertNotIn(LINUX, str(dispatch))
+        self.assertEqual(cleanup.args[-2:], ("DELETE", "repos/owner/repo/releases/19"))
 
-    @patch.object(github, "git", return_value="https://github.com/owner/repo.git")
+    @patch.object(github, "git", side_effect=["https://github.com/owner/repo.git", IDENTITY.sha])
     @patch.object(github, "run")
-    def test_explicit_run_and_artifacts(self, run, git):
-        view = dict(databaseId=7, workflowName=github.TITLE, status="completed", event="workflow_dispatch",
-                    headSha=IDENTITY.sha, url="https://github.com/owner/repo/actions/runs/7",
-                    jobs=[dict(name=LINUX, conclusion="success")])
-        good = dict(name=f"rdi-{LINUX}-{IDENTITY.sha}", expired=False)
-        for items in ([], [good, good], [good | {"expired": True}]):
-            with patch.object(github, "output", side_effect=[json.dumps(view), json.dumps(dict(artifacts=items))]):
-                ci = github.Workflow(IDENTITY, [LINUX], "7")
-                with self.assertRaises(ValueError):
-                    ci.download(LINUX, IDENTITY.sha, "never")
+    @patch.object(github.secrets, "token_hex", return_value="token")
+    def test_failed_dispatch_never_deletes_changed_draft(self, token, run, git):
+        self.cli("prepare")
+        draft = dict(id=19, draft=True, tag_name="launcher-test-token", assets=[])
+        with patch.object(github, "output", side_effect=[json.dumps(draft), json.dumps(draft | {"draft": False})]), \
+                patch.object(github, "dispatch", side_effect=RuntimeError("failed")), \
+                self.assertRaisesRegex(ValueError, "已保留"):
+            self.cli("test --confirm")
+        run.assert_called_once()
+
+    def test_portable_contents_permissions_and_checksums(self):
+        def rust(tool, operation, *args):
+            dest = Path(args[args.index("--out") + 1])
+            if operation == "pack":
+                dest.write_bytes(b"standard")
+                return
+            self.assertEqual(operation, "extract")
+            (dest / "runtime").mkdir(parents=True)
+            (dest / "start").write_bytes(b"executable")
+            installed = dict(platform=LINUX, version=IDENTITY.version, files=[dict(path="start")])
+            (dest / "runtime/installed.json").write_text(json.dumps(installed))
+
+        portable = release.build.portable
+        with patch.object(portable, "run", side_effect=rust), patch.object(portable, "win", str):
+            portable.package(LINUX, IDENTITY.sha, self.base, self.base / "start", self.base / "runtime")
+        hashes = self.item(LINUX).hashes(self.base)
+        archive = next(self.base.glob("*.tar.gz"))
+        self.assertEqual(artifact.digest(archive), hashes["portable_sha256"])
+        with tarfile.open(archive, "r:gz") as tar:
+            self.assertEqual(tar.getnames(), ["rdi/runtime/installed.json", "rdi/start"])
+            self.assertEqual(tar.getmember("rdi/start").mode, 0o755)
+            self.assertEqual(tar.getmember("rdi/runtime/installed.json").mode, 0o644)
+            self.assertEqual(tar.extractfile("rdi/start").read(), b"executable")
+
+    def test_unix_candidate_origin(self):
+        self.cli("prepare linux-x64")
+        item = self.item(LINUX)
+        path = item.folder / "source.txt"
+        local = path.read_text()
+        path.write_text(local.replace("local-zigbuild", "unknown"))
+        with self.assertRaises(ValueError):
+            item.verify()
+        legacy = local.replace("local-zigbuild", "github-actions")
+        path.write_text(legacy + "run_id=0\n")
+        with self.assertRaises(ValueError):
+            item.verify()
+        path.write_text(legacy + "run_id=42\n")
+        item.verify()
+
+    @patch.object(github, "run")
+    def test_failed_or_mismatched_workflow(self, run):
+        entry = dict(headSha=IDENTITY.sha, headBranch="dev", event="workflow_dispatch",
+                     displayTitle="checks [token]", databaseId=8)
+        view = dict(databaseId=8, workflowName=github.TITLE, status="completed", event="workflow_dispatch",
+                    headSha=IDENTITY.sha, url="https://github.com/owner/repo/actions/runs/8",
+                    jobs=[dict(name=f"test {MAC}", conclusion="failure"),
+                          dict(name=f"test {LINUX}", conclusion="success")], conclusion="failure")
+
+        def dispatch():
+            return github.dispatch("owner/repo", IDENTITY, "19", "token", {MAC: "b" * 64, LINUX: "a" * 64})
+
+        with patch.object(github, "output", side_effect=[json.dumps([entry]), json.dumps(view)]):
+            self.assertEqual(dispatch(), {MAC: False, LINUX: True})
         for field in ("databaseId", "workflowName", "event", "headSha", "url"):
-            with patch.object(github, "output", return_value=json.dumps(view | {field: "wrong"})):
-                with self.assertRaises(ValueError):
-                    github.Workflow(IDENTITY, [LINUX], "7")
-        run.assert_not_called()
+            with self.subTest(field=field), self.assertRaises(ValueError), \
+                    patch.object(github, "output", side_effect=[json.dumps([entry]), json.dumps(view | {field: "bad"})]):
+                dispatch()
+        with patch.object(github, "output", return_value=json.dumps([entry, entry])), self.assertRaises(ValueError):
+            dispatch()
+
+    def test_darwin_linker_converts_only_the_temporary_response_file(self):
+        from tools.release import darwin_link
+        original = self.base / "input.rsp"
+        raw = '"C:\\build path\\start.o"\n-arch\narm64\n'
+        original.write_text(raw)
+
+        def link(command):
+            self.assertEqual(command[:3], ["rust-lld", "-flavor", "darwin"])
+            self.assertEqual(command[3], "-dead_strip")
+            self.assertTrue(command[4].startswith("@"))
+            temporary = Path(command[4][1:])
+            self.assertNotEqual(temporary, original)
+            self.assertEqual(temporary.read_text(), raw.replace("\\", "/"))
+            return 7
+
+        with patch.object(darwin_link.subprocess, "call", side_effect=link):
+            self.assertEqual(darwin_link.main(["-flavor", "darwin", "-dead_strip", "@" + str(original)]), 7)
+        self.assertEqual(original.read_text(), raw)

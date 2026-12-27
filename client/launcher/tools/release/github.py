@@ -1,15 +1,15 @@
-"""One correlated workflow dispatch, independent per-platform results."""
+"""Test verified release candidates in a single, explicitly requested Actions run."""
 import json
 import os
 import re
 import secrets
-import subprocess
 import time
 
-from .config import git, output, require, run
+from .artifact import Candidate
+from .config import INSTALLER, WIN, git, output, require, run
 
 WORKFLOW = "launcher-release.yml"
-TITLE = "Launcher portable packages"
+TITLE = "Launcher portable tests"
 
 
 def seconds(key, default):
@@ -26,60 +26,75 @@ def poll(timeout, interval, message):
     raise TimeoutError(message)
 
 
-def dispatch(repo, build, platforms, interval):
-    require(build.branch != "detached", "分离HEAD请使用--run-id")
-    remote = git("ls-remote", "origin", f"refs/heads/{build.branch}").split()
-    require(remote and remote[0] == build.sha, "远端分支与HEAD不一致，禁止自动推送")
-    pick = "all" if len(platforms) > 1 else platforms[0]
-    token = secrets.token_hex(16)
-    try:
-        run("gh", "workflow", "run", WORKFLOW, "-R", repo, "--ref", build.branch,
-            "-f", f"platforms={pick}", "-f", f"request_id={token}")
-    except subprocess.CalledProcessError as e:
-        raise ValueError("触发CI失败，旧工作流请显式指定--run-id，不会自动重发") from e
-    for _ in poll(seconds("DISCOVER_TIMEOUT", 180), min(5, interval),
-                  f"未找到request_id={token}的任务，请核对后指定--run-id"):
+def dispatch(repo, build, draft, token, hashes):
+    args = ["gh", "workflow", "run", WORKFLOW, "-R", repo, "--ref", build.branch,
+            "-f", f"draft_id={draft}", "-f", f"request_id={token}", "-f", f"version={build.version}"]
+    for platform, checksum in hashes.items():
+        args.extend(["-f", f"{platform}={checksum}"])
+    run(*args)
+    interval = seconds("POLL_INTERVAL", 15)
+    for _ in poll(seconds("DISCOVER_TIMEOUT", 180), min(5, interval), f"未找到request_id={token}的任务"):
         runs = json.loads(output("gh", "run", "list", "-R", repo, "--workflow", WORKFLOW,
                                  "--branch", build.branch, "--event", "workflow_dispatch",
                                  "--json", "databaseId,displayTitle,headSha,headBranch,event"))
         matches = [r for r in runs if r["headSha"] == build.sha and r["headBranch"] == build.branch
                    and r["event"] == "workflow_dispatch" and r["displayTitle"].endswith(f" [{token}]")]
-        require(len(matches) <= 1, "找到多个同request_id任务，请指定--run-id")
+        require(len(matches) <= 1, "找到多个同request_id任务")
         if matches:
-            return str(matches[0]["databaseId"])
+            run_id = str(matches[0]["databaseId"])
+            break
+    require(re.fullmatch("[1-9][0-9]*", run_id), "run ID无效")
+    url = f"https://github.com/{repo}/actions/runs/{run_id}"
+    print(f"等待原生测试 {url}", flush=True)
+    for _ in poll(seconds("WAIT_TIMEOUT", 3600), interval, f"CI等待超时 {url}"):
+        view = json.loads(output("gh", "run", "view", run_id, "-R", repo, "--json",
+                                 "databaseId,workflowName,event,headSha,status,url,jobs,conclusion"))
+        require(str(view["databaseId"]) == run_id and view["url"].lower() == url.lower()
+                and view["workflowName"] == TITLE and view["event"] == "workflow_dispatch"
+                and view["headSha"] == build.sha, f"run {run_id}与仓库、工作流或提交不匹配")
+        if view["status"] == "completed":
+            results = {}
+            for p in hashes:
+                jobs = [j for j in view["jobs"] if j["name"] == f"test {p}"]
+                results[p] = len(jobs) == 1 and jobs[0]["conclusion"] == "success"
+                print(f"[{p}] {'PASS' if results[p] else 'FAIL'} {url}")
+            require(not all(results.values()) or view["conclusion"] == "success", "工作流未通过")
+            return results
 
 
-class Workflow:
-    def __init__(self, build, platforms, run_id):
-        origin = git("config", "--get", "remote.origin.url")
-        match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", origin)
-        require(match, f"无法确定GitHub仓库 {origin}")
-        self.repo = match[1]
-        interval = seconds("POLL_INTERVAL", 15)
-        self.id = run_id or dispatch(self.repo, build, platforms, interval)
-        require(re.fullmatch("[1-9][0-9]*", self.id), "run ID无效")
-        self.url = f"https://github.com/{self.repo}/actions/runs/{self.id}"
-        retry = f"./release.sh prepare {' '.join(platforms)} --run-id {self.id}"
-        print(f"等待工作流run {self.id} {self.url}\n中断后可复用 {retry}", flush=True)
-        for _ in poll(seconds("WAIT_TIMEOUT", 7200), interval, f"CI等待超时，可复用 {retry}"):
-            view = json.loads(output("gh", "run", "view", self.id, "-R", self.repo, "--json",
-                                     "databaseId,workflowName,event,headSha,status,url,jobs"))
-            require(str(view["databaseId"]) == self.id and view["url"].lower() == self.url.lower()
-                    and view["workflowName"] == TITLE and view["event"] == "workflow_dispatch"
-                    and view["headSha"] == build.sha, f"run {self.id}与仓库、工作流或提交不匹配")
-            if view["status"] == "completed":
-                self.jobs = view["jobs"]
-                break
-        data = json.loads(output("gh", "api", f"repos/{self.repo}/actions/runs/{self.id}/artifacts?per_page=100"))
-        self.artifacts = data["artifacts"]
-        require(data.get("total_count", len(self.artifacts)) == len(self.artifacts), "CI产物清单不完整")
+def test_candidates(paths, build, platforms):
+    archives, hashes = [], {}
+    for p in platforms:
+        item = Candidate(paths, build, p)
+        verified = item.verify()
+        if p == WIN:
+            hashes[p] = verified["installer_sha256"]
+            archives.append(item.folder / INSTALLER)
+        else:
+            hashes[p] = verified["portable_sha256"]
+            archives.append(item.folder / f"rdi-{build.version}-{p}.tar.gz")
+    origin = git("config", "--get", "remote.origin.url")
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?", origin)
+    require(match, "无法确定GitHub仓库")
+    repo = match[1]
+    require(build.branch != "detached", "请在已推送的分支上运行测试")
+    remote = git("ls-remote", "origin", f"refs/heads/{build.branch}").split()
+    require(remote and remote[0] == build.sha, "远端分支与HEAD不一致，禁止自动推送")
 
-    def download(self, platform, sha, directory):
-        jobs = [j for j in self.jobs if platform in j["name"]]
-        require(len(jobs) == 1 and jobs[0]["conclusion"] == "success", f"未找到唯一成功的{platform}任务")
-        name = f"rdi-{platform}-{sha}"
-        found = [a for a in self.artifacts if a["name"] == name]
-        require(found, f"缺少产物 {name}")
-        require(len(found) == 1, f"重名产物 {name}")
-        require(found[0]["expired"] is False, f"产物已过期 {name}")
-        run("gh", "run", "download", self.id, "-R", self.repo, "--name", name, "--dir", directory)
+    token = secrets.token_hex(16)
+    tag = f"launcher-test-{token}"
+    api = f"repos/{repo}/releases"
+    draft = json.loads(output("gh", "api", api, "-F", "draft=true", "-f", f"tag_name={tag}",
+                              "-f", f"target_commitish={build.sha}", "-f", f"name={tag}"))
+    draft_id = str(draft["id"])
+    require(draft["draft"] is True and draft["tag_name"] == tag and draft_id.isdecimal(), "测试草稿身份异常")
+    print(f"临时测试草稿 {tag} (ID {draft_id})", flush=True)
+    try:
+        run("gh", "release", "upload", tag, "-R", repo, *archives)
+        return dispatch(repo, build, draft_id, token, hashes)
+    finally:
+        current = json.loads(output("gh", "api", f"{api}/{draft_id}"))
+        require(current["draft"] is True and current["tag_name"] == tag
+                and all(a["name"] in {p.name for p in archives} for a in current["assets"]),
+                f"测试草稿已变更，已保留 {tag}")
+        run("gh", "api", "-X", "DELETE", f"{api}/{draft_id}")

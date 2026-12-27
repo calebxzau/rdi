@@ -19,6 +19,7 @@ const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-a
 --out <client.tar.zst>
        rdi-release runtime [--platform <id>] [--media-dir <dir>] [--cache <dir>] [--out <dir>]
        rdi-release prepare --package <client.tar.zst> [--installer <exe>] --platform <id> --version <version> --mirror <dir> --out <dir>
+       rdi-release prepare-batch --mirror <dir> --version <version> --root <dir> <platform> ...
        rdi-release publish --prepared <dir> --platform <id> --version <version> --mirror <dir> [--updater <dir>]
        rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher> \
 [--updater <client-libs/updaters>]
@@ -39,6 +40,7 @@ fn main() -> Result<()> {
         Some("runtime") => run_runtime(args),
         Some("pack") => run_pack(args),
         Some("prepare") => run_prepare(args),
+        Some("prepare-batch") => run_prepare_batch(args),
         Some("publish") => run_publish(args),
         Some("verify") => run_verify(args),
         Some("extract") => run_extract(args),
@@ -151,6 +153,21 @@ fn run_prepare(args: impl Iterator<Item = String>) -> Result<()> {
     let installed = pack::verify_complete(&package).context("安装包校验失败")?;
     publish::prepare(&package, &installed, &mirror, &out, platform, &version)?;
     Ok(())
+}
+
+fn run_prepare_batch(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut args = args.peekable();
+    let mut pairs = Vec::new();
+    while args.peek().is_some_and(|arg| arg.starts_with("--")) {
+        pairs.extend(args.by_ref().take(2));
+    }
+    let mut options = Options::parse(pairs.into_iter())?;
+    let mirror = options.take("--mirror")?;
+    let version = options.take_optional_str("--version").context("缺少--version")?;
+    let root = options.take("--root")?;
+    options.finish()?;
+    let platforms = args.map(|id| Platform::parse(&id)).collect::<Result<Vec<_>>>()?;
+    publish::prepare_batch(&mirror, &version, &root, &platforms)
 }
 
 fn run_publish(args: impl Iterator<Item = String>) -> Result<()> {

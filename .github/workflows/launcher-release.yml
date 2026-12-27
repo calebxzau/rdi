@@ -1,23 +1,31 @@
-name: Launcher portable packages
-run-name: >-
-  Launcher portable packages (${{ inputs.platforms || 'all' }})${{ inputs.request_id && format(' [{0}]', inputs.request_id) || '' }}
+name: Launcher portable tests
+run-name: Launcher portable tests [${{ inputs.request_id }}]
 on:
   workflow_dispatch:
     inputs:
-      platforms:
-        description: Platforms to package
-        type: choice
-        options: [all, linux-x64, macos-arm64]
-        default: all
-      request_id:
-        description: Optional caller correlation token (set by client/launcher/release.sh)
+      draft_id:
+        description: Temporary draft release ID
+        required: true
         type: string
-        required: false
-        default: ''
+      request_id:
+        description: Correlation token from release.sh test
+        required: true
+        type: string
+      version:
+        description: Local package version
+        required: true
+        type: string
+      windows-x64:
+        description: Windows installer SHA-256 (empty to skip)
+        type: string
+      linux-x64:
+        description: Linux portable SHA-256 (empty to skip)
+        type: string
+      macos-arm64:
+        description: macOS portable SHA-256 (empty to skip)
+        type: string
 
-permissions:
-  contents: read
-
+permissions: {}
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -26,95 +34,121 @@ jobs:
     steps:
       - id: pick
         env:
-          PICK: ${{ inputs.platforms || 'all' }}
+          INPUTS: ${{ toJSON(inputs) }}
         run: |
-          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
-          import json, os
-          targets = [
-              {"platform": "linux-x64", "runner": "ubuntu-22.04"},
-              {"platform": "macos-arm64", "runner": "macos-15"},
-          ]
-          pick = os.environ["PICK"]
-          selected = [t for t in targets if pick == "all" or t["platform"] == pick]
-          print("matrix=" + json.dumps(selected))
-          EOF
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, re
+          args = json.loads(os.environ["INPUTS"])
+          assert re.fullmatch(r"[0-9a-f]{32}", args["request_id"])
+          assert re.fullmatch(r"[1-9][0-9]*", args["draft_id"])
+          assert re.fullmatch(r"[0-9]+(?:[.][0-9]+)*", args["version"])
+          targets = {"windows-x64": "windows-2022", "linux-x64": "ubuntu-22.04", "macos-arm64": "macos-15"}
+          matrix = []
+          for platform, runner in targets.items():
+              if checksum := args.get(platform):
+                  assert re.fullmatch(r"[0-9a-f]{64}", checksum)
+                  matrix.append(dict(platform=platform, runner=runner, checksum=checksum))
+          assert matrix
+          print("matrix=" + json.dumps(matrix))
+          PY
 
-  package:
-    needs: [plan]
+  test:
+    name: test ${{ matrix.platform }}
+    needs: plan
+    # Reading an unpublished draft requires push access. No checkout or other
+    # actions. Only the download step receives a token, never the launcher.
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-        working-directory: client/launcher
+    timeout-minutes: 10
     env:
       PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        id: rust
-      - name: Cache launcher dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: client/launcher
-          key: launcher-release-${{ matrix.platform }}-${{ matrix.runner }}
-          cache-bin: false
-          cache-workspace-crates: false
-      - name: Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Fetch the exact Windows installer
+        if: matrix.platform == 'windows-x64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft_id }}
+          REQUEST: ${{ inputs.request_id }}
+          SHA256: ${{ matrix.checksum }}
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config binutils libfontconfig1-dev libxkbcommon-dev \
-            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libvulkan-dev
-      - name: Build native launcher
-        run: cargo build --locked --release --features release-layout --bin start
-      - name: Check Linux glibc requirement
-        if: runner.os == 'Linux'
+          $api = "repos/$env:GITHUB_REPOSITORY/releases"
+          $release = gh api "$api/$env:DRAFT" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$release.draft -or $release.tag_name -cne "launcher-test-$env:REQUEST" -or
+              $release.target_commitish -cne $env:GITHUB_SHA) {
+            throw 'Unexpected test draft'
+          }
+          $assets = @($release.assets | Where-Object { $_.name -ceq 'rdi-installer.exe' -and $_.state -ceq 'uploaded' })
+          if ($assets.Count -ne 1 -or $assets[0].id -notmatch '^[0-9]+$') {
+            throw 'Expected exactly one uploaded installer'
+          }
+          $installer = Join-Path $env:RUNNER_TEMP 'rdi-installer.exe'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          Invoke-WebRequest -Uri "$env:GITHUB_API_URL/$api/assets/$($assets[0].id)" -Headers $headers -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $env:SHA256) {
+            throw 'Installer SHA-256 mismatch'
+          }
+      - name: Check Windows installation and runtime discovery
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
         run: |
-          newest=$(objdump -T target/release/start | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-          echo "Newest glibc symbol $newest"
-          test -n "$newest"
-          test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
-      # The runtime export only consumes the platform JAR. Never reuse a partial key match.
-      - name: Cache rdi-media JAR
-        id: media
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: common/media-rs/build/rdi-media-${{ matrix.platform }}.jar
-          key: >-
-            rdi-media-v1-${{ matrix.platform }}-${{ matrix.runner }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles(
-            'common/media-rs/Cargo.toml', 'common/media-rs/Cargo.lock', 'common/media-rs/.cargo/**',
-            'common/media-rs/build.rs', 'common/media-rs/src/**', 'common/media-rs/include/**',
-            'common/media-rs/native/**', '.github/actions/build-media/action.yml') }}
-      - uses: ./.github/actions/build-media
-        if: steps.media.outputs.cache-hit != 'true'
-      - name: Export game libraries for this runner
-        run: cargo run --locked --release -p rdi-release -- runtime --platform "${{ matrix.platform }}"
-      - name: Package and check the extracted launcher
+          $installer = Join-Path $env:RUNNER_TEMP 'rdi-installer.exe'
+          $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          & $installer --extract-test $directory
+          if ($LASTEXITCODE -ne 0) { throw "Installer exit code $LASTEXITCODE" }
+          $installed = Get-Content -Raw -LiteralPath "$directory/runtime/installed.json" | ConvertFrom-Json
+          if ($installed.platform -cne $env:PLATFORM -or $installed.version -cne $env:VERSION) {
+            throw 'Installed platform or version mismatch'
+          }
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          $process = Start-Process -FilePath "$directory/start.exe" -ArgumentList '--self-check', '--software', '--require-runtime' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Self-check exit code $($process.ExitCode)" }
+      - name: Fetch the exact local archive
+        if: matrix.platform != 'windows-x64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft_id }}
+          REQUEST: ${{ inputs.request_id }}
+          SHA256: ${{ matrix.checksum }}
+        shell: bash
         run: |
-          python3 ../../.github/scripts/package-launcher.py "$PLATFORM"
-          cd target/portable
-          shasum -a 256 -c ./*.sha256
-          extract_dir="$RUNNER_TEMP/extracted-$PLATFORM"
-          rm -rf "$extract_dir"
-          mkdir -p "$extract_dir"
-          tar -xzf ./rdi-*.tar.gz -C "$extract_dir"
-          test -x "$extract_dir/rdi/start"
-          test -f "$extract_dir/rdi/runtime/installed.json"
-          test -f "$extract_dir/rdi/runtime/game-runtime/manifest.json"
-          # Run from an unrelated working directory so the launcher proves CWD-independent runtime discovery.
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          asset=$(gh api "$api/$DRAFT" | jq -er --arg tag "launcher-test-$REQUEST" --arg sha "$GITHUB_SHA" \
+            --arg file "rdi-$VERSION-$PLATFORM.tar.gz" '
+            select(.draft and .tag_name == $tag and .target_commitish == $sha)
+            | .assets[] | select(.name == $file and .state == "uploaded") | .id')
+          [[ "$asset" =~ ^[0-9]+$ ]]
+          gh api -H 'Accept: application/octet-stream' "$api/assets/$asset" > portable.tar.gz
+          echo "$SHA256  portable.tar.gz" | shasum -a 256 -c -
+      - name: Check executable, native libraries and runtime discovery
+        if: matrix.platform != 'windows-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf portable.tar.gz
+          test -x rdi/start
+          test -f rdi/runtime/game-runtime/manifest.json
+          jq -e --arg p "$PLATFORM" --arg v "$VERSION" '.platform == $p and .version == $v' rdi/runtime/installed.json
+          unzip -q rdi/runtime/game-runtime/*/rdi-media-"$PLATFORM".jar 'media/*'
+          if [[ "$PLATFORM" == linux-x64 ]]; then
+            for file in rdi/start media/linux-x64/librdi_media.so; do
+              newest=$(objdump -T "$file" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+              echo "$file newest glibc symbol $newest"
+              test -n "$newest"
+              test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
+            done
+          else
+            for file in rdi/start media/macos-arm64/librdi_media.dylib; do
+              lipo "$file" -verify_arch arm64
+              codesign --verify "$file"
+            done
+          fi
           cd "$RUNNER_TEMP"
-          "$extract_dir/rdi/start" --self-check --require-runtime
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rdi-${{ matrix.platform }}-${{ github.sha }}
-          path: client/launcher/target/portable/
-          if-no-files-found: error
-          compression-level: 0
+          "$GITHUB_WORKSPACE/rdi/start" --self-check --require-runtime

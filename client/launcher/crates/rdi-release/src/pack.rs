@@ -819,6 +819,62 @@ mod tests {
     }
 
     #[test]
+    fn prepare_batch_matches_separate_candidates_and_isolates_failures() -> Result<()> {
+        let dir = TempDir::new("batch");
+        let mirror = dir.0.join("mirror");
+        std::fs::create_dir(&mirror)?;
+        let version = "6.8.6";
+        for platform in Platform::ALL {
+            let root = dir.0.join(platform.id());
+            let inputs = fixture_for(&root, platform);
+            let package = root.join("client.tar.zst");
+            let items = plan(&inputs)?;
+            let installed = write_package(&items, platform, &inputs.version, &package)?;
+            crate::publish::publish_package(&package, &installed, &mirror, crate::publish::KEEP_VERSIONS)?;
+            let mut launcher = fake_binary(platform);
+            launcher.push(1);
+            std::fs::write(&inputs.launcher, launcher)?;
+            write_package(&items, platform, version, &package)?;
+        }
+        let run = |version: &str, platforms: &[Platform]| {
+            let args = ["--mirror", mirror.to_str().unwrap(), "--version", version, "--root", dir.0.to_str().unwrap()];
+            crate::run_prepare_batch(args.into_iter().chain(platforms.iter().map(|p| p.id())).map(str::to_owned))
+        };
+        assert!(run(version, &[]).is_err());
+        assert!(run(version, &[Platform::LinuxX64, Platform::LinuxX64]).is_err());
+        assert!(run("6.8.7", &Platform::ALL).is_err());
+        for platform in Platform::ALL {
+            assert!(!dir.0.join(platform.id()).join("prepared").exists());
+        }
+        let windows = dir.0.join(Platform::WindowsX64.id());
+        let macos = dir.0.join(Platform::MacosArm64.id());
+        let linux = dir.0.join(Platform::LinuxX64.id());
+        let backup = dir.0.join("backup");
+        std::fs::rename(&windows, &backup)?;
+        std::fs::rename(macos.join("client.tar.zst"), macos.join("saved.tar.zst"))?;
+        std::fs::write(macos.join("client.tar.zst"), b"broken")?;
+        let error = run(version, &Platform::ALL).unwrap_err().to_string();
+        assert!(error.find("windows-x64").unwrap() < error.find("macos-arm64").unwrap());
+        assert!(linux.join("prepared/manifest.json").is_file());
+        assert!(!windows.exists() && !macos.join("prepared").exists());
+        std::fs::rename(&backup, &windows)?;
+        std::fs::remove_file(macos.join("client.tar.zst"))?;
+        std::fs::rename(macos.join("saved.tar.zst"), macos.join("client.tar.zst"))?;
+        run(version, &Platform::ALL)?;
+        run(version, &Platform::ALL)?;
+        for platform in Platform::ALL {
+            let root = dir.0.join(platform.id());
+            let package = root.join("client.tar.zst");
+            let separate = root.join("separate");
+            crate::publish::prepare(&package, &verify_complete(&package)?, &mirror, &separate, platform, version)?;
+            for name in ["baseline.txt", "manifest.json"] {
+                assert_eq!(std::fs::read(root.join("prepared").join(name))?, std::fs::read(separate.join(name))?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn package_round_trip_and_extract_for_all_platforms() {
         for platform in Platform::ALL {
             let dir = TempDir::new(&format!("package-{platform}"));

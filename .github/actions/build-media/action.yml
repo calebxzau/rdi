@@ -3,17 +3,36 @@ description: Build the shared library and the platform game runtime archive
 runs:
   using: composite
   steps:
+    - id: compiler
+      shell: bash
+      working-directory: common/media-rs
+      run: |
+        version=$(rustc -V | shasum -a 256 | cut -d' ' -f1)
+        echo "version=${ImageOS:-unknown}-$version" >> "$GITHUB_OUTPUT"
+    - id: media
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          common/media-rs/build/rdi-media-*.jar
+          common/media-rs/target/release/librdi_media.so
+          common/media-rs/target/release/librdi_media.dylib
+        key: >-
+          media-tests-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles(
+          'common/media-rs/Cargo.toml', 'common/media-rs/Cargo.lock', 'common/media-rs/.cargo/**',
+          'common/media-rs/build.rs', 'common/media-rs/src/**', 'common/media-rs/include/**',
+          'common/media-rs/native/**', '.github/actions/build-media/action.yml') }}
     - uses: actions/setup-python@v5
       with:
         python-version: "3.13"
-    - if: runner.os == 'Linux'
+    - if: runner.os == 'Linux' && steps.media.outputs.cache-hit != 'true'
       shell: bash
       run: |
         if ! command -v nasm >/dev/null; then
           sudo apt-get update
           sudo apt-get install -y nasm
         fi
-    - shell: bash
+    - if: steps.media.outputs.cache-hit != 'true'
+      shell: bash
       working-directory: common/media-rs
       run: |
         python -m pip install meson==1.7.2 ninja==1.11.1.4

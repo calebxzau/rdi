@@ -34,9 +34,6 @@ pub fn install(
     let mut staging = StagingDirectory::create(&parent_directory)?;
     let install_result = (|| {
         crate::archive::extract_to(&staging.path, progress)?;
-        if !staging.path.join("start.exe").is_file() {
-            return Err("安装包中缺少start.exe".to_owned());
-        }
 
         progress.report("正在写入安装目录");
         merge_into_install_directory(&staging.path, &install_path)?;

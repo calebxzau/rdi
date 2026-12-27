@@ -61,6 +61,9 @@ pub fn extract_to(staging_directory: &Path, progress: &mut dyn ProgressSink) -> 
             .map_err(|error| format!("设置归档文件时间失败:{error}"))?;
     }
 
+    if !staging_directory.join("start.exe").is_file() {
+        return Err("安装包中缺少start.exe".to_owned());
+    }
     Ok(())
 }
 

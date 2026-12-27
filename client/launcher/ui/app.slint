@@ -309,6 +309,9 @@ export component AppWindow inherits Window {
     in property <bool> mcp-configured;
     private property <string> host-guide;
     private property <bool> host-guide-ready;
+    private property <bool> show-host-request: root.host-guide != "" && root.host-guide-ready
+        && root.update-restart == "" && !root.confirm-exit && root.game-confirm == ""
+        && root.duplicate-host == "" && root.action-error == "";
     in property <bool> mcp-hint;
     in property <[image]> mcp-brand-icons;
     /// Starts the assistant; true when it runs and the prompt should be copied now.
@@ -858,9 +861,6 @@ export component AppWindow inherits Window {
         }
     }
     if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
-    private property <bool> show-host-request: root.host-guide != "" && root.host-guide-ready
-        && root.update-restart == "" && !root.confirm-exit && root.game-confirm == ""
-        && root.duplicate-host == "" && root.action-error == "";
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
         x: (parent.width - self.width) / 2;

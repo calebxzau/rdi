@@ -1,35 +1,75 @@
 # N3跨平台自动更新发布与恢复手册
 
-在WSL中从`client/launcher`使用统一入口`./release.sh`执行准备、发布、回滚和清理。该入口转发给`python3 release.py`。WSL需要Python 3.11或以上，仅使用标准库。`tools/release/`负责Git核对、GitHub Actions调度、Windows构建和本地安装器归档。Windows原生`target/ship/release/rdi-release.exe`校验安装器及标准包，远端Linux x64的`rdi-release`执行发布、回滚和清理。
+在WSL中从`client/launcher`使用统一入口`./release.sh`执行准备、发布、回滚和清理。该入口转发给`python3 release.py`。WSL需要Python 3.11或以上，仅使用标准库。`tools/release/`负责Git核对、三平台构建调度、GitHub Actions测试调度和本地安装器归档。Windows原生`target/ship/release/rdi-release.exe`校验安装器及标准包，远端Linux x64的`rdi-release`执行发布、回滚和清理。
 
 ## 1. 日常准备候选包
 
-默认在Windows的`Documents/rdi-release`下维护本地镜像（`launcher/`）、历史归档（`launcher-archive/`）、安装器归档（`installers/<版本>/`）与按版本和完整提交SHA隔离的暂存目录（`staging/<版本>/<完整SHA>/`）。准备阶段**不会连接或写入服务器**。
+默认在Windows的`Documents/rdi-release`下维护本地镜像（`launcher/`）、历史归档（`launcher-archive/`）、安装器归档（`installers/<版本>/`）与按版本和完整提交SHA隔离的暂存目录（`staging/<版本>/<完整SHA>/`）。默认准备阶段只连接构建账号`rdi-build@rdi6`，仅使用其家目录。正式发布仍单独走`rdi-deploy`。
 
 ```bash
 cd client/launcher
 ./release.sh --help
 
-# 默认并行准备三平台(Windows本机构建 + Unix单次CI触发)
+# 默认在rdi6准备三平台
 ./release.sh prepare
 
-# 仅准备Windows(不依赖gh或远端网络)
+# 仅准备Windows
 ./release.sh prepare windows-x64
 
 # 仅准备Unix单平台或双平台
 ./release.sh prepare linux-x64 macos-arm64
 
-# 复用已有GitHub Actions run(不再次触发CI)
-./release.sh prepare linux-x64 --run-id <run-id>
+# 显式使用本机编译和生成差分
+./release.sh prepare --builder local
+
+# 单独授权后才上传安装器或便携包到GitHub运行原生测试
+./release.sh test --confirm
+./release.sh test macos-arm64 --confirm
 ```
 
-- 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查构建输入（启动器、安装器、`client/launcher/assets/`、发布编排代码、共享Rust依赖、Rust运行库导出、许可证、工作流与打包脚本）无未提交改动。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
-- Windows媒体库在发布根目录的`build-cache/windows-x64/media/`下跨工作树共享，按源码、锁文件、原生构建脚本、平台和工具链信息匹配JAR。SHA-256校验通过后直接交给`rdi-release runtime`，缓存缺失或校验失败时重新构建。Linux和macOS继续使用CI缓存。Zstd平台JAR由发布工具从Maven Central获取并校验固定的SHA-256，Windows缓存位于同级的`zstd/`目录。
+- 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查构建输入（启动器、安装器、`client/launcher/assets/`、发布编排代码、共享Rust依赖、Rust运行库导出、许可证、工作流与本地打包脚本）无未提交改动。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
+- 选择本机编译时，Windows在发布根目录的`build-cache/windows-x64/`下跨工作树共享缓存。首次需要冷构建。发布工具、启动器、媒体库和安装器分别保留Cargo依赖中间产物，每次调用Cargo构建前清理本地路径包，最终可执行文件仍在当前工作树的`target/ship/`。隔离测试使用隔离根下的本地缓存。
+- Windows媒体库在发布根目录的`build-cache/windows-x64/media/`下跨工作树共享，按源码、锁文件、原生构建脚本、平台和工具链信息匹配JAR。SHA-256校验通过后直接交给`rdi-release runtime`，缓存缺失或校验失败时重新构建。三平台的Zstd平台JAR都由发布工具从Maven Central获取，校验固定的SHA-256并缓存到各自的`build-cache/<平台>/zstd/`。
+- 每个文件按槽位去重，最多为20个历史基准生成直达补丁。清单仍按基准版本从新到旧排列。
 - 跨平台Mod slug对照表`assets/mod_slug_map.tsv.zst`内嵌于启动器，随启动器一同更新。新包无需`runtime/mod_catalog.db`。`rdi-release verify`和`extract`也可校验和解包带旧库的历史发行包。
-- 触发Unix CI前会核对远端`origin/<当前分支>`与本地`HEAD`一致；不一致时直接停止对应Unix任务，**不会自动推送**。
-- 新触发的CI只接受本次`request_id`匹配的run。旧工作流请显式指定`--run-id`，不会按创建时间猜测或二次触发。
-- Windows与Unix并行执行，单平台失败不会取消其他已完成平台。重试优先复用同版本、同SHA、同run且通过SHA-256和Rust校验的缓存；校验失败、不同run或中断残留不会冒充成功。若等待CI期间中断，终端会打印可复用的`--run-id`命令。
-- 若仅被要求“准备”，输出准备报告后即停止，不要继续执行发布。
+- 单平台失败不会取消其他平台。重试优先复用同版本、同SHA且通过SHA-256和Rust校验的候选。旧的Actions来源记录仍可校验和发布。新候选记录rdi6或本机构建来源，`prepare`不再接受`--run-id`。
+- 若仅被要求“准备”，输出准备报告后即停止，不要继续执行测试上传或发布。
+
+### 1.1 rdi6构建和差分
+
+1. 在WSL配置`~/.ssh/rdi-build`并核实主机密钥。通过`RDI_BUILD_HOST`和`RDI_BUILD_KEY`可指定构建主机与密钥，账号固定为`rdi-build`。构建失败时显式报告，不自动切换本机。
+2. `remote_build.py`通过`git archive`提取指定提交的构建输入，校验SHA-256，在`~/work/launcher-<任务ID>`解包。无需推送提交。除了源码，还从本机镜像按需同步所选平台的历史清单、仍在使用的文件槽位对应的完整文件和可复用的非启动器补丁。构建缓存位于`~/cache/update`，每次任务只链接本次选中的文件。构建账号不访问生产目录。
+3. `worker.py`通过`~/cache/launcher-build.lock`串行处理不同请求。每个目标使用`nproc`个Cargo任务，共享`~/cache/launcher`内的第三方依赖，跨快照重新编译本地路径包。编译下一平台时可同时打包上一平台。每个平台在`~/cache/<平台>/last-package`保留一份安装包。重试时匹配提交、平台、编译工具版本和SDK标识并校验摘要，始终基于当前历史重新准备差分。
+4. Linux原生`rdi-release prepare-batch`在共享的Rayon线程池并行压缩文件、生成补丁和解码校验。每个平台有独立的`prepared/`。单个补丁达到完整压缩文件的80%时丢弃。每个平台最多20个不同启动器基准，实际CPU占用取决于任务数。
+5. SSH按文件名白名单传回标准包、安装器或便携包和差分，逐文件检查长度与SHA-256。本机原生`rdi-release.exe prepare`读取已有候选，复核基准、安装器资源、完整文件及补丁还原结果。成功后才将候选移入本地暂存目录。正常退出时删除本次远端任务目录，保留缓存。断线后核对任务是否仍在运行，再处理遗留目录。
+
+构建机使用Debian x64，需Python 3.11+、Rust/Cargo、Zig、cargo-zigbuild和cargo-xwin。Rust目标包括`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin`和`x86_64-pc-windows-msvc`。工具入口位于`~/.cargo/bin`和`~/.local/bin`。Windows使用`~/.local/opt/win-cross/usr`下的LLVM 19、LLD、Ninja、NASM和Python pefile，SDK及CRT缓存位于`~/cache/windows-x64/xwin`。macOS使用`~/cache/macos-arm64/MacOSX.sdk`。构建账号无需GitHub令牌和部署密钥。
+
+三平台的已审核媒体JAR可放在本机`common/media-rs/build/`。首次同步后位于`~/cache/<平台>/media/<源码指纹>/`。媒体输入变化时更新`tools/release/media.py`内的源码指纹及三份平台摘要，见下节。Zstd由Rust工具核对固定摘要并在缺失时下载。
+
+### 1.2 Unix本机编译和媒体缓存
+
+在Windows上安装Zig、cargo-zigbuild和Rust目标。已使用Zig 0.14.1和cargo-zigbuild 0.24.0。macOS需要本机有可用的macOS SDK，默认路径为`Documents/rdi-release/build-cache/macos-arm64/MacOSX.sdk`。也可以在WSL设置`RDI_MACOS_SDK`指向SDK目录。SDK需保留`usr/lib`和`System/Library/Frameworks`下的链接文件及`Versions`子目录。Zig编译原生依赖，Rust自带的`rust-lld`链接Mach-O。SDK仅供本机链接，勿加入发行包。
+
+```powershell
+rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
+cargo install --locked cargo-zigbuild --version 0.24.0
+```
+
+- Linux目标为`x86_64-unknown-linux-gnu.2.35`，macOS目标为`aarch64-apple-darwin`。在工作树的`target/zig-check/`中编译Release启动器。Windows版`rdi-release.exe`导出各平台运行库、生成并解开标准包。Python按安装清单生成便携包，记录可执行权限、提交和SHA-256。
+- Unix媒体库只复用审核过的原生JAR。首次在`common/media-rs/build/`放入`rdi-media-linux-x64.jar`和`rdi-media-macos-arm64.jar`，可从6.10.0便携包的`rdi/runtime/game-runtime/<哈希>/`取出。首次验证后复制到`build-cache/<平台>/media/<源码指纹>/`。后续每次构建均核对源码指纹和对应平台JAR的SHA-256，缓存损坏时尝试从本地JAR恢复。缺少有效文件会停止该平台构建。
+- 修改媒体源码、锁文件、头文件或原生构建脚本后，在对应原生环境的`common/media-rs/`按顺序运行`python native/build.py`、`cargo build --locked --release`和`python native/package.py`。复核三份新JAR和来源后，在`tools/release/media.py`同步更新`UNIX_INPUT`、`UNIX_SHA256`和`WINDOWS_SHA256`。在WSL的`client/launcher`计算指纹和摘要。
+
+```bash
+python3 -B -c 'from tools.release import config, media; print(media.key(config.REPO / "common/media-rs", "v1", "unix"))'
+sha256sum ../../common/media-rs/build/rdi-media-{windows-x64,linux-x64,macos-arm64}.jar
+```
+
+### 1.3 Actions原生测试
+
+`prepare`不调用GitHub。只有`test --confirm`使用已登录的`gh`上传所选Windows安装器或Unix便携包。首次需确保默认分支已包含手动调度工作流，当前远端分支与本地HEAD一致。命令不会推送代码。它创建以`launcher-test-`开头的临时Release草稿，按请求ID和提交识别任务，返回各平台结果。退出时复核草稿身份并删除本次草稿。若强行中断导致草稿残留，按输出的ID和随机名称核对后清理。
+
+`launcher-release.yml`只测试已生成的产物。Windows核对安装器SHA-256，使用`--extract-test <全新绝对目录>`非交互解压，校验版本、平台并执行`start.exe --self-check --software --require-runtime`。此检查不覆盖硬件渲染、快捷方式和交互安装。Unix下载便携包，核对SHA-256、版本、架构、Linux的glibc上限、macOS签名和跨工作目录的`--self-check --require-runtime`。独立的`launcher-platforms.yml`保留单元、窗口、升级和进房测试所需的测试程序及样例包构建。媒体JAR和开发动态库按平台、编译器及源码精确缓存。
 
 ## 2. 发布、重试与退出码
 
@@ -67,7 +107,7 @@ cd client/launcher
 
 ```bash
 # 方式一：统一隔离根目录(自动派生 local/、server/、updater/)
-RDI_RELEASE_ISOLATED_ROOT="$PWD/target/isolated-test" ./release.sh prepare windows-x64
+RDI_RELEASE_ISOLATED_ROOT="$PWD/target/isolated-test" ./release.sh prepare windows-x64 --builder local
 RDI_RELEASE_ISOLATED_ROOT="$PWD/target/isolated-test" ./release.sh publish windows-x64 --dry-run
 
 # 方式二：显式指定全部独立目录

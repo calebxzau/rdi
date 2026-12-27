@@ -115,6 +115,20 @@ fn next_release_patches_changed_files_and_reuses_unchanged_blobs() {
 }
 
 #[test]
+fn matching_content_in_two_slots_shares_blob_and_patch() -> Result<()> {
+    let dir = TempDir::new("same-content");
+    let mirror = dir.0.join("launcher");
+    publish(&package(&dir.0, "6.8.0", launcher(0), &launcher(0)), &mirror, KEEP_VERSIONS)?;
+    let report = publish(&package(&dir.0, "6.8.1", launcher(1), &launcher(1)), &mirror, KEEP_VERSIONS)?;
+    assert_eq!(report.new_blobs, ["runtime/mod_catalog.db"]);
+    assert!(matches!(report.patches[0].outcome, PatchOutcome::Made(_)));
+    assert!(matches!(report.patches[1].outcome, PatchOutcome::Reused(_)));
+    assert_eq!(report.manifest.files[0].patches, report.manifest.files[1].patches);
+    assert_eq!(walk(&mirror.join(PATCHES_DIR)).len(), 1);
+    Ok(())
+}
+
+#[test]
 fn versions_must_grow() {
     let dir = TempDir::new("grow");
     let mirror = dir.0.join("launcher");

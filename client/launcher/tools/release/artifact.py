@@ -58,7 +58,7 @@ class Candidate:
         meta = json.loads((folder / "package-meta.json").read_text(encoding="utf-8"))
         expected = dict(platform=self.platform, version=self.build.version, gitSha=self.build.sha,
                         standardPackage=PACKAGE, portableArchive=portable)
-        require(isinstance(meta, dict) and expected.items() <= meta.items(), "CI产物身份或文件名错误")
+        require(isinstance(meta, dict) and expected.items() <= meta.items(), "产物身份或文件名错误")
         other = digest(folder / portable)
         for name, key, actual in [(PACKAGE, "standardSha256", package), (portable, "portableSha256", other)]:
             parts = (folder / (name + ".sha256")).read_text(encoding="ascii").split()
@@ -68,7 +68,7 @@ class Candidate:
     def identity(self):
         return dict(format="1", platform=self.platform, version=self.build.version, git_sha=self.build.sha)
 
-    def verify(self, run_id=None):
+    def verify(self):
         folder = self.folder
         hashes = self.hashes(folder)
         source = {}
@@ -77,9 +77,15 @@ class Candidate:
             require(key and key not in source, "来源记录重复或为空")
             source[key] = value
         require((self.identity() | hashes).items() <= source.items(), "来源记录与当前提交或产物不一致")
-        if self.platform != WIN:
-            require(re.fullmatch("[1-9][0-9]*", source["run_id"]), "缓存run ID无效")
-            require(not run_id or source["run_id"] == run_id, "缓存来自其他run")
+        if source.get("source") == "rdi6":
+            for name in ("manifest.json", "baseline.txt"):
+                require(digest(folder / "prepared" / name) == source.get(name + "_sha256"),
+                        f"远端候选文件已变化 {name}")
+        elif self.platform != WIN:
+            if source["source"] == "github-actions":
+                require(re.fullmatch("[1-9][0-9]*", source["run_id"]), "旧候选run ID无效")
+            else:
+                require(source["source"] == "local-zigbuild", "Unix构建来源无效")
         for name in ("manifest.json", "baseline.txt"):
             require((folder / "prepared" / name).is_file(), f"候选缺少{name}")
         return hashes
@@ -102,25 +108,32 @@ class Candidate:
             require(not folder.exists(), f"无法隔离旧候选 {folder}")
             print(f"旧候选已隔离到{backup}")
 
-    def stage(self, produce, workflow=None):
+    def stage(self, produce, remote=False):
         dest = self.folder
         with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".partial-") as tmp:
             folder = Path(tmp) / self.platform
             folder.mkdir()
             produce(folder)
             hashes = self.hashes(folder)
-            require(not (folder / "prepared").exists(), "构建产物不应包含候选目录")
+            prepared = folder / "prepared"
+            extra = {}
+            if remote:
+                # The native verifier reuses this candidate. Missing files must never
+                # trigger an implicit local delta build.
+                for name in ("manifest.json", "baseline.txt"):
+                    extra[name + "_sha256"] = digest(prepared / name)
+            else:
+                require(not prepared.exists(), "本机构建产物不应包含候选目录")
             self.prepare(folder)
-            source = dict(**self.identity(), branch=self.build.branch, **hashes,
-                          source="github-actions" if workflow else "local-windows-build",
-                          run_id=workflow.id if workflow else "", run_url=workflow.url if workflow else "")
+            source = dict(**self.identity(), branch=self.build.branch, **hashes, **extra,
+                          source="rdi6" if remote else ("local-windows-build" if self.platform == WIN else "local-zigbuild"))
             with (folder / "source.txt").open("x", encoding="utf-8") as f:
                 for key, value in source.items():
                     f.write(f"{key}={value}\n")
             self.build.check()
             folder.rename(dest)
             try:
-                require(self.verify(source["run_id"]) == hashes, "候选落盘校验失败")
+                require(self.verify() == hashes, "候选落盘校验失败")
             except Exception:
                 self.quarantine()
                 raise

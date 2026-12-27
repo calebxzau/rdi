@@ -7,15 +7,18 @@ use crate::AppResult;
 use crate::installer::{InstallRequest, ProgressSink};
 
 static FATAL_REPORTED: AtomicBool = AtomicBool::new(false);
+static NON_INTERACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn run() -> i32 {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    NON_INTERACTIVE.store(!args.is_empty(), Ordering::SeqCst);
     crate::windows::set_console_utf8();
     std::panic::set_hook(Box::new(|info| {
         report_fatal(&format!("安装器内部错误:{info}"));
     }));
     crate::windows::install_crash_handler();
 
-    match run_inner() {
+    match run_inner(&args) {
         Ok(()) => 0,
         Err(error) => {
             report_fatal(&format!("安装失败:{error}"));
@@ -37,7 +40,7 @@ pub fn report_fatal(message: &str) {
     }
 
     print_error(message);
-    if !crate::windows::stdin_is_console() {
+    if NON_INTERACTIVE.load(Ordering::SeqCst) || !crate::windows::stdin_is_console() {
         return;
     }
     print_error("");
@@ -52,7 +55,23 @@ fn print_error(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
-fn run_inner() -> AppResult<()> {
+fn run_inner(args: &[std::ffi::OsString]) -> AppResult<()> {
+    match args {
+        [] => install_interactively(),
+        [flag, path] if flag == "--extract-test" => {
+            let directory = Path::new(path);
+            if !directory.is_absolute() {
+                return Err("测试目录必须为绝对路径".to_owned());
+            }
+            std::fs::create_dir(directory)
+                .map_err(|error| format!("创建新测试目录失败:{error}"))?;
+            crate::archive::extract_to(directory, &mut ConsoleProgress)
+        }
+        _ => Err("用法:rdi-installer.exe --extract-test <新目录>".to_owned()),
+    }
+}
+
+fn install_interactively() -> AppResult<()> {
     let default_path = crate::windows::select_default_path()?;
     let install_path = select_install_path(&default_path)?;
     let create_desktop_shortcut = ask_yes_no("要创建桌面图标吗？", "不创建")?;
