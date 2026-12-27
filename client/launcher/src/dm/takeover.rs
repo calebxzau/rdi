@@ -23,8 +23,8 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Default)]
 pub(crate) struct Takeover {
+    layout: WorldLayout,
     reporter: Option<(Uuid, Uuid, Reporter)>,
     sample: Option<(Uuid, Uuid, u64)>,
     active: Option<Active>,
@@ -62,6 +62,15 @@ struct Request {
 }
 
 impl Takeover {
+    pub(super) fn new(layout: WorldLayout) -> Self {
+        Self {
+            layout,
+            reporter: None,
+            sample: None,
+            active: None,
+        }
+    }
+
     pub(crate) fn observe_download(&mut self, host: Uuid, candidate: Uuid, bps: u64) {
         if bps > 0 {
             self.sample = Some((host, candidate, bps));
@@ -173,7 +182,15 @@ impl Takeover {
             _ => bail!("房间选举未完成"),
         };
         let guard = Guard::start(lease, Election::new(identity.clone(), host)?);
-        let result = prepare_world(identity, &paths, candidate, &guard, &mut http, stop);
+        let result = prepare_world(
+            self.layout,
+            identity,
+            &paths,
+            candidate,
+            &guard,
+            &mut http,
+            stop,
+        );
         match result {
             Ok((version, state, reply)) => {
                 self.active = Some(Active {
@@ -220,6 +237,7 @@ impl Takeover {
             }
             let pool = open(active.paths.clone(), stop, Some(&active.lease))?;
             install(
+                self.layout,
                 &pool,
                 recovery,
                 decision,
@@ -284,6 +302,7 @@ fn refresh(lease: &Guard, http: &mut Election, stop: &Cancellation) -> Result<Ve
 }
 
 fn install(
+    layout: WorldLayout,
     pool: &WorldPool,
     recovery: Recovery,
     decision: Decision,
@@ -293,7 +312,7 @@ fn install(
 ) -> Result<()> {
     let version = refresh(lease, http, stop)?;
     let plan = recovery.confirm(pool, version, decision)?;
-    let world = plan.install(WorldLayout::Anvil1211, || refresh(lease, http, stop))?;
+    let world = plan.install(layout, || refresh(lease, http, stop))?;
     ensure!(
         world == pool.paths().hosting().join("world"),
         "接管存档目录不符"
@@ -302,6 +321,7 @@ fn install(
 }
 
 fn prepare_world(
+    layout: WorldLayout,
     identity: &Identity,
     paths: &CachePaths,
     candidate: Candidate,
@@ -332,7 +352,15 @@ fn prepare_world(
     let recovery = session::inspect(&pool, version)?;
     let choice = match recovery.choice() {
         Choice::Current => {
-            install(&pool, recovery, Decision::UseHost, lease, http, stop)?;
+            install(
+                layout,
+                &pool,
+                recovery,
+                Decision::UseHost,
+                lease,
+                http,
+                stop,
+            )?;
             return Ok((
                 version,
                 State::Ready,

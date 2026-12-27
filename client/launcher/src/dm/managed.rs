@@ -7,6 +7,7 @@ use rdi_dm::{
     client::{
         builder::Input,
         cache::{CachePaths, WorldPool},
+        layout::WorldLayout,
         remote::Session,
         staging::Capture,
     },
@@ -28,7 +29,6 @@ struct Frozen {
     capture: Capture,
 }
 
-#[derive(Default)]
 pub(super) struct Managed {
     host: Option<Uuid>,
     claim: Option<Uuid>,
@@ -66,10 +66,22 @@ fn budget(body: &Value, accepted: Instant) -> Result<Option<Duration>> {
 }
 
 impl Managed {
-    pub fn new(host: Option<Uuid>) -> Self {
+    pub fn new(host: Option<Uuid>, layout: WorldLayout) -> Self {
         Self {
             host,
-            ..Self::default()
+            claim: None,
+            attempt: None,
+            tunnel: None,
+            admission: Arc::default(),
+            final_result: None,
+            attempts: HashSet::new(),
+            ready: None,
+            may_host: false,
+            finalizing: None,
+            frozen: None,
+            writer: Writer::default(),
+            takeover: Takeover::new(layout),
+            chunks: Chunks::default(),
         }
     }
 
@@ -501,7 +513,7 @@ mod tests {
             )
         };
         let host = Uuid::now_v7();
-        let mut guest = Managed::new(Some(host));
+        let mut guest = Managed::new(Some(host), WorldLayout::Anvil1201);
         let attempt = json!({"hostId":host,"attemptId":Uuid::now_v7()});
         assert!(
             run(&mut guest, "dm.registration", attempt)
@@ -511,7 +523,7 @@ mod tests {
         );
         assert!(guest.attempts.is_empty());
 
-        let mut creating = Managed::new(None);
+        let mut creating = Managed::new(None, WorldLayout::Anvil1201);
         let capture = json!({"captureId":Uuid::now_v7()});
         let incoming = run(&mut creating, "dm.capture.begin", capture.clone())?;
         let path = Path::new(incoming["incoming"].as_str().unwrap());
@@ -545,7 +557,7 @@ mod tests {
 
     #[test]
     fn old_gateway_cannot_submit_after_another_attempt_started() {
-        let mut managed = Managed::default();
+        let mut managed = Managed::new(None, WorldLayout::Anvil1211);
         let session = Session {
             host: Uuid::now_v7(),
             account: Uuid::now_v7(),

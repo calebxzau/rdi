@@ -116,7 +116,7 @@ async fn dm_takeover_recovery_prompt_releases_locks_and_cancel_releases_claim() 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         std::fs::create_dir_all(paths.hosting())?;
         std::fs::write(paths.hosting().join("evidence"), b"keep")?;
-        let mut takeover = Takeover::default();
+        let mut takeover = Takeover::new(WorldLayout::Anvil1201);
         let stop = Cancellation::default();
         let result = takeover.run(
             &identity,

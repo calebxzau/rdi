@@ -3,6 +3,7 @@
 use super::{capabilities::Capabilities, identity::Identity, managed::Managed, prefetch};
 use crate::tasks::Cancellation;
 use anyhow::{Context, Result, bail, ensure};
+use rdi_dm::client::layout::WorldLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -438,7 +439,7 @@ impl Session {
             if self.identity.launcher_tunnel {
                 ops.push("launcherTunnel");
             }
-            let managed = Managed::new(request.host_id);
+            let managed = Managed::new(request.host_id, WorldLayout::from_id(&request.layout)?);
             Some(Queue {
                 admission: managed.admission.clone(),
                 worker: Arc::new(Mutex::new(managed)),
@@ -1055,6 +1056,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_session_requires_the_runtime_world_layout() -> Result<()> {
+        for (local, other) in [("1.20.1", "1.21.1"), ("1.21.1", "1.20.1")] {
+            let (mut dm, mut offer) = managed();
+            let game = Arc::get_mut(&mut dm).unwrap();
+            game.local.layout = Some(local);
+            game.identity.launcher_tunnel = true;
+            offer["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("launcherTunnel"));
+            offer["layout"] = json!(other);
+            assert!(call(&dm, "dm.attach", &offer).await.is_err());
+            assert!(!dm.attached());
+            offer["layout"] = json!(local);
+            let reply = call(&dm, "dm.attach", &offer).await?;
+            assert_eq!(reply["layout"], local);
+            call(
+                &dm,
+                "dm.detach",
+                &json!({"dmSessionId":offer["dmSessionId"]}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tunnel_excludes_game_registration() -> Result<()> {
         let (mut dm, attach) = managed();
         let mut offer = attach.clone();
@@ -1083,7 +1111,10 @@ mod tests {
         assert!(call(&dm, "dm.tunnel.status", &body).await.is_err());
         let other = json!({"dmSessionId":Uuid::now_v7(), "hostId":offer["hostId"]});
         assert!(call(&dm, "dm.tunnel.status", &other).await.is_err());
-        let mut active = Managed::new(serde_json::from_value(offer["hostId"].clone())?);
+        let mut active = Managed::new(
+            serde_json::from_value(offer["hostId"].clone())?,
+            WorldLayout::Anvil1211,
+        );
         for method in ["dm.registration", "dm.ready", "dm.disconnected"] {
             let error = active
                 .run(
