@@ -98,6 +98,7 @@ tasks.withType(Test).configureEach {
 
 sourceSets.test {
     kotlin.srcDir '../../../mc/dm/src/test/kotlin'
+    kotlin.srcDir '../../../mc/dm/src/20Test/kotlin'
     resources.srcDir '../../../common/dm-v3-vectors'
     resources.srcDir '../../../common/dm-client-vectors'
     resources.srcDir '../../mediaproc/src/test/resources'
@@ -114,6 +115,9 @@ sourceSets.test {
 
 tasks.named('test', Test).configure {
     useJUnitPlatform()
+    // The local HTTP fixtures use the same network policy as a managed 1.20.1 session.
+    systemProperty 'rdi.dm.writer', 'launcher'
+    systemProperty 'rdi.dm.tunnel', 'launcher'
 }
 
 sourceSets.main {

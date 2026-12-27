@@ -115,7 +115,6 @@ class RDIMain {
         @SubscribeEvent
         @JvmStatic
         fun onClientLeaveServer(event: ClientPlayerNetworkEvent.LoggingOut) {
-            DmLifecycle20.onLoggingOut(event.connection)
             McpGameImpl.disconnect()
             RecipeProcessIndex.clear()
             GameSnapshots.invalidate()

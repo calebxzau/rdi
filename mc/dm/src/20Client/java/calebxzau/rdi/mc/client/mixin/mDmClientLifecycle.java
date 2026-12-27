@@ -19,4 +19,14 @@ public abstract class mDmClientLifecycle {
     private void rdi$beforeClearLevel(Screen screen, CallbackInfo ci) {
         DmLifecycle20.beforeClearLevel();
     }
+
+    // Fabric can report a disconnect on the network thread. Minecraft still
+    // drops all queued client tasks before closing the listener, which would
+    // discard the deferred takeover check. Schedule it after that point.
+    @Inject(method = "clearLevel(Lnet/minecraft/client/gui/screens/Screen;)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/multiplayer/ClientPacketListener;close()V"))
+    private void rdi$closingConnection(Screen screen, CallbackInfo ci) {
+        var listener = ((Minecraft) (Object) this).getConnection();
+        if (listener != null) DmLifecycle20.onLoggingOut(listener.getConnection());
+    }
 }

@@ -6,6 +6,9 @@
     "defaultRequire": 1
   },
   "client": [
+    "mDmFabricPlacement20",
+    "mDmFabricOutlines20",
+    "mDmLoginConnection20",
     "mRequireZstdStream"
   ]
 }

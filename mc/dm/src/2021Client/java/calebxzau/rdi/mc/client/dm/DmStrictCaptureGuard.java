@@ -58,6 +58,11 @@ public final class DmStrictCaptureGuard implements AutoCloseable {
         return relative == null ? null : new DmStrictCaptureGuard(s, new SaveKey.File(relative));
     }
 
+    public static void storageCloseFailed(Path folder) {
+        Session session = active;
+        if (session != null && session.relative(folder) != null) session.health.setStopFailed(true);
+    }
+
     public static DmStrictCaptureGuard chunk(ServerLevel level, String folder, ChunkPos pos) {
         Session s = session(level.getServer());
         return s == null ? null : chunk(s, level.dimension(), folder, pos);

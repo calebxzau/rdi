@@ -46,7 +46,6 @@ class RDIFabricClient : ClientModInitializer {
         }
         ClientTickEvents.END_CLIENT_TICK.register { DmLifecycle20.onClientTick() }
         ClientPlayConnectionEvents.JOIN.register { listener, _, _ -> DmLifecycle20.onLoggingIn(listener.connection) }
-        ClientPlayConnectionEvents.DISCONNECT.register { listener, _ -> DmLifecycle20.onLoggingOut(listener.connection) }
         ServerLifecycleEvents.SERVER_STARTING.register(DmLifecycle20::onServerStart)
         ServerTickEvents.END_SERVER_TICK.register(DmWorldCheckpointService::onServerTickPost)
         ServerPlayConnectionEvents.DISCONNECT.register { listener, _ -> DmWorldCheckpointService.onPlayerLoggedOut(listener.player) }

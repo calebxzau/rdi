@@ -51,8 +51,19 @@ public abstract class mDmChunkMap {
         target = "Ljava/util/concurrent/CompletableFuture;thenAcceptAsync(Ljava/util/function/Consumer;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;"), index = 0)
     private Consumer<ChunkAccess> rdi$unload(Consumer<ChunkAccess> unload) {
         return chunk -> {
-            rdi$force(chunk, false);
-            unload.accept(chunk);
+            try {
+                rdi$force(chunk, false);
+                unload.accept(chunk);
+            } catch (RuntimeException | Error failure) {
+                // The holder may already be gone from pendingUnloads before a
+                // loader callback aborts the save. Do not reuse stale disk data.
+                if (chunk != null) {
+                    try (var ignored = DmStrictCaptureGuard.chunk(level, "region", chunk.getPos())) {
+                        // Closing without success records a failed generation.
+                    }
+                }
+                throw failure;
+            }
         };
     }
 

@@ -49,9 +49,10 @@ object DmLifecycle20 {
         DmLifecycle.onLoggingIn(connection, marking)
     }
 
-    fun onLoggingOut(connection: Connection?) {
+    @JvmStatic
+    fun onLoggingOut(connection: Connection) {
         if (!enabled) return
-        if (DmIpc.hosting() && connection?.isMemoryConnection == false) return
+        if (DmIpc.hosting() && !connection.isMemoryConnection) return
         DmLifecycle.onLoggingOut(connection)
     }
 

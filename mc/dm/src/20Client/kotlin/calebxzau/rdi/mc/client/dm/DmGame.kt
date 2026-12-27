@@ -21,7 +21,7 @@ import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
-internal fun Minecraft.dmAccountId(): UUID = user.profileId
+internal fun Minecraft.dmAccountId(): UUID = requireNotNull(user.profileId) { "当前玩家未登录" }
 
 /** 1.20.1 draws the background separately from the widgets. */
 abstract class DmScreen(title: Component) : Screen(title) {

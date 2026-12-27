@@ -77,6 +77,7 @@ loom {
 
 sourceSets.test.kotlin.srcDir '../../../mc/20/src/test/kotlin'
 sourceSets.test.kotlin.srcDir '../../../mc/dm/src/test/kotlin'
+sourceSets.test.kotlin.srcDir '../../../mc/dm/src/20Test/kotlin'
 sourceSets.test.resources.srcDir '../../../common/dm-v3-vectors'
 sourceSets.test.resources.srcDir '../../../common/dm-client-vectors'
 sourceSets.test.kotlin.srcDir '../../../mc/chunkcache/src/20Test/kotlin'
@@ -86,6 +87,9 @@ sourceSets.test.kotlin.srcDir '../../../mc/syncchunk/src/2021Test/kotlin'
 
 tasks.named('test', Test).configure {
     useJUnitPlatform()
+    // The local HTTP fixtures use the same network policy as a managed 1.20.1 session.
+    systemProperty 'rdi.dm.writer', 'launcher'
+    systemProperty 'rdi.dm.tunnel', 'launcher'
 }
 
 sourceSets.main {
