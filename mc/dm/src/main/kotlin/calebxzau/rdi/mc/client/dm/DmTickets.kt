@@ -1,11 +1,8 @@
 package calebxzau.rdi.mc.client.dm
 
-import calebxzhou.rdi.mc.common.RDI
-import calebxzau.rdi.mc.ipc.GameIpc
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
-import net.minecraft.client.Minecraft
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.net.URI
@@ -86,9 +83,6 @@ class DmTicketClient(
     }
 }
 
-/** Request tickets over the launcher's authenticated process connection, even before dm.attach. */
-object DmTickets : DmTicketSource by DmTicketClient(::fetchTicket)
-
 internal fun parseTicketResponse(body: String): Result<String> = runCatching {
     val reply = JsonParser.parseString(body).asJsonObject
     if (reply.keySet() == setOf("loginExpired") && reply["loginExpired"].asJsonPrimitive.isBoolean &&
@@ -115,14 +109,6 @@ internal fun validateTicket(ticket: String, account: UUID, audience: DmTicketAud
     require(version?.isNumber == true && version.asString == "1" && claims["aud"] == JsonPrimitive(audience.wireName) &&
         target == room?.let { JsonPrimitive(it.toString()) }) { "DM票据用途或房间不符" }
     require(claims["sub"] == JsonPrimitive(account.toString())) { "DM票据与启动账号不符" }
-}
-
-private fun fetchTicket(audience: DmTicketAudience, room: UUID?): Result<String> = runCatching {
-    val account = Minecraft.getInstance().user.profileId
-    require(account == RDI.PLAYER_ID) { "当前玩家与启动账号不符" }
-    val config = requireNotNull(DmConfig.fromSystemProperty().getOrThrow()) { "未配置DM服务地址" }
-    DmIpc.network.validateTransport(config)
-    requestTicket(account, config.baseUri, audience, room, GameIpc::callDm).getOrThrow()
 }
 
 internal fun requestTicket(
