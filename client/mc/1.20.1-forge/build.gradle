@@ -276,7 +276,7 @@ tasks.register('patchArchitecturyMixin') {
 }
 
 legacyForge {
-    version = "1.20.1-47.4.20"
+    version = "${minecraft_version}-${forge_version}"
     runs {
         client {
             client()
