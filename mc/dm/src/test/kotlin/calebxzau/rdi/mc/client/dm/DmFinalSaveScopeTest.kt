@@ -22,6 +22,20 @@ class DmFinalSaveScopeTest {
     private fun failSerialization(key: SaveKey) = tracker.finish(key, tracker.begin(key), true, serialization = true)
 
     @Test
+    fun captureWaitsForExistingWorkersAndStillReportsTheirFailures() {
+        val first = tracker.begin(outside)
+        val writes = tracker.pendingWrites()
+        val laterKey = SaveKey.File("playerdata/late.dat")
+        val later = tracker.begin(laterKey)
+        assertEquals(false, writes.isDone)
+        tracker.finish(outside, first, false)
+        assertEquals(true, writes.isDone)
+        assertEquals(false, tracker.pendingWrites().isDone)
+        tracker.finish(laterKey, later, true)
+        assertEquals(FinalSaveResult.ChunkSaveFailed, tracker.saveResult(writes, deadline()))
+    }
+
+    @Test
     fun onlyFinalSaveMayIgnoreSerializationOutsideFrozenKeep() {
         val distant = player.copy(chunkX = -34)
         DmCheckpointKeepSet.slotsOf(distant).forEach { (region, slot) ->

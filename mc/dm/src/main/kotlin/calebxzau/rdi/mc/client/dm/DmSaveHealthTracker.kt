@@ -72,6 +72,11 @@ class DmSaveHealthTracker {
     }
 
     @Synchronized fun cutoff() = generation
+
+    /** Snapshot the current submissions only. Later saves belong to the next capture. */
+    @Synchronized fun pendingWrites(): CompletableFuture<Void> =
+        CompletableFuture.allOf(*pending.values.toTypedArray())
+
     @Synchronized fun checked(key: SaveKey, cutoff: Long): Long {
         val state = latest[key] ?: return 0L
         check(state.generation <= cutoff && state.succeeded) { "存档写入未完成、失败或超过采集边界 $key $state" }

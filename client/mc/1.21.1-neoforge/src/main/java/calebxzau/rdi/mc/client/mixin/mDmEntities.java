@@ -20,7 +20,8 @@ public abstract class mDmEntities {
 
     @WrapMethod(method = "storeEntities")
     private void rdi$save(ChunkEntities<Entity> entities, Operation<Void> original) {
-        try (var scope = DmStrictCaptureGuard.chunk(simpleRegionStorage.storageInfo(), entities.getPos())) {
+        var info = simpleRegionStorage.storageInfo();
+        try (var scope = DmStrictCaptureGuard.chunk(info.level(), info.dimension(), info.type(), entities.getPos())) {
             original.call(entities);
             if (scope != null) {
                 if (entities.isEmpty()) scope.emptyEntities();

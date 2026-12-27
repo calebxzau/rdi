@@ -20,7 +20,8 @@ public abstract class mDmSections {
 
     @WrapMethod(method = "writeColumn(Lnet/minecraft/world/level/ChunkPos;)V")
     private void rdi$save(ChunkPos pos, Operation<Void> original) {
-        try (var scope = DmStrictCaptureGuard.chunk(simpleRegionStorage.storageInfo(), pos)) {
+        var info = simpleRegionStorage.storageInfo();
+        try (var scope = DmStrictCaptureGuard.chunk(info.level(), info.dimension(), info.type(), pos)) {
             original.call(pos);
             if (scope != null) scope.success();
         }

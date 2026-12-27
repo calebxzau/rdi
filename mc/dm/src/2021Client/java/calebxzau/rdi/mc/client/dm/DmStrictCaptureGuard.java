@@ -3,7 +3,9 @@ package calebxzau.rdi.mc.client.dm;
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelResource;
 
 import java.nio.file.Path;
@@ -56,11 +58,19 @@ public final class DmStrictCaptureGuard implements AutoCloseable {
         return relative == null ? null : new DmStrictCaptureGuard(s, new SaveKey.File(relative));
     }
 
-    public static DmStrictCaptureGuard chunk(RegionStorageInfo info, ChunkPos pos) {
+    public static DmStrictCaptureGuard chunk(ServerLevel level, String folder, ChunkPos pos) {
+        Session s = session(level.getServer());
+        return s == null ? null : chunk(s, level.dimension(), folder, pos);
+    }
+
+    public static DmStrictCaptureGuard chunk(String world, ResourceKey<Level> dimension, String type, ChunkPos pos) {
         Session s = active;
-        if (s == null || !info.level().equals(s.root.getFileName().toString())) return null;
-        String folder = info.type().equals("chunk") ? "region" : info.type();
-        SyncChunkKey column = new SyncChunkKey(info.dimension().location().toString(), pos.x, pos.z);
+        if (s == null || !world.equals(s.root.getFileName().toString())) return null;
+        return chunk(s, dimension, type.equals("chunk") ? "region" : type, pos);
+    }
+
+    private static DmStrictCaptureGuard chunk(Session s, ResourceKey<Level> dimension, String folder, ChunkPos pos) {
+        SyncChunkKey column = new SyncChunkKey(dimension.location().toString(), pos.x, pos.z);
         for (var pair : DmCheckpointKeepSet.INSTANCE.slotsOf(column)) {
             if (pair.getFirst().endsWith(folder + "/r." + pos.getRegionX() + "." + pos.getRegionZ() + ".mca"))
                 return new DmStrictCaptureGuard(s, new SaveKey.Chunk(pair.getFirst(), pair.getSecond()));

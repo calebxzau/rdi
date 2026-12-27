@@ -11,7 +11,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ImposterProtoChunk;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -27,8 +26,7 @@ public abstract class mDmChunkMap {
     private boolean rdi$save(ChunkAccess chunk, Operation<Boolean> original) {
         var session = DmStrictCaptureGuard.session(level.getServer());
         if (session == null || !chunk.isUnsaved()) return original.call(chunk);
-        var info = new RegionStorageInfo(session.root.getFileName().toString(), level.dimension(), "chunk");
-        try (var scope = DmStrictCaptureGuard.chunk(info, chunk.getPos())) {
+        try (var scope = DmStrictCaptureGuard.chunk(level, "region", chunk.getPos())) {
             boolean saved = original.call(chunk);
             if (scope != null && (saved || !(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk))) scope.success();
             return saved;
