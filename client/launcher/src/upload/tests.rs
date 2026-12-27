@@ -4,6 +4,7 @@ use super::source::{self, Kind};
 use super::{FormChange, FormState, TargetChange, prepare_form};
 use crate::mcp::tests::FakeServer;
 use crate::test_dir::TestDir;
+use rdi_modpack::Source;
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -254,7 +255,7 @@ fn switch_targets_restores_new_form_with_latest_version_and_source() {
     let mut form = good();
     form.icon_url.clear();
     form.source_url = "https://modrinth.com/modpack/original".into();
-    let current = FormState { form: form.clone(), update: None, new_form: None };
+    let current = FormState { source: Source::V1, form: form.clone(), update: None, new_form: None };
     let api = server.client();
     let updated = runtime.block_on(prepare_form(&api, &summary, &current, &FormChange {
         version: Some(" 2.0 beta ".into()), ..Default::default()
@@ -278,6 +279,7 @@ fn switch_targets_restores_new_form_with_latest_version_and_source() {
     let change = FormChange { name: Some(" 独立首发 ".into()), version: Some(" 3.0 rc ".into()), ..Default::default() };
     let restored = runtime.block_on(prepare_form(&api, &summary, &updated.state, &change, TargetChange::New)).unwrap();
     assert_eq!(restored.state, FormState {
+        source: Source::V1,
         form: Draft { name: "独立首发".into(), version: "3.0_rc".into(), source_url: new_source.into(), ..form },
         update: None,
         new_form: None,
@@ -300,7 +302,7 @@ fn switch_to_new_checks_explicit_name_and_can_start_from_manifest() {
     };
     let mut form = good();
     target.apply_metadata(&mut form);
-    let current = FormState { form, update: Some(target), new_form: None };
+    let current = FormState { source: Source::V1, form, update: Some(target), new_form: None };
     let server = FakeServer::new(vec![("/modpack".into(), json!([
         {"id": UPDATE_A, "name": "广场包", "authorName": "玩家甲"},
         {"id": UPDATE_B, "name": "清单包扩展", "authorName": "玩家乙"},
@@ -333,7 +335,7 @@ fn switch_to_new_checks_explicit_name_and_can_start_from_manifest() {
 fn switch_to_update_checks_normalized_version_and_rejects_preflight_failure() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let summary = form_summary();
-    let current = FormState { form: good(), update: None, new_form: None };
+    let current = FormState { source: Source::V1, form: good(), update: None, new_form: None };
     let change = FormChange { version: Some(" 2.0 BETA ".into()), ..Default::default() };
     for (field, invalid, expected) in [
         ("versions", json!([{"name": "2.0_beta"}]), "已有版本2.0_BETA"),
@@ -368,7 +370,7 @@ fn switch_to_update_checks_normalized_version_and_rejects_preflight_failure() {
     };
     let mut form = current.form;
     target.apply_metadata(&mut form);
-    let current = FormState { form, update: Some(target), new_form: None };
+    let current = FormState { source: Source::V1, form, update: Some(target), new_form: None };
     let kept = runtime.block_on(prepare_form(&api, &summary, &current, &change, TargetChange::Keep)).unwrap();
     assert_eq!(kept.state.form.version, "2.0_BETA");
     assert!(matches!(kept.preflight, Some(Err(error)) if error.contains("服务器检查失败")));
@@ -497,9 +499,15 @@ fn existing_v2_version_can_be_selected_before_explicit_revision_choice() {
         ("/modpacks/check".into(), json!("revision_required")),
     ]);
     let summary = source::Summary { mc_version:"V211".into(), loader:"neoforge".into(), ..form_summary() };
-    let current = FormState { form:good(),update:None,new_form:None };
-    let result = runtime.block_on(prepare_form(&server.client(), &summary, &current, &FormChange::default(),
+    let current = FormState { source: Source::V1, form: good(), update: None, new_form: None };
+    let implicit = runtime.block_on(prepare_form(&server.client(), &summary, &current, &FormChange::default(),
+        TargetChange::Update(pack.clone()))).unwrap_err();
+    assert!(implicit.to_string().contains("args.source=v2"));
+    assert!(server.hits.lock().unwrap().is_empty());
+    let change = FormChange { source: Some(Source::V2), ..Default::default() };
+    let result = runtime.block_on(prepare_form(&server.client(), &summary, &current, &change,
         TargetChange::Update(pack.clone()))).unwrap();
+    assert_eq!(result.state.source, Source::V2);
     assert_eq!(result.state.update.unwrap().id,pack);
     assert_eq!(result.problems, [super::v2::CHOOSE_REVISION]);
     assert!(result.preflight.is_none());

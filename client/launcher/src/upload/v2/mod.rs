@@ -5,7 +5,7 @@ pub(super) mod singleplayer;
 pub(super) mod stage;
 use super::drafts::Draft;
 use anyhow::{Context, Result, ensure};
-use rdi_modpack::{Start, Target, TestResult, Visibility};
+use rdi_modpack::{Source, Start, Target, TestResult, Visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -26,20 +26,22 @@ pub(super) fn target(
     summary: &super::source::Summary,
     name: &str,
     id: Option<&str>,
+    requested: Option<Source>,
 ) -> Result<Option<Target>> {
-    let source = match id {
-        Some(id) if id.len() == 24 => Some(rdi_modpack::Source::V1),
-        Some(_) => Some(rdi_modpack::Source::V2),
-        None => None,
-    };
-    if rdi_modpack::Source::resolve(source, &summary.mc_version, &summary.loader)?
-        == rdi_modpack::Source::V1
-    {
+    let source = Source::resolve(requested, &summary.mc_version, &summary.loader)?;
+    if source == Source::V1 {
+        if let Some(id) = id {
+            ensure!(
+                Uuid::parse_str(id).is_err(),
+                "目标是V2整合包。仅在玩家明确要求使用V2时传入args.source=v2"
+            );
+            super::api::check_pack_id(id)?;
+        }
         return Ok(None);
     }
     let target = match id {
         Some(id) => Target::NewVersion {
-            modpack_id: id.parse()?,
+            modpack_id: id.parse().context("V2需要有效的整合包UUID，不能使用V1编号")?,
         },
         None => Target::NewPack {
             name: name.to_owned(),

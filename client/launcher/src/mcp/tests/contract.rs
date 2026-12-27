@@ -334,6 +334,69 @@ fn errors_and_notifications_cannot_replay_game_operations() {
 }
 
 #[test]
+fn upload_defaults_to_v1_and_only_explicit_v2_contacts_dm() {
+    let dir = temp();
+    let path = dir.join("pack");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("modrinth.index.json"), json!({
+        "formatVersion":1, "game":"minecraft", "name":"Test", "versionId":"1.0", "files":[],
+        "dependencies":{"minecraft":"1.21.1","neoforge":"21.1.1"}
+    }).to_string()).unwrap();
+
+    let (mut ctx, ui) = context_with_ui();
+    ctx.drafts = crate::upload::drafts::Drafts::new(dir.join("drafts"));
+    let server = FakeServer::new(vec![
+        ("/modpack".into(), json!([])),
+        ("/player/dm-ticket".into(), json!("ticket")),
+        ("/modpacks/check".into(), json!("available")),
+    ]);
+    signed_in(&ui, &server);
+    let live = Live::with_context(ctx.clone());
+    let mut deps = super::super::mod_search_tests::deps(&dir, &live.runtime);
+    deps.tasks = ctx.tasks.clone();
+    let api = server.client();
+    *ui.install.lock().unwrap() = Some(Box::new(move || {
+        let deps = deps.clone();
+        bridge::InstallKit { api: api.clone(), deps: Box::new(move || deps) }
+    }));
+
+    let manage = "modpack_upload_draft_manage";
+    let help = live.wire(manage, json!({"action":"help","topic":"create"}), false);
+    assert!(help.contains(r#"args.source? string enum=["v1","v2"] default="v1""#), "{help}");
+    for args in [json!({"source":"auto"}), json!({"update_modpack_id":uuid::Uuid::now_v7()}),
+        json!({"source":"v2","update_modpack_id":PACK})] {
+        live.wire(manage, json!({"action":"create","path":path,"args":args}), true);
+    }
+    assert!(server.hits.lock().unwrap().is_empty());
+    assert!(ctx.tasks.list().is_empty());
+
+    for (source, label) in [("v1", "a new modpack (V1)"), ("v2", "Modpack V2")] {
+        let mut create = json!({"action":"create","path":path});
+        if source == "v2" {
+            create["args"] = json!({"source":"v2"});
+        }
+        let created = live.wire(manage, create, false);
+        assert!(created.contains(label), "{created}");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while ctx.tasks.running() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let list = ctx.drafts.list();
+        let row = list["drafts"].as_array().unwrap().iter().find(|row| row["source"] == source).unwrap();
+        assert_eq!(row["status"], "ready", "{:?}", ctx.tasks.list());
+        let edited = live.wire(manage, json!({"action":"edit","draft_id":row["draft_id"],"args":{"version":"2.0"}}), false);
+        assert!(edited.contains(label), "{edited}");
+        let hits = std::mem::take(&mut *server.hits.lock().unwrap());
+        if source == "v1" {
+            assert_eq!(hits, ["/modpack"]);
+        } else {
+            assert_eq!(hits.iter().filter(|p| *p == "/modpacks/check").count(), 2);
+            assert!(!hits.iter().any(|p| p.starts_with("/modpack/") || p == "/modpack"));
+        }
+    }
+}
+
+#[test]
 fn only_valid_authorized_draft_edits_can_change_state() {
     for modern_client in [true, false] {
         let dir = temp();

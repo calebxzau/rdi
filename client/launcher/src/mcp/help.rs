@@ -107,7 +107,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
             json!({"draft_id":d,"target":"client","thread_dump":true}),
         ),
         DraftCreate => (
-            "Use the absolute path of a CurseForge or Modrinth export ZIP or directory without repacking. Reuse an existing draft. Choose args.update_modpack_id or args.confirmed_new=true only after player selection. New pack fields: help topic=edit.form.",
+            "Default to V1 even on 1.21.1 NeoForge. Set args.source=v2 only if the player explicitly requests V2 (1.21.1 NeoForge only), including updates. Match names and reuse drafts only within the selected system. Use the absolute path of a CurseForge or Modrinth export ZIP or directory without repacking. Choose args.update_modpack_id or args.confirmed_new=true only after player selection. See help topic=edit.form for new pack fields.",
             json!({"path":"C:/exports/pack.zip"}),
         ),
         DraftRefresh => (
@@ -116,7 +116,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         ),
         DraftEdit => match topic {
             "edit.form" => (
-                "Choose args.update_modpack_id or args.confirmed_new=true, never both. For updates supply version and optional source_url. A new pack needs a 10–100 character intro, icon URL and 1–4 categories.",
+                "Edits keep the draft system. To switch systems, pass args.source with args.update_modpack_id or args.confirmed_new=true, never both. Use args.source=v2 only if the player explicitly requests V2. For updates supply version and optional source_url. A new pack needs a 10–100 character intro, icon URL and 1–4 categories.",
                 json!({"draft_id":d,"version":"1.0.1"}),
             ),
             "edit.mod_changes" => (

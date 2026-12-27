@@ -96,6 +96,7 @@ fn upload_check_schema() -> Value {
     let categories: Vec<String> = crate::upload::draft::CATEGORIES.iter().map(|(name, label)| format!("{name} ({label})")).collect();
     json!({"type": "object", "properties": {
         "path": {"type": "string", "description": "Full path of the modpack on this computer: a CurseForge or Modrinth export (.zip) or its unpacked folder."},
+        "source": {"type": "string", "enum": ["v1", "v2"], "default": "v1", "description": "Use v2 only when explicitly requested by the player."},
         "name": {"type": "string", "description": "Modpack name; defaults to the name in the pack. Ignored for a new version of an existing pack."},
         "version": {"type": "string", "description": "Version name; defaults to the version in the pack. Spaces become underscores."},
         "categories": {"type": "array", "items": {"type": "string"}, "description": format!("1 to 4 category names for a new pack: {}", categories.join(", "))},
@@ -196,6 +197,7 @@ fn upload_edit_schema() -> Value {
     json!({"type": "object", "properties": {
         "draft_id": {"type": "string", "description": "The draft_id from modpack_upload_draft_manage action=create."},
         "update_modpack_id": {"type": "string", "minLength": 1, "description": "Switch to uploading a version of this plaza modpack. May include version and source_url. Mutually exclusive with confirmed_new=true."},
+        "source": {"type": "string", "enum": ["v1", "v2"], "description": "To switch systems, also select update_modpack_id or confirmed_new=true. Only switch to v2 at the player's explicit request."},
         "confirmed_new": {"type": "boolean", "default": false, "description": "Switch to a new modpack after the player confirms it is distinct. Provide its name and other new-pack fields as needed. An existing modpack with the same name blocks the switch."},
         "name": {"type": "string", "description": "Modpack name of a new pack."},
         "version": {"type": "string", "description": "Version name. Spaces become underscores."},
@@ -806,6 +808,10 @@ fn string_list(arguments: &Value, name: &str) -> Result<Vec<String>> {
     }
 }
 
+fn upload_source(arguments: &Value) -> Result<Option<rdi_modpack::Source>> {
+    arguments.get("source").map(|v| serde_json::from_value(v.clone())).transpose().context("args.source必须是v1或v2")
+}
+
 async fn upload_modpack_check(context: &Context, arguments: &Value) -> Result<Value> {
     let path = std::path::PathBuf::from(string_arg(arguments, "path")?);
     if !path.is_absolute() {
@@ -822,7 +828,9 @@ async fn upload_modpack_check(context: &Context, arguments: &Value) -> Result<Va
     };
     let account = signed_in(context).await?;
     let confirmed_new = arguments.get("confirmed_new").map(|v| v.as_bool().context("confirmed_new必须是布尔值")).transpose()?.unwrap_or(false);
-    let check = crate::upload::check(&account.api, crate::upload::Request { path: path.clone(), draft, update_modpack_id: update, confirmed_new }).await?;
+    let check = crate::upload::check(&account.api, crate::upload::Request {
+        path: path.clone(), source: upload_source(arguments)?, draft, update_modpack_id: update, confirmed_new,
+    }).await?;
     let deps = install_deps(context).await?;
     let (id, dropped) = context.drafts.create(check, path, deps.store.root.clone());
     cancel_dropped(context, dropped);
@@ -961,6 +969,7 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
         bail!("版本号不能为空");
     }
     let change = crate::upload::FormChange {
+        source: upload_source(arguments)?,
         name: optional_string(arguments, "name")?.map(str::to_owned),
         version: optional_string(arguments, "version")?.map(str::to_owned),
         categories: arguments.get("categories").filter(|v| !v.is_null()).map(|_| string_list(arguments, "categories")).transpose()?,

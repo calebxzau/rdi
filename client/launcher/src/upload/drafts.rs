@@ -192,8 +192,12 @@ pub fn parse_side(text: &str) -> Result<Side> {
 }
 
 impl Draft {
+    fn source(&self) -> rdi_modpack::Source {
+        if self.v2.is_some() { rdi_modpack::Source::V2 } else { rdi_modpack::Source::V1 }
+    }
+
     pub(super) fn form_state(&self) -> FormState {
-        FormState { form: self.form.clone(), update: self.update.clone(), new_form: self.new_form.clone() }
+        FormState { source: self.source(), form: self.form.clone(), update: self.update.clone(), new_form: self.new_form.clone() }
     }
 
     fn check_form_edit(&self) -> Result<()> {
@@ -405,6 +409,7 @@ impl Draft {
         let s = &self.summary;
         let mut value = json!({
             "draft_id": self.id,
+            "source": self.source(),
             "risks": self.analysis.as_ref().and_then(|a|a["issues"].as_array()).map(|issues|issues.iter().filter(|i|i["severity"]!="info").take(8).collect::<Vec<_>>()),
             "undo_available": self.history.len(),
             "published": self.published,
@@ -427,7 +432,6 @@ impl Draft {
         });
         if let Some(state) = &self.v2 {
             value["v2"] = state.view();
-            value["source"] = json!("v2");
             value["tests"] = json!({"singleplayer":self.tests.singleplayer_view()});
         }
         if let Some(pack) = &mut self.pack {
@@ -670,7 +674,7 @@ impl Drafts {
     pub fn list(&self) -> Value {
         let rows=self.slot.lock().unwrap_or_else(PoisonError::into_inner).values().filter(|d| !Self::expired(d)).map(|d|json!({"draft_id":d.id,"name":d.form.name,"version":d.form.version,
             "status":match d.phase {Phase::Reading{..}=>"reading",Phase::Failed(_)=>"failed",Phase::Ready if d.tests.busy()=>"testing",Phase::Ready=>"ready"},
-            "source":if d.v2.is_some() {"v2"} else {"v1"},
+            "source":d.source(),
             "published":d.published,"test":d.tests.view(&d.id)["join"]["status"],"analysis":d.analysis.as_ref().map(|a|&a["summary"])})).collect::<Vec<_>>();
         json!({"drafts":rows})
     }
@@ -696,13 +700,8 @@ impl Drafts {
     /// Create an independent draft.
     pub fn create(&self, check: super::Check, path: PathBuf, cache: PathBuf) -> (String, Dropped) {
         let id = uuid::Uuid::now_v7().simple().to_string();
-        let route = super::v2::target(&check.summary, &check.draft.name, check.update.as_ref().map(|t| t.id.as_str()));
-        let (v2, phase) = match route {
-            Ok(route) => (route.map(super::v2::State::new), Phase::Ready),
-            Err(error) => (None, Phase::Failed(format!("{error:#}"))),
-        };
         let draft = Draft {
-            v2,
+            v2: check.v2_target.map(super::v2::State::new),
             work_dir: self.root.join(format!("{DIR_PREFIX}{id}")),
             id: id.clone(),
             path,
@@ -713,7 +712,7 @@ impl Drafts {
             form_revision: 0,
             problems: check.problems,
             preflight: check.preflight,
-            phase,
+            phase: Phase::Ready,
             pack: None,
             notice: None,
             cache,
@@ -754,14 +753,14 @@ impl Drafts {
 
     pub async fn edit_form(&self, id: &str, api: &crate::api::Client, change: FormChange, target: TargetChange) -> Result<()> {
         let switching = !matches!(target, TargetChange::Keep);
-        let (summary, current, revision, path, old_v2) = self.with(id, |draft| {
+        let (summary, current, revision, path) = self.with(id, |draft| {
             draft.check_form_edit()?;
             ensure!(draft.v2.is_none() || !draft.tests.busy(), "请等待测试完成");
-            Ok((draft.summary.clone(), draft.form_state(), draft.form_revision, draft.path.clone(), draft.v2.is_some()))
+            Ok((draft.summary.clone(), draft.form_state(), draft.form_revision, draft.path.clone()))
         })?;
         let prepared = super::prepare_form(api, &summary, &current, &change, target).await?;
-        let route = super::v2::target(&summary, &prepared.state.form.name, prepared.state.update.as_ref().map(|t| t.id.as_str()))?;
-        let original = if !old_v2 && route.is_some() {
+        let route = prepared.v2_target;
+        let original = if current.source == rdi_modpack::Source::V1 && route.is_some() {
             Some(tokio::task::spawn_blocking(move || super::v2::maps::source_hash(&path, &crate::tasks::Cancellation::default())).await??)
         } else {
             None
@@ -769,6 +768,7 @@ impl Drafts {
         self.with(id, |draft| {
             draft.check_form_edit()?;
             ensure!(draft.form_revision == revision, "上传信息已更改，请重新编辑");
+            ensure!(draft.source() == prepared.state.source || matches!(draft.phase, Phase::Ready), "请等待读取完成后再切换上传系统");
             ensure!((draft.v2.is_none() && route.is_none()) || !draft.tests.busy(), "请等待测试完成");
             if let Some(state) = &draft.v2 {
                 ensure!(state.publication.is_none(), "发布结果待确认，请重试提交");
@@ -1163,7 +1163,7 @@ impl Drafts {
     /// A draft whose client pack is read, as the read task leaves it.
     pub(crate) fn insert_read(&self, loaded: Loaded, cache: &Path) -> String {
         let summary = loaded.summary.clone();
-        let check = super::Check { summary, draft: draft::Draft::default(), update: None, problems: vec![], preflight: None };
+        let check = super::Check { summary, v2_target: None, draft: draft::Draft::default(), update: None, problems: vec![], preflight: None };
         let (id, _) = self.create(check, PathBuf::from("pack.zip"), cache.to_path_buf());
         self.with(&id, |draft| {
             std::fs::create_dir_all(&draft.work_dir)?;

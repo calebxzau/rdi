@@ -604,12 +604,12 @@ fn tests_lines(out: &mut String, tests: &Value, console: bool) {
 fn upload_target(out: &mut String, v: &Value) {
     let target = &v["upload_as"];
     if target == "new_modpack" {
-        out.push_str("\nUpload as: a new modpack");
+        out.push_str("\nUpload as: a new modpack (V1)");
         if !list(&v["problems"]).is_empty() {
             out.push_str("\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.");
         }
     } else if let Some(target) = target.get("new_version_of") {
-        let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={})", s(&target["name"]), s(&target["id"]));
+        let _ = write!(out, "\nUpload as: a new version of {} (modpack_id={}) (V1)", s(&target["name"]), s(&target["id"]));
     }
 }
 

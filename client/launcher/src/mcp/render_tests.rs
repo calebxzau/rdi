@@ -121,7 +121,7 @@ fn the_draft_shows_a_summary_and_mod_rows_only_on_request() {
     assert_eq!(
         summary,
         "draft_id=d9 ready\n\
-         Upload as: a new modpack\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\n\
+         Upload as: a new modpack (V1)\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\n\
          Pack: curseforge export 甲包 1.0, Minecraft 1.21.1 neoforge, at C:\\Downloads\\甲包.zip\n\
          Form: name 甲包; version 1.0; categories tech, magic; info (empty); icon https://x/icon.png; source (empty)\n\
          Form problems:\n  - 简介需要10到100个字\n\
@@ -186,7 +186,7 @@ fn an_edit_reports_changed_sides_and_tests_that_no_longer_count() {
     let mut edited = draft();
     edited["sides_changed"] = json!(2);
     let out = text("modpack_upload_draft_edit", edited);
-    assert!(out.starts_with("updated draft_id=d9 sides_changed=2\nUpload as: a new modpack\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\nForm:"), "{out}");
+    assert!(out.starts_with("updated draft_id=d9 sides_changed=2\nUpload as: a new modpack (V1)\nFor categories, intro and icon requirements use modpack_upload_draft_manage action=help topic=edit.form.\nForm:"), "{out}");
     assert!(out.contains("\nThe test results below are from before the side change; a passed test no longer counts.\nTests:"), "{out}");
     assert!(out.contains("log: C:") && !out.contains("boom") && !out.contains("Last 1 line"), "the console was already read: {out}");
     assert!(!out.contains(" | jei |"), "no mod rows");

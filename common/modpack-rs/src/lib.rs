@@ -21,8 +21,8 @@ pub enum Source {
 }
 
 impl Source {
-    /// Resolve an existing pack in its own service, even for an old NeoForge pack.
-    pub fn resolve(existing: Option<Self>, minecraft: &str, loader: &str) -> Result<Self> {
+    /// Uploads default to V1. Runtime compatibility only constrains an explicit V2 choice.
+    pub fn resolve(requested: Option<Self>, minecraft: &str, loader: &str) -> Result<Self> {
         let minecraft = minecraft.trim();
         let loader = loader.trim();
         ensure!(
@@ -31,11 +31,9 @@ impl Source {
         );
         let supported = (minecraft == "1.21.1" || minecraft.eq_ignore_ascii_case("V211"))
             && loader.eq_ignore_ascii_case("neoforge");
-        ensure!(
-            existing != Some(Self::V2) || supported,
-            "V2仅支持1.21.1 NeoForge"
-        );
-        Ok(existing.unwrap_or(if supported { Self::V2 } else { Self::V1 }))
+        let source = requested.unwrap_or_default();
+        ensure!(source != Self::V2 || supported, "V2仅支持1.21.1 NeoForge");
+        Ok(source)
     }
 }
 

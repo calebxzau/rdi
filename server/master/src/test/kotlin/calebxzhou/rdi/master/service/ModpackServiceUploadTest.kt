@@ -329,7 +329,7 @@ class ModpackServiceUploadTest {
     }
 
     @Test
-    fun `NeoForge new packs require the new launcher before preflight or publication touches storage`() = runTest {
+    fun `V1 accepts new NeoForge packs at preflight and publication`() = runTest {
         val player = ModpackServiceTestFixtures.account()
         val dto = Modpack.CreateWithVersionDto(
             name = "New_NeoForge_Pack",
@@ -350,16 +350,26 @@ class ModpackServiceUploadTest {
             iconUrl = dto.iconUrl,
             categories = dto.categories,
         )
-        val root = ModpackServiceTestFixtures.tempRoot("neoforge-create-rejected")
+        val root = ModpackServiceTestFixtures.tempRoot("neoforge-create")
         val archive = ModpackServiceTestFixtures.writeTarZst(root, "overrides/config/test.txt" to byteArrayOf(1))
+        val inserted = slot<Modpack>()
+        coEvery { collection.insertOne(capture(inserted), any<InsertOneOptions>()) } returns mockk(relaxed = true)
+        var submitted = false
+        ServerTaskManager.testSubmitter = { _, _, _ -> submitted = true; "test" }
         try {
-            val message = "新建Minecraft1.21.1／NeoForge整合包请使用新版启动器"
-            assertEquals(message, assertFailsWith<RequestError> { preflight.preflight(player) }.message)
-            assertEquals(message, assertFailsWith<RequestError> { dto.createWithVersion(player, archive) }.message)
-            assertTrue(archive.exists())
-            coVerify(exactly = 0) { collection.countDocuments(any<Bson>()) }
-            coVerify(exactly = 0) { collection.insertOne(any<Modpack>(), any()) }
+            preflight.preflight(player)
+            assertFalse(inserted.isCaptured)
+            assertFalse(submitted)
+
+            val receipt = dto.createWithVersion(player, archive)
+            val pack = inserted.captured
+            assertEquals(pack._id.toHexString(), receipt.modpackId)
+            assertEquals(McVersion.V211, pack.mcVer)
+            assertEquals(ModLoader.neoforge, pack.modloader)
+            assertTrue(pack.dir.resolve("1.0.0.tar.zst").exists())
+            assertTrue(submitted)
         } finally {
+            if (inserted.isCaptured) inserted.captured.dir.deleteRecursivelyNoSymlink()
             root.deleteRecursivelyNoSymlink()
         }
     }

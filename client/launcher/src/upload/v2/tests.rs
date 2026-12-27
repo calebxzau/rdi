@@ -27,7 +27,7 @@ fn archive(root: &Path, path: &str, entries: &[(&str, &[u8])]) {
 }
 
 #[test]
-fn routes_use_the_original_system_for_existing_packs() {
+fn v2_requires_explicit_selection_and_a_compatible_pack_and_runtime() {
     let mut summary = super::super::source::Summary {
         kind: super::super::source::Kind::CurseForge,
         name: "pack".into(),
@@ -35,24 +35,26 @@ fn routes_use_the_original_system_for_existing_packs() {
         mc_version: "V211".into(),
         loader: "neoforge".into(),
     };
+    assert!(target(&summary, "pack", None, None).unwrap().is_none());
     assert!(matches!(
-        target(&summary, "pack", None).unwrap(),
+        target(&summary, "pack", None, Some(Source::V2)).unwrap(),
         Some(Target::NewPack { .. })
     ));
-    assert!(
-        target(&summary, "pack", Some("0123456789abcdef01234567"))
-            .unwrap()
-            .is_none()
-    );
+    let legacy = Some("0123456789abcdef01234567");
+    assert!(target(&summary, "pack", legacy, None).unwrap().is_none());
+    assert!(target(&summary, "pack", legacy, Some(Source::V2)).is_err());
     let id = Uuid::now_v7().to_string();
+    assert!(target(&summary, "pack", Some(&id), None).is_err());
+    assert!(target(&summary, "pack", Some(&id), Some(Source::V1)).is_err());
     assert!(matches!(
-        target(&summary, "pack", Some(&id)).unwrap(),
+        target(&summary, "pack", Some(&id), Some(Source::V2)).unwrap(),
         Some(Target::NewVersion { .. })
     ));
     summary.mc_version = "V201".into();
     summary.loader = "forge".into();
-    assert!(target(&summary, "pack", Some(&id)).is_err());
-    assert!(target(&summary, "pack", None).unwrap().is_none());
+    assert!(target(&summary, "pack", Some(&id), Some(Source::V2)).is_err());
+    assert!(target(&summary, "pack", None, Some(Source::V2)).is_err());
+    assert!(target(&summary, "pack", None, None).unwrap().is_none());
 }
 
 #[test]

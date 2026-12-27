@@ -27,7 +27,8 @@ pub fn request(target: &Target) -> String {
     };
     format!(
         "Use the RDI launcher's tools (the ones starting with modpack_upload_) to {goal}.\n\
-Call launcher_status_get first. Call modpack_upload_draft_query action=list. Reuse a matching upload draft if one exists. Otherwise call modpack_upload_draft_manage action=create with the path I provided and any selected pack ID as args.update_modpack_id. \
+Call launcher_status_get first. Default to V1 even on 1.21.1 NeoForge. Set args.source=v2 only if I explicitly request Modpack V2. \
+Call modpack_upload_draft_query action=list. Reuse a matching upload draft only from the selected system. Otherwise call modpack_upload_draft_manage action=create with the path I provided and any selected pack ID as args.update_modpack_id. \
 Ask where {location} is only if I have not given a path (a CurseForge or Modrinth export .zip or its unpacked folder). Let the tool match the plaza by name when I have not selected a pack. \
 Tell me the target and version, ask me to choose among similar names, and request an introduction, categories and an icon only for a new pack. \
 If the existing draft has a different target from the one I choose, use modpack_upload_draft_manage action=edit on the existing draft with args.update_modpack_id or args.confirmed_new=true. Preserve the original export. \
@@ -53,6 +54,9 @@ mod tests {
         let text = request(&Target::NewPack);
         assert!(text.contains("to upload a modpack to the RDI modpack plaza"));
         assert!(text.contains("Call launcher_status_get first."));
+        assert!(text.contains("Default to V1 even on 1.21.1 NeoForge"));
+        assert!(text.contains("args.source=v2 only if I explicitly request Modpack V2"));
+        assert!(text.contains("only from the selected system"));
         assert!(text.contains("Call modpack_upload_draft_query action=list. Reuse a matching upload draft"));
         assert!(text.contains("with the path I provided"));
         assert!(text.contains("Ask where the modpack is only if I have not given a path"));

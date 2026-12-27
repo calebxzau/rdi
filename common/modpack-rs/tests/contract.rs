@@ -31,11 +31,12 @@ fn publication() -> Publish {
 }
 
 #[test]
-fn existing_source_wins() {
+fn uploads_default_to_v1_even_when_v2_is_supported() {
     use Source::*;
     for mc in ["1.21.1", "V211"] {
-        assert_eq!(Source::resolve(None, mc, "NeoForge").unwrap(), V2);
+        assert_eq!(Source::resolve(None, mc, "NeoForge").unwrap(), V1);
         assert_eq!(Source::resolve(Some(V1), mc, "NeoForge").unwrap(), V1);
+        assert_eq!(Source::resolve(Some(V2), mc, "NeoForge").unwrap(), V2);
     }
     for (mc, loader) in [
         ("1.20.1", "neoforge"),

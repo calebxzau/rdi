@@ -62,11 +62,13 @@ mod testrun_tests;
 mod tests;
 
 use anyhow::Result;
+use rdi_modpack::Source;
 
 /// What `modpack_upload_draft_manage action=create` reports.
 #[derive(Debug)]
 pub struct Check {
     pub summary: source::Summary,
+    pub v2_target: Option<rdi_modpack::Target>,
     /// The draft after the pack and the update target filled what the caller left out.
     pub draft: draft::Draft,
     pub update: Option<api::Target>,
@@ -79,6 +81,7 @@ pub struct Check {
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub path: std::path::PathBuf,
+    pub source: Option<Source>,
     pub draft: draft::Draft,
     pub update_modpack_id: Option<String>,
     pub confirmed_new: bool,
@@ -101,12 +104,12 @@ pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> 
     draft.name = draft.name.trim().to_owned();
     fill(&mut draft.version, &summary.version);
     draft.version = draft::version_name(draft.version.trim());
-    if let Some(target) = v2::target(&summary, &draft.name, request.update_modpack_id.as_deref())? {
+    if let Some(target) = v2::target(&summary, &draft.name, request.update_modpack_id.as_deref(), request.source)? {
         let update = request.update_modpack_id.map(|id| api::Target {
             id, name: draft.name.clone(), categories: Vec::new(), icon: String::new(), info: String::new(),
         });
         let (problems, preflight) = v2_check(api, &draft, &target).await;
-        return Ok(Check { summary, draft, update, problems, preflight });
+        return Ok(Check { summary, v2_target: Some(target), draft, update, problems, preflight });
     }
     let id = match request.update_modpack_id {
         Some(id) => Some(id),
@@ -120,7 +123,7 @@ pub async fn check(api: &crate::api::Client, request: Request) -> Result<Check> 
         target.apply_metadata(&mut draft);
     }
     let (problems, preflight) = validate(api, &draft, &summary, update.as_ref()).await;
-    Ok(Check { summary, draft, update, problems, preflight })
+    Ok(Check { summary, v2_target: None, draft, update, problems, preflight })
 }
 
 /// `validateModpackUploadDraft`, then, when nothing is wrong, the icon check of a new pack and
@@ -156,6 +159,7 @@ async fn v2_check(api: &crate::api::Client, form: &draft::Draft, target: &rdi_mo
 /// Form fields an edit changes; `None` keeps a field.
 #[derive(Clone, Debug, Default)]
 pub struct FormChange {
+    pub source: Option<Source>,
     pub name: Option<String>,
     pub version: Option<String>,
     pub categories: Option<Vec<String>>,
@@ -166,7 +170,7 @@ pub struct FormChange {
 
 impl FormChange {
     pub fn is_empty(&self) -> bool {
-        self.version.is_none() && self.source_url.is_none() && !self.changes_new_metadata()
+        self.source.is_none() && self.version.is_none() && self.source_url.is_none() && !self.changes_new_metadata()
     }
 
     fn changes_new_metadata(&self) -> bool {
@@ -210,6 +214,7 @@ pub enum TargetChange {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormState {
+    pub source: Source,
     pub form: draft::Draft,
     pub update: Option<api::Target>,
     /// The first-publication form saved when the player chose an update target.
@@ -219,6 +224,7 @@ pub struct FormState {
 #[derive(Debug)]
 pub struct PreparedForm {
     pub state: FormState,
+    pub v2_target: Option<rdi_modpack::Target>,
     pub problems: Vec<String>,
     pub preflight: Option<Result<(), String>>,
 }
@@ -258,7 +264,14 @@ pub async fn prepare_form(
         TargetChange::New => None,
         TargetChange::Update(id) => Some(id.as_str()),
     };
-    if let Some(v2) = v2::target(summary, &state.form.name, id)? {
+    // Keep an explicit V2 choice across edits. A V1 target can never opt a draft into V2.
+    state.source = change.source.unwrap_or_else(|| match &target {
+        TargetChange::Update(id) if id.len() == 24 => Source::V1,
+        _ => current.source,
+    });
+    anyhow::ensure!(switching || state.source == current.source,
+        "切换上传系统时请同时指定args.update_modpack_id或args.confirmed_new=true");
+    if let Some(v2) = v2::target(summary, &state.form.name, id, Some(state.source))? {
         if let TargetChange::Update(id) = target {
             if state.update.is_none() {
                 state.new_form = Some(current.form.clone());
@@ -271,7 +284,7 @@ pub async fn prepare_form(
         if let Some(Err(error)) = &preflight {
             anyhow::bail!("{error}");
         }
-        return Ok(PreparedForm { state, problems, preflight });
+        return Ok(PreparedForm { state, v2_target: Some(v2), problems, preflight });
     }
     match target {
         TargetChange::Keep => {}
@@ -295,5 +308,5 @@ pub async fn prepare_form(
             anyhow::bail!("{error}");
         }
     }
-    Ok(PreparedForm { state, problems, preflight })
+    Ok(PreparedForm { state, v2_target: None, problems, preflight })
 }

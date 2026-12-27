@@ -4,7 +4,7 @@
 
 ## 数据归属
 
-- 已有包由原服务管理。V1用ObjectId，V2用UUIDv7。新包按MC和加载器分流，目前仅1.21.1 NeoForge进入V2。两个服务独立查重。V2允许单人和DM联机，云端房间沿用V1。
+- 已有包由原服务管理。V1用ObjectId，V2用UUIDv7。MCP上传默认走V1，包括1.21.1 NeoForge。只有玩家明确要求V2时才选择V2，且仅支持1.21.1 NeoForge。两个服务独立查重。V2允许单人和DM联机，云端房间沿用V1。
 - [共享协议](../common/modpack-rs/src/lib.rs)定义目标、平台文件、覆盖文件、测试记录、修订和回执。[归档实现](../common/modpack-archive-rs/src/lib.rs)供启动器和DM服务共用。
 - [SQLx 0003](../server/dm-master/migrations/0003_modpack_v2.sql)创建14张整合包相关表。[0004](../server/dm-master/migrations/0004_host_modpack_v2.sql)只给已有的`host`表增加`modpack_version_id UUID`和`modpack_rev_id INT`、两个外键和一个部分索引。两列同时为空表示旧房间。两列都有值时用原有`modpack_id`和这两列定位V2修订。保留`pack_ver`作展示。房间成员、运行时Mod指纹和同步区块沿用原表。
 - 平台文件保留各平台提供的身份和摘要。CurseForge用Murmur2，Modrinth用SHA-1，GitHub用SHA-256。dm-master校验平台资料，必要时读取平台原件校验，不提供平台文件加速缓存。原件丢失且本地没有可验证副本时，安装可能失败。
@@ -30,7 +30,8 @@ admins = []
 ## Agent和玩家操作
 
 - `modpack_query`的`search`默认合并两边的结果。用`source=v2 scope=mine`找自己管理或维护的隐藏包。用`version_list`核对版本ID、可用Rev和权限。
-- `modpack_upload_draft_manage`的`create`、`edit`和`test`操作共用草稿。先用`modpack_upload_draft_query action=analyze`查看来源、测试方式和候选地图。单人测试由Core自动开局。失败时用`modpack_upload_draft_query action=diagnose target=client`读取日志。仅选有作者发行依据的原始地图。玩家游玩过的世界、备份及DM同步世界均排除。
+- `modpack_upload_draft_manage action=create`默认使用V1。玩家明确要求V2时传`"args":{"source":"v2"}`，更新已有V2包时同时传`args.update_modpack_id`。只复用所选系统中的草稿。普通编辑无需重复指定系统。切换系统时用`action=edit`指定`args.source`，并传`args.update_modpack_id`或`args.confirmed_new=true`，随后重新测试。
+- V2草稿先用`modpack_upload_draft_query action=analyze`查看来源、测试方式和候选地图。单人测试由Core自动开局。失败时用`modpack_upload_draft_query action=diagnose target=client`读取日志。仅选有作者发行依据的原始地图。玩家游玩过的世界、备份及DM同步世界均排除。
 - `args.v2.start.mode`可选`create`或`bundled`。后者需要指定`directory`和`maps`中对应的候选ID与依据。首发可设`visibility=unlisted`。重传已发布版本时，先确认玩家要新增Rev，再明确传入`args.v2.revision.version_id`、`expected_latest`及可选的`base_rev`。出现冲突时重新读取目标和基线。
 - 通过单人测试并得到玩家确认后调用`modpack_upload_draft_submit`。默认只发布，设`install=true`可在成功后安装。通过`task_get`查看发布回执和本机安装结果，用`modpack_query action=version_list`核对修订。重试同一请求保留`publication_id`。修改已发布包的资料使用`modpack_release_manage action=edit_info`。同一操作下的`args.v2`用于切换展示状态、投稿范围、维护者和撤回。包主和维护者都能修订任意版本。维护者无权改整包展示资料或撤回修订。
 - 分享用`modpack_archive_manage`的`preview_export`、`export`、`preview_import`及`import`。完整包使用ZIP64按需扩展、逐文件Zstd方法93等级7。启动器限制分享包解压后总载荷为20GiB，单个可选本地文本配置文件最多2MiB。默认导出发布原件，平台JAR和ZIP字节不变。导入仍需在线核对修订和权限，校验通过的平台文件可复用到本地DLC缓存。隐藏包可以转发，文件不授予房间权限。
@@ -97,5 +98,5 @@ admins = []
 ### 验收边界
 
 - Slint的本地登录和基础界面冒烟检查使用模拟服务，在最后一轮改动前完成。尚未用Slint与外部Agent从头执行真实来源的V1、V2同名包上传、发布和安装全流程。
-- 还需核验外部平台原件与下架场景、老启动器升级提示、完整备份恢复、并发上传与GC对DM存档的影响，以及实际外部账号绑定与取消绑定后的上传权限。Linux与macOS未启动实际游戏。
+- 还需核验外部平台原件与下架场景、旧启动器通过V1新建1.21.1 NeoForge包、完整备份恢复、并发上传与GC对DM存档的影响，以及实际外部账号绑定与取消绑定后的上传权限。Linux与macOS未启动实际游戏。
 - 编译时可将`CARGO_TARGET_DIR`指向空闲的同平台、同工具链构建目录。不同活动工作树分开使用目录，避免Cargo锁等待和本地路径依赖切换。Gradle沿用Windows用户缓存。一次启动器测试构建在源码未变时用时0.91秒，修改MCP后重编用时2分53秒。两次计时均不含运行测试。
