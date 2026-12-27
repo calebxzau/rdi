@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import release
-from tools.release import artifact, config, github, ssh
+from tools.release import artifact, config, github, media, ssh
 from tools.release.config import Build, Paths, INSTALLER, PACKAGE, WIN
 
 LINUX, MAC = config.PLATFORMS[1:]
@@ -68,7 +68,7 @@ class ReleaseTest(unittest.TestCase):
             (out / "baseline.txt").write_text("baseline")
 
     @staticmethod
-    def local(folder):
+    def local(folder, cache=None):
         (folder / PACKAGE).write_bytes(b"package")
         (folder / INSTALLER).write_bytes(b"installer")
 
@@ -187,7 +187,7 @@ class ReleaseTest(unittest.TestCase):
     def test_builds_overlap_and_only_one_workflow_runs(self):
         barrier = threading.Barrier(2, timeout=5)
 
-        def windows(folder):
+        def windows(folder, cache):
             barrier.wait()
             self.local(folder)
 
@@ -202,8 +202,9 @@ class ReleaseTest(unittest.TestCase):
 
     def test_windows_build_arguments(self):
         with patch.object(release.build, "win", str), patch.object(release.build, "run") as call, \
+                patch.object(release.build.media, "ensure_jar", side_effect=lambda src, cache, compile: compile()), \
                 patch.object(release.build.shutil, "copyfile"):
-            self.original_windows(self.base)
+            self.original_windows(self.base, self.base / "cache")
         commands = [args.args[-1] for args in call.call_args_list if args.args[0] == "pwsh.exe"]
         self.assertIn("target-feature=+crt-static", commands[0])
         self.assertIn("python native/package.py", commands[1])
@@ -214,6 +215,57 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("--game-runtime", pack)
         self.assertIn("--license", pack)
         self.assertNotIn("--mod-catalog", pack)
+
+    def test_shared_media_cache_validates_content_and_inputs(self):
+        cache = self.base / "cache"
+        builds = []
+        first, second = self.base / "a", self.base / "b"
+        for root in (first, second):
+            for name in ("Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml",
+                         "src/lib.rs", "native/build.py", "native/dependencies.toml", "include/api.h"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"same")
+
+        def prepare(root, compiler="rustc-1"):
+            jar = root / "build" / media.JAR
+
+            def compile_media():
+                builds.append(root)
+                jar.write_bytes(b"media")
+
+            with patch.object(media, "toolchain", return_value=compiler):
+                media.ensure_jar(root, cache, compile_media)
+            self.assertEqual(jar.read_bytes(), b"media")
+
+        prepare(first)
+        prepare(second)
+        self.assertEqual(builds, [first])
+        next(cache.glob("*/" + media.JAR)).write_bytes(b"broken")
+        prepare(second)
+        prepare(second)
+        self.assertEqual(builds, [first, second])
+        for name in ("src/lib.rs", "native/dependencies.toml", "Cargo.lock", ".cargo/config.toml"):
+            count = len(builds)
+            (second / name).write_bytes(b"changed")
+            prepare(second)
+            self.assertEqual(len(builds), count + 1)
+        prepare(second, "rustc-2")
+        self.assertEqual(len(builds), 7)
+
+    def test_media_input_change_during_build_does_not_seed_cache(self):
+        source, cache = self.base / "source", self.base / "cache"
+        source.mkdir()
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
+            (source / name).write_bytes(b"old")
+
+        def compile_media():
+            (source / "build" / media.JAR).write_bytes(b"stale")
+            (source / "build.rs").write_bytes(b"new")
+
+        with patch.object(media, "toolchain", return_value="rustc"), self.assertRaises(ValueError):
+            media.ensure_jar(source, cache, compile_media)
+        self.assertFalse(cache.exists())
 
     def test_partial_failures_and_recovery(self):
         self.ci.return_value.download.side_effect = OSError("CI failure")

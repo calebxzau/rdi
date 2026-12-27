@@ -1,6 +1,7 @@
 """Windows native builds. All PowerShell arguments derived from paths are literals."""
 import shutil
 
+from . import media
 from .config import APP, INSTALLER, PACKAGE, REPO, SHIP, TOOL, WIN, run, win
 
 
@@ -18,12 +19,13 @@ def release_tool():
     powershell(APP, "cargo build --locked --release --target-dir target/ship -p rdi-release")
 
 
-def windows(out):
+def windows(out, cache):
     triple = "x86_64-pc-windows-msvc"
     powershell(APP, "$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-C target-feature=+crt-static'; "
                f"cargo build --release --locked --features release-layout --bin start --target {triple} --target-dir target/ship")
-    powershell(REPO / "common/media-rs",
-               "python native/build.py && cargo build --locked --release && python native/package.py")
+    source = REPO / "common/media-rs"
+    media.ensure_jar(source, cache / "media", lambda: powershell(
+        source, "python native/build.py && cargo build --locked --release && python native/package.py"))
     powershell(APP.parent / "game-runtime", r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'")
     run(TOOL, "pack", "--platform", WIN, "--cargo-toml", win(APP / "Cargo.toml"),
         "--launcher", win(SHIP / triple / "release/start.exe"),

@@ -24,6 +24,7 @@ cd client/launcher
 ```
 
 - 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查构建输入（启动器、安装器、`client/launcher/assets/`、发布编排代码、共享Rust依赖、`gameRuntime`导出、相关Gradle配置、许可证、工作流与打包脚本）无未提交改动。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
+- Windows媒体库在发布根目录的`build-cache/windows-x64/media/`下跨工作树共享，按源码、锁文件、原生构建脚本、平台和工具链信息匹配JAR。SHA-256校验通过后直接交给`gameRuntime`，缓存缺失或校验失败时重新构建。Linux和macOS继续使用CI缓存。
 - 跨平台Mod slug对照表`assets/mod_slug_map.tsv.zst`内嵌于启动器，随启动器一同更新。新包无需`runtime/mod_catalog.db`。`rdi-release verify`和`extract`也可校验和解包带旧库的历史发行包。
 - 触发Unix CI前会核对远端`origin/<当前分支>`与本地`HEAD`一致；不一致时直接停止对应Unix任务，**不会自动推送**。
 - 新触发的CI只接受本次`request_id`匹配的run。旧工作流请显式指定`--run-id`，不会按创建时间猜测或二次触发。

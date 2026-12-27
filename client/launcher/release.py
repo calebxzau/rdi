@@ -65,6 +65,7 @@ def attempt(platform, operation, *args):
 
 def prepare(paths, identity, args):
     identity.check()
+    cache = paths.root / "build-cache" / WIN
     build.release_tool()
     paths.mirror.mkdir(parents=True, exist_ok=True)
     candidates = {p: Candidate(paths, identity, p) for p in args.platforms}
@@ -88,7 +89,7 @@ def prepare(paths, identity, args):
         windows = None
         if WIN in pending:
             pending.remove(WIN)
-            windows = pool.submit(attempt, WIN, candidates[WIN].stage, build.windows)
+            windows = pool.submit(attempt, WIN, candidates[WIN].stage, lambda folder: build.windows(folder, cache))
         if pending:
             try:
                 ci = Workflow(identity, pending, args.run_id)
