@@ -116,7 +116,55 @@ def seed(pg, mongo, port, password):
     """.encode())
 
 
-def race_migration(pg, mongo, env):
+def check_file_config(tool, pg, pg_port, mongo_port, password, key):
+    # Start from the pre-cutover backup restored by the environment workflow.
+    sql(pg, "CREATE DATABASE file_test TEMPLATE restored", db="postgres")
+    config = tool.with_name("migration.toml")
+    sample = (STORE / "migration.example.toml").read_text()
+    settings = (sample.replace("port = 27017", f"port = {mongo_port}")
+                .replace("port = 5432", f"port = {pg_port}")
+                .replace("name = 'rdi'", "name = 'file_test'")
+                .replace("name = 'rdi5'", "name = 'rdi'")
+                .replace("legacy_role = 'rdi'", "legacy_role = 'rdi_legacy'")
+                .replace("owner_role = 'rdi_account_owner'", "owner_role = 'file_test_owner'")
+                .replace("username = 'postgres'\npassword = ''", f"username = 'postgres'\npassword = '{password}'")
+                .replace("__rdi__", key))
+
+    def run(*args, answer=b"", reject=False):
+        result = subprocess.run([tool, *args], input=answer, cwd=tool.parent.parent, capture_output=True,
+                                env={"ACCOUNT_DATABASE_URL": "unused", "ACCOUNT_WRITES_FROZEN": "yes"},
+                                timeout=120)
+        check((result.returncode != 0) == reject, f"TOML {' '.join(args)}")
+        for secret in [password, key, PWD]:
+            check(secret.encode() not in result.stdout + result.stderr, "TOML credential disclosure")
+        return result.stdout
+
+    def owner_count():
+        return sql(pg, "SELECT count(*) FROM pg_roles WHERE rolname='file_test_owner' AND NOT rolcanlogin")
+
+    config.write_text(settings + "\nmisspelled = true\n")
+    config.chmod(0o600)
+    run("check-config", reject=True)
+    config.write_text(settings)
+    run("check-config")
+    run("--config", "missing.toml", "audit", reject=True)
+    run("audit")
+    run("migrate", "--apply", answer=b"rdi\n", reject=True)
+    run("migrate", "--apply", reject=True)
+    check(owner_count() == "0", "read-only operation created owner")
+    sql(pg, "ALTER TABLE account ADD CONSTRAINT forced_rollback CHECK (name <> 'MissingMirror')", db="file_test")
+    run("migrate", "--apply", answer=b"file_test\n", reject=True)
+    check(owner_count() == "0", "failed migration committed owner")
+    sql(pg, "ALTER TABLE account DROP CONSTRAINT forced_rollback", db="file_test")
+    run("migrate", "--apply", answer=b"file_test\n")
+    check(owner_count() == "1", "missing NOLOGIN owner")
+    report = run("--config", str(config), "verify")
+    check(b"source=2 target=2 matched=2" in report, "TOML migration counts")
+    run("migrate", "--apply", answer=b"file_test\n", reject=True)
+    print("TOML lookup, confirmation, role rollback, migration, verification and replay refusal passed", flush=True)
+
+
+def race_migration(tool, pg, mongo, env):
     # Pause the real apply after its first source read using only this disposable
     # database. Let the competing importer and a late source edit run in order.
     sql(pg, """
@@ -145,7 +193,7 @@ def race_migration(pg, mongo, env):
             if (result.modifiedCount !== 1) quit(1);
         """.encode())
 
-    args = [MIGRATOR, "migrate", "--apply"]
+    args = [tool, "migrate", "--apply"]
     holder = subprocess.Popen([DOCKER, "exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                               "-U", "postgres", "-d", "rdi"], stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -170,9 +218,9 @@ def race_migration(pg, mongo, env):
     sql(pg, "DROP TRIGGER pause_import ON account; DROP FUNCTION pause_import();")
 
 
-def migrate(pg, mongo, env):
+def migrate(tool, pg, mongo, env):
     def run(*args, reject=False, expected=b""):
-        report = invoke([MIGRATOR, *args], env=env, label=" ".join(args), reject=reject)
+        report = invoke([tool, *args], env=env, label=" ".join(args), reject=reject)
         check(expected in report, "unexpected migration counts")
         check(PWD.encode() not in report and env["ACCOUNT_PASSWORD_KEY"].encode() not in report,
               "migration output contained credentials")
@@ -197,7 +245,7 @@ def migrate(pg, mongo, env):
     run("migrate", reject=True)
     run("migrate", "--apply", reject=True)
     env["ACCOUNT_WRITES_FROZEN"] = "yes"
-    race_migration(pg, mongo, env)
+    race_migration(tool, pg, mongo, env)
     check(snapshot("rdi") == baseline, "source race leaked changes")
     print("concurrent apply refused and source drift rolled back", flush=True)
     # Fail after DDL, crypto metadata initialization and an account update.
@@ -422,11 +470,13 @@ def exercise(pg, db_port, password, key, work):
 
 
 def main():
-    check(MIGRATOR.is_file() and DM.is_file(), "build both debug binaries first")
+    check(MIGRATOR.is_file() and DM.is_file(), "build both binaries first")
     password = secrets.token_hex(16)
     key = secrets.token_hex(32)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
+        # Never load an operator's migration.toml beside the original executable.
+        tool = Path(shutil.copy(MIGRATOR, work / "account-migration"))
         os.environ["DM_LOG_DIR"] = str(work / "logs")
         with database("postgres:18", 5432, password) as (pg, pg_port):
             with database("mongo:8.0", 27017) as (mongo, mongo_port):
@@ -438,7 +488,8 @@ def main():
                     "ACCOUNT_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{pg_port}/rdi",
                     "ACCOUNT_DATABASE_NAME": "rdi",
                 }
-                migrate(pg, mongo, env)
+                migrate(tool, pg, mongo, env)
+                check_file_config(tool, pg, pg_port, mongo_port, password, key)
             exercise(pg, pg_port, password, key, work)
     print("isolated rehearsal passed")
 

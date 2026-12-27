@@ -1,0 +1,32 @@
+# 保存为程序同目录的 migration.toml。用单引号包住原文，密码不用做URL编码。
+# 如果密码包含单引号，可换用TOML双引号并按TOML规则转义反斜杠和双引号。
+# 填好后先运行 ./account-migration audit。配置文件仅供迁移人员读取。
+
+[mongodb]
+# 来源。对照旧Master的 config.toml 中 [database]，特别核对实际库名。
+host = '127.0.0.1'
+port = 27017
+name = 'rdi5'
+# 建议使用只读账号。不需要认证时用户名和密码都留空。
+username = ''
+password = ''
+# 填这个MongoDB用户实际创建所在的库，例如 admin 或 rdi5。
+auth_source = 'admin'
+
+[postgres]
+# 目标。填写现有账号镜像所在的库。以下用户名和密码只供离线迁移使用。
+host = '127.0.0.1'
+port = 5432
+name = 'rdi'
+username = 'postgres'
+password = ''
+
+[account]
+# 与dm-master的 secrets.toml 中 [auth] password_key 完全相同，建议覆盖公开示例值。
+password_key = '__rdi__'
+# 旧Master的 [postgres] username 和 dm-master的 [database] username，均须已经存在。
+legacy_role = 'rdi'
+dm_role = 'rdi_dm'
+# 账号表所有者，无需密码。仅正式迁移时可在PG事务内补建缺少的NOLOGIN角色。
+owner_role = 'rdi_account_owner'
+create_owner_if_missing = true

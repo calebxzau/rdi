@@ -16,6 +16,13 @@ and DM migrations, and loads two synthetic MongoDB accounts. One mirror record
 has stale fields and one is missing. A host and a base world reference the
 historical UUID.
 
+The harness copies the executable to a temporary directory so the operator's
+own configuration cannot be loaded. After testing the environment workflow,
+it uses a copy of the restored database to test the packaged TOML template,
+configuration lookup from a different working directory, confirmation and
+cancellation, transactional NOLOGIN owner creation and rollback, verification
+and duplicate import rejection.
+
 The rehearsal checks read-only audit, the explicit freeze flag, concurrent
 apply refusal, rollback after a late source edit or a forced constraint
 failure, migration, verification, repeat-write refusal,
