@@ -99,7 +99,7 @@ fn validate(db: &Connection) -> Result<()> {
         "SELECT path, first_discovered_at, last_seen_at FROM minecraft_installation",
         "SELECT id, last_full_scan_at FROM minecraft_scan_state",
         "SELECT player_id, name, is_slim, skin_url, cape_url, updated_at FROM player_info_cache",
-        "SELECT version_id, java_path, max_memory_mb, jdwp_enabled, jdwp_param, custom_jvm_params, forgeguard_disabled FROM modpack_launch_options",
+        "SELECT version_id, java_path, max_memory_mb, jdwp_enabled, jdwp_param, custom_jvm_params FROM modpack_launch_options",
         "SELECT id, draft_id, run_number, modpack_name, modpack_id, version, mc_version, loader, mods_signature, tested_at, duration_ms FROM mod_side_test_run",
         "SELECT digest, bytes, modified, sha1 FROM mod_scan_file",
         "SELECT sha1, scanner_version, facts FROM mod_bytecode_scan",

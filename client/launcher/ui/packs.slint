@@ -6,7 +6,7 @@ import { GlassSurface } from "components/surfaces.slint";
 import { Theme } from "theme.slint";
 
 export struct CandidateRow { name: string, detail: string, index: int, group: string, header: bool, collapsed: bool }
-export struct OptionDraft { java-custom-enabled: bool, java-path: string, memory-custom-enabled: bool, max-memory-text: string, jdwp-enabled: bool, jdwp-param: string, custom-jvm-params: string, forgeguard-disabled: bool }
+export struct OptionDraft { java-custom-enabled: bool, java-path: string, memory-custom-enabled: bool, max-memory-text: string, jdwp-enabled: bool, jdwp-param: string, custom-jvm-params: string }
 export component LocalModpackInstall inherits FocusScope {
     in property <bool> editor;
     in property <bool> loading;
@@ -130,7 +130,6 @@ export component ModpackLocalAdvanceOption inherits FocusScope {
             }
             Text { text: "xtra jvm param"; color: Theme.ink; }
             TextEdit { enabled: root.enabled-controls; height: 120px; placeholder-text: "1line1param"; text <=> root.draft.custom-jvm-params; edited => {root.action("update", "");} }
-            CheckBox { enabled: root.enabled-controls; text: "禁用Forgeguard"; checked <=> root.draft.forgeguard-disabled; toggled => {root.action("update", "");} }
             Text { text: root.error; color: #ba3434; wrap: word-wrap; }
         }
     }

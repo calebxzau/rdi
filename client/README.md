@@ -4,7 +4,7 @@ Windows、Linux和macOS均使用[Slint启动器](launcher/README.md)。启动器
 
 ## 共享Kotlin模块
 
-在本目录用PowerShell运行下列任务。游戏运行库使用`game-runtime/`自己的Gradle包装器，各MC模块也保留独立构建入口。
+在本目录用PowerShell运行下列任务。[游戏运行库](launcher/README.md#开发环境的游戏运行库)由`rdi-release runtime`导出，各MC模块也保留独立构建入口。
 
 ```powershell
 .\gradlew.bat :database:test --tests '*LauncherDataParityTest'

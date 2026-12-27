@@ -152,16 +152,6 @@ fn dm_jvm_arg(server: &crate::api::server::ServerApi) -> Result<String> {
     Ok(format!("-Drdi.dm.server={}", server.dm_base()?))
 }
 
-pub fn supports_forgeguard(pack_name: &str) -> bool {
-    pack_name.ends_with("GTO")
-}
-
-/// Kotlin passes the agent argument in literal quotes, which Java's `ProcessBuilder` drops on
-/// Windows. Rust quotes arguments itself, so the quotes would reach the JVM; leave them out.
-pub fn forgeguard_jvm_arg(agent: &Path) -> String {
-    format!("-javaagent:{}", agent.to_string_lossy())
-}
-
 struct Prepared {
     pinned: Option<Revision>,
     pack: Brief,
@@ -963,10 +953,6 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         jvm.push("-Xlog:os+exit=trace".into());
         jvm.push(jdwp.clone());
     }
-    if supports_forgeguard(&p.pack.name) {
-        let agent = runtime.forgeguard.clone().context("缺少Forgeguard启动保护文件")?;
-        jvm.push(forgeguard_jvm_arg(&agent));
-    }
     let nodes = deps.endpoint.proxy_nodes(&route::state());
     let lines = sessions.clone();
     let address = route::link::start(nodes, move |line| lines.append_alive(line)).await?;
@@ -1158,9 +1144,7 @@ mod tests {
         assert_eq!(dm_jvm_arg(&api).unwrap(), "-Drdi.dm.server=https://primary.example:15566");
         let local = crate::api::server::ServerApi::with_token("http://127.0.0.1:65231", "test");
         assert_eq!(dm_jvm_arg(&local).unwrap(), "-Drdi.dm.server=http://127.0.0.1:15566");
-        assert!(supports_forgeguard("某某GTO") && !supports_forgeguard("GTO包"));
         assert!(has_game_tools("1.21.1") && has_game_tools("1.20.1") && !has_game_tools("1.7.10"));
-        assert_eq!(forgeguard_jvm_arg(Path::new("C:/rdi/lib/forgeguard.jar")), "-javaagent:C:/rdi/lib/forgeguard.jar");
     }
 
     #[test]

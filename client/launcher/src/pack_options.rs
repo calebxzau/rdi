@@ -17,7 +17,6 @@ pub struct Draft {
     pub jdwp_enabled: bool,
     pub jdwp_param: String,
     pub custom_jvm_params: String,
-    pub forgeguard_disabled: bool,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -29,7 +28,6 @@ impl Default for Draft {
             jdwp_enabled: false,
             jdwp_param: DEFAULT_JDWP_PARAM.into(),
             custom_jvm_params: String::new(),
-            forgeguard_disabled: false,
         }
     }
 }
@@ -42,7 +40,6 @@ pub struct Record {
     pub jdwp_enabled: bool,
     pub jdwp_param: Option<String>,
     pub custom_jvm_params: String,
-    pub forgeguard_disabled: bool,
 }
 impl Record {
     /// Kotlin `ModpackLaunchOptionsRecord?.toDraft()`.
@@ -62,7 +59,6 @@ impl Record {
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_JDWP_PARAM.into()),
             custom_jvm_params: r.custom_jvm_params.clone(),
-            forgeguard_disabled: r.forgeguard_disabled,
         }
     }
 }
@@ -110,7 +106,7 @@ fn find(connection: &Connection, version_id: &str) -> Result<Option<Record>> {
     Ok(connection
         .query_row(
             "SELECT version_id, java_path, max_memory_mb, jdwp_enabled, jdwp_param, \
-             custom_jvm_params, forgeguard_disabled \
+             custom_jvm_params \
              FROM modpack_launch_options WHERE version_id = ?1",
             [version_id],
             |row| {
@@ -121,19 +117,21 @@ fn find(connection: &Connection, version_id: &str) -> Result<Option<Record>> {
                     jdwp_enabled: row.get::<_, i64>(3)? != 0,
                     jdwp_param: row.get(4)?,
                     custom_jvm_params: row.get(5)?,
-                    forgeguard_disabled: row.get::<_, i64>(6)? != 0,
                 })
             },
         )
         .optional()?)
 }
 
-/// The same statement as `ModpackLaunchOptions.sq` `upsert`.
+/// Update only current settings so old installations retain their legacy columns.
 fn upsert(connection: &Connection, r: &Record) -> Result<()> {
     connection.execute(
-        "INSERT OR REPLACE INTO modpack_launch_options(version_id, java_path, max_memory_mb, \
-         jdwp_enabled, jdwp_param, custom_jvm_params, forgeguard_disabled) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO modpack_launch_options(version_id, java_path, max_memory_mb, \
+         jdwp_enabled, jdwp_param, custom_jvm_params) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(version_id) DO UPDATE SET java_path=excluded.java_path, \
+         max_memory_mb=excluded.max_memory_mb, jdwp_enabled=excluded.jdwp_enabled, \
+         jdwp_param=excluded.jdwp_param, custom_jvm_params=excluded.custom_jvm_params",
         params![
             r.version_id,
             r.java_path,
@@ -141,7 +139,6 @@ fn upsert(connection: &Connection, r: &Record) -> Result<()> {
             i64::from(r.jdwp_enabled),
             r.jdwp_param,
             r.custom_jvm_params,
-            i64::from(r.forgeguard_disabled),
         ],
     )?;
     Ok(())
@@ -191,7 +188,6 @@ fn build_record(
         && max_memory_mb.is_none()
         && !jdwp_override
         && custom_jvm_params.is_empty()
-        && !draft.forgeguard_disabled
     {
         return Ok(None);
     }
@@ -202,7 +198,6 @@ fn build_record(
         jdwp_enabled: draft.jdwp_enabled,
         jdwp_param: jdwp_param.map(str::to_owned),
         custom_jvm_params,
-        forgeguard_disabled: draft.forgeguard_disabled,
     }))
 }
 
@@ -388,7 +383,6 @@ pub struct Snapshot {
     pub max_memory_mb: Option<i32>,
     pub jdwp_jvm_arg: Option<String>,
     pub custom_jvm_args: Vec<String>,
-    pub forgeguard_disabled: bool,
 }
 
 /// Kotlin `ModpackLaunchOptionsService.loadSnapshot`. Blocking. A missing file means no saved options, as for a pack that never had any.
@@ -420,7 +414,6 @@ fn snapshot_of(record: Record) -> Result<Snapshot> {
         max_memory_mb: record.max_memory_mb,
         jdwp_jvm_arg,
         custom_jvm_args: parse_jvm_params(&record.custom_jvm_params)?,
-        forgeguard_disabled: record.forgeguard_disabled,
     })
 }
 
@@ -442,7 +435,6 @@ mod tests {
             jdwp_enabled: value["jdwpEnabled"] == true,
             jdwp_param: text("jdwpParam", DEFAULT_JDWP_PARAM),
             custom_jvm_params: text("customJvmParams", ""),
-            forgeguard_disabled: value["forgeguardDisabled"] == true,
         }
     }
     fn temp_db() -> PathBuf {
@@ -468,6 +460,11 @@ mod tests {
         for case in cases["records"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let result = build_record("v1", &draft(&case["draft"]), 16384, |raw| Ok(raw.to_owned()));
+            if case["draft"]["forgeguardDisabled"] == true {
+                // A retired option alone must not create a settings row.
+                assert_eq!(result.unwrap(), None, "{name}");
+                continue;
+            }
             match (&case["error"], result) {
                 (Value::String(message), Err(error)) => assert_eq!(&error.to_string(), message, "{name}"),
                 (Value::String(message), Ok(record)) => panic!("{name}: expected {message}, got {record:?}"),
@@ -484,7 +481,6 @@ mod tests {
                     assert_eq!(record.jdwp_enabled, expected["jdwpEnabled"] == true, "{name}");
                     assert_eq!(record.jdwp_param.as_deref(), expected["jdwpParam"].as_str(), "{name}");
                     assert_eq!(record.custom_jvm_params, expected["customJvmParams"].as_str().unwrap(), "{name}");
-                    assert_eq!(record.forgeguard_disabled, expected["forgeguardDisabled"] == true, "{name}");
                 }
             }
         }
@@ -511,13 +507,12 @@ mod tests {
                 jdwp_enabled: true,
                 jdwp_param: "transport=dt_socket,server=y,suspend=n,address=*:5006".into(),
                 custom_jvm_params: "-Dexample=true\n-XX:+UseG1GC".into(),
-                forgeguard_disabled: true,
             }
         );
         assert_eq!(load(&db, "fixture_blank_jdwp").unwrap().draft.jdwp_param, DEFAULT_JDWP_PARAM);
         assert_eq!(load(&db, "absent").unwrap().draft, Draft::default());
 
-        let custom = Draft { forgeguard_disabled: true, custom_jvm_params: " -Da=1 \r\n\r\n-Db=2".into(), ..Draft::default() };
+        let custom = Draft { custom_jvm_params: " -Da=1 \r\n\r\n-Db=2".into(), ..Draft::default() };
         let sessions = crate::play::Sessions::default();
         let lease = sessions
             .reserve_pack_mutation(&["rust"], crate::play::MutationKind::Install)
@@ -583,7 +578,6 @@ mod tests {
             jdwp_enabled: jdwp,
             jdwp_param: param.map(str::to_owned),
             custom_jvm_params: jvm.into(),
-            forgeguard_disabled: false,
         };
         let s = snapshot_of(record(Some("C:/jdk/bin/java.exe"), Some(8192), true, Some(" transport=dt_socket "), "-Da=1\r\n\n-Db=2")).unwrap();
         assert_eq!(s.jdwp_jvm_arg.as_deref(), Some("-agentlib:jdwp=transport=dt_socket"));

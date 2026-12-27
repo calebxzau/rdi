@@ -58,7 +58,7 @@ def package(platform: str) -> None:
             "--license",
             "../../LICENSE",
             "--game-runtime",
-            "../game-runtime/build/game-runtime",
+            "target/game-runtime",
             "--out",
             str(standard),
         ],

@@ -1,4 +1,4 @@
-"""Package the host cdylib and its pinned third-party licenses for client/game-runtime."""
+"""Package the host cdylib and its pinned third-party licenses for rdi-release."""
 from pathlib import Path
 import os
 import subprocess

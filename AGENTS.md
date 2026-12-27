@@ -44,7 +44,7 @@ Check these instructions even when starting a task from the repository root.
 | --- | --- |
 | `client/launcher/` | Rust + Slint launcher. Add new launcher features here. |
 | `client/installer/` | Rust `rdi-installer.exe` embeds the launcher for fresh installs. |
-| `client/game-runtime/` | Run the standalone Gradle task `gameRuntime` here to export launcher runtime JARs. |
+| `client/launcher/crates/rdi-release/` | Run `cargo run --locked -p rdi-release -- runtime` from `client/launcher/` after building the platform media JAR. |
 | `client/` | Use its wrapper for shared Kotlin libraries, media tests and the player database. See `client/README.md` for tasks and archive recovery. |
 | `client/mc/`, `server/mc/` | Client and host mods. Each version/loader directory has its own `gradlew.bat`. |
 | `common/` | Shared models, DTOs, networking, parsers, utilities and Rust crates (`anvilrw-rs`, `session-resume-rs`). |

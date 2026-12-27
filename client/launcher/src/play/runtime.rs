@@ -1,4 +1,4 @@
-//! Game class path and the shared media library exported by client/game-runtime.
+//! Game class path and the shared media library exported by `rdi-release runtime`.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::io::Read;
@@ -18,7 +18,6 @@ struct Manifest {
     media_native: String,
     media_abi: u32,
     media_platform: String,
-    forgeguard: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -26,11 +25,9 @@ pub struct GameRuntime {
     pub zstd: Vec<PathBuf>,
     pub media_native: PathBuf,
     pub media_platform: String,
-    pub forgeguard: Option<PathBuf>,
 }
 
-/// Which runtimes a room game gets: `RdiRuntimeSelection` (GTNH has Kotlin through Forgelin),
-/// `needsForgeRuntime` (no Kotlin for Fabric) and `resolveMediaRuntime` (1.20.1 and 1.21.1 only).
+/// Extra libraries selected for each Minecraft version.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Selection {
     pub zstd: bool,
@@ -45,12 +42,12 @@ impl Selection {
 }
 
 /// `RDI_GAME_RUNTIME_DIR`, else `<install>/runtime/game-runtime` in the release layout, else the
-/// standalone Gradle output.
+/// development export.
 pub fn default_dir() -> PathBuf {
     crate::paths::choose(
         std::env::var_os("RDI_GAME_RUNTIME_DIR").map(PathBuf::from),
         crate::paths::runtime_dir().map(|dir| dir.join("game-runtime")),
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../game-runtime/build/game-runtime"),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("target/game-runtime"),
     )
 }
 
@@ -59,7 +56,7 @@ impl GameRuntime {
         let text = match std::fs::read_to_string(dir.join("manifest.json")) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracing::error!(dir = %dir.display(), "缺少游戏运行库；开发环境请在client/game-runtime运行 gradlew gameRuntime");
+                tracing::error!(dir = %dir.display(), "缺少游戏运行库；开发环境请在client/launcher运行 cargo run --locked -p rdi-release -- runtime");
                 bail!("{MISSING}");
             }
             Err(error) => return Err(error).context("读取游戏运行库清单失败"),
@@ -78,7 +75,6 @@ impl GameRuntime {
             zstd: all(&manifest.zstd)?,
             media_native: file(&manifest.media_native)?,
             media_platform: manifest.media_platform,
-            forgeguard: manifest.forgeguard.as_ref().map(file).transpose()?,
         })
     }
 
@@ -177,19 +173,15 @@ mod tests {
         zip.finish().unwrap();
     }
 
-    fn folder(entries: &[&str], forgeguard: bool) -> tempfile_dir::Dir {
+    fn folder(entries: &[&str]) -> tempfile_dir::Dir {
         let dir = tempfile_dir::Dir::new();
         let names: Vec<String> = entries.iter().map(|s| s.to_string()).collect();
         for name in &names {
             std::fs::write(dir.path().join(name), b"jar").unwrap();
         }
-        if forgeguard {
-            std::fs::write(dir.path().join("forgeguard.jar"), b"agent").unwrap();
-        }
         let manifest = serde_json::json!({
             "schema": 3, "mediaAbi": 2, "zstd": &names[0..1], "media": &names[1..2],
             "mediaNative": names[1], "mediaPlatform": "windows-x64",
-            "forgeguard": if forgeguard { serde_json::json!("forgeguard.jar") } else { serde_json::Value::Null },
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         dir
@@ -199,11 +191,20 @@ mod tests {
 
     #[test]
     fn manifest_gives_the_class_path_in_order() {
-        let dir = folder(&NAMES, true);
+        let dir = folder(&NAMES);
         let runtime = GameRuntime::load(dir.path()).unwrap();
         let names: Vec<String> = runtime.classpath_for(Selection { zstd: true, media: true }).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, NAMES[..1]);
-        assert_eq!(runtime.forgeguard.unwrap(), dir.path().join("forgeguard.jar"));
+    }
+
+    #[test]
+    fn ignores_retired_agent_in_legacy_manifest() {
+        let dir = folder(&NAMES);
+        let path = dir.path().join("manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["forgeguard"] = "forgeguard.jar".into();
+        std::fs::write(path, manifest.to_string()).unwrap();
+        assert_eq!(GameRuntime::load(dir.path()).unwrap().zstd, [dir.path().join(NAMES[0])]);
     }
 
     #[test]
@@ -217,7 +218,7 @@ mod tests {
         }
         let manifest = serde_json::json!({
             "schema": 3, "mediaAbi": 2, "zstd": &names[0..1], "media": &names[1..2],
-            "mediaNative": names[1], "mediaPlatform": "windows-x64", "forgeguard": null,
+            "mediaNative": names[1], "mediaPlatform": "windows-x64",
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         let runtime = GameRuntime::load(dir.path()).unwrap();
@@ -239,19 +240,18 @@ mod tests {
     fn missing_folder_file_or_schema_is_refused() {
         let empty = tempfile_dir::Dir::new();
         assert_eq!(GameRuntime::load(empty.path()).unwrap_err().to_string(), MISSING);
-        let dir = folder(&NAMES, false);
+        let dir = folder(&NAMES);
         std::fs::remove_file(dir.path().join(NAMES[1])).unwrap();
         assert_eq!(GameRuntime::load(dir.path()).unwrap_err().to_string(), "游戏运行库缺少文件: rdi-media-windows-x64.jar");
-        let dir = folder(&NAMES, false);
+        let dir = folder(&NAMES);
         let text = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap().replace("\"schema\":3", "\"schema\":1");
         std::fs::write(dir.path().join("manifest.json"), text).unwrap();
         assert!(GameRuntime::load(dir.path()).unwrap_err().to_string().contains("版本不匹配"));
-        assert!(GameRuntime::load(folder(&NAMES, false).path()).unwrap().forgeguard.is_none());
     }
 
     #[test]
     fn rejects_incompatible_abi() {
-        let dir = folder(&NAMES, false);
+        let dir = folder(&NAMES);
         let path = dir.path().join("manifest.json");
         let text = std::fs::read_to_string(&path).unwrap().replace(r#""mediaAbi":2"#, r#""mediaAbi":1"#);
         std::fs::write(path, text).unwrap();

@@ -208,11 +208,13 @@ class ReleaseTest(unittest.TestCase):
         commands = [args.args[-1] for args in call.call_args_list if args.args[0] == "pwsh.exe"]
         self.assertIn("target-feature=+crt-static", commands[0])
         self.assertIn("python native/package.py", commands[1])
-        self.assertIn(r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'", commands[2])
-        self.assertIn("RDI_INSTALLER_PACKAGE", commands[3])
-        self.assertIn(str(self.base / PACKAGE), commands[3])
+        self.assertFalse(any("gradlew" in command for command in commands))
+        runtime = next(args.args for args in call.call_args_list if args.args[1] == "runtime")
+        self.assertEqual(runtime[runtime.index("--cache") + 1], str(self.base / "cache/zstd"))
+        self.assertIn("RDI_INSTALLER_PACKAGE", commands[2])
+        self.assertIn(str(self.base / PACKAGE), commands[2])
         pack = next(args.args for args in call.call_args_list if args.args[1] == "pack")
-        self.assertIn("--game-runtime", pack)
+        self.assertEqual(pack[pack.index("--game-runtime") + 1], runtime[runtime.index("--out") + 1])
         self.assertIn("--license", pack)
         self.assertNotIn("--mod-catalog", pack)
 

@@ -98,7 +98,7 @@ fn legacy_versions_keep_existing_rows_and_supply_defaults() -> Result<()> {
         if old >= 4 {
             let row = crate::pack_options::snapshot_row(&file, "existing")?.unwrap();
             assert_eq!(row.max_memory_mb, Some(6144));
-            assert!(row.custom_jvm_params.is_empty() && !row.forgeguard_disabled);
+            assert!(row.custom_jvm_params.is_empty());
         }
         if old == 5 {
             assert!(crate::pack_options::snapshot_row(&file, "fixture_custom")?.is_some());

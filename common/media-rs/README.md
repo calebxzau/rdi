@@ -50,7 +50,7 @@ libavif 1.3.0使用dav1d 1.5.1解码。每次独立创建单线程解码器，�
 ## 分发和联调
 
 1. 在本目录执行上述构建及`python native/package.py`。输出`build/rdi-media-<平台>.jar`，包含平台库、依赖锁定清单和许可证。支持`windows-x64`、`linux-x64`、`macos-arm64`。Windows使用静态CRT。
-2. 在`client/game-runtime`执行`./gradlew.bat gameRuntime`。默认平台是Windows，其他平台传`-Prdi.targetPlatform=<平台>`。可用`-Prdi.media.jar=<文件路径>`指定同名平台包。该任务只导出Slint游戏运行库。
+2. 在`client/launcher`执行`cargo run --locked -p rdi-release -- runtime`，默认导出当前平台到`target/game-runtime`。其他平台或自定义媒体目录见[运行库导出说明](../../client/launcher/README.md#开发环境的游戏运行库)。
 3. Slint的运行库清单使用schema 3和媒体ABI 2。启动器从媒体包中提取指定平台的唯一库，缓存到`tools/rdi-media/<包SHA-256>/`。同一包使用文件锁，复用前校验库内容，损坏或缺失时重建。新版本使用独立目录，可与运行中的游戏共存。
 4. Forge和Fabric 1.20.1以及NeoForge 1.21.1的核心包包含Java与Kotlin适配层。Slint传入`-Drdi.media.path=<绝对路径>`，媒体包不进入游戏类路径。1.7.10不注入。开发运行默认加载本模块的`target/release`产物，可传`-Prdi.media.path=<文件路径>`覆盖。
 5. 在三个MC客户端目录分别执行`./gradlew.bat jar`，Fabric执行`./gradlew.bat remapJar`。回到本目录执行`python tests/packaged.py`，从导出的媒体包提取共享库，逐个用实际核心JAR运行JNI测试。需要与MC核心兼容的JDK。

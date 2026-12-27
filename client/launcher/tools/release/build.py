@@ -26,12 +26,14 @@ def windows(out, cache):
     source = REPO / "common/media-rs"
     media.ensure_jar(source, cache / "media", lambda: powershell(
         source, "python native/build.py && cargo build --locked --release && python native/package.py"))
-    powershell(APP.parent / "game-runtime", r".\gradlew.bat gameRuntime --no-daemon '-Prdi.targetPlatform=windows-x64'")
+    runtime = SHIP / "game-runtime"
+    run(TOOL, "runtime", "--platform", WIN, "--media-dir", win(REPO / "common/media-rs/build"),
+        "--cache", win(cache / "zstd"), "--out", win(runtime))
     run(TOOL, "pack", "--platform", WIN, "--cargo-toml", win(APP / "Cargo.toml"),
         "--launcher", win(SHIP / triple / "release/start.exe"),
         "--dxcompiler", win(APP / "third_party/dxc/x64/dxcompiler.dll"),
         "--dxc-license", win(APP / "third_party/dxc/LICENSE-LLVM.txt"),
-        "--license", win(REPO / "LICENSE"), "--game-runtime", win(APP.parent / "game-runtime/build/game-runtime"),
+        "--license", win(REPO / "LICENSE"), "--game-runtime", win(runtime),
         "--out", win(out / PACKAGE))
     powershell(APP.parent / "installer", f"$env:RDI_INSTALLER_PACKAGE={literal(out / PACKAGE)}; "
                f"cargo build --release --locked --target-dir {literal(SHIP / 'installer')}")

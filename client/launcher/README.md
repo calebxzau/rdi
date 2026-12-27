@@ -157,15 +157,12 @@ See `REPORT.md` for results and `PROGRESS.md` for the work log.
 
 ## 开发环境的游戏运行库
 
-在 `client/game-runtime` 运行当前平台对应的命令。先按[媒体库构建说明](../../common/media-rs/README.md)生成目标平台的`rdi-media-<平台>.jar`。此工程独立构建Forgeguard并打包Zstd和媒体库，要求JDK 25和Forgeguard使用的JDK 21工具链。默认目标平台为Windows x64。
+先按[媒体库构建说明](../../common/media-rs/README.md)生成目标平台的`rdi-media-<平台>.jar`。在`client/launcher`运行以下命令，默认选择当前平台。
 
 ```sh
-# Windows PowerShell
-.\gradlew.bat check gameRuntime "-Prdi.targetPlatform=windows-x64"
-# Linux x64
-bash ./gradlew check gameRuntime -Prdi.targetPlatform=linux-x64
-# macOS ARM64
-bash ./gradlew check gameRuntime -Prdi.targetPlatform=macos-arm64
+cargo run --locked -p rdi-release -- runtime
 ```
 
-开发版读取 `client/game-runtime/build/game-runtime`，可用 `RDI_GAME_RUNTIME_DIR` 指向另一份导出目录。切换平台会替换上一次的导出结果。发布包继续使用 `runtime/game-runtime`。
+可传`--platform windows-x64|linux-x64|macos-arm64`指定平台，`--media-dir`指定媒体JAR所在目录。发布工具用curl从Maven Central下载对应平台的zstd-jni，每次复用前校验固定的SHA-256。默认缓存目录为`target/zstd-cache`，可传`--cache`更改。导出前会检查媒体包中的动态库名称、大小和完整性。
+
+开发版读取`client/launcher/target/game-runtime`。自定义`--out`时将`RDI_GAME_RUNTIME_DIR`指向同一目录。只有清单列出的两个JAR参与打包。发布包继续使用 `runtime/game-runtime`。

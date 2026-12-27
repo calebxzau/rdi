@@ -1564,7 +1564,6 @@ impl PackUi {
             jdwp_enabled: d["jdwpEnabled"] == true,
             jdwp_param: text(d, "jdwpParam").into(),
             custom_jvm_params: text(d, "customJvmParams").into(),
-            forgeguard_disabled: d["forgeguardDisabled"] == true,
         });
         if v["navigateBack"] == true {
             ui.set_options_dirty(false);
@@ -1620,7 +1619,6 @@ fn to_ui(d: &Draft) -> OptionDraft {
         jdwp_enabled: d.jdwp_enabled,
         jdwp_param: d.jdwp_param.as_str().into(),
         custom_jvm_params: d.custom_jvm_params.as_str().into(),
-        forgeguard_disabled: d.forgeguard_disabled,
     }
 }
 fn from_ui(d: &OptionDraft) -> Draft {
@@ -1632,7 +1630,6 @@ fn from_ui(d: &OptionDraft) -> Draft {
         jdwp_enabled: d.jdwp_enabled,
         jdwp_param: d.jdwp_param.to_string(),
         custom_jvm_params: d.custom_jvm_params.to_string(),
-        forgeguard_disabled: d.forgeguard_disabled,
     }
 }
 /// Kotlin showed `cause.message`: the innermost reason, without the context chain.

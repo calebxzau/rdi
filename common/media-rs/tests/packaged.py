@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT.parents[1] / "client"
-RUNTIME = CLIENT / "game-runtime/build/game-runtime"
+RUNTIME = CLIENT / "launcher/target/game-runtime"
 
 
 def main():

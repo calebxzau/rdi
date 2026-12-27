@@ -66,11 +66,6 @@ jobs:
           key: launcher-release-${{ matrix.platform }}-${{ matrix.runner }}
           cache-bin: false
           cache-workspace-crates: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '25'
-      - uses: gradle/actions/setup-gradle@v4
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -87,7 +82,7 @@ jobs:
           echo "Newest glibc symbol $newest"
           test -n "$newest"
           test "$(printf '%s\n2.35\n' "$newest" | sort -V | tail -1)" = 2.35
-      # gameRuntime only consumes the platform JAR. Never reuse a partial key match.
+      # The runtime export only consumes the platform JAR. Never reuse a partial key match.
       - name: Cache rdi-media JAR
         id: media
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -101,8 +96,7 @@ jobs:
       - uses: ./.github/actions/build-media
         if: steps.media.outputs.cache-hit != 'true'
       - name: Export game libraries for this runner
-        working-directory: client/game-runtime
-        run: bash ./gradlew check gameRuntime --no-daemon "-Prdi.targetPlatform=$PLATFORM"
+        run: cargo run --locked --release -p rdi-release -- runtime --platform "${{ matrix.platform }}"
       - name: Package and check the extracted launcher
         run: |
           python3 ../../.github/scripts/package-launcher.py "$PLATFORM"

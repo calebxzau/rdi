@@ -72,10 +72,10 @@ struct RuntimeManifest {
 }
 
 /// The schema `play/runtime.rs` accepts.
-const RUNTIME_SCHEMA: u32 = 3;
+pub(crate) const RUNTIME_SCHEMA: u32 = 3;
 
 /// Every file of the package with its slot, sorted by path. Only jars the runtime manifest names
-/// are taken, so stale jars in the Gradle output stay out.
+/// are taken, so stale jars in the export stay out.
 pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
     let platform = inputs.platform;
     let mut items = vec![
@@ -102,7 +102,6 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
     validate_runtime_manifest(platform, &manifest, false)?;
 
     let mut jars: Vec<&String> = manifest.zstd.iter().chain(&manifest.media).collect();
-    jars.extend(manifest.forgeguard.as_ref());
     jars.sort();
     jars.dedup();
     let mut renamed = BTreeMap::new();
@@ -116,8 +115,6 @@ pub fn plan(inputs: &Inputs) -> Result<Vec<Item>> {
         let relative = game_runtime_jar_path(&sha1_file(&source)?, name)?;
         let slot = if *name == manifest.media_native {
             "rdi-media".to_owned()
-        } else if Some(name) == manifest.forgeguard.as_ref() {
-            "forgeguard".to_owned()
         } else {
             jar_slot(name)
         };
@@ -170,8 +167,6 @@ fn validate_runtime_manifest(platform: Platform, manifest: &RuntimeManifest, rew
     for jar in &manifest.zstd {
         ensure!(jar.ends_with(&zstd_suffix), "zstd运行库({jar})不匹配{platform}({zstd_suffix})");
     }
-    let forgeguard = manifest.forgeguard.as_deref().context("游戏运行库清单缺少forgeguard")?;
-    ensure!(!forgeguard.is_empty(), "游戏运行库清单forgeguard为空");
     if rewritten {
         for jar in manifest.zstd.iter().chain(&manifest.media).chain(std::iter::once(&manifest.media_native)).chain(manifest.forgeguard.iter()) {
             let mut parts = jar.split('/');
@@ -268,7 +263,7 @@ fn item(path: &str, slot: &str, source: &Path) -> Item {
     Item { path: path.to_owned(), slot: slot.to_owned(), source: Source::File(source.to_path_buf()) }
 }
 
-/// The Gradle manifest with every jar name replaced by its `<sha1 folder>/<name>` path. Other
+/// The runtime manifest with every jar name replaced by its `<sha1 folder>/<name>` path. Other
 /// fields, such as `mediaPlatform`, stay as they are.
 fn rename_runtime_jars(manifest: &str, renamed: &BTreeMap<String, String>) -> Result<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_str(manifest)?;
@@ -283,9 +278,8 @@ fn rename_runtime_jars(manifest: &str, renamed: &BTreeMap<String, String>) -> Re
         }
     }
     rename(&mut value["mediaNative"])?;
-    if !value["forgeguard"].is_null() {
-        rename(&mut value["forgeguard"])?;
-    }
+    // Older development exports may still name the retired agent.
+    value.as_object_mut().context("游戏运行库清单格式无效")?.remove("forgeguard");
     Ok(serde_json::to_vec(&value)?)
 }
 
@@ -635,7 +629,7 @@ mod tests {
         let media = platform.media_platform();
         let zstd = platform.zstd_classifier();
         format!(
-            r#"{{"schema":3,"mediaAbi":2,"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["rdi-media-{media}.jar"],"mediaNative":"rdi-media-{media}.jar","mediaPlatform":"{media}","forgeguard":"forgeguard.jar"}}"#
+            r#"{{"schema":3,"mediaAbi":2,"zstd":["zstd-jni-1.5.7-23-{zstd}.jar"],"media":["rdi-media-{media}.jar"],"mediaNative":"rdi-media-{media}.jar","mediaPlatform":"{media}"}}"#
         )
     }
 
@@ -676,7 +670,7 @@ mod tests {
         let manifest_json = runtime_manifest(platform);
         write("game-runtime/manifest.json", manifest_json.as_bytes());
         let manifest: RuntimeManifest = serde_json::from_str(&manifest_json).unwrap();
-        for jar in manifest.zstd.iter().chain(&manifest.media).chain(manifest.forgeguard.as_ref()) {
+        for jar in manifest.zstd.iter().chain(&manifest.media) {
             write(&format!("game-runtime/{jar}"), jar.as_bytes());
         }
         write("game-runtime/stale-0.1.jar", b"not in the manifest");
@@ -700,7 +694,6 @@ mod tests {
         assert_eq!(jar_slot("kotlin-stdlib-2.4.21.jar"), "kotlin-stdlib");
         assert_eq!(jar_slot("kotlinx-coroutines-core-jvm-1.11.0.jar"), "kotlinx-coroutines-core-jvm");
         assert_eq!(jar_slot("zstd-jni-1.5.7-23-win_amd64.jar"), "zstd-jni");
-        assert_eq!(jar_slot("forgeguard.jar"), "forgeguard");
     }
 
     #[test]
@@ -710,11 +703,11 @@ mod tests {
         let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("stale")));
-        assert_eq!(items.len(), 5 + 3);
+        assert_eq!(items.len(), 5 + 2);
         let slot = |path: &str| items.iter().find(|i| i.path.ends_with(path)).unwrap().slot.as_str();
         assert_eq!(slot("start.exe"), "launcher");
         assert_eq!(slot("/rdi-media-windows-x64.jar"), "rdi-media");
-        assert_eq!(slot("/forgeguard.jar"), "forgeguard");
+        assert_eq!(slot("/zstd-jni-1.5.7-23-win_amd64.jar"), "zstd-jni");
     }
 
     #[test]
@@ -741,12 +734,28 @@ mod tests {
     }
 
     #[test]
+    fn repacking_a_legacy_export_omits_the_agent_and_its_manifest_entry() {
+        let dir = TempDir::new("retired-agent");
+        let inputs = fixture(&dir.0);
+        let path = inputs.game_runtime.join("manifest.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old["forgeguard"] = "forgeguard.jar".into();
+        std::fs::write(path, old.to_string()).unwrap();
+        std::fs::write(inputs.game_runtime.join("forgeguard.jar"), b"legacy").unwrap();
+        let items = plan(&inputs).unwrap();
+        assert!(!items.iter().any(|i| i.path.ends_with("forgeguard.jar")));
+        let manifest = items.iter().find(|i| i.path == GAME_RUNTIME_MANIFEST_PATH).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&manifest.source.read().unwrap()).unwrap();
+        assert!(value.get("forgeguard").is_none());
+    }
+
+    #[test]
     fn plan_refuses_a_missing_jar() {
         let dir = TempDir::new("missing");
         let inputs = fixture(&dir.0);
-        std::fs::remove_file(inputs.game_runtime.join("forgeguard.jar")).unwrap();
+        std::fs::remove_file(inputs.game_runtime.join("rdi-media-windows-x64.jar")).unwrap();
         let error = plan(&inputs).unwrap_err();
-        assert!(format!("{error:#}").contains("forgeguard.jar"), "{error:#}");
+        assert!(format!("{error:#}").contains("rdi-media-windows-x64.jar"), "{error:#}");
     }
 
     #[test]
@@ -889,8 +898,8 @@ mod tests {
         let dir = TempDir::new("required-files");
         let inputs = fixture(&dir.0);
         let items = plan(&inputs).unwrap();
-        let forgeguard = items.iter().find(|item| item.slot == "forgeguard").unwrap();
-        for missing in [LICENSE_PATH, GAME_RUNTIME_MANIFEST_PATH, &forgeguard.path] {
+        let zstd = items.iter().find(|item| item.slot == "zstd-jni").unwrap();
+        for missing in [LICENSE_PATH, GAME_RUNTIME_MANIFEST_PATH, &zstd.path] {
             let incomplete: Vec<_> = items.iter().filter(|item| item.path != missing).cloned().collect();
             let out = dir.0.join("client.tar.zst");
             write_package(&incomplete, inputs.platform, &inputs.version, &out).unwrap();

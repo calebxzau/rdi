@@ -852,12 +852,11 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     put(&install, "runtime/LICENSE.txt", b"GPLv3");
     put(&install, &format!("runtime/game-runtime/0000000006/zstd-{zstd}.jar"), b"zstd");
     put(&install, &format!("runtime/game-runtime/0000000008/rdi-media-{media}.jar"), b"ff");
-    put(&install, "runtime/game-runtime/0000000009/fg.jar", b"fg");
 
     let staged_manifest = install.staging().join("staged-manifest.json");
     std::fs::create_dir_all(install.staging()).unwrap();
     let manifest_json = format!(
-        r#"{{"schema":3,"mediaAbi":2,"media":["0000000008/rdi-media-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/rdi-media-{media}.jar","mediaPlatform":"{media}","forgeguard":"0000000009/fg.jar"}}"#
+        r#"{{"schema":3,"mediaAbi":2,"media":["0000000008/rdi-media-{media}.jar"],"zstd":["0000000006/zstd-{zstd}.jar"],"mediaNative":"0000000008/rdi-media-{media}.jar","mediaPlatform":"{media}"}}"#
     );
     std::fs::write(&staged_manifest, &manifest_json).unwrap();
 
@@ -867,7 +866,6 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     for rel in [
         &format!("0000000006/zstd-{zstd}.jar"),
         &format!("0000000008/rdi-media-{media}.jar"),
-        "0000000009/fg.jar",
     ] {
         let key = format!("runtime/game-runtime/{rel}");
         files.insert(key.clone(), install.root.join(&key));
@@ -888,7 +886,7 @@ fn self_check_plan_validates_combined_staged_and_installed_view() {
     assert!(super::verify_installed_runtime(Platform::LinuxX64, &install.runtime()).is_err());
     assert!(super::verify_self_check_plan(Platform::LinuxX64, &check_plan).is_err());
     put(&install, "runtime/LICENSE.txt", b"GPLv3");
-    std::fs::remove_file(install.runtime().join("game-runtime/0000000009/fg.jar")).unwrap();
+    std::fs::remove_file(install.runtime().join(format!("game-runtime/0000000006/zstd-{zstd}.jar"))).unwrap();
     assert!(super::verify_installed_runtime(Platform::LinuxX64, &install.runtime()).is_err());
     assert!(super::verify_self_check_plan(Platform::LinuxX64, &check_plan).is_err());
 }

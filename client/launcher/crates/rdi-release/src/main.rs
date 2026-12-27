@@ -8,6 +8,7 @@ mod core;
 mod installer;
 mod pack;
 mod publish;
+mod runtime;
 
 use anyhow::{Context, Result, bail, ensure};
 use rdi_update_format::Platform;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 const USAGE: &str = "rdi-release pack [--platform <windows-x64|linux-x64|macos-arm64>] --cargo-toml <launcher Cargo.toml> --launcher <bin> \
 [--dxcompiler <dll> --dxc-license <txt>] --license <txt> --game-runtime <dir> \
 --out <client.tar.zst>
+       rdi-release runtime [--platform <id>] [--media-dir <dir>] [--cache <dir>] [--out <dir>]
        rdi-release prepare --package <client.tar.zst> [--installer <exe>] --platform <id> --version <version> --mirror <dir> --out <dir>
        rdi-release publish --prepared <dir> --platform <id> --version <version> --mirror <dir> [--updater <dir>]
        rdi-release publish --package <client.tar.zst> --mirror <client-libs/launcher> \
@@ -34,6 +36,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some("receive") => run_server("receive", args),
         Some(command @ ("deploy" | "rollback" | "cleanup")) => run_server(command, args),
+        Some("runtime") => run_runtime(args),
         Some("pack") => run_pack(args),
         Some("prepare") => run_prepare(args),
         Some("publish") => run_publish(args),
@@ -78,6 +81,19 @@ fn run_server(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     };
     options.finish()?;
     request.run(dry)
+}
+
+fn run_runtime(args: impl Iterator<Item = String>) -> Result<()> {
+    let mut options = Options::parse(args)?;
+    let platform = match options.take_optional_str("--platform") {
+        Some(id) => Platform::parse(&id)?,
+        None => Platform::current().context("请指定--platform")?,
+    };
+    let media = options.take_optional("--media-dir").unwrap_or_else(|| "../../common/media-rs/build".into());
+    let cache = options.take_optional("--cache").unwrap_or_else(|| "target/zstd-cache".into());
+    let out = options.take_optional("--out").unwrap_or_else(|| "target/game-runtime".into());
+    options.finish()?;
+    runtime::export(platform, &media, &cache, &out)
 }
 
 fn run_pack(args: impl Iterator<Item = String>) -> Result<()> {
