@@ -205,7 +205,7 @@ async fn repair(deps: &Deps, broken: Vec<(String, Object)>, cancel: &Cancellatio
     for (path, object) in broken {
         let (deps, cancel, semaphore) = (deps.clone(), cancel.clone(), semaphore.clone());
         let (done, failed, done_bytes) = (done.clone(), failed.clone(), done_bytes.clone());
-        set.spawn(async move {
+        set.spawn(crate::tasks::mods::inherit(async move {
             let _permit = semaphore.acquire().await;
             let hash = object.hash.to_ascii_lowercase();
             let official = format!("https://resources.download.minecraft.net/{}/{hash}", &hash[..2]);
@@ -238,7 +238,7 @@ async fn repair(deps: &Deps, broken: Vec<(String, Object)>, cancel: &Cancellatio
             }
             done.fetch_add(1, Ordering::Relaxed);
             Ok(())
-        });
+        }));
     }
     let mut last = std::time::Instant::now();
     while let Some(joined) = set.join_next().await {

@@ -2,6 +2,15 @@ use crate::Platform;
 use anyhow::{Context, Result, ensure};
 use std::fmt::Write;
 
+/// Shared application key distributed with the launcher. Mark the HTTP header sensitive.
+pub fn curseforge_api_key() -> &'static [u8] {
+    &[
+        36u8, 50, 97, 36, 49, 48, 36, 55, 87, 87, 86, 49, 87, 69, 76, 99, 119, 88, 56, 88, 112, 55,
+        100, 54, 56, 77, 72, 115, 46, 53, 103, 114, 84, 121, 90, 86, 97, 54, 83, 121, 110, 121,
+        101, 83, 121, 77, 104, 49, 114, 115, 69, 56, 57, 110, 73, 97, 48, 57, 122, 79,
+    ]
+}
+
 impl Platform {
     /// Direct file hosts. GitHub asset redirects are checked separately by dm-master.
     pub fn allows_download_host(self, host: &str) -> bool {

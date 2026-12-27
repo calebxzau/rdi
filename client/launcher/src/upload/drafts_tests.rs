@@ -205,6 +205,43 @@ fn same_name_targets() -> FakeServer {
 }
 
 #[tokio::test]
+async fn switching_a_v2_draft_to_an_existing_v1_pack_restores_side_rules() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-v2-to-v1");
+    let drafts = Drafts::new(dir.join("root"));
+    let cf = serde_json::from_value(json!({
+        "slug":"cf-mod", "platform":"cf", "projectId":"42", "fileId":"101", "hash":"101", "side":"UNKNOWN"
+    }))?;
+    let mut pack = loaded("neoforge", vec![cf, mr("structures", 2, Side::Server), mr("modern-ui", 3, Side::Both)], false);
+    pack.summary.mc_version = "V211".into();
+    let id = drafts.insert_read(pack, &dir.join("cache"));
+    drafts.with(&id, |draft| {
+        draft.v2 = Some(super::v2::State::new(rdi_modpack::Target::NewPack {
+            name: draft.summary.name.clone(),
+            visibility: rdi_modpack::Visibility::Listed,
+        }));
+        draft.form.version = "1.1".into();
+        let before = draft.mods_for_edit()?;
+        draft.replace_mods(&before, before[..2].to_vec())?;
+        Ok(())
+    })?;
+    let server = FakeServer::new(vec![
+        (format!("/modpack/{UPLOAD_A}/detail"), json!({
+            "name":"existing", "mcVer":"V211", "modloader":"neoforge", "canUploadVersion":true, "categories":["TECH"]
+        })),
+        ("/modpack/preflight".into(), serde_json::Value::Null),
+    ]);
+    drafts.edit_form(&id, &server.client(), FormChange::default(), TargetChange::Update(UPLOAD_A.into())).await?;
+    drafts.with(&id, |draft| {
+        assert!(draft.v2.is_none());
+        assert_eq!(draft.mods_for_edit()?[0].side, Side::Both);
+        draft.undo()?;
+        let sides: Vec<_> = draft.mods_for_edit()?.iter().map(|m| m.side).collect();
+        assert_eq!(sides, [Side::Both, Side::Server, Side::Client]);
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn target_switch_preserves_content_and_checkpoints_the_first_publication_form() -> anyhow::Result<()> {
     use super::testrun::{Status, Target, run_mods, signature};
     let dir = TestDir::new("upload-target-restore");

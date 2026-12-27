@@ -85,7 +85,10 @@ async fn install(game: &mut Instance, host: Option<Uuid>, revision: Revision) ->
     let api = game.account()?;
     let m = modpack_v2::manifest(&api, revision, host).await?;
     let stage = game.cwd.join("live-stage");
-    modpack_v2::stage_with_source(&api, &m, &stage, host, &Cancellation::default(), None).await?;
+    let task = crate::tasks::Manager::default()
+        .begin("安装".into(), "live".into())
+        .unwrap();
+    modpack_v2::stage_with_source(&api, &m, &stage, host, &task, None).await?;
     let path =
         modpack_v2::install::install(&game.cwd.join("instances"), &m, &stage, host.is_some(), &[])?;
     ensure!(fs::read(path.join(FILE))? == b"first");

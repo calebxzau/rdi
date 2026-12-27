@@ -1,7 +1,7 @@
 use super::maps::Scan;
 use crate::digests::{Algorithm, hash};
-use crate::pack_install::{Deps, extras, mods::Side};
-use crate::tasks::Cancellation;
+use crate::pack_install::{Deps, extras, mods};
+use crate::tasks::{self, Cancellation, mods::Batch};
 use anyhow::{Context, Result, ensure};
 use rdi_modpack::{Content, FileEntry, Item, Kind, Platform, Policy};
 use rdi_modpack_archive::zip_profile::{self, Normalization};
@@ -14,8 +14,7 @@ pub struct Input {
     pub root: PathBuf,
     pub source: PathBuf,
     pub work: PathBuf,
-    pub mods: Vec<crate::pack_install::mods::Mod>,
-    pub extras: Vec<extras::Content>,
+    items: Vec<Item>,
     pub matched_extras: Vec<super::super::reader::EmbeddedExtra>,
     pub state: super::State,
     pub metadata: Option<rdi_modpack::PackInfo>,
@@ -61,8 +60,7 @@ impl Input {
             root: pack.loaded.source_dir.clone(),
             source: draft.path.clone(),
             work: draft.work_dir.clone(),
-            mods: pack.mods.clone(),
-            extras: pack.loaded.extras.clone(),
+            items: Self::platform_items(&pack.mods, &pack.loaded.extras)?,
             matched_extras: pack.loaded.embedded_extras.clone(),
             state,
             metadata,
@@ -70,12 +68,13 @@ impl Input {
         })
     }
 
-    fn items(&self, deps: &Deps, cancel: &Cancellation) -> Result<Vec<Item>> {
+    // Test and publish consume the same side-free list, including world generation mods.
+    pub(super) fn platform_items(
+        mods: &[mods::Mod],
+        extras: &[extras::Content],
+    ) -> Result<Vec<Item>> {
         let mut items = Vec::new();
-        for m in &self.mods {
-            if m.side == Side::Server || m.client_override_replaced {
-                continue;
-            }
+        for m in mods::v2_mods(mods) {
             items.push(Item {
                 platform: platform(&m.platform)?,
                 kind: Kind::Mod,
@@ -88,10 +87,7 @@ impl Input {
                 target_path: format!("mods/{}", m.file_name()),
             });
         }
-        for extra in &self.extras {
-            if extra.side == extras::Side::Server {
-                continue;
-            }
+        for extra in extras {
             let platform = match extra.platform {
                 extras::Platform::CurseForge => Platform::CurseForge,
                 extras::Platform::Modrinth => Platform::Modrinth,
@@ -115,6 +111,13 @@ impl Input {
                 target_path: extra.target()?,
             });
         }
+        Ok(items)
+    }
+
+    fn items(&self, deps: &Deps, ctx: &tasks::Context) -> Result<Vec<Item>> {
+        let cancel = &ctx.cancel;
+        let mut items = self.items.clone();
+        ctx.report_progress(format!("检查{}个平台文件的本地缓存", items.len()), None);
         let mut missing = Vec::new();
         for item in &mut items {
             cancel.check()?;
@@ -143,7 +146,12 @@ impl Input {
                 .iter()
                 .map(|(key, _)| key.clone())
                 .collect::<Vec<_>>();
-            let files = deps.runtime.block_on(deps.catalog.get_files(&refs))?.value;
+            let batch = Batch::new(0);
+            batch.phase(format!("查询{}个平台文件的资料", refs.len()));
+            let files = deps
+                .runtime
+                .block_on(batch.watch_files(ctx, deps.catalog.get_files(&refs)))?
+                .value;
             for (key, item) in missing {
                 let file = files.get(&key).context("缺少平台文件资料")?;
                 ensure!(
@@ -160,12 +168,15 @@ impl Input {
         Ok(items)
     }
 
-    pub fn build(&self, deps: &Deps, cancel: &Cancellation) -> Result<Prepared> {
+    pub fn build(&self, deps: &Deps, ctx: &tasks::Context) -> Result<Prepared> {
+        let cancel = &ctx.cancel;
+        ctx.report_progress("校验原始整合包", None);
         let original = super::maps::source_hash(&self.source, cancel)?;
         ensure!(
             self.state.source_hash.as_ref() == Some(&original),
             "原始整合包已改变，请使用新文件重新建草稿和判别地图"
         );
+        ctx.report_progress("复核地图和覆盖文件", None);
         let scan = Scan::run(&self.id, &self.root, cancel)?;
         let (worlds, mut files) = scan.select(&self.state.maps)?;
         // Recognised resource and shader packs remain in the private draft for
@@ -192,11 +203,18 @@ impl Input {
         );
         let mut stage = Prepared::new(&self.work)?;
         let mut overlays = Vec::new();
+        let total = files.len();
+        let mut last = std::time::Instant::now();
+        ctx.report_progress(format!("准备覆盖文件 0/{total}"), None);
         for (path, file) in files {
             cancel.check()?;
             rdi_modpack::validate_path(path)?;
             let entry = stage.overlay(path, file, cancel)?;
             overlays.push(entry);
+            if last.elapsed().as_secs() >= 1 {
+                ctx.report_progress(format!("准备覆盖文件 {}/{total}", overlays.len()), None);
+                last = std::time::Instant::now();
+            }
         }
         let loader = crate::mc_install::meta::loader("1.21.1", "neoforge")?;
         let loader_version = loader
@@ -212,7 +230,7 @@ impl Input {
                 mc_version: "1.21.1".into(),
                 loader: "neoforge".into(),
                 loader_version: loader_version.into(),
-                items: self.items(deps, cancel)?,
+                items: self.items(deps, ctx)?,
                 files: overlays,
             },
         };

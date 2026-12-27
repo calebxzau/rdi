@@ -1,6 +1,6 @@
 use super::stage::Input;
 use crate::api::Client;
-use crate::tasks::Context;
+use crate::tasks::{Context, mods::Batch};
 use crate::upload::{
     drafts::Drafts,
     tester::{self, Needs, Proc, Tests},
@@ -95,12 +95,14 @@ fn run_test(
 ) -> Result<TestResult> {
     let deps = &needs.room.install;
     let cancel = &ctx.cancel;
-    let say = |line: String| ctx.progress(line, None);
+    ctx.step(0);
+    ctx.progress("清理上次测试的隔离实例", None);
     tests.clear_dirs(SLOT);
     tests.set_phase(SLOT, run, "singleplayer_prepare");
-    let stage = input.build(deps, cancel)?;
+    let stage = input.build(deps, ctx)?;
     let draft = stage.draft.as_ref().context("缺少安装清单")?;
     let test_key = draft.test_key()?;
+    ctx.report_progress("核对目标版本和发布额度", None);
     let target_check = deps.runtime.block_on(crate::modpack_v2::check_target(
         api,
         &draft.target,
@@ -134,23 +136,42 @@ fn run_test(
         std::fs::rename(&stage.game, &path)?;
         Ok(path)
     })?;
-    deps.runtime.block_on(crate::modpack_v2::platform_files(
-        api,
-        &draft.content.items,
-        &game,
-        cancel,
-    ))?;
-    let progress = |_: crate::download::Progress| {};
+    let items = &draft.content.items;
+    if !items.is_empty() {
+        let batch = Batch::new(items.len());
+        batch.phase("校验平台文件");
+        let work = crate::modpack_v2::platform_files(api, items, &game, cancel, &batch);
+        deps.runtime.block_on(batch.watch_files(ctx, work))?;
+    }
+    // Platform files may be hard links to dlc. Only replace files in this test instance.
+    let stripped = crate::modpack_v2::zstd_jni::prepare_test(&game, cancel, &|line| {
+        ctx.report_progress(line, None)
+    })?;
+    if stripped > 0 {
+        ctx.event(format!(
+            "已移除{stripped}个测试Mod中重复的zstd-jni，使用RDI运行库"
+        ));
+    }
+    let core = Batch::new(0);
+    core.phase("检查RDI核心版本");
+    let progress = |p: crate::download::Progress| {
+        use crate::packs::human_file_size as size;
+        let total = p.total.map(|t| format!("/{}", size(t))).unwrap_or_default();
+        core.phase(format!("准备RDI核心 {}{total}", size(p.bytes)));
+    };
     let slug = crate::play::core::slug("1.21.1", "neoforge");
-    deps.runtime.block_on(crate::play::core::prepare(
-        &deps.server,
-        &deps.store,
-        &game.join("mods"),
-        &slug,
-        cancel,
-        &|| false,
-        &say,
-        &progress,
+    deps.runtime.block_on(core.watch_files(
+        ctx,
+        crate::play::core::prepare(
+            &deps.server,
+            &deps.store,
+            &game.join("mods"),
+            &slug,
+            cancel,
+            &|| false,
+            &|line| core.phase(line),
+            &progress,
+        ),
     ))?;
     let token = Uuid::now_v7();
     let mut args = Vec::new();
@@ -166,7 +187,16 @@ fn run_test(
     }
     let install = tester::install_deps(&needs.room)?;
     let command = tester::game_command(
-        needs, &install, &game, cancel, &say, &jvm, "1.21.1", "neoforge", &args,
+        needs,
+        &install,
+        &game,
+        cancel,
+        &|line| ctx.report_progress(line, None),
+        &jvm,
+        "1.21.1",
+        "neoforge",
+        &args,
+        Some(ctx),
     )?;
     tests.check(SLOT, run, cancel)?;
     tests.set_phase(SLOT, run, "singleplayer_loading");

@@ -15,8 +15,13 @@ pub(crate) mod catalog;
 pub(crate) mod install;
 mod platforms;
 mod staging;
+pub(crate) mod zstd_jni;
 pub(crate) use platforms::platform_files;
 pub(crate) use staging::{install_new_staged, install_online, stage_with_source};
+
+pub(crate) fn dm_task(r: Revision) -> String {
+    format!("dm-modpack-v2-{}-{}", r.version_id, r.rev_id)
+}
 
 async fn post<T: serde::de::DeserializeOwned>(
     api: &Client,

@@ -78,6 +78,7 @@ pub async fn analyze(context: &Context, a: &Value) -> Result<Value> {
         if let crate::upload::drafts::Phase::Reading { task, .. } = &d.phase {
             return Ok(json!({"draft_id":id,"task_id":task}));
         }
+        d.check_read_failure()?;
         if let Some(report) = &d.analysis {
             if report["source"] == "v2" {
                 let (offset, limit) = page(a)?;
@@ -107,10 +108,12 @@ pub async fn refresh(context: &Context, a: &Value) -> Result<Value> {
 
 // Keep all rows until rendering has computed the counts and resolved duplicate slugs.
 pub fn filter(v: &mut Value, a: &Value) -> Result<()> {
-    let Some(rows) = v["mods"].as_array() else {
+    let Some(filter) = a["mods"].as_str().and_then(ModFilter::parse) else {
         return Ok(());
     };
-    let Some(filter) = a["mods"].as_str().and_then(ModFilter::parse) else {
+    ensure!(v["source"] != "v2" || matches!(filter, ModFilter::All | ModFilter::MissingJar),
+        "V2不区分Mod运行端，请使用mods=all或missing_jar");
+    let Some(rows) = v["mods"].as_array() else {
         return Ok(());
     };
     let q = optional_string(a, "query")?
@@ -188,7 +191,7 @@ mod tests {
     }
 }
 
-pub(super) const EMBEDDED_SIDE_HINT: &str = "If mod_sides cannot target an embedded JAR in mods/ or overrides/mods/, check logs and dependencies first. \
+pub(super) const EMBEDDED_SIDE_HINT: &str = "V1 only. If mod_sides cannot target an embedded JAR in mods/ or overrides/mods/, check logs and dependencies first. \
 Only for a confirmed client-only JAR, use modpack_upload_draft_exec with read_only=false to move it into client-overrides/mods/ in the same draft, keeping one copy. No separate server pack is needed. \
 The literal filename prefix 'C$$_' excludes a JAR from the host but local join tests also skip it on the client. Use the unprefixed filename in client-overrides/mods/. \
 Refresh preflight, rerun the join test and verify the mod loads on the client and is absent from the host.";

@@ -108,6 +108,15 @@ pub struct Resolution {
     pub extras: Vec<Content>,
 }
 
+/// The shared draft can switch targets. Keep native platform hints for V1, but only
+/// V1 needs cross-platform lookups to fill missing side declarations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SidePolicy {
+    V1,
+    V1Fabric,
+    V2,
+}
+
 /// `normalizeManifestPath`.
 pub fn normalize_path(raw: &str) -> Result<String> {
     let original = raw.replace('\\', "/");
@@ -281,6 +290,9 @@ pub fn resolve(files: &[IndexFile], lookups: &Lookups, fabric: bool) -> Result<R
         if kind == Kind::Mod {
             let side = declared_cf_side(entry, file, fabric)
                 .or_else(|| {
+                    if lookups.mr_by_slug.is_empty() {
+                        return None;
+                    }
                     let counterpart = slug_map::counterpart(Platform::CurseForge, slug)?;
                     lookups
                         .mr_by_slug
@@ -321,7 +333,7 @@ pub fn resolve(files: &[IndexFile], lookups: &Lookups, fabric: bool) -> Result<R
 }
 
 /// `loadParsedModpack` after the manifest checks: asks the platforms, then `resolve`.
-pub async fn modrinth(platforms: &Platforms, files: &[IndexFile], fabric: bool) -> Result<Resolution> {
+pub async fn modrinth(platforms: &Platforms, files: &[IndexFile], policy: SidePolicy) -> Result<Resolution> {
     let mut supported = Vec::new();
     for (index, entry) in files.iter().enumerate() {
         let path = normalize_path(&entry.path)?;
@@ -372,9 +384,10 @@ pub async fn modrinth(platforms: &Platforms, files: &[IndexFile], fabric: bool) 
         let file = cf_files.get(&id).ok_or_else(|| unresolved(&entry.path))?;
         ensure!(file.sha1() == sha1, "客户端文件SHA-1不匹配: {} (file {})", entry.path, file.id);
         let project = cf_projects.get(&file.mod_id).ok_or_else(|| unresolved(&entry.path))?;
-        if kind == Kind::Mod
+        if policy != SidePolicy::V2
+            && kind == Kind::Mod
             && project.class_id == Some(CfMod::CLASS_MOD)
-            && declared_cf_side(entry, file, fabric).is_none()
+            && declared_cf_side(entry, file, policy == SidePolicy::V1Fabric).is_none()
             && let Some(counterpart) = slug_map::counterpart(Platform::CurseForge, &project.slug)
         {
             candidates.insert(counterpart);
@@ -396,16 +409,11 @@ pub async fn modrinth(platforms: &Platforms, files: &[IndexFile], fabric: bool) 
             tracing::warn!(error = %format!("{error:#}"), "查询Modrinth对应项目的端声明失败");
         }
     }
-    resolve(files, &lookups, fabric)
+    resolve(files, &lookups, policy == SidePolicy::V1Fabric)
 }
 
-/// `mapManifestEntriesToMods`: entries whose project is not a mod, or whose file is unknown, are
-/// left out.
-pub async fn curse_forge_mods(platforms: &Platforms, files: &[CfManifestFile]) -> Result<Vec<Mod>> {
-    let project_ids: Vec<i64> = files.iter().map(|f| f.project_id).collect();
-    let file_ids: Vec<i64> = files.iter().map(|f| f.file_id).collect();
-    let projects: BTreeMap<i64, CfMod> = platforms.cf_mods(&project_ids, true).await?.into_iter().map(|m| (m.id, m)).collect();
-    let infos: BTreeMap<i64, CfFile> = platforms.cf_files(&file_ids).await?.into_iter().map(|f| (f.id, f)).collect();
+/// V1 supplements missing CurseForge side declarations using the exact same file on Modrinth.
+async fn mr_sides(platforms: &Platforms, infos: &BTreeMap<i64, CfFile>) -> Result<BTreeMap<String, Side>> {
     let mut hashes: Vec<String> = Vec::new();
     for info in infos.values() {
         let sha1 = info.sha1();
@@ -420,7 +428,18 @@ pub async fn curse_forge_mods(platforms: &Platforms, files: &[CfManifestFile]) -
             mr_ids.push(version.project_id.clone());
         }
     }
-    let mr_projects: BTreeMap<String, MrProject> = platforms.mr_projects(&mr_ids).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let sides: BTreeMap<_, _> = platforms.mr_projects(&mr_ids).await?.into_iter().map(|p| (p.id.clone(), p.side())).collect();
+    Ok(versions.into_iter().filter_map(|(sha1, version)| Some((sha1, *sides.get(&version.project_id)?))).collect())
+}
+
+/// `mapManifestEntriesToMods`: entries whose project is not a mod, or whose file is unknown, are
+/// left out.
+pub async fn curse_forge_mods(platforms: &Platforms, files: &[CfManifestFile], policy: SidePolicy) -> Result<Vec<Mod>> {
+    let project_ids: Vec<i64> = files.iter().map(|f| f.project_id).collect();
+    let file_ids: Vec<i64> = files.iter().map(|f| f.file_id).collect();
+    let projects: BTreeMap<i64, CfMod> = platforms.cf_mods(&project_ids, true).await?.into_iter().map(|m| (m.id, m)).collect();
+    let infos: BTreeMap<i64, CfFile> = platforms.cf_files(&file_ids).await?.into_iter().map(|f| (f.id, f)).collect();
+    let sides = if policy == SidePolicy::V2 { BTreeMap::new() } else { mr_sides(platforms, &infos).await? };
     let mut mods = Vec::new();
     for entry in files {
         let Some(project) = projects.get(&entry.project_id) else {
@@ -431,18 +450,14 @@ pub async fn curse_forge_mods(platforms: &Platforms, files: &[CfManifestFile]) -
             tracing::error!(project = entry.project_id, file = entry.file_id, "CurseForge文件没有信息，已跳过");
             continue;
         };
-        let mr_side = Some(info.sha1())
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|s| versions.get(&s))
-            .and_then(|v| mr_projects.get(&v.project_id))
-            .map(MrProject::side);
+        let side = info.side().or_else(|| sides.get(&info.sha1()).copied());
         mods.push(Mod {
             platform: "cf".into(),
             project_id: project.id.to_string(),
             slug: project.slug.clone(),
             file_id: info.id.to_string(),
             hash: info.file_fingerprint.to_string(),
-            side: info.side().or(mr_side).unwrap_or(Side::Unknown),
+            side: side.unwrap_or(Side::Unknown),
             download_urls: vec![],
             client_only_override: false,
             client_override_replaced: false,

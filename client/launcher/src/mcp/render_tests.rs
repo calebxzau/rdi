@@ -225,6 +225,7 @@ fn client_mods_with_content_are_named_before_and_after_join() {
 fn v2_upload_reports_only_singleplayer_and_revision_checks() {
     let started = text("modpack_upload_draft_test", json!({"task_id":"t1","target":"singleplayer"}));
     assert!(started.contains("automatically") && started.contains("10 responsive seconds"));
+    assert!(started.contains("event_id as after_event") && started.contains("every second"));
     let test = json!({"target":"singleplayer","status":"failed","error":"missing map","last_lines":["game log"]});
     let view = text("modpack_upload_draft_get", json!({"source":"v2","status":"ready","draft_id":"d1","v2":{},"tests":{"singleplayer":test}}));
     assert!(view.contains("missing map") && view.contains("action=diagnose"));

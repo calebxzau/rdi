@@ -5,7 +5,7 @@ mod platform;
 mod publication;
 pub use manifest::*;
 pub use metadata::*;
-pub use platform::curseforge_download_url;
+pub use platform::{curseforge_api_key, curseforge_download_url};
 pub use publication::*;
 
 use anyhow::{Result, ensure};

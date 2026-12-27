@@ -27,7 +27,7 @@ pub(crate) fn start(api: Client, deps: Deps, manifest: InstallManifest) -> Resul
                 &deps,
                 &manifest,
                 None,
-                &ctx.cancel,
+                &ctx,
             ))?;
             ctx.finish(format!("已安装至{}", path.display()));
             Ok(())

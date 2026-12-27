@@ -49,6 +49,14 @@ struct File {
     last: Option<Instant>,
 }
 
+impl File {
+    fn fraction(&self) -> Option<f32> {
+        self.total
+            .filter(|&t| t > 0)
+            .map(|t| (self.bytes as f32 / t as f32).min(1.))
+    }
+}
+
 struct State {
     start: Instant,
     total: usize,
@@ -56,6 +64,8 @@ struct State {
     active: BTreeMap<usize, File>,
     rate: Rate,
     received: u64,
+    last_received: Option<Instant>,
+    phase: String,
     last: String,
 }
 
@@ -64,11 +74,24 @@ pub(crate) struct Batch(Arc<Mutex<State>>);
 
 // Every file future is scoped independently, including when several are polled
 // by the same materialize task. Range workers are polled inside that future.
-tokio::task_local! { static CURRENT: (Batch, usize); }
+tokio::task_local! { static CURRENT: (Batch, Option<usize>); }
+
+/// Tokio task locals do not propagate through JoinSet::spawn on their own.
+pub(crate) fn inherit<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let parent = CURRENT.try_with(Clone::clone).ok();
+    async move {
+        match parent {
+            Some(scope) => CURRENT.scope(scope, work).await,
+            None => work.await,
+        }
+    }
+}
 
 fn update(f: impl FnOnce(&mut File)) {
     let _ = CURRENT.try_with(|(batch, index)| {
-        if let Some(file) = batch.0.lock().unwrap().active.get_mut(index) {
+        if let Some(index) = index
+            && let Some(file) = batch.0.lock().unwrap().active.get_mut(index)
+        {
             f(file);
         }
     });
@@ -119,7 +142,10 @@ pub(crate) fn received(bytes: usize) {
         let n = bytes as u64;
         state.rate.add(now, n);
         state.received += n;
-        if let Some(file) = state.active.get_mut(index) {
+        state.last_received = Some(now);
+        if let Some(index) = index
+            && let Some(file) = state.active.get_mut(index)
+        {
             file.rate.add(now, n);
             file.last = Some(now);
             if file.pieces == 0 {
@@ -156,6 +182,8 @@ impl Batch {
             active: BTreeMap::new(),
             rate: Rate::default(),
             received: 0,
+            last_received: None,
+            phase: String::new(),
             last: String::new(),
         })))
     }
@@ -181,7 +209,7 @@ impl Batch {
             },
         );
         let started = Instant::now();
-        let result = CURRENT.scope((self.clone(), index), work).await;
+        let result = CURRENT.scope((self.clone(), Some(index)), work).await;
         let mut state = self.0.lock().unwrap();
         let file = state.active.remove(&index).unwrap();
         if started.elapsed() >= Duration::from_secs(5) || file.retries > 0 {
@@ -207,16 +235,93 @@ impl Batch {
         result
     }
 
+    pub(crate) fn phase(&self, phase: impl Into<String>) {
+        self.0.lock().unwrap().phase = phase.into();
+    }
+
+    pub(crate) fn file_ready(&self) {
+        self.0.lock().unwrap().done += 1;
+    }
+
+    // Keep multi-step tasks compact. File progress includes verified local files,
+    // while the network counters only include payload actually read from a socket.
+    fn report(&self, ctx: &Context, previous: &mut (Instant, u64)) {
+        let s = self.0.lock().unwrap();
+        let now = Instant::now();
+        let mut message = s.phase.clone();
+        let fraction = (s.total > 0).then(|| {
+            message.push_str(&format!(" {}/{}", s.done, s.total));
+            let partial: f32 = s.active.values().filter_map(File::fraction).sum();
+            if s.done == s.total {
+                1.
+            } else {
+                ((s.done as f32 + partial) / s.total as f32).min(0.99)
+            }
+        });
+        if s.received > 0 || !s.active.is_empty() {
+            let idle = now
+                .duration_since(s.last_received.unwrap_or(s.start))
+                .as_secs();
+            let seconds = now.duration_since(previous.0).as_secs_f64().max(0.001);
+            let speed = (s.received - previous.1) as f64 / seconds;
+            message.push_str(&format!(
+                " · 已接收{} · {}",
+                size(s.received),
+                human_speed(speed)
+            ));
+            if idle >= 1 && s.received == previous.1 {
+                message.push_str(&format!(" · {idle}秒未接收数据"));
+            }
+            let retries: u64 = s.active.values().map(|f| u64::from(f.retries)).sum();
+            if retries > 0 {
+                message.push_str(&format!(" · 当前重试{retries}次"));
+            }
+        } else {
+            message.push_str(&format!(
+                " · 已用{}秒",
+                now.duration_since(s.start).as_secs()
+            ));
+        }
+        *previous = (now, s.received);
+        drop(s);
+        ctx.report_progress(message, fraction);
+    }
+
+    /// Scope the timer to the work itself so a cancellation, error or transition
+    /// can never leave a previous download updating the next step.
+    pub(crate) async fn watch_files<T>(
+        &self,
+        ctx: &Context,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let period = Duration::from_secs(1);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = (Instant::now(), 0);
+        self.report(ctx, &mut previous);
+        let work = CURRENT.scope((self.clone(), None), work);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                _ = timer.tick() => self.report(ctx, &mut previous),
+                result = &mut work => {
+                    if result.is_ok() {
+                        self.report(ctx, &mut previous);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
     pub(crate) fn show(&self, ctx: &Context, complete: bool) {
         let now = Instant::now();
         let s = self.0.lock().unwrap();
         let mut fraction = s.done as f32;
         let mut rows = Vec::new();
         for (index, f) in &s.active {
-            let ratio = f
-                .total
-                .filter(|&t| t > 0)
-                .map(|t| (f.bytes as f32 / t as f32).min(1.));
+            let ratio = f.fraction();
             fraction += ratio.unwrap_or_default();
             let mut parts = vec![];
             if !f.sources.is_empty() {
@@ -332,6 +437,39 @@ mod tests {
         rate.add(start + Duration::from_millis(100), 512);
         assert_eq!(rate.speed(start + Duration::from_secs(1), start), 1024.);
         assert_eq!(rate.speed(start + Duration::from_secs(3), start), 0.);
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_stops_reporting_and_keeps_partial_ranges_distinct() -> Result<()> {
+        let tasks = Manager::default();
+        let ctx = tasks.begin("下载".into(), "cancel".into()).unwrap();
+        let batch = Batch::new(1);
+        batch.phase("下载平台文件");
+        let work = async {
+            batch
+                .track(0, &request("partial"), async {
+                    begin(Some(8 << 20), 8, 0);
+                    received(1 << 20);
+                    piece(1 << 20);
+                    received(1 << 19);
+                    retry("等待重试");
+                    batch.report(&ctx, &mut (Instant::now(), 0));
+                    let v = tasks.snapshot(ctx.id()).unwrap();
+                    assert_eq!(v["fraction"], 0.125);
+                    let line = v["message"].as_str().unwrap();
+                    assert!(line.contains("1.5MB") && line.contains("重试1次"), "{line}");
+                    ctx.cancel.cancel();
+                    ctx.cancel.check()
+                })
+                .await
+        };
+        assert!(batch.watch_files(&ctx, work).await.is_err());
+        let snapshot = tasks
+            .wait_snapshot(ctx.id(), 2, Duration::from_millis(1150))
+            .await?;
+        assert_eq!(snapshot["event_id"], 2);
+        assert_eq!(snapshot["fraction"], 0.125);
+        Ok(())
     }
 
     #[tokio::test]

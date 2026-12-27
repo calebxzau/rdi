@@ -167,7 +167,7 @@ fn upload_draft_schema() -> Value {
         "offset":{"type":"integer","minimum":0},
         "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
         "mods": {"type": "string", "enum": super::render::ModFilter::NAMES,
-            "description": "Also list these mods, one row each: all, one side (client, server, both, unknown), missing_jar or review (unresolved file history, including conflicts). Leave it out to see the draft only, as when polling a test."}},
+            "description": "List mods with all or missing_jar. V1 also accepts client, server, both, unknown or review. Omit this field when polling a test."}},
         "required": ["draft_id"], "additionalProperties": false})
 }
 fn diagnose_schema() -> Value {
@@ -212,9 +212,9 @@ fn upload_edit_schema() -> Value {
                 "revision":{"type":"object","properties":{"version_id":{"type":"string"},"expected_latest":{"type":["integer","null"]},"base_rev":{"type":["integer","null"]}},"required":["version_id"]}},
             "required":["start"]},
         "undo":{"type":"boolean","description":"Undo the previous Mod list or side edit in this session. Use alone."},
-        "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch, separate from form, mod_sides and server_pack_path. For delete give mod. Use embed alone with mod to move a recognized client or both-side mod into a private draft copy only when required. Never embed for loading screen changes. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. Side defaults to both for manual adds. Use each original mod once.",
+        "mod_changes": {"type":"array", "minItems":1, "description":"Atomic batch. For delete give mod. Use embed alone with mod to move a recognized mod into a private draft copy only when required. Never embed for loading screen changes. For edit give mod and changed fields. For add or a version change use jar_path, or supply platform (mr/cf/github), project_id, slug, file_id, hash and urls (optional for cf). Changing file_id requires the new hash. V2 uses one mod list and rejects side. V1 defaults to both for manual adds. Use each original mod once.",
             "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
-        "mod_sides": {"type": "array", "minItems": 1, "description": "Sides to set. Mods whose side_locked is true cannot change.",
+        "mod_sides": {"type": "array", "minItems": 1, "description": "V1 only. Mods whose side_locked is true cannot change.",
             "items": {"type": "object", "properties": {
                 "mod": {"type": "string", "description": "The mod as the mod column of modpack_upload_draft_query action=get names it: its slug, or its full id when slugs repeat."},
                 "side": {"type": "string", "enum": ["client", "server", "both"], "description": "client: only players' games load it; server: only the host (房间) server; both: both."}},

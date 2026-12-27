@@ -224,9 +224,7 @@ async fn read_metadata(mut response: Response) -> Result<Vec<u8>> {
 async fn verify_item(client: &Client, item: &PlatformItem) -> Result<()> {
     match item.platform.as_str() {
         "curseforge" => {
-            let mut key = header::HeaderValue::from_str(
-                &std::env::var("RDI_CURSEFORGE_API_KEY").context("缺少服务端CurseForge API密钥")?,
-            )?;
+            let mut key = header::HeaderValue::from_bytes(rdi_modpack::curseforge_api_key())?;
             key.set_sensitive(true);
             let url = format!(
                 "https://api.curseforge.com/v1/mods/{}/files/{}",

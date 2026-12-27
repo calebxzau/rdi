@@ -3,7 +3,7 @@
 //! `matchEmbeddedClientExtras`, `mergeEmbeddedClientExtras` and `containsExcludedMcaFiles`.
 //! Blocking: file work runs here and platform requests through `Context::runtime`, so call it
 //! from `spawn_blocking`.
-use super::manifest::{self, CfManifest, Index};
+use super::manifest::{self, CfManifest, Index, SidePolicy};
 use super::mods::{self as rules, IndexEntry, client_entry_path};
 use super::platform::{CfMod, Platforms};
 use super::policy::{self, SaveRegions};
@@ -823,25 +823,28 @@ fn load_from(ctx: &Context, summary: Summary, root: &Path, v2: bool) -> Result<L
     // Kotlin maps the names of the matches as they came from the platforms.
     let embedded_names: BTreeMap<String, String> = found.mods.iter().filter(|hit| !name_of(&hit.file).trim().is_empty()).map(|hit| (hit.m.file_name(), name_of(&hit.file))).collect();
     let embedded_mods = resolved.iter().map(|hit| hit.m.clone());
+    let policy = if v2 { SidePolicy::V2 } else if fabric { SidePolicy::V1Fabric } else { SidePolicy::V1 };
     let (mut mods, declared) = match (&index, &cf_manifest) {
         (Some(index), _) => {
             ctx.phase("解析Modrinth整合包索引");
-            let loaded = ctx.runtime.block_on(manifest::modrinth(&ctx.platforms, &index.files, fabric))?;
+            let loaded = ctx.runtime.block_on(manifest::modrinth(&ctx.platforms, &index.files, policy))?;
             let entries: Vec<IndexEntry> = index.files.iter().map(|f| IndexEntry { path: f.path.clone(), sha1: f.hashes.sha1.clone(), downloads: f.downloads.clone() }).collect();
             let marked = rules::mark_raw_replacements(loaded.mods, &entries, &raw_replacements);
             (rules::distinct(marked.into_iter().chain(embedded_mods).collect()), loaded.extras)
         }
         (None, Some(manifest)) => {
             ctx.phase("解析CurseForge整合包清单");
-            let base = ctx.runtime.block_on(manifest::curse_forge_mods(&ctx.platforms, &manifest.files))?;
+            let base = ctx.runtime.block_on(manifest::curse_forge_mods(&ctx.platforms, &manifest.files, policy))?;
             let declared = ctx.runtime.block_on(manifest::curse_forge_extras(&ctx.platforms, &manifest.files))?;
             (rules::distinct(base.into_iter().chain(embedded_mods).collect()), declared)
         }
         (None, None) => unreachable!("one manifest is read above"),
     };
-    ctx.phase("整理Mod单双端属性");
-    if !fabric {
-        rules::post_process_sides(&mut mods);
+    if !v2 {
+        ctx.phase("整理Mod单双端属性");
+        if !fabric {
+            rules::post_process_sides(&mut mods);
+        }
     }
     let embedded_mods = stage_mods(ctx, &resolved)?;
     let embedded_extras = match_extras(ctx, root, &excluded)?;

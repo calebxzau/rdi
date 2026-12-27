@@ -41,6 +41,7 @@ fn installed(versions: &Path, id: &str) -> Result<(PathBuf, InstallManifest)> {
     let path = versions.join(id);
     content_store::no_symlink_under(versions, &path)?;
     let manifest = modpack_v2::install::installed(&path)?.context("仅支持已安装的V2整合包")?;
+    modpack_v2::zstd_jni::recover(&path)?;
     Ok((path, manifest))
 }
 
@@ -189,7 +190,7 @@ fn export(
         ctx.progress("正在获取缺少的原件", None);
         let path = scratch.0.join("base");
         deps.runtime
-            .block_on(modpack_v2::stage_with_source(api, &official, &path, None, &ctx.cancel, Some(&root)))
+            .block_on(modpack_v2::stage_with_source(api, &official, &path, None, ctx, Some(&root)))
             .with_context(|| format!("无法取得原件\n{}", prepared.missing.join("\n")))?;
         path
     };

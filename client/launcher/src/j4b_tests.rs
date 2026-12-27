@@ -390,11 +390,62 @@ async fn mod_rows_follow_actual_http_transfers() -> anyhow::Result<()> {
         let cached = Batch::new(1);
         let files = [request];
         let mods = dir.join("mods");
-        let work = store.materialize_batch(&files, &mods, &ctx.cancel, &|_| {}, Some(&cached));
+        let work = store.materialize_batch(&files, &mods, &ctx.cancel, crate::content_store::Reporter::Batch(&cached));
         cached.watch(&ctx, work).await?;
         ctx.complete(Ok(()));
         assert!(tasks.snapshot(&id).unwrap()["message"].as_str().unwrap().contains("平均0B/s"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rolls_downloads_forward_without_waiting_for_the_other_31_files() -> anyhow::Result<()> {
+    use crate::content_store::{Reporter, digest_lock};
+    use crate::tasks::{Manager, mods::Batch};
+    let dir = temp();
+    let store = Store { root: dir.join("dlc"), downloader: Downloader { http: client() } };
+    std::fs::create_dir(&store.root)?;
+    let dest = dir.join("mods");
+    let mut files = vec![];
+    let mut held = vec![];
+    // Hold each file at its digest lock so the test controls exactly which one finishes.
+    for i in 0..34 {
+        let body = format!("rolling-file-{i}");
+        let d = Digest::new(Algorithm::Sha1, &rdi_update_format::sha1_hex(body.as_bytes()))?;
+        std::fs::write(store.cache_path(&d), &body)?;
+        held.push(digest_lock(&d).lock_owned().await);
+        files.push(Request {
+            id: i.to_string(),
+            relative_path: format!("{i}.jar"),
+            size: Some(body.len() as u64),
+            digests: vec![d],
+            sources: vec![],
+        });
+    }
+    let tasks = Manager::default();
+    let ctx = tasks.begin("下载".into(), "rolling".into()).unwrap();
+    let batch = Batch::new(files.len());
+    let work = store.materialize_batch(&files, &dest, &ctx.cancel, Reporter::Batch(&batch));
+    tokio::pin!(work);
+    for expected in [31, 32] {
+        tokio::select! {
+            biased;
+            result = &mut work => panic!("files still locked: {result:?}"),
+            _ = async {} => {}
+        }
+        batch.show(&ctx, false);
+        let snapshot = tasks.snapshot(ctx.id()).unwrap();
+        let rows = snapshot["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 32);
+        assert_eq!(rows.last().unwrap()["key"], format!("mod-{expected}"));
+        if expected == 31 {
+            drop(held.remove(12));
+        }
+    }
+    assert!(dest.join("12.jar").is_file());
+    drop(held);
+    work.await?;
+    assert_eq!(dest.read_dir()?.count(), files.len());
     Ok(())
 }
 

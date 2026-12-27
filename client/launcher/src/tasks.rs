@@ -133,9 +133,18 @@ impl Context {
     }
 
     pub fn progress(&self, message: impl Into<String>, fraction: Option<f32>) {
+        self.set_progress(message.into(), fraction, false);
+    }
+
+    /// Publish a sampled progress update to the UI and wake MCP with the same snapshot.
+    pub(crate) fn report_progress(&self, message: impl Into<String>, fraction: Option<f32>) {
+        self.set_progress(message.into(), fraction, true);
+    }
+
+    fn set_progress(&self, message: String, fraction: Option<f32>, notify: bool) {
         let mut entries = self.manager.0.lock().unwrap();
-        if let Some(e) = entries.iter_mut().find(|e| e.id == self.id) {
-            e.message = message.into();
+        if let Some(e) = entries.iter_mut().find(|e| e.id == self.id && e.status < 2) {
+            e.message = message;
             e.fraction = fraction;
             let current = e.current;
             e.rows[current].message = e.message.clone();
@@ -144,7 +153,14 @@ impl Context {
                 // The group row shows the step message with the overall fraction.
                 let steps = (e.rows.len() - 1) as f32;
                 e.rows[0].message = e.message.clone();
-                e.rows[0].fraction = Some(((current - 1) as f32 + fraction.unwrap_or(0.).clamp(0., 1.)) / steps);
+                // A download can be followed by a check with no known total.
+                // Keep the group's progress until the next measured update or step.
+                if fraction.is_some() || !notify {
+                    e.rows[0].fraction = Some(((current - 1) as f32 + fraction.unwrap_or(0.).clamp(0., 1.)) / steps);
+                }
+            }
+            if notify {
+                e.events.notify(None);
             }
         }
     }

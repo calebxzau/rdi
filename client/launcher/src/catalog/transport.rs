@@ -31,6 +31,13 @@ pub trait Transport: Send + Sync {
         self.request(platform, method, path, query, body)
     }
 }
+
+fn curseforge_header() -> Result<reqwest::header::HeaderValue> {
+    let mut key = reqwest::header::HeaderValue::from_bytes(rdi_modpack::curseforge_api_key())?;
+    key.set_sensitive(true);
+    Ok(key)
+}
+
 pub struct HttpTransport {
     /// Only read-only search may parse imperfect file lists from the official API.
     pub(crate) read_only_search: bool,
@@ -38,7 +45,6 @@ pub struct HttpTransport {
     pub official: [String; 2],
     pub mirror: String,
     pub prefer_mirror: bool,
-    pub cf_key: String,
     pub preference_file: Option<std::path::PathBuf>,
     /// How long the mirror has alone before the official API is asked too.
     pub hedge_delay: Duration,
@@ -48,14 +54,6 @@ pub struct HttpTransport {
 }
 impl HttpTransport {
     pub fn new(http: Client, prefer_mirror: bool) -> Self {
-        let cf_key = [
-            36u8, 50, 97, 36, 49, 48, 36, 55, 87, 87, 86, 49, 87, 69, 76, 99, 119, 88, 56, 88, 112,
-            55, 100, 54, 56, 77, 72, 115, 46, 53, 103, 114, 84, 121, 90, 86, 97, 54, 83, 121, 110,
-            121, 101, 83, 121, 77, 104, 49, 114, 115, 69, 56, 57, 110, 73, 97, 48, 57, 122, 79,
-        ]
-        .iter()
-        .map(|b| *b as char)
-        .collect();
         Self {
             read_only_search: false,
             http,
@@ -65,7 +63,6 @@ impl HttpTransport {
             ],
             mirror: "https://mod.mcimirror.top".into(),
             prefer_mirror,
-            cf_key,
             preference_file: None,
             hedge_delay: Duration::from_secs(3),
             mirror_timeout: Duration::from_secs(180),
@@ -98,7 +95,7 @@ impl HttpTransport {
             r = r.timeout(timeout);
         }
         if p == Platform::CurseForge {
-            r = r.header("x-api-key", &self.cf_key);
+            r = r.header("x-api-key", curseforge_header()?);
         } else {
             r = r.header("User-Agent", "rdi5-mod-catalog");
         }
@@ -146,9 +143,7 @@ impl HttpTransport {
             let host = url.host_str().unwrap_or_default();
             let mirror = reqwest::Url::parse(&self.mirror)?;
             if host.ends_with(".forgecdn.net") || Some(host) == mirror.host_str() {
-                let mut key: reqwest::header::HeaderValue = self.cf_key.parse()?;
-                key.set_sensitive(true);
-                headers.insert("x-api-key", key);
+                headers.insert("x-api-key", curseforge_header()?);
             }
         }
         Ok(headers)
@@ -405,6 +400,13 @@ mod tests {
     };
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn curseforge_key_is_valid_and_redacted() -> Result<()> {
+        let header = super::curseforge_header()?;
+        assert!(!header.is_empty() && header.is_sensitive());
+        Ok(())
+    }
 
     /// Answers every request with `status` and a one-project list whose id is `id`, after `delay`.
     async fn server(id: &'static str, status: u16, delay: Duration) -> (String, Arc<AtomicUsize>) {

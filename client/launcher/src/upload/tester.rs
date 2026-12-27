@@ -1212,18 +1212,26 @@ fn materialize_extras(deps: &RoomDeps, dir: &Path, extras: &[Content], cancel: &
 /// command of a room game without the RDI core, joining the test server on `port` by itself.
 fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String]) -> Result<Vec<String>> {
     let args = ["--quickPlayMultiplayer".to_owned(), format!("127.0.0.1:{port}")];
-    game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args)
+    game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args, None)
 }
 
 pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir: &Path,
     cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String], mc_version: &str,
-    loader: &str, args: &[String]) -> Result<Vec<String>> {
+    loader: &str, args: &[String], task: Option<&Context>) -> Result<Vec<String>> {
     use crate::mc_launch;
     let deps = &needs.room;
     let handle = &deps.install.runtime;
     let version_id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let target = crate::mc_install::Target { mc_version: mc_version, loader: loader, version_id: &version_id, version_dir: dir };
-    let launch = handle.block_on(crate::mc_install::prepare_for_launch(install, &target, cancel, say))?;
+    let launch = if let Some(ctx) = task {
+        let batch = crate::tasks::mods::Batch::new(0);
+        batch.phase("准备Minecraft和加载器");
+        handle.block_on(batch.watch_files(ctx, crate::mc_install::prepare_for_launch(
+            install, &target, cancel, &|line| batch.phase(line),
+        )))?
+    } else {
+        handle.block_on(crate::mc_install::prepare_for_launch(install, &target, cancel, say))?
+    };
     if let Err(error) = crate::play::clean_early_display(dir) {
         tracing::warn!(error = %format!("{error:#}"), "旧版加载界面清理失败");
     }

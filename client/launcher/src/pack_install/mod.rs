@@ -702,7 +702,7 @@ fn install_into(deps: &Deps, plan: &Plan, ctx: &Context, version_id: &str, stagi
     };
     if !requests.is_empty() {
         let batch = tasks::mods::Batch::new(requests.len());
-        let work = deps.store.materialize_batch(&requests, &mods_dir, cancel, &|_| {}, Some(&batch));
+        let work = deps.store.materialize_batch(&requests, &mods_dir, cancel, content_store::Reporter::Batch(&batch));
         deps.runtime.block_on(cancellable(cancel, batch.watch(ctx, work)))?;
     }
     ctx.progress("完成", Some(1.));

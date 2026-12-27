@@ -24,8 +24,14 @@ pub struct Store {
     pub root: PathBuf,
     pub downloader: Downloader,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Reporter<'a> {
+    Progress(&'a (dyn Fn(Progress) + Sync)),
+    Batch(&'a crate::tasks::mods::Batch),
+}
 static LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-static NETWORK: Semaphore = Semaphore::const_new(32);
+const MAX_CONCURRENT_FILES: usize = 32;
+static NETWORK: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FILES);
 static VERIFY: Semaphore = Semaphore::const_new(32);
 static COPY: Semaphore = Semaphore::const_new(32);
 fn locks(digests: &[Digest], target: Option<&Path>) -> Vec<Arc<tokio::sync::Mutex<()>>> {
@@ -206,7 +212,7 @@ impl Store {
         cancel: &Cancellation,
         progress: &(dyn Fn(Progress) + Sync),
     ) -> Result<()> {
-        self.materialize_batch(requests, root, cancel, progress, None).await
+        self.materialize_batch(requests, root, cancel, Reporter::Progress(progress)).await
     }
 
     pub(crate) async fn materialize_batch(
@@ -214,8 +220,7 @@ impl Store {
         requests: &[Request],
         root: &Path,
         cancel: &Cancellation,
-        progress: &(dyn Fn(Progress) + Sync),
-        batch: Option<&crate::tasks::mods::Batch>,
+        reporter: Reporter<'_>,
     ) -> Result<()> {
         let requests: Vec<Request> = requests
             .iter()
@@ -264,66 +269,68 @@ impl Store {
             };
             requests.len()
         ]);
-        let indexed: Vec<_> = requests.iter().enumerate().collect();
-        // Bounded batches run concurrently; per-digest locks coalesce overlapping requests.
-        for chunk in indexed.chunks(32) {
-            let mut pending: Vec<_> = chunk
-                .iter()
-                .map(|(index, r)| {
-                    let states = &states;
-                    Box::pin(async move {
-                        let emit = |value: Progress| {
-                            let mut states = states.lock().unwrap();
-                            states[*index] = value;
-                            let total = states
-                                .iter()
-                                .map(|s| s.total)
-                                .collect::<Option<Vec<_>>>()
-                                .map(|s| s.into_iter().sum());
-                            progress(Progress {
-                                bytes: states.iter().map(|s| s.bytes).sum(),
-                                total,
-                                speed: states.iter().map(|s| s.speed).sum(),
-                            });
-                        };
-                        if let Some(batch) = batch {
-                            batch.track(*index, r, self.one(r, root, cancel, &|_| {})).await?;
-                            return Ok(());
-                        }
-                        self.one(r, root, cancel, &emit).await?;
-                        let bytes = r
-                            .size
-                            .unwrap_or(std::fs::metadata(root.join(&r.relative_path))?.len());
-                        emit(Progress {
-                            bytes,
-                            total: Some(bytes),
-                            speed: 0.,
-                        });
-                        Ok::<(), anyhow::Error>(())
-                    })
-                })
-                .collect();
-            std::future::poll_fn(|cx| {
-                let mut i = 0;
-                while i < pending.len() {
-                    use std::future::Future;
-                    match pending[i].as_mut().poll(cx) {
-                        std::task::Poll::Ready(Ok(())) => {
-                            drop(pending.swap_remove(i));
-                        }
-                        std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                        std::task::Poll::Pending => i += 1,
+        // Keep one window across the entire list. Each file retains its progress index.
+        let mut files = requests.iter().enumerate().map(|(index, r)| {
+            let states = &states;
+            Box::pin(async move {
+                let progress = match reporter {
+                    Reporter::Batch(batch) => {
+                        // The batch samples actual network reads including partial ranges.
+                        batch.track(index, r, self.one(r, root, cancel, &|_| {})).await?;
+                        return Ok(());
                     }
-                }
-                if pending.is_empty() {
-                    std::task::Poll::Ready(Ok(()))
-                } else {
-                    std::task::Poll::Pending
-                }
+                    Reporter::Progress(callback) => callback,
+                };
+                let emit = |value: Progress| {
+                    let mut states = states.lock().unwrap();
+                    states[index] = value;
+                    let total = states
+                        .iter()
+                        .map(|s| s.total)
+                        .collect::<Option<Vec<_>>>()
+                        .map(|s| s.into_iter().sum());
+                    progress(Progress {
+                        bytes: states.iter().map(|s| s.bytes).sum(),
+                        total,
+                        speed: states.iter().map(|s| s.speed).sum(),
+                    });
+                };
+                self.one(r, root, cancel, &emit).await?;
+                let bytes = r
+                    .size
+                    .unwrap_or(std::fs::metadata(root.join(&r.relative_path))?.len());
+                emit(Progress {
+                    bytes,
+                    total: Some(bytes),
+                    speed: 0.,
+                });
+                Ok::<(), anyhow::Error>(())
             })
-            .await?;
-        }
-        Ok(())
+        });
+        let mut pending: Vec<_> = files.by_ref().take(MAX_CONCURRENT_FILES).collect();
+        std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            let mut i = 0;
+            while i < pending.len() {
+                match pending[i].as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => {
+                        drop(pending.swap_remove(i));
+                        // Poll both the swapped file and any replacement before sleeping.
+                        if let Some(next) = files.next() {
+                            pending.push(next);
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => i += 1,
+                }
+            }
+            if pending.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
     /// Cache hit, or download, verify and commit. The caller holds the digest locks.
     async fn obtain(

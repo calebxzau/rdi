@@ -13,7 +13,7 @@
 ## 本机服务
 
 1. 在隔离的PostgreSQL 18库中准备[账号表](../server/master/src/main/resources/db/migration/V1__create_account_schema.sql)，再按[部署说明](../server/dm-deploy/README.md)准备共用账号或分角色配置。上传资格读取`modpack_upload_eligibility(id,has_msid)`。账号由账号系统维护。
-2. 确认dm-master和dm-gateway都已支持共享配置中的`[modpack]`后再显式添加该段。dm-master启动时应用SQLx迁移。单独迁移可用`dm-master migrate`，此命令只读取`DM_MIGRATION_URL`。校验CurseForge需要给dm-master进程设置`RDI_CURSEFORGE_API_KEY`。
+2. 确认dm-master和dm-gateway都已支持共享配置中的`[modpack]`后再显式添加该段。dm-master启动时应用SQLx迁移。单独迁移可用`dm-master migrate`，此命令只读取`DM_MIGRATION_URL`。启动器和dm-master共用[同一份CurseForge应用密钥](../common/modpack-rs/src/platform.rs)，无需单独配置。轮换时需重新构建并更新两端。
 3. 单人测试要求包含[世界探针](../client/mc/1.21.1-neoforge/src/main/kotlin/calebxzau/rdi/mc/client/ModpackTestProbe.kt)的新版Core。默认走创建世界界面，预制地图走指定目录。自定义菜单或确认弹窗可能中断自动开局。探针要求内置服务器持续推进，且客户端能响应10秒。该记录由启动器上报，只说明本地测试结果，无法防止恶意客户端伪造。
 
 ```toml
@@ -32,6 +32,7 @@ admins = []
 - `modpack_query`的`search`默认合并两边的结果。用`source=v2 scope=mine`找自己管理或维护的隐藏包。用`version_list`核对版本ID、可用Rev和权限。
 - `modpack_upload_draft_manage action=create`默认使用V1。玩家明确要求V2时传`"args":{"source":"v2"}`，更新已有V2包时同时传`args.update_modpack_id`。只复用所选系统中的草稿。普通编辑无需重复指定系统。切换系统时用`action=edit`指定`args.source`，并传`args.update_modpack_id`或`args.confirmed_new=true`，随后重新测试。
 - V2草稿先用`modpack_upload_draft_query action=analyze`查看来源、测试方式和候选地图。单人测试由Core自动开局。失败时用`modpack_upload_draft_query action=diagnose target=client`读取日志。仅选有作者发行依据的原始地图。玩家游玩过的世界、备份及DM同步世界均排除。
+- V2用`action=get mods=all`或`mods=missing_jar`核对同一份Mod清单。保留内置服务器需要的结构生成等Mod，无需调整运行端。`mod_sides`、`mod_changes[].side`和分端筛选仅适用于V1。旧草稿恢复后若清单增加了原先被过滤的Mod，需重新执行单人测试。
 - `args.v2.start.mode`可选`create`或`bundled`。后者需要指定`directory`和`maps`中对应的候选ID与依据。首发可设`visibility=unlisted`。重传已发布版本时，先确认玩家要新增Rev，再明确传入`args.v2.revision.version_id`、`expected_latest`及可选的`base_rev`。出现冲突时重新读取目标和基线。
 - 通过单人测试并得到玩家确认后调用`modpack_upload_draft_submit`。默认只发布，设`install=true`可在成功后安装。通过`task_get`查看发布回执和本机安装结果，用`modpack_query action=version_list`核对修订。重试同一请求保留`publication_id`。修改已发布包的资料使用`modpack_release_manage action=edit_info`。同一操作下的`args.v2`用于切换展示状态、投稿范围、维护者和撤回。包主和维护者都能修订任意版本。维护者无权改整包展示资料或撤回修订。
 - 分享用`modpack_archive_manage`的`preview_export`、`export`、`preview_import`及`import`。完整包使用ZIP64按需扩展、逐文件Zstd方法93等级7。启动器限制分享包解压后总载荷为20GiB，单个可选本地文本配置文件最多2MiB。默认导出发布原件，平台JAR和ZIP字节不变。导入仍需在线核对修订和权限，校验通过的平台文件可复用到本地DLC缓存。隐藏包可以转发，文件不授予房间权限。

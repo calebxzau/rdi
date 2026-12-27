@@ -166,16 +166,30 @@ pub(crate) fn same_mod(a: &Mod, b: &Mod) -> bool {
         && a.file_id == b.file_id
 }
 
+pub(crate) fn excluded(slug: &str, fabric: bool) -> bool {
+    slug.contains("backup")
+        || (REMOVED_SLUGS.contains(&slug) && !(fabric && FORGE_ONLY_REMOVED_SLUGS.contains(&slug)))
+}
+
+fn shadowed(m: &Mod, overrides: &[&Mod]) -> bool {
+    !m.client_only_override
+        && overrides.iter().any(|o| same_mod(o, m) && !o.hash.eq_ignore_ascii_case(&m.hash))
+}
+
+/// One installation runs both the game and its integrated server. Older draft records
+/// may use a server flag for an overridden file, so resolve overrides independently.
+pub(crate) fn v2_mods(mods: &[Mod]) -> impl Iterator<Item = &Mod> {
+    let overrides: Vec<_> = mods.iter().filter(|m| m.client_only_override).collect();
+    mods.iter().filter(move |m| !m.client_override_replaced && !shadowed(m, &overrides))
+}
+
 /// `ModpackModProcessor.processMods`; `fabric` follows `loader == ModLoader.Fabric`.
 pub fn process_mods(mods: &[Mod], fabric: bool) -> Vec<Mod> {
-    let removed = |slug: &str| {
-        REMOVED_SLUGS.contains(&slug) && !(fabric && FORGE_ONLY_REMOVED_SLUGS.contains(&slug))
-    };
     let processed: Vec<Mod> = mods
         .iter()
         .filter_map(|m| {
             let slug = m.normalized_slug();
-            if slug.contains("backup") || removed(&slug) {
+            if excluded(&slug, fabric) {
                 None
             } else if m.client_only_override {
                 Some(m.with_side(Side::Client))
@@ -196,19 +210,13 @@ pub fn process_mods(mods: &[Mod], fabric: bool) -> Vec<Mod> {
             }
         })
         .collect();
-    let overrides: Vec<Mod> = processed
-        .iter()
-        .filter(|m| m.client_only_override)
-        .cloned()
-        .collect();
+    let overrides: Vec<_> = mods.iter().filter(|m| {
+        m.client_only_override && !excluded(&m.normalized_slug(), fabric)
+    }).collect();
     processed
         .into_iter()
         .filter_map(|m| {
-            let shadowed = !m.client_only_override
-                && overrides
-                    .iter()
-                    .any(|o| same_mod(o, &m) && !o.hash.eq_ignore_ascii_case(&m.hash));
-            if !shadowed {
+            if !shadowed(&m, &overrides) {
                 return Some(m);
             }
             match m.side {

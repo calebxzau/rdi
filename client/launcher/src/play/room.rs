@@ -570,7 +570,15 @@ pub async fn enter_dm(
         let deps = tokio::task::spawn_blocking(deps).await.context("准备游玩失败")?;
         let mut dir = install::select(versions, r, true)?;
         if !install::installed(&dir)?.is_some_and(|local| local.revision == r && local.content == m.content) {
-            dir = modpack_v2::install_online(api, &deps.install, &m, Some(id), &Default::default()).await?;
+            let key = modpack_v2::dm_task(r);
+            if let Some(run) = tasks.active(&key) {
+                return Ok(Entered::Installing(run));
+            }
+            let task = tasks.begin(format!("安装房间整合包 {} Rev{}", m.name, r.rev_id), key)
+                .context("正在安装房间整合包")?;
+            let result = modpack_v2::install_online(api, &deps.install, &m, Some(id), &task).await;
+            task.complete(result.as_ref().map(|_| ()).map_err(|error| anyhow::anyhow!("{error:#}")));
+            dir = result?;
         }
         let version_id = dir.file_name().unwrap().to_string_lossy().into_owned();
         let solo = SoloStart { version_id, window: request.window, allow_duplicate: request.allow_duplicate };
@@ -1050,13 +1058,58 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(identity) = dm_identity {
         sessions.bind_dm(session, identity)?;
     }
+    if p.pinned.is_some() {
+        ensure!(selection.zstd && !runtime.zstd.is_empty(), "V2缺少zstd-jni游戏运行库");
+        prepare_v2_mods(sessions, session, &p.version_dir, &cancel).await?;
+    }
     let room_port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
     super::spawn_and_watch(sessions, session, &command, &p.version_dir, &p.version_id, room_port, ipc)
+}
+
+async fn prepare_v2_mods(sessions: &super::Sessions, session: &str, game: &Path, cancel: &crate::tasks::Cancellation) -> Result<()> {
+    let (dir, lines, id, check) = (game.to_owned(), sessions.clone(), session.to_owned(), cancel.clone());
+    let run = tokio::task::spawn_blocking(move || {
+        modpack_v2::zstd_jni::Run::start(&dir, &check, &|line| lines.append(&id, format!("[RDI] {line}")))
+    }).await??;
+    let mut inner = sessions.0.lock().unwrap();
+    let state = inner.list.iter_mut().find(|s| s.id == session && s.preparing && !s.stop_requested).context("启动已取消")?;
+    state.zstd_run = Some(run);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn v2_zstd_jni_is_restored_only_after_the_last_session_exits() -> Result<()> {
+        use crate::{modpack_v2::zstd_jni, tasks::Cancellation, test_dir::TestDir};
+        use std::fs;
+        let game = TestDir::new("v2-jni-multi");
+        fs::create_dir_all(game.join("mods"))?;
+        let cache = game.join("cached");
+        let path = game.join("mods/world.jar");
+        let original = zstd_jni::test_jar()?;
+        fs::write(&cache, &original)?;
+        fs::hard_link(&cache, &path)?;
+        let sessions = super::super::Sessions::default();
+        let solo = sessions.admit_room("singleplayer", "v2-test", false)?.unwrap();
+        let dm = sessions.admit_room("dm", "v2-test", true)?.unwrap();
+        let cancel = Cancellation::default();
+        prepare_v2_mods(&sessions, &solo, &game, &cancel).await?;
+        let stripped = fs::read(&path)?;
+        assert_ne!(stripped, original);
+        assert_eq!(fs::read(&cache)?, original);
+        prepare_v2_mods(&sessions, &dm, &game, &cancel).await?;
+        sessions.mark_exited(&solo, None);
+        assert!(zstd_jni::recover(&game).is_err());
+        assert_eq!(fs::read(&path)?, stripped);
+        sessions.mark_exited(&dm, Some("启动失败".into()));
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read(cache)?, original);
+        assert!(!zstd_jni::pending(&game)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dropped_room_start_releases_preparation_before_spawn() {

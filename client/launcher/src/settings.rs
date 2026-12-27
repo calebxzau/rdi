@@ -81,14 +81,18 @@ fn read(path: &Path) -> Result<AppConfig> {
     }
 }
 
-/// Blocking. Kotlin replaces an unreadable file with the defaults; this shows the defaults and
-/// leaves the file alone until the player saves.
+/// A missing proxy preference follows the system. Keep the same direct connection
+/// fallback as the HTTP client if an existing configuration cannot be read.
 pub fn load(path: &Path) -> Draft {
     let config = read(path).unwrap_or_else(|error| {
         tracing::warn!(error = %format!("{error:#}"), "读取设置失败，使用默认值");
-        AppConfig::default()
+        AppConfig { proxy_config: Some(Proxy::default()), ..Default::default() }
     });
-    let proxy = config.proxy_config.unwrap_or_default();
+    let proxy = config.proxy_config.unwrap_or_else(|| Proxy {
+        enabled: Some(true),
+        system_proxy: Some(true),
+        ..Default::default()
+    });
     Draft {
         prefer_mod_mirror: config.prefer_mod_mirror,
         prefer_mc_mirror: config.prefer_mc_mirror,
@@ -366,7 +370,7 @@ mod tests {
     #[test]
     fn defaults_and_kotlin_files() {
         let d = draft();
-        assert!(d.prefer_mod_mirror && d.prefer_mc_mirror && !d.proxy_enabled && !d.solid_window && !d.compat_render);
+        assert!(d.prefer_mod_mirror && d.prefer_mc_mirror && d.proxy_enabled && d.proxy_system && !d.solid_window && !d.compat_render);
         assert_eq!((d.proxy_host.as_str(), d.proxy_port_text.as_str(), d.max_memory_text.as_str()), ("127.0.0.1", "10808", ""));
         let text = "preferModMirror = false\npreferMcMirror = false\nmaxMemory = 6000\npinyinName = true\nsolidWindow = true\ncompatRender = true\n\n[proxyConfig]\nenabled = true\nsystemProxy = false\nhost = \"10.0.0.1\"\nport = 7890\nusr = null\npwd = \"p\\\"w\"\n";
         let config = parse(text).unwrap();
@@ -375,10 +379,30 @@ mod tests {
         assert_eq!((p.host.as_deref(), p.port, p.usr, p.pwd.as_deref()), (Some("10.0.0.1"), Some(7890), None, Some("p\"w")));
     }
     #[test]
+    fn default_proxy_follows_system_and_preserves_saved_choices() {
+        let dir = crate::test_dir::TestDir::new("proxy-settings");
+        let path = dir.join("config.toml");
+        for (text, enabled, system) in [
+            ("preferModMirror = false", true, true),
+            ("proxyConfig = null", true, true),
+            ("[proxyConfig]\nenabled = false\nsystemProxy = false", false, false),
+            ("[proxyConfig]\nenabled = true\nsystemProxy = true", true, true),
+            ("[proxyConfig]\nenabled = true\nhost = 'localhost'\nport = 7890", true, false),
+            ("invalid = [", false, false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let d = load(&path);
+            assert_eq!((d.proxy_enabled, d.proxy_system), (enabled, system), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            save(&path, &d).unwrap();
+            assert_eq!(load(&path), d);
+        }
+    }
+    #[test]
     fn rendered_files_round_trip() {
         let mut d = draft();
         d.max_memory_text = "6000".into();
-        d.proxy_enabled = true;
+        d.proxy_system = false;
         d.proxy_pwd = "p\"w".into();
         d.compat_render = true;
         let text = render(&d, true);

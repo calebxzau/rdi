@@ -208,6 +208,7 @@ pub fn install(
     let _lock = lock(versions, revision.version_id)?;
     let main = main_dir(versions, revision.version_id);
     if !for_dm {
+        super::zstd_jni::recover(&main)?;
         journal::recover(&main)?;
     }
     let current = installed(&main)?;
@@ -218,6 +219,7 @@ pub fn install(
         );
         if !for_dm && old.revision != revision && pinned.contains(&old.revision) {
             let copy = dm_dir(versions, old.revision);
+            super::zstd_jni::recover(&copy)?;
             journal::recover(&copy)?;
             journal::apply(&copy, old, &[&main], true, true)?;
             remove(&safe(&copy, UNREFERENCED)?)?;
@@ -225,6 +227,9 @@ pub fn install(
     }
     let target = select(versions, revision, for_dm)?;
     let independent = target != main;
+    if for_dm {
+        super::zstd_jni::recover(&target)?;
+    }
     if independent {
         journal::recover(&target)?;
         remove(&safe(&target, UNREFERENCED)?)?;
@@ -274,6 +279,7 @@ pub fn collect_dm(
         None => (),
         Some(false) => {
             let files = entries(&manifest)?;
+            super::zstd_jni::recover(&dir)?;
             // Invalidate launch eligibility before deleting any file.
             remove(&safe(&dir, RECORD)?)?;
             for (relative, entry) in files {

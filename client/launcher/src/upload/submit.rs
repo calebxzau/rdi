@@ -135,7 +135,7 @@ fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, ins
     }
     let input = super::v2::stage::Input::from_draft(draft)?;
     ctx.progress("复核原始地图、文件和单人测试记录", None);
-    let mut stage = input.build(&needs.deps, &ctx.cancel)?;
+    let mut stage = input.build(&needs.deps, ctx)?;
     let publishing = stage.draft.take().context("缺少发布清单")?;
     let metadata = input.metadata.clone();
     let mut request = Publish {
@@ -193,7 +193,7 @@ fn finish_v2(needs: &Needs, ctx: &crate::tasks::Context, receipt: &rdi_modpack::
     ctx.progress("已发布，正在安装本地整合包", None);
     let result = needs.deps.runtime.block_on(async {
         let manifest = crate::modpack_v2::manifest(&needs.api, receipt.revision, None).await?;
-        crate::modpack_v2::install_online(&needs.api, &needs.deps, &manifest, None, &ctx.cancel).await
+        crate::modpack_v2::install_online(&needs.api, &needs.deps, &manifest, None, ctx).await
     });
     if let Err(error) = result {
         report("failed");

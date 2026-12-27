@@ -39,6 +39,7 @@ struct Session {
     room: bool,
     /// What `running_games.json` keeps while the process lives.
     record: Option<recovery::Entry>,
+    zstd_run: Option<crate::modpack_v2::zstd_jni::Run>,
     lifecycle: lifecycle::Lifecycle,
     ai: GameAi,
     /// How to start it again; `None` for save import marking launches.
@@ -230,6 +231,7 @@ impl Sessions {
                 cancel: Cancellation::default(),
                 room,
                 record: None,
+                zstd_run: None,
                 lifecycle: Default::default(),
                 ai: GameAi::Unsupported,
                 relaunch: None,
@@ -554,6 +556,9 @@ impl Sessions {
     }
 
     pub fn mark_exited(&self, id: &str, message: Option<String>) {
+        // Restore originals outside the session mutex, while the instance is still occupied.
+        let run = self.0.lock().unwrap().list.iter_mut().find(|s| s.id == id).and_then(|s| s.zstd_run.take());
+        drop(run);
         let had_process = self.with(|inner| {
             let s = inner.list.iter_mut().find(|s| s.id == id)?;
             if !s.alive() {

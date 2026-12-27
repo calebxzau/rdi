@@ -620,6 +620,9 @@ fn draft_summary(out: &mut String, v: &Value) {
             serde_norway::to_string(&v["v2"]).expect("V2 draft"));
         let _ = write!(out, "\nForm: {}", form_line(&v["form"]));
         problems_and_check(out, v);
+        if let Some(mods) = v["mods"].as_array() {
+            let _ = write!(out, "\n{} mods for singleplayer and DM, {} missing", mods.len(), v["jars_missing"]);
+        }
         if let Some(notice) = present(&v["notice"]) {
             let _ = write!(out, "\n{notice}");
         }
@@ -741,8 +744,23 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
     if let Some(folder) = folder {
         let _ = write!(out, "; the jars are in {}", cell(&folder.display().to_string()));
     }
-    out.push_str(":\nid | slug | side | mod_id | version | jar | evidence (votes=client/server/both)");
+    let v2 = v["source"] == "v2";
+    if v2 {
+        out.push_str("\nid | slug | mod_id | version | jar | file_in_pack");
+    } else {
+        out.push_str(":\nid | slug | side | mod_id | version | jar | evidence (votes=client/server/both)");
+    }
     for m in rows {
+        let jar = match m["jar"].as_str() {
+            None => "not downloaded".to_owned(),
+            Some(jar) if folder.is_some() => std::path::Path::new(jar).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| jar.to_owned()),
+            Some(jar) => jar.to_owned(),
+        };
+        if v2 {
+            let _ = write!(out, "\n{} | {} | {} | {} | {} | {}", field(&m["id"]), field(&m["slug"]),
+                field(&m["mod_id"]), field(&m["mod_version"]), cell(&jar), field(&m["file_in_pack"]));
+            continue;
+        }
         let mut notes = Vec::new();
         for flag in ["side_locked", "client_only_override", "client_with_content"] {
             if m[flag] == true {
@@ -767,11 +785,6 @@ fn mod_rows(out: &mut String, v: &Value, filter: ModFilter) {
         if let Some(file) = present(&m["file_in_pack"]) {
             notes.push(format!("in_pack={file}"));
         }
-        let jar = match m["jar"].as_str() {
-            None => "not downloaded".to_owned(),
-            Some(jar) if folder.is_some() => std::path::Path::new(jar).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| jar.to_owned()),
-            Some(jar) => jar.to_owned(),
-        };
         let _ = write!(out, "\n{} | {} | {} | {} | {} | {} | {}", field(&m["id"]), field(&m["slug"]),
             field(&m["side"]), field(&m["mod_id"]), field(&m["mod_version"]), cell(&jar),
             if notes.is_empty() { "-".into() } else { cell(&notes.join(" ")) });
@@ -783,6 +796,9 @@ fn draft(v: &Value, filter: Option<ModFilter>) -> String {
     draft_summary(&mut out, v);
     match filter {
         Some(filter) => mod_rows(&mut out, v, filter),
+        None if v["source"] == "v2" && v["mods"].is_array() => {
+            out.push_str("\nList mods with mods=all|missing_jar");
+        }
         None if v["mods"].is_array() => {
             let _ = write!(out, "\nMod rows: mods={}", ModFilter::NAMES.join("|"));
         }
@@ -795,7 +811,7 @@ fn checked(v: &Value) -> String {
     let mut out = format!("created draft_id={} {} (not uploaded)", s(&v["draft_id"]), draft_state(v));
     draft_summary(&mut out, v);
     if v["source"] == "v2" {
-        out.push_str("\nReview map candidates in action=analyze. Confirm original maps and the opening method in action=edit args.v2. Run action=test target=singleplayer before submission.");
+        out.push_str("\nUse modpack_upload_draft_query action=analyze. Verify map origins from the release files. Select only author originals with evidence and the opening method in action=edit args.v2. Run action=test target=singleplayer before submission.");
     } else {
         let _ = write!(out, "\n{UPLOAD_FLOW}");
     }
@@ -853,7 +869,7 @@ fn test_started(v: &Value) -> String {
     let task = s(&v["task_id"]);
     let mut out = format!("started task_id={task} target={}", s(&v["target"]));
     if v["target"] == "singleplayer" {
-        out.push_str("\nThe isolated client opens the selected world automatically. Wait for 10 responsive seconds.");
+        out.push_str("\nThe isolated client opens the selected world automatically and checks for 10 responsive seconds. Call task_get now. Until the task ends, pass the latest event_id as after_event without sleeping between calls. Downloads report every second. A slow transfer alone is no reason to cancel.");
     }
     if v["target"] == "join" {
         out.push_str("\nKeep the game open.");

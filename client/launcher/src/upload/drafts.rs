@@ -44,8 +44,7 @@ pub struct ServerPack {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Pack {
     pub loaded: Loaded,
-    /// The page's `uiMods`: the client pack's mods, merged with the server pack's once one is
-    /// read, with the sides the agent set.
+    /// Shared editable records. Only V1 assigns sides and merges a separate server pack.
     pub mods: Vec<Mod>,
     pub fabric: bool,
     pub server: Option<ServerPack>,
@@ -206,6 +205,10 @@ impl Draft {
             Some(_) => bail!("整合包已发布，仅可重试安装"),
             None => {}
         }
+        self.check_read_failure()
+    }
+
+    pub(crate) fn check_read_failure(&self) -> Result<()> {
         if let Phase::Failed(reason) = &self.phase {
             bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_manage action=create");
         }
@@ -215,25 +218,26 @@ impl Draft {
     pub(super) fn pack_mut(&mut self) -> Result<&mut Pack> {
         ensure!(self.published.is_none(), "整合包已发布，仅可重试安装");
         ensure!(self.v2.as_ref().is_none_or(|s| s.publication.is_none()), "V2发布已提交，请先核实回执");
-        match &self.phase {
-            Phase::Reading { .. } => bail!(READING),
-            Phase::Failed(reason) => bail!("读取整合包失败：{reason}，请重新调用modpack_upload_draft_manage action=create"),
-            Phase::Ready => {}
-        }
+        self.check_read_failure()?;
+        ensure!(!matches!(self.phase, Phase::Reading { .. }), READING);
         self.pack.as_mut().ok_or_else(|| anyhow::anyhow!(READING))
     }
 
     pub(crate) fn mods_for_edit(&mut self) -> Result<Vec<Mod>> {
         ensure!(!self.tests.busy(), "请等整合包测试结束后再修改Mod");
-        Ok(self.pack_mut()?.mods.clone())
+        let v2 = self.v2.is_some();
+        let mods = &self.pack_mut()?.mods;
+        Ok(if v2 { crate::pack_install::mods::v2_mods(mods).cloned().collect() } else { mods.clone() })
     }
 
     /// Catalog matching runs outside the lock. Commit only against the original list.
     pub(crate) fn replace_mods(&mut self, before: &[Mod], next: Vec<Mod>) -> Result<bool> {
         ensure!(!self.tests.busy(), "请等整合包测试结束后再修改Mod");
+        let v2 = self.v2.is_some();
         let cache = self.cache.clone();
         let pack = self.pack_mut()?;
-        ensure!(pack.mods == before, "草稿Mod列表已改变，请重新读取后再试");
+        let unchanged = if v2 { crate::pack_install::mods::v2_mods(&pack.mods).eq(before) } else { pack.mods == before };
+        ensure!(unchanged, "草稿Mod列表已改变，请重新读取后再试");
         if next == before {
             return Ok(false);
         }
@@ -241,9 +245,19 @@ impl Draft {
         let mut ids = BTreeSet::new();
         for m in &next {
             ensure!(files.insert(m.file_name().to_lowercase()) && ids.insert((&m.platform, &m.project_id, &m.file_id)), "Mod文件重复：{}", m.slug);
-            if pack.fabric && let Some(side) = prepare::cached(&cache, m).and_then(|path| jar_meta::read(&path)).and_then(|meta| meta.side) {
+            if v2 {
+                ensure!(before.contains(m) || !crate::pack_install::mods::excluded(&m.normalized_slug(), pack.fabric), "{}与启动器的Mod过滤规则冲突", m.slug);
+            } else if pack.fabric && let Some(side) = prepare::cached(&cache, m).and_then(|path| jar_meta::read(&path)).and_then(|meta| meta.side) {
                 ensure!(m.side == side, "{}的运行端由Mod文件(fabric.mod.json)声明为{}", m.slug, side_name(side));
             }
+        }
+        if v2 {
+            // Removing or embedding an override must not bring the shadowed file back.
+            let previous = std::mem::replace(&mut pack.mods, next);
+            let evidence = pack.evidence.clone();
+            self.remember(previous, evidence);
+            self.invalidate();
+            return Ok(true);
         }
         let processed = crate::pack_install::mods::process_mods(&next, pack.fabric);
         for m in &next {
@@ -267,6 +281,7 @@ impl Draft {
     /// `updateModSide` for each change; all of them are checked before any is applied. A mod is
     /// named by its `id` from the draft, or by its slug when no other mod has it.
     pub fn set_sides(&mut self, changes: &[(String, Side)]) -> Result<usize> {
+        ensure!(self.v2.is_none(), "V2不区分Mod运行端，单人世界和DM共用同一份Mod清单");
         ensure!(!self.tests.busy(), "测试中不可修改运行端");
         let pack = self.pack_mut()?;
         let old_mods = pack.mods.clone();
@@ -343,11 +358,15 @@ impl Draft {
     pub(crate) fn embed(&mut self, before: &[Mod], index: usize) -> Result<bool> {
         let mut next = before.to_vec();
         let m = next.remove(index);
-        ensure!(matches!(m.side, Side::Client | Side::Both) && !m.client_override_replaced && !m.client_only_override, "仅支持普通客户端或双端Mod");
+        let v2 = self.v2.is_some();
+        if !v2 {
+            ensure!(matches!(m.side, Side::Client | Side::Both) && !m.client_override_replaced && !m.client_only_override, "仅支持普通客户端或双端Mod");
+        }
         let source = prepare::cached(&self.cache, &m).context("请先完成预检下载")?;
         let base = self.pack_mut()?.loaded.source_dir.clone();
         ensure!(base.parent() == Some(&self.work_dir), "草稿目录无效");
-        let dir = base.join(if m.side == Side::Client { "client-overrides" } else { "overrides" }).join("mods");
+        let client_override = if v2 { m.client_only_override } else { m.side == Side::Client };
+        let dir = base.join(if client_override { "client-overrides" } else { "overrides" }).join("mods");
         let name = m.file_name();
         ensure!(!name.contains(['/', '\\', ':']), "无效的Mod文件名");
         let file = dir.join(name);
@@ -372,7 +391,7 @@ impl Draft {
     }
 
     pub fn undo(&mut self) -> Result<()> {
-        ensure!(!self.tests.busy(), "测试中不可修改运行端");
+        ensure!(!self.tests.busy(), "测试中不可修改Mod");
         self.pack_mut()?;
         let previous = self.history.last().context("没有可撤销的Mod修改")?;
         if let Some((file, sha)) = &previous.embedded {
@@ -435,10 +454,14 @@ impl Draft {
             value["tests"] = json!({"singleplayer":self.tests.singleplayer_view()});
         }
         if let Some(pack) = &mut self.pack {
+            let v2 = self.v2.is_some();
             let mut missing = 0;
-            let mods: Vec<Value> = pack
-                .mods
-                .iter()
+            let visible: Vec<_> = if v2 {
+                crate::pack_install::mods::v2_mods(&pack.mods).collect()
+            } else {
+                pack.mods.iter().collect()
+            };
+            let mods: Vec<Value> = visible.into_iter()
                 .map(|m| {
                     let key = prepare::stable_key(m);
                     let jar = prepare::cached(cache, m);
@@ -451,6 +474,19 @@ impl Draft {
                     {
                         pack.meta.insert(key.clone(), meta);
                     }
+                    let meta = pack.meta.get(&key);
+                    let mut row = json!({
+                        "id": key,
+                        "slug": m.slug,
+                        "platform": m.platform,
+                        "mod_id": meta.and_then(|meta| meta.mod_id.clone()),
+                        "mod_version": meta.and_then(|meta| meta.version.clone()),
+                        "jar": jar.as_ref().map(|file| file.display().to_string()),
+                        "file_in_pack": pack.loaded.embedded_names.get(&m.file_name()),
+                    });
+                    if v2 {
+                        return row;
+                    }
                     // Such a mod joins without an error, but its content is missing on the server.
                     let mut suspicious = false;
                     if m.side == Side::Client
@@ -460,23 +496,14 @@ impl Draft {
                     {
                         suspicious = *pack.content.entry(key.clone()).or_insert_with(|| jar_meta::has_content(file));
                     }
-                    let meta = pack.meta.get(&key);
                     let fixed = sides::fixed(m, pack.locked.contains(&key), pack.server.is_some(), pack.fabric);
                     let evidence = pack.evidence.get(&key).unwrap_or(&sides::Evidence::default()).view(fixed);
-                    json!({
-                        "id": key,
-                        "slug": m.slug,
-                        "platform": m.platform,
-                        "side": side_name(m.side),
-                        "side_evidence": evidence,
-                        "side_locked": pack.locked.contains(&key),
-                        "mod_id": meta.and_then(|meta| meta.mod_id.clone()),
-                        "mod_version": meta.and_then(|meta| meta.version.clone()),
-                        "jar": jar.map(|file| file.display().to_string()),
-                        "file_in_pack": pack.loaded.embedded_names.get(&m.file_name()),
-                        "client_only_override": m.client_only_override,
-                        "client_with_content": suspicious,
-                    })
+                    row["side"] = json!(side_name(m.side));
+                    row["side_evidence"] = json!(evidence);
+                    row["side_locked"] = json!(pack.locked.contains(&key));
+                    row["client_only_override"] = json!(m.client_only_override);
+                    row["client_with_content"] = json!(suspicious);
+                    row
                 })
                 .collect();
             value["mods"] = json!(mods);
@@ -775,6 +802,19 @@ impl Drafts {
             }
             if (switching && route.is_some()) || draft.v2.is_some() != route.is_some() {
                 ensure!(route.is_none() || draft.pack.as_ref().is_none_or(|p| p.server.is_none()), "请使用原始客户端包重新建立V2草稿");
+                if route.is_none() && let Some(pack) = &mut draft.pack {
+                    // This NeoForge draft was read without V1 preparation. V1 excludes
+                    // unknown mods from both installations, including after an undo.
+                    let restore = |mods: &mut Vec<Mod>| {
+                        super::mods::post_process_sides(mods);
+                        prepare::default_unknown_cf(mods);
+                        *mods = crate::pack_install::mods::process_mods(mods, false);
+                    };
+                    restore(&mut pack.mods);
+                    for undo in &mut draft.history {
+                        restore(&mut undo.mods);
+                    }
+                }
                 let source_hash = draft.v2.as_ref().and_then(|state| state.source_hash.clone()).or(original);
                 draft.v2 = route.map(super::v2::State::new);
                 if let Some(state) = &mut draft.v2 {
@@ -986,7 +1026,11 @@ impl Drafts {
     pub fn start_analysis(&self, deps: Deps, id: &str) -> Result<String> {
         self.with(id, |draft| {
             ensure!(!draft.tests.busy(), "测试进行中，请等待测试结束");
-            let v2 = draft.v2.clone().map(|state| (state, draft.pack.as_ref().map(|p| p.loaded.source_dir.clone())));
+            let v2 = if let Some(state) = draft.v2.clone() {
+                Some((state, draft.pack_mut()?.loaded.source_dir.clone()))
+            } else {
+                None
+            };
             let input = if v2.is_none() { Some(super::analyze::Input::from_draft(draft)?) } else { None };
             let this = self.clone();
             let id = id.to_owned();
@@ -994,8 +1038,7 @@ impl Drafts {
             let tasks = deps.tasks.clone();
             let task = tasks.submit(&runtime, format!("预检整合包 {}", draft.form.name), format!("modpack-analyze:{id}"), move |ctx| {
                 let result = match v2 {
-                    Some((state, Some(root))) => super::v2::analyze(&id, &root, &state, &ctx.cancel),
-                    Some((_, None)) => Err(anyhow::anyhow!("草稿尚未读取")),
+                    Some((state, root)) => super::v2::analyze(&id, &root, &state, &ctx.cancel),
                     None => super::analyze::prepare(&input.unwrap(), &deps, &ctx, &crate::data_db::current_path()),
                 };
                 let failed = result.as_ref().err().map(|e| format!("{e:#}"));

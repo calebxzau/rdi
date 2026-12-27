@@ -42,6 +42,41 @@ pub(super) fn put(root: &Path, path: &str, data: &[u8]) -> Result<()> {
 }
 
 #[test]
+fn v2_zstd_jni_keeps_pinned_dm_and_export_originals() -> Result<()> {
+    use crate::modpack_v2::zstd_jni;
+    let root = TestDir::new("v2-jni-pin");
+    let stage = root.join("stage");
+    let rev = revision();
+    let file = "mods/structures.jar";
+    let bytes = zstd_jni::test_jar()?;
+    let first = manifest(rev, &[(file, &bytes, Policy::Managed)]);
+    put(&stage, file, &bytes)?;
+    let main = install(&root, &first, &stage, false, &[])?;
+    let cancel = Cancellation::default();
+    {
+        let _active = zstd_jni::Run::start(&main, &cancel, &|_| {})?;
+        assert_ne!(fs::read(main.join(file))?, bytes);
+        assert!(install(&root, &first, &stage, false, &[]).is_err());
+    }
+    let next = manifest(
+        Revision { rev_id: 2, ..rev },
+        &[(file, b"new", Policy::Managed)],
+    );
+    put(&stage, file, b"new")?;
+    install(&root, &next, &stage, false, &[rev])?;
+    let dm = select(&root, rev, true)?;
+    assert_ne!(dm, main);
+    {
+        let _active = zstd_jni::Run::start(&dm, &cancel, &|_| {})?;
+        assert_ne!(fs::read(dm.join(file))?, bytes);
+        assert_eq!(fs::read(main.join(file))?, b"new");
+    }
+    assert_eq!(fs::read(dm.join(file))?, bytes);
+    crate::rdipack3::preview_export(&first, &dm, None, &cancel)?;
+    Ok(())
+}
+
+#[test]
 fn update_preserves_whole_world_and_pinned_copy() -> Result<()> {
     let root = TestDir::new("modpack-v2-upgrade");
     let stage = root.join("stage");

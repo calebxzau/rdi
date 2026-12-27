@@ -107,6 +107,8 @@ fn changed_mod(old: Option<&Mod>, change: &Value, matched: Option<Mod>) -> Resul
 pub(super) fn apply(drafts: &Drafts, id: &str, changes: &[Value], deps: Option<&Deps>) -> Result<bool> {
     ensure!(!changes.is_empty(), "mod_changes不能为空");
     let (before, minecraft, loader) = drafts.with(id, |draft| {
+        ensure!(draft.v2.is_none() || changes.iter().all(|change| change.get("side").is_none()),
+            "V2不区分Mod运行端，请去掉side字段");
         Ok((draft.mods_for_edit()?, crate::import::scanner::version_label(&draft.summary.mc_version).to_owned(), draft.summary.loader.clone()))
     })?;
     if let [change] = changes

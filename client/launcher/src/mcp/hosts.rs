@@ -1,5 +1,5 @@
 //! Host identity selects the service. A DM host can pin an immutable V2 revision.
-use crate::modpack_v2::{self,install as instances};
+use crate::modpack_v2::{self, dm_task, install as instances};
 use super::tools::{self, Context, HostId, NOT_SIGNED_IN, bool_arg, string_arg};
 use crate::api::{Client, dm};
 use crate::dm::capabilities;
@@ -183,7 +183,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
                 tokio::spawn(async move {
                     let result = async {
                         let m = modpack_v2::manifest(&kit.api, r, Some(id)).await?;
-                        modpack_v2::install_online(&kit.api,&deps,&m,Some(id),&task.cancel).await?;
+                        modpack_v2::install_online(&kit.api,&deps,&m,Some(id),&task).await?;
                         Ok(())
                     }.await;
                     task.complete(result);
@@ -231,10 +231,6 @@ fn dm_summary(host: &dm::Host, pack: Option<&Brief>) -> Value {
         "type": "dm", "host_id": host.id, "name": host.name,
         "status": status, "role": role, "can_play": pack.is_some_and(|pack| capabilities::for_pack(pack).can_play(host.state)),
     })
-}
-
-fn dm_task(r:rdi_modpack::Revision) -> String {
-    format!("dm-modpack-v2-{}-{}",r.version_id,r.rev_id)
 }
 
 async fn dm_list(api: &Client) -> Result<Value> {

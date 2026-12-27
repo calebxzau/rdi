@@ -72,6 +72,8 @@ pub enum ProxyPolicy {
 }
 pub fn proxy_policy(config: Option<&ProxyConfig>) -> ProxyPolicy {
     match config {
+        // A missing section (including legacy proxyConfig = null) follows the OS.
+        None => ProxyPolicy::System,
         Some(c) if c.enabled && c.system_proxy => ProxyPolicy::System,
         Some(c) if c.enabled && !c.host.trim().is_empty() && c.port > 0 => ProxyPolicy::Custom,
         _ => ProxyPolicy::None,
@@ -130,13 +132,13 @@ pub(crate) fn http_client_with_redirects(directory: &Path, redirect: reqwest::re
             Ok(config) => config,
             Err(_) => {
                 tracing::warn!("config.toml格式无效，禁用代理");
-                Config::default()
+                Config { proxy: Some(ProxyConfig::default()) }
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(error) => {
             tracing::warn!(%error, "读取config.toml失败，禁用代理");
-            Config::default()
+            Config { proxy: Some(ProxyConfig::default()) }
         }
     };
     client(config.proxy.as_ref(), redirect)
@@ -206,7 +208,8 @@ impl ServerApi {
         let mut url = reqwest::Url::parse(base).unwrap();
         url.set_port(Some(15566)).unwrap();
         let mut server = Self {
-            http: client(None, reqwest::redirect::Policy::none()).unwrap(),
+            // Local test servers must be independent of the machine's proxy settings.
+            http: client(Some(&ProxyConfig::default()), reqwest::redirect::Policy::none()).unwrap(),
             primary: base.trim_end_matches('/').to_owned(),
             base: base.to_owned().into(),
             auth: Default::default(),
@@ -881,7 +884,9 @@ pub(crate) mod tests {
     }
     #[test]
     fn proxy_policy_all_branches() {
-        assert!(proxy_policy(None) == ProxyPolicy::None);
+        assert!(proxy_policy(None) == ProxyPolicy::System);
+        let legacy = parse_config("proxyConfig = null").unwrap();
+        assert!(proxy_policy(legacy.proxy.as_ref()) == ProxyPolicy::System);
         for (text, expected) in [
             ("", ProxyPolicy::None),
             ("enabled = false\nsystemProxy = true", ProxyPolicy::None),
@@ -900,5 +905,48 @@ pub(crate) mod tests {
             assert!(proxy_policy(Some(&c)) == expected);
             assert!(client(Some(&c), Default::default()).is_ok());
         }
+    }
+
+    // Only the child inherits the fake system proxy. Changing this process's
+    // environment could reroute requests made by unrelated parallel tests.
+    #[tokio::test]
+    async fn default_proxy_routes_downloads_and_respects_opt_out() -> Result<()> {
+        const CHILD: &str = "RDI_TEST_PROXY_ORIGIN";
+        if let Ok(origin) = std::env::var(CHILD) {
+            let dir = crate::test_dir::TestDir::new("proxy-client");
+            let path = dir.join("config.toml");
+            for config in [None, Some("proxyConfig = null"), Some("[proxyConfig]\nenabled = false")] {
+                if let Some(text) = config {
+                    std::fs::write(&path, text)?;
+                }
+                let api = ServerApi::from_dir(origin.clone(), &dir)?;
+                api.http.get(format!("{origin}/pack.jar")).timeout(Duration::from_secs(5))
+                    .send().await?.error_for_status()?;
+            }
+            return Ok(());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_request(&mut socket).await.lines().next().unwrap().to_owned());
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            requests
+        });
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.args(["--exact", "api::server::tests::default_proxy_routes_downloads_and_respects_opt_out"])
+            .env(CHILD, &origin)
+            .env("HTTP_PROXY", &origin)
+            .env("NO_PROXY", "unused.invalid")
+            .env_remove("REQUEST_METHOD");
+        let output = tokio::task::spawn_blocking(move || command.output()).await??;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let requests = tokio::time::timeout(Duration::from_secs(5), server).await??;
+        let proxied = format!("GET {origin}/pack.jar HTTP/1.1");
+        assert_eq!(requests, [proxied.clone(), proxied, "GET /pack.jar HTTP/1.1".into()]);
+        Ok(())
     }
 }

@@ -397,6 +397,92 @@ fn upload_defaults_to_v1_and_only_explicit_v2_contacts_dm() {
 }
 
 #[test]
+fn v2_draft_has_one_mod_list_and_rejects_side_edits() {
+    let dir = temp();
+    let (mut ctx, ui) = context_with_ui();
+    let id = draft_edit_fixture(&mut ctx, &dir);
+    ctx.drafts.with(&id, |draft| {
+        draft.v2 = Some(crate::upload::v2::State::new(rdi_modpack::Target::NewPack {
+            name: "test".into(),
+            visibility: rdi_modpack::Visibility::Listed,
+        }));
+        let mods = &mut draft.pack.as_mut().unwrap().mods;
+        mods[0].side = crate::pack_install::mods::Side::Server;
+        let mut old = mods[0].clone();
+        old.file_id = "100".into();
+        old.hash = "100".into();
+        mods[0].client_only_override = true;
+        mods.push(old);
+        let view = draft.view();
+        assert_eq!(view["mods"].as_array().unwrap().len(), 1);
+        let row = &view["mods"][0];
+        assert_eq!(row["slug"], "test-mod");
+        for field in ["side", "side_evidence", "side_locked", "client_with_content"] {
+            assert!(row.get(field).is_none());
+        }
+        Ok(())
+    }).unwrap();
+    local_account(&ui);
+    let live = Live::with_context(ctx.clone());
+    let query = "modpack_upload_draft_query";
+    let manage = "modpack_upload_draft_manage";
+    let list = live.wire(query, json!({"action":"get","draft_id":id,"mods":"all"}), false);
+    assert!(list.contains("test-mod") && !list.contains("side") && !list.contains("votes="), "{list}");
+    for filter in ["server", "client", "both", "unknown", "review"] {
+        let error = live.wire(query, json!({"action":"get","draft_id":id,"mods":filter}), true);
+        assert!(error.contains("V2"), "{error}");
+    }
+    for args in [
+        json!({"mod_sides":[{"mod":"test-mod","side":"client"}]}),
+        json!({"mod_changes":[{"op":"edit","mod":"test-mod","side":"both"}]}),
+    ] {
+        let error = live.wire(manage, json!({"action":"edit","draft_id":id,"args":args}), true);
+        assert!(error.contains("V2"), "{error}");
+    }
+    let updated = live.wire(manage, json!({"action":"edit","draft_id":id,
+        "args":{"mod_changes":[{"op":"delete","mod":"test-mod"}]}}), false);
+    assert!(updated.contains("0 mods for singleplayer and DM"), "{updated}");
+    live.wire(manage, json!({"action":"edit","draft_id":id,"args":{"undo":true}}), false);
+    let restored = live.wire(query, json!({"action":"get","draft_id":id,"mods":"all"}), false);
+    assert_eq!(list, restored);
+}
+
+#[test]
+fn failed_v2_read_keeps_its_error_through_analyze_and_refresh() {
+    use crate::upload::{drafts::Phase, v2::State};
+    let dir = temp();
+    let (mut ctx, ui) = context_with_ui();
+    let id = draft_edit_fixture(&mut ctx, &dir);
+    let reason = "嵌套归档超过地图分析上限：mods/test.jar!/large.zip";
+    ctx.drafts.with(&id, |draft| {
+        draft.v2 = Some(State::new(rdi_modpack::Target::NewPack {
+            name: "test".into(),
+            visibility: rdi_modpack::Visibility::Listed,
+        }));
+        draft.pack = None;
+        draft.phase = Phase::Failed(reason.into());
+        Ok(())
+    }).unwrap();
+    local_account(&ui);
+    let live = Live::with_context(ctx.clone());
+    let deps = super::super::mod_search_tests::deps(&dir, &live.runtime);
+    let api = ui.account.lock().unwrap().as_ref().unwrap().0.clone();
+    *ui.install.lock().unwrap() = Some(Box::new(move || {
+        let deps = deps.clone();
+        bridge::InstallKit { api: api.clone(), deps: Box::new(move || deps) }
+    }));
+    for (tool, action) in [("modpack_upload_draft_query", "analyze"), ("modpack_upload_draft_manage", "refresh")] {
+        let error = live.wire(tool, json!({"action":action,"draft_id":id}), true);
+        assert!(error.contains(reason) && error.contains("action=create"), "{error}");
+    }
+    assert!(ctx.tasks.list().is_empty());
+    ctx.drafts.peek(&id, |d| {
+        assert_eq!(d.phase, Phase::Failed(reason.into()));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn only_valid_authorized_draft_edits_can_change_state() {
     for modern_client in [true, false] {
         let dir = temp();

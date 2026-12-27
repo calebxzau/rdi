@@ -8,7 +8,8 @@ use tokio::sync::watch;
 
 pub(super) struct Events {
     signal: watch::Sender<u64>,
-    history: VecDeque<(u64, Option<String>)>,
+    history: VecDeque<(u64, String)>,
+    expired_through: u64,
     transfer: Option<Transfer>,
     details: Option<Value>,
 }
@@ -17,6 +18,7 @@ impl Default for Events {
         Self {
             signal: watch::channel(0).0,
             history: VecDeque::new(),
+            expired_through: 0,
             transfer: None,
             details: None,
         }
@@ -48,6 +50,32 @@ mod tests {
         assert_eq!(empty["events"], json!([]));
         ctx.complete(Ok(()));
         assert_eq!(tasks.wait_snapshot(&ctx.id, 3, Duration::from_secs(1)).await.unwrap()["status"], 2);
+    }
+
+    #[tokio::test]
+    async fn progress_updates_do_not_expire_step_history_or_replace_terminal_status() {
+        let tasks = Manager::default();
+        let ctx = tasks.begin("download".into(), "download".into()).unwrap();
+        ctx.event("Started");
+        for _ in 0..80 {
+            ctx.report_progress("Waiting", None);
+        }
+        let snapshot = tasks.wait_snapshot(ctx.id(), 0, Duration::ZERO).await.unwrap();
+        assert_eq!(snapshot["events"], json!(["Started"]));
+        assert_eq!(snapshot["event_id"], 81);
+        for index in 0..32 {
+            ctx.event(format!("Event {index}"));
+        }
+        let expired = tasks.wait_snapshot(ctx.id(), 0, Duration::ZERO).await.unwrap();
+        assert!(expired["events"][0].as_str().unwrap().contains("expired"));
+        let retained = tasks.wait_snapshot(ctx.id(), 1, Duration::ZERO).await.unwrap();
+        assert_eq!(retained["events"][0], "Event 0");
+        ctx.complete(Err(anyhow::anyhow!("failed")));
+        ctx.report_progress("late", Some(0.5));
+        let terminal = tasks.wait_snapshot(ctx.id(), 114, Duration::ZERO).await.unwrap();
+        assert_eq!(terminal["event_id"], 114);
+        assert_eq!(terminal["status"], 3);
+        assert_eq!(terminal["message"], "任务失败");
     }
 
     #[tokio::test]
@@ -83,12 +111,15 @@ impl Events {
     pub(super) fn record(&mut self, message: String) {
         self.notify(Some(message));
     }
-    fn notify(&mut self, message: Option<String>) {
+    pub(super) fn notify(&mut self, message: Option<String>) {
         let id = *self.signal.borrow() + 1;
-        if self.history.len() == 32 {
-            self.history.pop_front();
+        // Progress changes the current snapshot. Only replayable messages need history.
+        if let Some(message) = message {
+            if self.history.len() == 32 {
+                self.expired_through = self.history.pop_front().unwrap().0;
+            }
+            self.history.push_back((id, message));
         }
-        self.history.push_back((id, message));
         self.signal.send_replace(id);
     }
     pub(super) fn step(&mut self, index: usize) {
@@ -243,10 +274,10 @@ impl Manager {
                     let mut value = entry.snapshot();
                     value["event_id"] = json!(current);
                     let mut messages = Vec::new();
-                    if events.history.front().is_some_and(|(id, _)| *id > after + 1) {
+                    if after < events.expired_through {
                         messages.push("Earlier events expired. Showing the most recent updates.");
                     }
-                    messages.extend(events.history.iter().filter(|(id, _)| *id > after).filter_map(|(_, text)| text.as_deref()));
+                    messages.extend(events.history.iter().filter(|(id, _)| *id > after).map(|(_, text)| text.as_str()));
                     value["events"] = json!(messages);
                     if let Some(details) = &events.details {
                         value["details"] = details.clone();

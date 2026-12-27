@@ -95,11 +95,11 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
         ),
         DraftList => ("Reuse the matching active draft instead of recreating it.", json!({})),
         DraftGet => (
-            "Use mods=review for unresolved history or mods=all to page. Omit mods for form and test status. Verify target, version, form and sides before asking approval.",
-            json!({"draft_id":d,"mods":"review"}),
+            "Use mods=all or missing_jar to page. Omit mods for form and test status. V2 keeps one mod list for the game and integrated server, including world generation mods. Only V1 has side filters and mods=review.",
+            json!({"draft_id":d,"mods":"all"}),
         ),
         DraftAnalyze => (
-            "V2 lists map candidates. Verify author provenance and exclude player saves. For V1 use view=files or embedded and detail=true for bytecode evidence. Check guards, versions and dependencies before changing sides. Use modpack_upload_draft_manage action=refresh to rebuild.",
+            "For V2 review every map candidate with modpack_upload_draft_exec read_only=true. Check release files, quests or scripts. Exclude played and unverified worlds. For V1 use view=files or embedded and detail=true for bytecode evidence. Check guards, versions and dependencies before changing sides. Use modpack_upload_draft_manage action=refresh to rebuild.",
             json!({"draft_id":d,"view":"issues"}),
         ),
         DraftDiagnose => (
@@ -120,7 +120,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
                 json!({"draft_id":d,"version":"1.0.1"}),
             ),
             "edit.mod_changes" => (
-                "Use a single atomic batch. Changing files invalidates tests. Confirm substitutions. Never embed a mod to change loading visuals.",
+                "Use a single atomic batch. Omit side for V2. Keep server gameplay and world generation mods for the integrated server. Changing files invalidates tests. Confirm substitutions. Never embed a mod to change loading visuals.",
                 json!({"draft_id":d,"mod_changes":[{"op":"upgrade","mod":"example","version":"latest-compatible"}]}),
             ),
             "edit.mod_sides" => (
@@ -128,7 +128,7 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
                 json!({"draft_id":d,"mod_sides":[{"mod":"example","side":"client"}]}),
             ),
             _ => (
-                "Choose form, v2, mod_changes, mod_sides, server_pack_path or undo=true inside args. For a V2 revision get player approval then set args.v2.revision with version_id and expected_latest alongside start and maps. Recheck the target after switches. Help topics: edit.form, edit.mod_changes, edit.mod_sides. Refresh and retest after content or side changes.",
+                "Choose form, v2, mod_changes or undo=true inside args. Only V1 accepts mod_sides and server_pack_path. For V2 set start.mode=create or bundled (directory=saves/<world>). In maps supply {id,evidence} for each verified author original from analyze. Omitted maps default to []. For a V2 revision get player approval then set args.v2.revision with version_id and expected_latest alongside start and maps. Recheck the target after switches. Refresh and retest after changes.",
                 json!({"draft_id":d,"version":"1.0.1"}),
             ),
         },

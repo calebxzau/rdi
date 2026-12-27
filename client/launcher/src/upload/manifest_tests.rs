@@ -1,6 +1,6 @@
 //! Stage A2 part 2a: platform requests and the manifest to mod list rules, against a fake
 //! transport.
-use super::manifest::{self, CfManifestFile, IndexFile, Lookups};
+use super::manifest::{self, CfManifestFile, IndexFile, Lookups, SidePolicy};
 use super::platform::{CfFile, CfMod, MrProject, MrVersion, Platforms};
 use crate::catalog::{CatalogError, Platform};
 use crate::catalog::transport::{Transport, TransportFuture};
@@ -218,7 +218,7 @@ fn modrinth_index_asks_for_only_the_verified_counterpart_after_exact_file_lookup
         "mods" => json!({"data": [{"id": 7, "name": "Applied Energistics 2", "slug": "applied-energistics-2", "classId": 6}]}),
         other => panic!("unexpected {other}"),
     });
-    let resolved = run(manifest::modrinth(&platforms, &files, false)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &files, SidePolicy::V1)).unwrap();
     assert_eq!(resolved.mods.len(), 2);
     assert_eq!((resolved.mods[1].platform.as_str(), resolved.mods[1].hash.as_str(), resolved.mods[1].side), ("cf", "55", Side::Client));
     let calls = fake.calls.lock().unwrap();
@@ -236,7 +236,7 @@ fn modrinth_index_asks_for_only_the_verified_counterpart_after_exact_file_lookup
         "version_files" => json!({}),
         _ => json!([]),
     });
-    assert_eq!(run(manifest::modrinth(&platforms, &files, false)).unwrap_err().to_string(), "无法解析整合包文件: mods/x.jar");
+    assert_eq!(run(manifest::modrinth(&platforms, &files, SidePolicy::V1)).unwrap_err().to_string(), "无法解析整合包文件: mods/x.jar");
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn modrinth_index_does_not_borrow_side_declarations_from_other_ports() {
         other => panic!("unexpected {other}"),
     });
 
-    let resolved = run(manifest::modrinth(&platforms, &files, true)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &files, SidePolicy::V1Fabric)).unwrap();
     assert_eq!(
         resolved.mods.iter().map(|m| (m.slug.as_str(), m.side)).collect::<Vec<_>>(),
         [
@@ -299,6 +299,13 @@ fn modrinth_index_does_not_borrow_side_declarations_from_other_ports() {
         assert_eq!(m.hash, ((index + 1) * 10).to_string());
         assert_eq!(m.download_urls, files[index].downloads);
     }
+
+    fake.calls.lock().unwrap().clear();
+    let unified = run(manifest::modrinth(&platforms, &files, SidePolicy::V2)).unwrap();
+    assert_eq!(unified.mods.len(), files.len());
+    assert_eq!(unified.mods[0].side, Side::Unknown);
+    assert_eq!(unified.mods[5].side, Side::Server);
+    assert_eq!(fake.paths().into_iter().map(|(path, _)| path).collect::<Vec<_>>(), ["version_files", "mods/files", "mods"]);
 }
 
 #[test]
@@ -314,7 +321,7 @@ fn counterpart_project_timeout_leaves_the_verified_curseforge_file_side_unknown(
         }
         other => panic!("unexpected {other}"),
     }));
-    let resolved = run(manifest::modrinth(&platforms, &files, false)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &files, SidePolicy::V1)).unwrap();
     let [m] = resolved.mods.as_slice() else { panic!("expected the verified CurseForge file") };
     assert_eq!((m.platform.as_str(), m.file_id.as_str(), m.hash.as_str(), m.side), ("cf", "1000001", "55", Side::Unknown));
     assert_eq!(fake.paths().last().unwrap().0.as_str(), "projects");
@@ -323,7 +330,7 @@ fn counterpart_project_timeout_leaves_the_verified_curseforge_file_side_unknown(
         assert_eq!(path, "version_files");
         Err(CatalogError::Timeout.into())
     });
-    let error = run(manifest::modrinth(&platforms, &files, false)).unwrap_err();
+    let error = run(manifest::modrinth(&platforms, &files, SidePolicy::V1)).unwrap_err();
     assert!(matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::Timeout)));
 }
 
@@ -356,7 +363,7 @@ fn curse_forge_manifest_mods_take_the_side_in_kotlin_order() {
         ("projects", _) => json!([{"id": "pb", "slug": "two", "client_side": "unsupported", "server_side": "required"}]),
         other => panic!("unexpected {other:?}"),
     });
-    let mods = run(manifest::curse_forge_mods(&platforms, &files)).unwrap();
+    let mods = run(manifest::curse_forge_mods(&platforms, &files, SidePolicy::V1)).unwrap();
     let got: Vec<(&str, &str, &str, Side)> = mods.iter().map(|m| (m.slug.as_str(), m.file_id.as_str(), m.hash.as_str(), m.side)).collect();
     // Game versions first, then the Modrinth project of the same SHA-1, else unknown. Project 4
     // is not a mod and file 105 is unknown, so both are left out.
@@ -367,6 +374,12 @@ fn curse_forge_manifest_mods_take_the_side_in_kotlin_order() {
         [("mods", false), ("mods", true), ("mods/files", false), ("mods/files", true), ("version_files", false), ("projects", false)].map(|(p, o)| (p.to_owned(), o))
     );
     assert_eq!(fake.calls.lock().unwrap()[0].2, json!({"modIds": [1, 2, 3, 4, 5], "filterPcOnly": true}));
+
+    fake.calls.lock().unwrap().clear();
+    let unified = run(manifest::curse_forge_mods(&platforms, &files, SidePolicy::V2)).unwrap();
+    assert_eq!(unified.iter().map(|m| m.file_id.as_str()).collect::<Vec<_>>(), ["101", "102", "103"]);
+    assert_eq!(unified.iter().map(|m| m.side).collect::<Vec<_>>(), [Side::Client, Side::Unknown, Side::Unknown]);
+    assert_eq!(fake.paths().into_iter().map(|(path, _)| path).collect::<Vec<_>>(), ["mods", "mods", "mods/files", "mods/files"]);
 }
 
 #[test]
@@ -417,7 +430,7 @@ fn real_pack_mods() {
     let transport = crate::catalog::transport::HttpTransport::new(http, true);
     let platforms = Platforms::new(Arc::new(transport));
     let started = std::time::Instant::now();
-    let resolved = run(manifest::modrinth(&platforms, &index.files, false)).unwrap();
+    let resolved = run(manifest::modrinth(&platforms, &index.files, SidePolicy::V1)).unwrap();
     let count = |side: Side| resolved.mods.iter().filter(|m| m.side == side).count();
     println!(
         "{} {}: {} entries -> {} mods (mr {}, cf {}; both {}, client {}, server {}, unknown {}), {} extras, {:?}",

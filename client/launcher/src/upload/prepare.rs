@@ -120,6 +120,10 @@ pub(super) fn client_for(ctx: &Context, cache: &Path, input: &Path, v2: bool) ->
     commit_mods(cache, &ctx.cancel, &loaded.embedded_mods)?;
     commit_extras(cache, &ctx.cancel, &loaded.embedded_extras)?;
     let fabric = loaded.summary.loader == "Fabric";
+    if v2 {
+        loaded.mods.retain(|m| !crate::pack_install::mods::excluded(&m.normalized_slug(), fabric));
+        return Ok(loaded);
+    }
     default_unknown_cf(&mut loaded.mods);
     apply_fabric_sides(cache, &mut loaded.mods, fabric);
     loaded.mods = process_mods(&loaded.mods, fabric);
