@@ -23,10 +23,10 @@ pub(super) fn describe(tool: &Tool, topic: Option<&str>) -> Result<String> {
     let host = "66c000000000000000000003";
     let d = "draft-id";
     let (hint, example) = match op {
-        HostList => ("Lists traditional and DM hosts. Check source failures.", json!({})),
+        HostList => ("Lists cloud and DM hosts. Check source failures.", json!({})),
         HostGet => ("Use the exact host_id from list.", json!({"host_id":host})),
         HostCreationOptionsGet => (
-            "Use a built version, never latest. Check existing hosts and follow the returned instructions. DM creation is player-only.",
+            "Use a built version, never latest. Default to cloud even on 1.21.1. Only use host_type=dm for explicit DM or self-hosting requests. Check existing hosts and keep the same type for host_create. Only the player can create DM hosts in game.",
             json!({"modpack_id":pack,"version":"1.0"}),
         ),
         HostMemberList => ("Check roles before inviting or removing anyone.", json!({"host_id":host})),

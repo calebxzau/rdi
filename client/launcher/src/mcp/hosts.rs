@@ -13,11 +13,11 @@ use uuid::Uuid;
 pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Result<Value> {
     if name == "host_list" {
         let account = tools::signed_in(context).await?;
-        let (traditional, dm) = tokio::join!(traditional_list_hosts(&account.api), dm_list(&account.api));
-        return combine_lists(traditional, dm);
+        let (cloud, dm) = tokio::join!(cloud_list_hosts(&account.api), dm_list(&account.api));
+        return combine_lists(cloud, dm);
     }
     match (name, tools::parse_host_id(arguments)?) {
-        ("host_get", HostId::Traditional(id)) => traditional_get_host(context, id).await,
+        ("host_get", HostId::Cloud(id)) => cloud_get_host(context, id).await,
         ("host_get", HostId::Dm(id)) => dm_detail(context, id).await,
         ("host_play", host) => play(context, host, arguments).await,
         ("host_modpack_install", host) => install(context, host, arguments).await,
@@ -25,11 +25,11 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     }
 }
 
-fn combine_lists(traditional: Result<Value>, dm: Result<Value>) -> Result<Value> {
-    let both_failed = traditional.is_err() && dm.is_err();
+fn combine_lists(cloud: Result<Value>, dm: Result<Value>) -> Result<Value> {
+    let both_failed = cloud.is_err() && dm.is_err();
     let mut hosts = Vec::new();
     let mut warnings = Vec::new();
-    for (source, result) in [("Traditional", traditional), ("DM", dm)] {
+    for (source, result) in [("Cloud", cloud), ("DM", dm)] {
         match result {
             Ok(mut list) => {
                 hosts.append(list["hosts"].as_array_mut().context("Missing host list")?);
@@ -44,20 +44,20 @@ fn combine_lists(traditional: Result<Value>, dm: Result<Value>) -> Result<Value>
         }
     }
     if both_failed {
-        bail!("Both traditional and DM host lists are unavailable.");
+        bail!("Both cloud and DM host lists are unavailable.");
     }
     let status = if warnings.is_empty() { "ok" } else { "partial" };
     Ok(json!({"hosts": hosts, "status": status, "warnings": warnings}))
 }
 
-async fn traditional_list_hosts(api: &Client) -> Result<Value> {
+async fn cloud_list_hosts(api: &Client) -> Result<Value> {
     let uid = api.uid()?;
     let hosts: Vec<crate::api::model::HostBrief> = api.get("/host/my").await.context("读取我的房间失败")?;
     let hosts: Vec<Value> = hosts
         .into_iter()
         .map(|h| {
             json!({
-                "type": "traditional", "host_id": h.id,
+                "type": "cloud", "host_id": h.id,
                 "role": if h.owner_id.as_deref() == Some(&uid) { Some("owner".to_owned()) } else { h.role.map(|role| role.wire().to_ascii_lowercase()) },
                 "name": h.name,
                 "modpack": h.modpack_name,
@@ -76,7 +76,7 @@ async fn traditional_list_hosts(api: &Client) -> Result<Value> {
     Ok(json!({"hosts": hosts}))
 }
 
-async fn traditional_get_host(context: &Context, id: &str) -> Result<Value> {
+async fn cloud_get_host(context: &Context, id: &str) -> Result<Value> {
     use crate::rooms::{model::Role, permissions::{self, Me}, requests};
     let account = tools::signed_in(context).await?;
     let detail = requests::detail(account.api.server(), id).await.context("获取房间信息失败")?;
@@ -92,7 +92,7 @@ async fn traditional_get_host(context: &Context, id: &str) -> Result<Value> {
     let installed = pack_install::state_in(&context.tasks, &context.versions, &detail.modpack.id, &detail.pack_ver);
     use super::host_creation::{DIFFICULTIES, MODES};
     Ok(json!({
-        "type": "traditional", "host_id": detail.id, "name": detail.name,
+        "type": "cloud", "host_id": detail.id, "name": detail.name,
         "role": role.wire().to_ascii_lowercase(), "owner_id": detail.owner_id,
         "can_play": can_play,
         "permissions": {
@@ -129,7 +129,7 @@ async fn play(context: &Context, host: HostId<'_>, arguments: &Value) -> Result<
     let request = room::RoomStart {
         expected: None,
         host_id: match host {
-            HostId::Traditional(id) => id.to_owned(),
+            HostId::Cloud(id) => id.to_owned(),
             HostId::Dm(id) => id.to_string(),
         },
         window: kit.window,
@@ -137,7 +137,7 @@ async fn play(context: &Context, host: HostId<'_>, arguments: &Value) -> Result<
     };
     let java = (context.java)();
     let entered = match host {
-        HostId::Traditional(_) => room::enter(&kit.api, &kit.tasks, &context.versions, java, kit.deps, request).await?,
+        HostId::Cloud(_) => room::enter(&kit.api, &kit.tasks, &context.versions, java, kit.deps, request).await?,
         HostId::Dm(_) => room::enter_dm(&kit.api, &kit.tasks, &context.versions, java, kit.deps, request).await?,
     };
     Ok(tools::entered_result(entered))
@@ -170,7 +170,7 @@ async fn install(context: &Context, host: HostId<'_>, arguments: &Value) -> Resu
     let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
     let deps = tokio::task::spawn_blocking(kit.deps).await.context("准备安装失败")?;
     let check = match host {
-        HostId::Traditional(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
+        HostId::Cloud(id) => room::pack_check(&kit.api, id, &deps.tasks, &deps.versions).await?,
         HostId::Dm(id) => {
             let (host, pack) = dm_pack(&kit.api, &deps.versions, id).await?;
             ensure!(capabilities::for_pack(&pack).join, "该整合包的游戏版本或加载器不支持DM房间");
@@ -424,20 +424,20 @@ mod tests {
 
     #[test]
     fn partial_lists_keep_accessible_hosts_and_name_the_failed_source() {
-        let traditional = json!({"hosts": [{"type": "traditional", "host_id": "66a000000000000000000002"}]});
+        let cloud = json!({"hosts": [{"type": "cloud", "host_id": "66a000000000000000000002"}]});
         let dm = json!({"hosts": [dm_summary(&host(), None)]});
-        let both = combine_lists(Ok(traditional.clone()), Ok(dm.clone())).unwrap();
+        let both = combine_lists(Ok(cloud.clone()), Ok(dm.clone())).unwrap();
         assert_eq!(both["status"], "ok");
         let text = render("host_list", &both);
-        assert!(text.contains("traditional | 66a000000000000000000002"));
+        assert!(text.contains("cloud | 66a000000000000000000002"));
         assert!(text.contains("dm | 0193d3a4-1111-7000-8000-000000000001"));
 
-        let partial = combine_lists(Ok(traditional), Err(anyhow!("unavailable"))).unwrap();
+        let partial = combine_lists(Ok(cloud), Err(anyhow!("unavailable"))).unwrap();
         assert_eq!(partial["status"], "partial");
         assert!(render("host_list", &partial).contains("DM hosts unavailable."));
         let partial = combine_lists(Err(anyhow!("unavailable")), Ok(dm)).unwrap();
         assert_eq!(partial["hosts"][0]["type"], "dm");
-        assert!(render("host_list", &partial).contains("Traditional hosts unavailable."));
+        assert!(render("host_list", &partial).contains("Cloud hosts unavailable."));
         assert!(combine_lists(Err(anyhow!("unavailable")), Err(anyhow!("unavailable"))).is_err());
     }
 }

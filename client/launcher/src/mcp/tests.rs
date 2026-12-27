@@ -705,10 +705,11 @@ fn hosts_and_host_detail_follow_the_server() {
     let (error, hosts) = call(&context, &runtime, "host_list", json!({}));
     assert!(!error, "{hosts}");
     assert_eq!(hosts["status"], "partial", "DM is unavailable on this test server");
-    assert_eq!(hosts["hosts"][0], json!({"type": "traditional", "role": null, "host_id": HOST, "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0",
+    assert_eq!(hosts["hosts"][0], json!({"type": "cloud", "role": null, "host_id": HOST, "name": "周末房间", "modpack": "甲包", "modpack_version": "1.0",
         "status": "playable", "can_play": true, "online_players": 2}));
 
     let (_, host) = call(&context, &runtime, "host_get", json!({"host_id": HOST}));
+    assert_eq!(host["type"], "cloud");
     assert_eq!(host["modpack"], json!({"id": PACK, "name": "甲包", "version": "1.0"}));
     assert_eq!(host["modpack_on_this_computer"]["state"], "missing");
     assert_eq!(host["supported"], true);
@@ -1074,7 +1075,7 @@ fn dm_workflow_over_http_keeps_creation_in_game_and_checks_ownership() {
     let (context, ui) = context_with_ui();
     signed_in(&ui, &server);
     let live = Live::with_context(context);
-    let selection = json!({"modpack_id":PACK, "version":"1.0"});
+    let selection = json!({"modpack_id":PACK, "version":"1.0", "host_type":"dm"});
     let options = live.wire("host_query", { let mut a=selection.clone(); a["action"]=json!("creation_options"); a }, false);
     let yaml: Value = serde_norway::from_str(&options).unwrap();
     assert_eq!(yaml["type"], "dm");

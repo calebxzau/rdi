@@ -53,7 +53,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     let result = match name {
         "host_member_list" => {
             let members = match host {
-                HostId::Traditional(id) => traditional_members(&api, id).await?,
+                HostId::Cloud(id) => cloud_members(&api, id).await?,
                 HostId::Dm(id) => api.dm_members(id).await?.into_iter().map(dm_member).collect(),
             };
             return Ok(json!({"host_id": host_id, "members": members}));
@@ -61,7 +61,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "host_member_add" => {
             let qq = qq(arguments)?;
             match host {
-                HostId::Traditional(id) => {
+                HostId::Cloud(id) => {
                     require_manager(&api, id).await?;
                     requests::invite(api.server(), id, qq).await?;
                 }
@@ -81,7 +81,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
             let name = string_arg(arguments, "name")?;
             ensure!(!name.chars().any(char::is_control), "Host names cannot contain control characters.");
             match host {
-                HostId::Traditional(id) => {
+                HostId::Cloud(id) => {
                     require_manager(&api, id).await?;
                     // Master applies only the supplied OptionsDto fields, including during play.
                     api.server().put::<()>(&format!("/host/{id}/options"), Some(&json!({"name": name}))).await?;
@@ -112,7 +112,7 @@ async fn require_owner(api: &Client, id: Uuid) -> Result<dm::Host> {
     Ok(host)
 }
 
-async fn traditional_members(api: &Client, id: &str) -> Result<Vec<Value>> {
+async fn cloud_members(api: &Client, id: &str) -> Result<Vec<Value>> {
     let members = permissions::sorted(requests::members(api.server(), id).await?);
     if members.is_empty() {
         return Ok(Vec::new());
@@ -147,7 +147,7 @@ async fn dm_player_id(api: &Client, id: &str) -> Result<Uuid> {
 async fn remove(api: &Client, host: HostId<'_>, player_id: &str) -> Result<()> {
     let uid = api.uid()?;
     match host {
-        HostId::Traditional(id) => {
+        HostId::Cloud(id) => {
             let target = player_id.to_ascii_lowercase();
             ensure!(target.len() == 24 && target.bytes().all(|b| b.is_ascii_hexdigit()), "Expected a player ObjectId.");
             let host = require_manager(api, id).await?;
@@ -177,7 +177,7 @@ fn check_kick(host: &HostDetail, members: &[Member], me: Me<'_>, target: &str) -
     if member.role == Role::Admin {
         ensure!(members.iter().any(|m| m.id == me.id && m.role == Role::Owner), "Only the host owner can remove an admin.");
     }
-    ensure!(members.len() > 2, "Traditional hosts must retain at least two members.");
+    ensure!(members.len() > 2, "Cloud hosts must retain at least two members.");
     Ok(())
 }
 

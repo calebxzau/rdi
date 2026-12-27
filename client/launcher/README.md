@@ -41,6 +41,20 @@ Older launchers that require schema v5 reject v8. Before testing a downgrade, us
 Keep `protocol/fixtures/data_v5.db` unchanged for migration tests. Add future migrations to
 `src/data_db/` and append them to `MIGRATIONS` in version order.
 
+### Creating a host through MCP
+
+For V1 modpacks, call `host_query(action="creation_options")` with the exact
+`modpack_id` and published `version`. Both this query and `host_create` default to
+`host_type="cloud"` for Minecraft 1.20.1 Forge/Fabric and 1.21.1 NeoForge.
+Confirm the settings and at least one invite with the player. Verify each QQ
+number with `player_get`, pass `friend_qqs` to `host_create`, then check
+`host_query(action="list")` for readiness.
+
+Use `host_type="dm"` only when the player explicitly requests DM or hosting on
+their own computer. On 1.21.1 NeoForge, the player runs `/rdi host create` in
+their single-player world. Keep the same host type throughout the workflow.
+Report errors without switching types. Modpack V2 does not support cloud hosts.
+
 ### Upload draft Mod sides
 
 When a draft opens, the launcher looks for a successful join test with the same Minecraft

@@ -1,5 +1,5 @@
-//! Host creation follows the selected published version's runtime. DM creation needs
-//! the running single-player world. Traditional hosts use the launcher's creation form.
+//! Cloud hosts use the launcher's creation form by default. Explicit DM requests
+//! need the player's running single-player world.
 use super::tools::{Context, signed_in, string_arg};
 use crate::{
     api::{Client, dm, model::HostBrief},
@@ -29,7 +29,9 @@ pub(super) fn schema(name: &str) -> Value {
         "type": "object",
         "properties": {
             "modpack_id": {"type":"string", "pattern":"^[a-fA-F0-9]{24}$"},
-            "version": {"type":"string", "description":"Exact name of a published, built version."}
+            "version": {"type":"string", "description":"Exact name of a published, built version."},
+            "host_type": {"type":"string", "enum":["cloud","dm"], "default":"cloud",
+                "description":"Use dm only when the player explicitly requests DM or hosting on their own computer."}
         },
         "required": ["modpack_id", "version"],
         "additionalProperties": false
@@ -51,7 +53,7 @@ pub(super) fn schema(name: &str) -> Value {
                 "description":"Rule IDs and typed values from host_query action=creation_options."},
             "friend_qqs": {"type":"array", "minItems":1, "maxItems":MAX_MEMBERS-1, "uniqueItems":true,
                 "items":{"type":"string","pattern":"^[0-9]{1,20}$"},
-                "description":"Required for traditional hosts. Invite at least one other player."}
+                "description":"Required for cloud hosts. Invite at least one other player."}
         });
         schema["properties"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
     }
@@ -73,6 +75,12 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
     for key in arguments.as_object().context("Expected an object.")?.keys() {
         ensure!(fields.get(key).is_some(), "Unknown argument {key}.");
     }
+    let host_type = match arguments.get("host_type") {
+        None => "cloud",
+        Some(value) => value.as_str()
+            .filter(|v| matches!(*v, "cloud" | "dm"))
+            .context("host_type must be cloud or dm.")?,
+    };
     let pack_id = string_arg(arguments, "modpack_id")?.to_ascii_lowercase();
     let version = string_arg(arguments, "version")?;
     ensure!(arguments["version"] == version, "Use the exact published version name.");
@@ -94,13 +102,13 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
         "modpack_id": pack_id, "modpack": detail.name, "version": version,
         "minecraft": minecraft, "loader": loader
     });
-    match (minecraft, loader.as_str()) {
-        _ if capabilities::for_game(minecraft, &loader, true).host => {
+    match (host_type, minecraft, loader.as_str()) {
+        ("dm", ..) if capabilities::for_game(minecraft, &loader, true).host => {
             let state = pack_install::state_in(&context.tasks, &context.versions, &pack_id, version);
             let existing = owned_dm_host(&api.dm_hosts().await?, api.account_uuid()?, &pack_id)?;
             describe_dm(&mut result, state, existing, options);
         }
-        ("1.20.1", "forge" | "fabric") => {
+        ("cloud", "1.20.1", "forge" | "fabric") | ("cloud", "1.21.1", "neoforge") => {
             let mut form = FormState::create(&uid, &account.name, &pack_id, &detail.name, version, &detail.mc_ver);
             // A valid modpack name may include spaces, while host names cannot.
             form.host_name = form.host_name.replace(' ', "_");
@@ -117,10 +125,10 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
                 let worlds = requests::ready_base_worlds(api.server()).await?;
                 form.worlds_loaded(generation, Ok(worlds));
             }
-            result["type"] = json!("traditional");
+            result["type"] = json!("cloud");
             if options {
                 let query = arguments.get("rule_query").map(|_| string_arg(arguments, "rule_query")).transpose()?;
-                result["existing_host"] = owned_traditional_host(api, &uid, &pack_id).await?;
+                result["existing_host"] = owned_cloud_host(api, &uid, &pack_id).await?;
                 describe_options(&mut result, &form, query)?;
             } else {
                 apply_settings(&mut form, arguments)?;
@@ -144,7 +152,7 @@ pub(super) async fn run(context: &Context, name: &str, arguments: &Value) -> Res
                 result["name"] = json!(request.name);
             }
         }
-        _ => bail!("Host creation is unavailable for Minecraft {minecraft} with {loader}."),
+        _ => bail!("Cannot create a {host_type} host for Minecraft {minecraft} with {loader}."),
     }
     Ok(result)
 }
@@ -162,7 +170,7 @@ fn describe_dm(result: &mut Value, state: State, existing: Value, options: bool)
             State::Installing(_) => "Wait for installation to finish. ",
             State::Missing => "Install this version first. ",
         };
-        format!("{install}Ask before large downloads or duplicate launches. Launch this version with RDI in single-player, open a world with LAN disabled. Only the player may run {COMMAND} in game. Never run it for them or fall back to traditional creation. The host save and single-player save are separate. Unsynced chunks can be lost. Verify ownership with host_query action=list before reporting success.")
+        format!("{install}Ask before large downloads or duplicate launches. Launch this version with RDI in single-player, open a world with LAN disabled. Only the player may run {COMMAND} in game. Never run it for them or fall back to cloud creation. The host save and single-player save are separate. Unsynced chunks can be lost. Verify ownership with host_query action=list before reporting success.")
     };
     result["type"] = json!("dm");
     result["installed"] = json!(installed);
@@ -182,7 +190,7 @@ fn owned_dm_host(hosts: &[dm::Host], creator: Uuid, pack_id: &str) -> Result<Val
         .map_or(Value::Null, |host| json!({"host_id":host.id, "name":host.name, "version":host.pack_ver})))
 }
 
-async fn owned_traditional_host(api: &Client, uid: &str, pack_id: &str) -> Result<Value> {
+async fn owned_cloud_host(api: &Client, uid: &str, pack_id: &str) -> Result<Value> {
     // Host summaries contain the modpack name only. Match on the ID from the detail.
     let hosts: Vec<HostBrief> = api.get("/host/my").await?;
     for host in hosts.into_iter().filter(|h| h.owner_id.as_deref() == Some(uid)) {
@@ -317,7 +325,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
         return super::render::yaml(value);
     }
     if value["status"] == "accepted" {
-        return format!("Host creation accepted for {}. Check host_query action=list for readiness.", value["name"]);
+        return format!("Cloud host creation accepted for {}. Check host_query action=list for readiness.", value["name"]);
     }
     let existing = &value["existing_host"];
     if !existing.is_null() {
@@ -331,7 +339,7 @@ pub(super) fn render(name: &str, value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::tests::{FakeServer, context_with_ui, signed_in};
+    use crate::mcp::tests::{FakeServer, Live, context_with_ui, signed_in};
 
     const PACK: &str = "66c000000000000000000002";
     const ME: &str = "66a000000000000000000001";
@@ -365,7 +373,7 @@ mod tests {
         let (context, server) = context(detail("V201", "Fabric", Value::Null), json!([]));
         let mut args = json!({"modpack_id":PACK, "version":"1.0", "rule_query":"keepinventory"});
         let options = run(&context, "host_creation_options_get", &args).await.unwrap();
-        assert_eq!(options["type"], "traditional");
+        assert_eq!(options["type"], "cloud");
         assert_eq!(options["loader"], "fabric");
         assert_eq!(options["defaults"]["difficulty"], "hard");
         assert_eq!(options["defaults"]["game_mode"], "survival");
@@ -391,6 +399,54 @@ mod tests {
         assert_eq!(body["levelType"], "minecraft:flat");
         assert_eq!(body["initialMemberIds"], json!([FRIEND]));
         assert_eq!(body["gameRules"], json!({"keepInventory":"true","randomTickSpeed":"10"}));
+    }
+
+    #[test]
+    fn neoforge_defaults_to_cloud_over_http_without_contacting_dm() {
+        for explicit in [false, true] {
+            let (context, server) = context(detail("V211", "neoforge", Value::Null), json!([]));
+            let live = Live::with_context(context);
+            let mut args = json!({"action":"creation_options", "modpack_id":PACK, "version":"1.0"});
+            if explicit {
+                args["host_type"] = json!("cloud");
+            }
+            let options = live.wire("host_query", args.clone(), false);
+            let options: Value = serde_norway::from_str(&options).unwrap();
+            assert_eq!(options["type"], "cloud");
+            assert_eq!(options["minecraft"], "1.21.1");
+            assert!(options.get("command").is_none());
+            args.as_object_mut().unwrap().remove("action");
+            assert!(live.wire("host_create", args.clone(), true).contains("friend_qqs"));
+            args["friend_qqs"] = json!(["10001"]);
+            let reply = live.wire("host_create", args, false);
+            assert!(reply.contains("Cloud host creation accepted"), "{reply}");
+            let requests = server.requests.lock().unwrap();
+            let posts: Vec<_> = requests.iter().filter_map(|s| s.strip_prefix("POST /host/v2 ")).collect();
+            assert_eq!(posts.len(), 1);
+            let body: Value = serde_json::from_str(posts[0]).unwrap();
+            assert_eq!(body["modpackId"], PACK);
+            assert_eq!(body["packVer"], "1.0");
+            assert_eq!(body["initialMemberIds"], json!([FRIEND]));
+            assert!(body.get("host_type").is_none());
+            assert!(!requests.iter().any(|r| r.contains("/player/dm-ticket") || r.contains("/hosts")));
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_rejection_on_neoforge_does_not_switch_to_dm() {
+        let server = FakeServer::new(vec![
+            (format!("/modpack/{PACK}/detail"), detail("V211", "neoforge", Value::Null)),
+            ("/player/by-qq/10001".into(), json!({"id":FRIEND, "uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f", "name":"好友"})),
+            ("/host/v2".into(), json!({"__error":"已拥有该整合包的房间"})),
+        ]);
+        let (context, ui) = context_with_ui();
+        signed_in(&ui, &server);
+        let args = json!({"modpack_id":PACK, "version":"1.0", "friend_qqs":["10001"]});
+        let error = run(&context, "host_create", &args).await.unwrap_err();
+        assert!(format!("{error:#}").contains("已拥有该整合包的房间"), "{error:#}");
+        let hits = server.hits.lock().unwrap();
+        assert_eq!(hits.iter().filter(|path| *path == "/host/v2").count(), 1);
+        assert!(!hits.iter().any(|path| path == "/player/dm-ticket" || path == "/hosts"));
     }
 
     #[tokio::test]
@@ -419,7 +475,7 @@ mod tests {
             json!({"allow_cheats":"true"}), json!({"game_rules":{"unknown":true}}),
             json!({"game_rules":{"keepInventory":1}}), json!({"game_rules":{"randomTickSpeed":2147483648_i64}}),
             json!({"friend_qqs":[]}), json!({"friend_qqs":[10001]}), json!({"friend_qqs":["10002"]}),
-            json!({"friend_qqs":["10001","10001"]}),
+            json!({"friend_qqs":["10001","10001"]}), json!({"host_type":null}), json!({"host_type":"auto"}),
         ] {
             let mut args = json!({"modpack_id":PACK, "version":"1.0", "friend_qqs":["10001"]});
             args.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
@@ -429,10 +485,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dm_lookup_failure_and_unsupported_runtime_cannot_fall_back_to_traditional_creation() {
-        for (mc, loader) in [("V211", "neoforge"), ("V071", "forge"), ("V211", "forge")] {
+    async fn dm_lookup_failure_and_unsupported_runtime_cannot_fall_back_to_cloud_creation() {
+        for (mc, loader, host_type) in [
+            ("V211", "neoforge", "dm"), ("V201", "forge", "dm"),
+            ("V071", "forge", "cloud"), ("V211", "forge", "cloud"),
+        ] {
             let (context, server) = context(detail(mc, loader, Value::Null), json!([]));
-            let args = json!({"modpack_id":PACK, "version":"1.0", "friend_qqs":["10001"]});
+            let args = json!({"modpack_id":PACK, "version":"1.0", "host_type":host_type, "friend_qqs":["10001"]});
             assert!(run(&context, "host_create", &args).await.is_err());
             let hits = server.hits.lock().unwrap();
             assert!(!hits.iter().any(|path| path == "/host/v2"));

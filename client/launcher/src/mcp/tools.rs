@@ -430,17 +430,17 @@ pub(super) fn bool_arg(arguments: &Value, name: &str) -> Result<bool> {
     }
 }
 
-/// Existing traditional hosts keep their ObjectIds, even if their pack also supports DM.
+/// Existing cloud hosts keep their ObjectIds, even if their pack also supports DM.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HostId<'a> {
-    Traditional(&'a str),
+    Cloud(&'a str),
     Dm(uuid::Uuid),
 }
 
 pub(super) fn parse_host_id(arguments: &Value) -> Result<HostId<'_>> {
     let id = string_arg(arguments, "host_id")?;
     if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(HostId::Traditional(id));
+        return Ok(HostId::Cloud(id));
     }
     uuid::Uuid::try_parse(id).map(HostId::Dm).map_err(|_| anyhow::anyhow!("房间编号无效：{id}"))
 }

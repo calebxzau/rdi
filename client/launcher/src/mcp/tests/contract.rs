@@ -99,6 +99,27 @@ fn discovery_and_initialization_share_one_catalog() {
 }
 
 #[test]
+fn host_creation_advertises_cloud_and_requires_explicit_dm() {
+    let live = Live::start();
+    let list = rpc(&live, true, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for name in ["host_query", "host_create"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let field = &tool["inputSchema"]["properties"]["host_type"];
+        assert_eq!(field["enum"], json!(["cloud","dm"]));
+        let mut args = json!({"modpack_id":PACK,"version":"1.0","host_type":"auto"});
+        if name == "host_query" {
+            args["action"] = json!("creation_options");
+            let help = live.wire(name, json!({"action":"help","topic":"creation_options"}), false);
+            assert!(help.contains(r#"host_type? string enum=["cloud","dm"] default="cloud""#), "{help}");
+        } else {
+            assert_eq!(field["default"], "cloud");
+        }
+        assert!(live.wire(name, args, true).contains("host_type"));
+    }
+}
+
+#[test]
 fn all_help_examples_match_public_schemas_and_round_trip() {
     let live = Live::start();
     let list = tools::list(&live.controller.context);
@@ -420,7 +441,7 @@ fn workflow_samples() {
     assert!(search.contains(PACK) && search.contains("1.0"), "{search}");
     let options = invoke(
         "host_query",
-        json!({"action":"creation_options","modpack_id":PACK,"version":"1.0"}),
+        json!({"action":"creation_options","modpack_id":PACK,"version":"1.0","host_type":"dm"}),
         false,
     );
     assert!(
