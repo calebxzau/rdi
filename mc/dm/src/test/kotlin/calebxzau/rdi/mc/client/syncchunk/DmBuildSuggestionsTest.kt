@@ -21,7 +21,7 @@ class DmBuildSuggestionsTest {
         suggestions.placed(base.copy(chunkX = 0), 2, null)
         assertEquals(1, suggestions.unmarkedCount(emptySet()))
         assertEquals(0, suggestions.unmarkedCount(setOf(base)))
-        assertEquals("主世界 X=-8 Z=8", SyncChunkIntegratedCommands.location(base))
+        assertEquals("主世界 X=-8 Z=8", syncChunkLocation(base))
     }
 
     @Test

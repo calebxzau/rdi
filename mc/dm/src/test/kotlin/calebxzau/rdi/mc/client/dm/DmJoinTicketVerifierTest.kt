@@ -107,8 +107,8 @@ class DmJoinTicketVerifierTest {
 
     @Test
     fun theBuiltInKeysAreUsable() {
-        assertTrue(DmJoinGate.BUILT_IN_KEYS.isNotEmpty(), "a release without a key refuses every guest")
-        DmJoinGate.BUILT_IN_KEYS.forEach { DmJoinTicketVerifier.publicKey(it).getOrThrow() }
+        assertTrue(DmJoinTicketVerifier.BUILT_IN_KEYS.isNotEmpty(), "a release without a key refuses every guest")
+        DmJoinTicketVerifier.BUILT_IN_KEYS.forEach { DmJoinTicketVerifier.publicKey(it).getOrThrow() }
     }
 
     private companion object {

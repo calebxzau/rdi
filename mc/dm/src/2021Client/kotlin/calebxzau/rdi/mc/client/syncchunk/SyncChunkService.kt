@@ -4,19 +4,23 @@ import calebxzau.rdi.mc.client.dm.DmConfig
 import calebxzau.rdi.mc.client.dm.DmSyncUi
 import calebxzau.rdi.mc.client.dm.DmHttpClient
 import calebxzau.rdi.mc.client.dm.DmIpc
+import calebxzau.rdi.mc.client.dm.DmWorldCheckpointService
+import calebxzau.rdi.mc.client.syncchunk.DmBuildSuggestions.Signal
 import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import calebxzau.rdi.mc.syncchunk.SyncChunkList
-import calebxzau.rdi.mc.syncchunk.network.RSyncChunksPayload
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.core.BlockPos
+import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.network.Connection
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
+import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.ChunkPos
-import net.neoforged.neoforge.network.PacketDistributor
+import net.minecraft.world.level.block.BedBlock
+import net.minecraft.world.level.block.state.BlockState
 import org.slf4j.LoggerFactory
 import java.util.Collections
 import java.util.UUID
@@ -58,7 +62,9 @@ object SyncChunkService {
             previous?.controller?.stop()
             binding = null
             val transport = if (DmIpc.launcherWriter) {
-                LauncherSyncChunkTransport(ipc)
+                LauncherSyncChunkTransport { method, hostId, arguments ->
+                    DmIpc.operation(ipc, method, hostId, arguments)
+                }
             } else {
                 val config = DmConfig.fromSystemProperty().getOrElse { error ->
                     notifyAll(integratedServer, "无法加载标记列表：${error.message ?: "配置无效"}")
@@ -145,14 +151,22 @@ object SyncChunkService {
         return current.suggestions.unmarked(snapshot.chunks.mapTo(HashSet()) { it.key })
     }
 
-    internal fun recordPlacement(player: ServerPlayer, pos: BlockPos, signal: DmBuildSuggestions.Signal?) {
+    internal fun recordPlacement(player: ServerPlayer, pos: BlockPos, previous: BlockState, placed: BlockState) {
+        if (placed.isAir || placed.block == previous.block) return
         val current = binding?.takeIf { it.owner === player.server } ?: return
         val key = target(player.serverLevel(), pos)
-        if (!current.suggestions.placed(key, pos.asLong(), signal)) return
+        if (!current.suggestions.placed(key, pos.asLong(), placementSignal(placed))) return
         if (!isReady(player) || current.controller.currentSnapshot()?.chunks?.any { it.key == key } != false) return
         if (current.suggestions.firstHintFor(player.uuid)) {
             player.sendSystemMessage(DmSyncUi.constructionHint(key == target(player.serverLevel(), player.blockPosition())))
         }
+    }
+
+    private fun placementSignal(state: BlockState): Signal? {
+        if (state.block is BedBlock) return Signal.Bed
+        val suffix = BuiltInRegistries.BLOCK.getKey(state.block).path.substringAfterLast('_')
+        if (state.`is`(BlockTags.RAILS) || suffix == "pipe" || suffix == "cable" || suffix == "shaft") return Signal.Transport
+        return if (state.hasBlockEntity()) Signal.BlockEntity else null
     }
 
     fun add(player: ServerPlayer): Boolean = request(player, DmSyncChunkOperationKind.Add, target(player.serverLevel(), player.blockPosition()))
@@ -199,7 +213,7 @@ object SyncChunkService {
 
     private fun sendSyncChunksTo(player: ServerPlayer) {
         if (player.server !is IntegratedServer) return
-        payload(entries(player.server))?.let { PacketDistributor.sendToPlayer(player, it) }
+        chunkList(entries(player.server))?.let { DmSyncChunkNetwork.sendList(player, it) }
     }
 
     private fun request(player: ServerPlayer, kind: DmSyncChunkOperationKind, key: SyncChunkKey): Boolean {
@@ -215,7 +229,7 @@ object SyncChunkService {
 
         override fun onSnapshot(snapshot: DmSyncChunkSnapshot, loading: Boolean) {
             if (!active()) return
-            calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            DmWorldCheckpointService.refreshProtection(server)
             sendPayload(server, snapshot.chunks)
             if (!loading) server.playerList.players.forEach(::welcomeWhenReady)
         }
@@ -237,7 +251,7 @@ object SyncChunkService {
 
         override fun onUnavailable(message: String) {
             if (!active()) return
-            calebxzau.rdi.mc.client.dm.DmWorldCheckpointService.refreshProtection(server)
+            DmWorldCheckpointService.refreshProtection(server)
             // The host already saw the reconnect notice. Guests still need to know why marking stopped.
             if (message == CONNECTION_PAUSED) {
                 server.playerList.players.filterNot { it.connection.connection.isMemoryConnection }
@@ -254,16 +268,16 @@ object SyncChunkService {
     }
 
     /** Null when the DM list breaks the shared list rules; the failure is logged and nothing is sent. */
-    private fun payload(entries: List<DmSyncChunkEntry>): RSyncChunksPayload? =
-        runCatching { RSyncChunksPayload.of(SyncChunkList(entries.map { it.key })) }.getOrElse { exception ->
+    private fun chunkList(entries: List<DmSyncChunkEntry>): SyncChunkList? =
+        runCatching { SyncChunkList(entries.map { it.key }) }.getOrElse { exception ->
             logger.error("Failed to prepare the DM sync chunk list", exception)
             null
         }
 
     private fun sendPayload(server: MinecraftServer, entries: List<DmSyncChunkEntry>) {
         if (server !is IntegratedServer) return
-        val payload = payload(entries) ?: return
-        server.playerList.players.forEach { PacketDistributor.sendToPlayer(it, payload) }
+        val list = chunkList(entries) ?: return
+        server.playerList.players.forEach { DmSyncChunkNetwork.sendList(it, list) }
     }
 
     private fun notifyAll(server: MinecraftServer, message: String) = server.playerList.players.forEach { it.sendSystemMessage(Component.literal(message)) }

@@ -1,7 +1,5 @@
 package calebxzau.rdi.mc.client.syncchunk
 
-import calebxzau.rdi.mc.client.dm.DmIpc
-import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -18,10 +16,6 @@ import java.util.UUID
 internal class LauncherSyncChunkTransport(
     private val request: (String, UUID, JsonObject) -> JsonObject,
 ) : DmSyncChunkSessionController.Transport {
-    constructor(ipc: DmBridge.Session) : this({ method, hostId, arguments ->
-        DmIpc.operation(ipc, method, hostId, arguments)
-    })
-
     override fun get(hostId: UUID, sessionId: UUID) = runCatching {
         val arguments = buildJsonObject { put("sessionId", sessionId.toString()) }
         request("dm.chunks.get", hostId, arguments).snapshot()

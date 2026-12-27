@@ -1,25 +1,21 @@
 package calebxzau.rdi.mc.client.dm
 
-import calebxzau.rdi.mc.client.syncchunk.DmBuildCount
+import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkNetwork
 import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkMutation
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkService
 import calebxzau.rdi.mc.syncchunk.client.SyncChunkClientState
 import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
+import net.minecraft.client.gui.components.events.GuiEventListener
 import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.gui.screens.PauseScreen
 import net.minecraft.network.Connection
 import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.HoverEvent
-import net.neoforged.api.distmarker.Dist
-import net.neoforged.bus.api.SubscribeEvent
-import net.neoforged.fml.common.EventBusSubscriber
-import net.neoforged.neoforge.client.event.ScreenEvent
-import net.neoforged.neoforge.network.PacketDistributor
 
-@EventBusSubscriber(modid = "rdi", value = [Dist.CLIENT])
 object DmSyncUi {
     const val creationNotice = "原存档会留在单人游戏列表里。房间里的改动不会影响原存档。"
     const val keepNotice = "换房主或重开房间后，远离所有玩家的未标记建筑可能会消失。"
@@ -90,26 +86,21 @@ object DmSyncUi {
         init { visible = false }
     }
 
-    @JvmStatic
-    @SubscribeEvent
-    fun onPauseMenu(event: ScreenEvent.Init.Post) {
-        val screen = event.screen as? PauseScreen ?: return
-        if (!screen.showsPauseMenu()) return
+    internal fun onPauseMenu(screen: PauseScreen, add: (GuiEventListener) -> Unit) {
         val minecraft = Minecraft.getInstance()
         val listener = minecraft.connection ?: return
         val server = minecraft.singleplayerServer
         if (server != null) {
             if (DmHostService.hostedRoom(server) == null) return
             val id = minecraft.player?.uuid ?: return
-            event.addListener(BuildReminder(screen))
+            add(BuildReminder(screen))
             server.execute {
                 val player = server.playerList.getPlayer(id) ?: return@execute
                 val count = SyncChunkService.suggestionCount(player) ?: return@execute
                 minecraft.execute { showBuildCount(listener.connection, count) }
             }
-        } else if (minecraft.currentServer is DmServerData && listener.hasChannel(DmBuildCount.TYPE)) {
-            event.addListener(BuildReminder(screen))
-            PacketDistributor.sendToServer(DmBuildCount(0))
+        } else if (minecraft.currentServer is DmServerData && DmSyncChunkNetwork.requestBuildCount(listener)) {
+            add(BuildReminder(screen))
         }
     }
 
@@ -122,11 +113,7 @@ object DmSyncUi {
         button.message = Component.literal("${count}个区块可能需要标记 · 查看详情").withStyle(ChatFormatting.YELLOW)
     }
 
-    @JvmStatic
-    @SubscribeEvent
-    fun renderPauseMenu(event: ScreenEvent.Render.Post) {
-        val screen = event.screen as? PauseScreen ?: return
-        if (!screen.showsPauseMenu()) return
+    internal fun renderPauseMenu(screen: PauseScreen, graphics: GuiGraphics) {
         val minecraft = Minecraft.getInstance()
         val server = minecraft.getSingleplayerServer() ?: return
         if (DmHostService.hostedRoom(server) == null) return
@@ -134,7 +121,6 @@ object DmSyncUi {
             DmWorldCheckpointService.snapshot(it.hostId, it.sessionId)
         }
         val font = minecraft.font
-        val graphics = event.guiGraphics
         val bottom = screen.children().filterIsInstance<Button>().maxOfOrNull { it.y + it.height } ?: return
         val lineHeight = font.lineHeight + 2
         // A short window can leave less than two lines beneath the disconnect button.

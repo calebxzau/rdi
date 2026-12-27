@@ -1,17 +1,12 @@
 package calebxzau.rdi.mc.client.dm
 
 import com.google.gson.JsonObject
-import net.minecraft.client.Minecraft
-import net.minecraft.core.registries.BuiltInRegistries
-import net.minecraft.server.MinecraftServer
-import net.minecraft.server.RegistryLayer
-import net.neoforged.fml.ModList
 import java.security.MessageDigest
 import java.util.UUID
 
 /**
  * Registry contents hashed per namespace, matching dm-master `mods.rs`. [registries] covers the
- * static registries NeoForge syncs to clients, so it follows NeoForge's own join check and leaves
+ * static registries the mod loader syncs to clients, so it follows the loader's join check and leaves
  * out client-only mods; [world] covers the data pack registries (biomes, dimensions, …), which only
  * exist while a world is open. [labels] name the mods in messages and are not compared.
  */
@@ -102,45 +97,3 @@ data class DmModFingerprint(
 
 /** The room's fingerprint as dm-master records it. */
 data class DmRoomMods(val fingerprint: DmModFingerprint, val updatedBy: UUID?)
-
-/** Reads this game's registries; kept apart from [DmModFingerprint] so tests never load them. */
-object DmModFingerprints {
-    @Volatile private var cachedRegistries: DmModFingerprint.Part? = null
-
-    /**
-     * The static part, taken once at the first title screen: while connected to a server the
-     * synced registries hold that server's entries instead of this game's.
-     */
-    fun registries(): DmModFingerprint.Part = cachedRegistries ?: synchronized(this) {
-        cachedRegistries ?: DmModFingerprint.part(
-            BuiltInRegistries.REGISTRY.filter { it.doesSync() }.flatMap { registry ->
-                val name = registry.key().location().toString()
-                registry.keySet().map { name to it.toString() }
-            },
-        ).also { cachedRegistries = it }
-    }
-
-    /** Without [server] only the static part; with it, also the open world's data pack registries. */
-    fun local(server: MinecraftServer?): DmModFingerprint {
-        val registries = registries()
-        val world = server?.let {
-            val layers = it.registries()
-            DmModFingerprint.part(
-                listOf(RegistryLayer.WORLDGEN, RegistryLayer.DIMENSIONS).flatMap { layer ->
-                    layers.getLayer(layer).registries().toList().flatMap { entry ->
-                        val name = entry.key().location().toString()
-                        entry.value().keySet().map { key -> name to key.toString() }
-                    }
-                },
-            )
-        }
-        val namespaces = registries.namespaces.keys + world?.namespaces?.keys.orEmpty()
-        val labels = namespaces.mapNotNull { namespace ->
-            ModList.get().getModContainerById(namespace).map { namespace to "${it.modInfo.displayName} ${it.modInfo.version}" }.orElse(null)
-        }.toMap()
-        return DmModFingerprint(registries, world, labels)
-    }
-
-    /** The player's RDI id, recorded as who created the room or last changed its mods. */
-    fun playerId(): UUID = Minecraft.getInstance().user.profileId
-}
