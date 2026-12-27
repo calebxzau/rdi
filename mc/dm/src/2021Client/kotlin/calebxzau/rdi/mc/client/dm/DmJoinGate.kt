@@ -21,6 +21,10 @@ object DmJoinGate {
         clockOffsetSeconds = serverTimeSeconds - System.currentTimeMillis() / 1000
     }
 
+    @JvmStatic
+    fun isHosting(server: MinecraftServer): Boolean =
+        server is IntegratedServer && DmHostService.hostedRoom(server) != null
+
     /** Null when [server] is not hosting a DM room, so a plain LAN world works as before. */
     @JvmStatic
     fun check(server: MinecraftServer, ticket: String?): DmJoinCheck? {

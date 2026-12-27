@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.client.syncchunk
 
+import calebxzau.rdi.mc.client.dm.DmHostService
 import calebxzau.rdi.mc.syncchunk.client.SyncChunkClientCommands
 import calebxzau.rdi.mc.syncchunk.client.SyncChunkClientState
 import calebxzau.rdi.mc.syncchunk.client.SyncChunkOutlines
@@ -41,7 +42,11 @@ object SyncChunkForgeClient {
     @SubscribeEvent
     @JvmStatic
     fun registerCommands(event: RegisterClientCommandsEvent) {
-        SyncChunkClientCommands.register(event.dispatcher, SyncChunkChannel::isRemotePresent)
+        SyncChunkClientCommands.register(event.dispatcher) { connection ->
+            SyncChunkChannel.isRemotePresent(connection) ||
+                connection.isMemoryConnection && (SyncChunkIntegratedForge.MARKING ||
+                    Minecraft.getInstance().singleplayerServer?.let { DmHostService.hostedRoom(it) } != null)
+        }
     }
 
     @SubscribeEvent

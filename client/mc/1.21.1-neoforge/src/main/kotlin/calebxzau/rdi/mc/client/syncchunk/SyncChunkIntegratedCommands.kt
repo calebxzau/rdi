@@ -12,7 +12,7 @@ object SyncChunkIntegratedCommands {
     @SubscribeEvent
     @JvmStatic
     fun register(event: RegisterCommandsEvent) {
-        DmSyncChunkCommands.register(event.dispatcher, ::fetchName)
+        DmSyncChunkCommands.register(event.dispatcher) { _, id -> fetchName(id) }
     }
 
     /**

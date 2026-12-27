@@ -39,5 +39,5 @@ object DmModFingerprints {
     }
 
     /** The player's RDI id, recorded as who created the room or last changed its mods. */
-    fun playerId(): UUID = Minecraft.getInstance().user.profileId
+    fun playerId(): UUID = requireNotNull(Minecraft.getInstance().user.profileId) { "当前玩家未登录" }
 }
