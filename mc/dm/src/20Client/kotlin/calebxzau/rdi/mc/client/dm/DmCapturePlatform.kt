@@ -3,7 +3,10 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.mixin.AccessorDmAdvancements
 import calebxzau.rdi.mc.client.mixin.AccessorEntityStorage
 import calebxzau.rdi.mc.client.mixin.AccessorSectionStorage
+import com.google.gson.Gson
 import net.minecraft.SharedConstants
+import net.minecraft.advancements.Advancement
+import net.minecraft.advancements.AdvancementProgress
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.server.level.ChunkHolder
 import net.minecraft.server.level.ServerPlayer
@@ -30,8 +33,11 @@ internal object DmCapturePlatform {
 
     fun advancements(player: ServerPlayer): String {
         val progress = (player.advancements as AccessorDmAdvancements).`rdi$progress`()
+        return advancements(progress, AccessorDmAdvancements.`rdi$gson`())
+    }
+
+    internal fun advancements(progress: Map<Advancement, AdvancementProgress>, gson: Gson): String {
         val saved = progress.filterValues { it.hasProgress() }.mapKeys { it.key.id }
-        val gson = AccessorDmAdvancements.`rdi$gson`()
         val json = gson.toJsonTree(saved)
         json.asJsonObject.addProperty("DataVersion", SharedConstants.getCurrentVersion().dataVersion.version)
         return gson.toJson(json)
