@@ -183,9 +183,14 @@ pub(in crate::client) fn publish_stream(
         .tempfile_in(parent)?;
     write(staging.as_file_mut())?;
     staging.as_file().sync_all()?;
-    plain_file(path)?;
-    check()?;
-    replace(&staging.into_temp_path(), path)?;
+    let staging = staging.into_temp_path();
+    publish_staged(
+        || {
+            plain_file(path)?;
+            check()
+        },
+        || replace(&staging, path),
+    )?;
     sync_dir(parent)
 }
 
@@ -223,20 +228,54 @@ fn move_windows(source: &Path, destination: &Path, flags: u32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let source = wide(source);
-    let destination = wide(destination);
+    let from = wide(source);
+    let to = wide(destination);
     // Both paths are null-terminated and remain allocated throughout the call.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            flags | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error()).context("move DM path");
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "move DM path {} to {}",
+                source.display(),
+                destination.display()
+            )
+        });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub(in crate::client) fn transient_move_error(error: &anyhow::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    let code = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        .map(|code| code as u32);
+    matches!(
+        code,
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+/// Only for private, unpublished staging paths. Live worlds need the lock and
+/// evidence checks in session::install::move_session on every retry.
+pub(in crate::client) fn publish_staged(
+    check: impl Fn() -> Result<()>,
+    rename: impl Fn() -> Result<()>,
+) -> Result<()> {
+    #[cfg(windows)]
+    for delay in [25, 75, 200] {
+        check()?;
+        match rename() {
+            Err(error) if transient_move_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    check()?;
+    rename()
 }
 
 #[cfg(not(windows))]

@@ -84,9 +84,6 @@ fn move_session(
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
-        };
         let had_world = lock.is_some();
         let mut delays = [25, 75, 200].into_iter();
         loop {
@@ -100,16 +97,7 @@ fn move_session(
                 }
                 Err(error) => error,
             };
-            let code = error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::raw_os_error)
-                .map(|code| code as u32);
-            let Some(delay) = delays.next().filter(|_| {
-                matches!(
-                    code,
-                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                )
-            }) else {
+            let Some(delay) = delays.next().filter(|_| fs::transient_move_error(&error)) else {
                 return Err(error).with_context(|| {
                     format!(
                         "move DM session {} to {}",
@@ -181,7 +169,10 @@ impl RecoveryPlan<'_> {
         } else {
             let candidate =
                 layout::materialize(layout, &self.manifest, self, directory, || pool.active())?;
-            fs::move_directory(candidate.path(), &world)?;
+            fs::publish_staged(
+                || pool.active(),
+                || fs::move_directory(candidate.path(), &world),
+            )?;
         }
         ensure!(
             super::valid_level(&world)?,
@@ -248,7 +239,10 @@ impl RecoveryPlan<'_> {
             previous,
             candidate,
         };
-        fs::move_directory(temporary.path(), &journal.staged(pool))?;
+        fs::publish_staged(
+            || pool.active(),
+            || fs::move_directory(temporary.path(), &journal.staged(pool)),
+        )?;
         fs::publish(&journal_path(pool), &serde_json::to_vec(&journal)?, || {
             pool.active()
         })?;

@@ -15,6 +15,43 @@ const LEGACY: &str = "https://bkrdi.calebxzhou.cn:15566/";
 const RAW: &[u8] = b"existing raw data";
 const NBT: &[u8] = b"complete synthetic NBT payload";
 
+#[cfg(windows)]
+#[test]
+fn staged_move_rechecks_cancellation_after_a_windows_reader_blocks_publication() -> Result<()> {
+    use std::{cell::RefCell, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    for cancel in [false, true] {
+        let dir = tempdir()?;
+        let path = dir.path().join("current.bin");
+        stdfs::write(&path, b"old")?;
+        let reader = RefCell::new(Some(
+            stdfs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)?,
+        ));
+        let attempts = std::cell::Cell::new(0);
+        let result = fs::publish(&path, b"new", || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 2 {
+                drop(reader.borrow_mut().take());
+                ensure!(!cancel, "cancelled");
+            }
+            Ok(())
+        });
+        assert!(attempts.get() >= 2);
+        if cancel {
+            assert_eq!(result.unwrap_err().to_string(), "cancelled");
+            assert_eq!(stdfs::read(&path)?, b"old");
+        } else {
+            result?;
+            assert_eq!(stdfs::read(&path)?, b"new");
+        }
+        assert_eq!(stdfs::read_dir(dir.path())?.count(), 1);
+    }
+    Ok(())
+}
+
 fn id(suffix: u128) -> Uuid {
     Uuid::from_u128(0x01900000_0000_7000_8000_000000000000 + suffix)
 }
