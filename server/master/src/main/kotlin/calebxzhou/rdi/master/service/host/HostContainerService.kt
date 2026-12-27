@@ -1,14 +1,12 @@
 package calebxzhou.rdi.master.service.host
 
 import calebxzhou.rdi.common.exception.RequestError
-import calebxzhou.rdi.common.model.FORGEGUARD_AGENT_FILE_NAME
 import calebxzhou.rdi.common.model.Host
 import calebxzhou.rdi.common.model.McVersion
 import calebxzhou.rdi.common.model.Mod
 import calebxzhou.rdi.common.model.ModLoader
 import calebxzhou.rdi.common.model.Modpack
 import calebxzhou.rdi.common.model.sameMod
-import calebxzhou.rdi.common.model.supportsForgeguard
 import calebxzhou.rdi.common.model.resolveServerRuntime
 import calebxzhou.rdi.common.util.str
 import calebxzhou.rdi.master.GAME_LIBS_DIR
@@ -28,7 +26,6 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 
 object HostContainerService {
-    internal const val FORGEGUARD_CONTAINER_PATH = "/opt/forgeguard.jar"
     private const val PACKSYNC_MOD_PREFIX = "packsync-"
     private const val MC_LOG4J2_FILE_NAME = "mc-log4j2.xml"
     internal const val MC_LOG4J2_CONTAINER_PATH = "/opt/rdi/mc-log4j2.xml"
@@ -53,22 +50,9 @@ object HostContainerService {
             .withReadOnly(true)
     }
 
-    internal fun forgeguardMount(): Mount {
-        val agentFile = GAME_LIBS_DIR.resolve(FORGEGUARD_AGENT_FILE_NAME)
-        if (!agentFile.isFile) {
-            throw RequestError("缺少Forgeguard服务端启动保护文件: ${agentFile.absolutePath}")
-        }
-        return Mount()
-            .withType(MountType.BIND)
-            .withSource(agentFile.absolutePath)
-            .withTarget(FORGEGUARD_CONTAINER_PATH)
-            .withReadOnly(true)
-    }
-
     internal fun Host.containerEnv(
         mcv: McVersion,
         loaderVersion: ModLoader.Version?,
-        modpack: Modpack,
         lwjgl3ifyRuntime: Lwjgl3ifyServerSupport.PreparedRuntime?,
         fabricRuntime: calebxzhou.rdi.common.model.ServerLoaderRuntime? = null,
     ): MutableList<String> {
@@ -93,9 +77,6 @@ object HostContainerService {
             this.add("-XX:-UseBASE64Intrinsics")
 
             this.add("-Xmx8G")
-            if (modpack.supportsForgeguard(modpack.modloader)) {
-                this.add("-javaagent:$FORGEGUARD_CONTAINER_PATH")
-            }
             if (mcv.isModern) {
                 this.add(MC_LOG4J2_CONFIGURATION_ARG)
             }
@@ -186,9 +167,6 @@ object HostContainerService {
                 }
             }
             modernLog4j2Config?.let { this += modernLog4j2Mount(it) }
-            if (modpack.supportsForgeguard(modpack.modloader)) {
-                this += forgeguardMount()
-            }
             version.mods
                 .filter(::isServerInstalledMod)
                 .filterNot { this@makeContainer.isDisabledMod(it) }
@@ -261,7 +239,7 @@ object HostContainerService {
             memory,memorySwap,
             mounts,
             image,
-            containerEnv(modpack.mcVer, loaderVer, modpack, lwjgl3ifyRuntime, fabricRuntime)
+            containerEnv(modpack.mcVer, loaderVer, lwjgl3ifyRuntime, fabricRuntime)
         )
     }
 

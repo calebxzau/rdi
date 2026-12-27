@@ -4,7 +4,6 @@ import calebxzhou.rdi.common.exception.RequestError
 import calebxzhou.rdi.common.model.Host
 import calebxzhou.rdi.common.model.McVersion
 import calebxzhou.rdi.common.model.ModLoader
-import calebxzhou.rdi.common.model.Modpack
 import org.bson.types.ObjectId
 import org.w3c.dom.Element
 import java.io.InputStream
@@ -80,12 +79,12 @@ class HostLoggingConfigurationTest {
             testHost().containerEnv(
                 McVersion.V201,
                 McVersion.V201.loaderVersions.getValue(ModLoader.forge),
-                testModpack(McVersion.V201, ModLoader.forge),
                 null,
             )
         }
         val startParams = env.single { it.startsWith("START_PARAMS=") }
         val configurationArg = "-Dlog4j.configurationFile=/opt/rdi/mc-log4j2.xml"
+        assertFalse(startParams.contains("-javaagent:"))
         assertTrue(startParams.contains(configurationArg))
         assertTrue(startParams.indexOf(configurationArg) < startParams.indexOf("@libraries/"))
     }
@@ -96,7 +95,6 @@ class HostLoggingConfigurationTest {
             testHost().containerEnv(
                 McVersion.V071,
                 McVersion.V071.loaderVersions.getValue(ModLoader.forge),
-                testModpack(McVersion.V071, ModLoader.forge),
                 null,
             )
         }
@@ -124,12 +122,5 @@ class HostLoggingConfigurationTest {
         difficulty = 2,
         gameMode = 0,
         levelType = "default",
-    )
-
-    private fun testModpack(mcVersion: McVersion, loader: ModLoader) = Modpack(
-        name = "test-pack",
-        authorId = ObjectId(),
-        modloader = loader,
-        mcVer = mcVersion,
     )
 }
