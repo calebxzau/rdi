@@ -47,7 +47,15 @@ object DmFabricNetwork {
                     }
                 }
             }, 10, TimeUnit.SECONDS)
-            negotiation.accepted.whenComplete { _, _ -> timeout.cancel(false) }
+            val close = channel.closeFuture()
+            val cancel = io.netty.util.concurrent.GenericFutureListener<io.netty.util.concurrent.Future<in Void>> {
+                negotiation.accepted.cancel(false)
+            }
+            close.addListener(cancel)
+            negotiation.accepted.whenComplete { _, _ ->
+                timeout.cancel(false)
+                close.removeListener(cancel)
+            }
             sender.sendPacket(PacketExtensions20.channel, PacketExtensions20.encode(offer))
         }
         ServerLoginNetworking.registerGlobalReceiver(PacketExtensions20.channel) { server, handler, understood, buffer, _, _ ->

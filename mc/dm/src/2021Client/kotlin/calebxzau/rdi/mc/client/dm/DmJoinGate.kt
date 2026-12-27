@@ -36,27 +36,34 @@ object DmJoinGate {
     fun verifyJoinAccess(server: MinecraftServer, allowed: DmJoinCheck.Allowed, complete: java.util.function.Consumer<DmJoinCheck>) {
         val integrated = server as? IntegratedServer
         val session = integrated?.let(DmHostService::joinSession)
-        val unavailable = DmJoinCheck.Refused("暂时无法验证进房权限，请稍后重试")
         if (integrated == null || session == null) {
             complete.accept(unavailable)
             return
         }
         Thread.startVirtualThread {
-            val result = DmHttpClient(session.config)
-                .canJoinSession(session.hostId, session.sessionId, allowed.playerId)
-                .fold(
-                    onSuccess = { canJoin ->
-                        if (DmHostService.joinSession(integrated) != session) unavailable
-                        else if (canJoin) allowed else DmJoinCheck.Refused("私人房间仅限房主和受邀成员加入")
-                    },
-                    onFailure = { error ->
-                        logger.warn("DM join access check failed for host {}", session.hostId, error)
-                        unavailable
-                    },
-                )
-            complete.accept(result)
+            complete.accept(verifyMember(session, allowed) { DmHostService.joinSession(integrated) })
         }
     }
+
+    private val unavailable = DmJoinCheck.Refused("暂时无法验证进房权限，请稍后重试")
+
+    /** The host may have reconnected while the master was checking this guest. */
+    internal fun verifyMember(
+        session: DmHostService.JoinSession,
+        allowed: DmJoinCheck.Allowed,
+        current: () -> DmHostService.JoinSession?,
+    ): DmJoinCheck = runCatching {
+        DmHttpClient(session.config).canJoinSession(session.hostId, session.sessionId, allowed.playerId).getOrThrow()
+    }.fold(
+        onSuccess = { canJoin ->
+            if (current() != session) unavailable
+            else if (canJoin) allowed else DmJoinCheck.Refused("私人房间仅限房主和受邀成员加入")
+        },
+        onFailure = { error ->
+            logger.warn("DM join access check failed for host {}", session.hostId, error)
+            unavailable
+        },
+    )
 
     @JvmStatic
     fun sessionId(server: MinecraftServer): UUID? =

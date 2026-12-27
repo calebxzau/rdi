@@ -86,6 +86,9 @@ object DmHostService {
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
         if (retiredRooms.containsKey(server)) return Result.failure(IllegalStateException("请重新打开房间"))
+        if (DmGame.requiresLauncher && server.isPublished) {
+            return Result.failure(IllegalStateException("请先关闭局域网世界，再重新打开房间"))
+        }
         val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.dmAccountId())
         if (server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize() != cache.world)
             return Result.failure(IllegalStateException("请从房间列表打开房间副本"))
@@ -176,6 +179,8 @@ object DmHostService {
             check(DmTakeoverService.claimFor(hosting.hostId) == hosting.claimId) { "接管资格已失效" }
             info.serverTimeSeconds?.let(DmJoinGate::syncClock)
             val server = hosting.owner
+            // A LAN publication can race with the room and fingerprint checks above.
+            check(!DmGame.requiresLauncher || !server.isPublished) { "请先关闭局域网世界，再重新打开房间" }
             if (!server.isPublished) {
                 check(server.publishServer(null, false, HttpUtil.getAvailablePort())) { "无法开放单人世界" }
             }

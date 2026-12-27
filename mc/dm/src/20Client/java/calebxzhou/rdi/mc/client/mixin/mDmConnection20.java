@@ -1,8 +1,10 @@
 package calebxzhou.rdi.mc.client.mixin;
 
+import calebxzau.rdi.mc.client.dm.DmLoginWire20;
 import calebxzau.rdi.mc.client.dm.DmOutgoingHello20;
 import calebxzau.rdi.mc.client.dm.DmOutgoingIntention20;
 import calebxzau.rdi.mc.client.dm.DmServerData;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.PacketSendListener;
@@ -26,11 +28,11 @@ public abstract class mDmConnection20 {
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketSendListener;)V",
             at = @At("HEAD"), cancellable = true)
     private void rdi$bindLogin(Packet<?> packet, PacketSendListener callback, CallbackInfo ci) {
-        if (!(getPacketListener() instanceof mDmHandshake20 login)
-                || !(login.rdi$serverData() instanceof DmServerData dm)) return;
-        if (packet instanceof ClientIntentionPacket) {
-            ((DmOutgoingIntention20) packet).rdi$setRoutePort(dm.getRoutePort());
-        } else if (packet instanceof ServerboundHelloPacket) {
+        if (!(getPacketListener() instanceof mDmHandshake20 login)) return;
+        ServerData data = login.rdi$serverData();
+        if (packet instanceof ClientIntentionPacket intention) {
+            ((DmOutgoingIntention20) packet).rdi$setRoutePort(DmLoginWire20.routePort(data, intention.getPort()));
+        } else if (packet instanceof ServerboundHelloPacket && data instanceof DmServerData dm) {
             String ticket = dm.takeJoinTicket();
             if (ticket == null) {
                 ci.cancel();
