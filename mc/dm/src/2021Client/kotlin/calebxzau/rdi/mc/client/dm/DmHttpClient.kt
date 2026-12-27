@@ -109,6 +109,16 @@ class DmHttpClient(
         return if (total >= 32768L) bytesPerSecond(total, System.nanoTime() - started) else null
     }
 
+    internal fun memberName(hostId: UUID, playerId: UUID): Result<String> = runCatching {
+        val request = playerRequest("hosts/$hostId/members").timeout(Duration.ofSeconds(5)).GET().build()
+        val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        checkAuthenticated(response.statusCode())
+        val envelope = JsonParser.parseString(response.body()).asJsonObject
+        require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) { "无法查询房间成员" }
+        envelope.getAsJsonArray("data").map { it.asJsonObject }
+            .first { it.get("id").asString == playerId.toString() }.get("name").asString
+    }
+
     fun canJoinSession(hostId: UUID, sessionId: UUID, playerId: UUID): Result<Boolean> = runCatching {
         val query = request("hosts/$hostId/session/members/$playerId")
             .timeout(Duration.ofSeconds(5))

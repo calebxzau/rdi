@@ -17,7 +17,7 @@ internal object DmSyncChunkCommands {
     private val logger = LoggerFactory.getLogger(DmSyncChunkCommands::class.java)
     private val ownerNames = SyncChunkOwnerNames()
 
-    fun register(dispatcher: CommandDispatcher<CommandSourceStack>, fetchName: (UUID) -> Result<String>) {
+    fun register(dispatcher: CommandDispatcher<CommandSourceStack>, fetchName: (MinecraftServer, UUID) -> Result<String>) {
         dispatcher.register(
             Commands.literal("rdi").then(Commands.literal("host").then(
                 Commands.literal("chunk")
@@ -58,7 +58,7 @@ internal object DmSyncChunkCommands {
         return 1
     }
 
-    private fun list(player: ServerPlayer, page: Int, fetchName: (UUID) -> Result<String>): Int {
+    private fun list(player: ServerPlayer, page: Int, fetchName: (MinecraftServer, UUID) -> Result<String>): Int {
         val entries = SyncChunkService.entries(player.server).sortedWith(compareBy({ it.key.dimensionId }, { it.key.chunkX }, { it.key.chunkZ }, { it.ownerId.toString() }))
         val limits = SyncChunkService.limits(player.server)
             ?: return 0.also { player.sendSystemMessage(Component.literal("标记列表暂不可用，请稍后再试")) }
@@ -79,7 +79,7 @@ internal object DmSyncChunkCommands {
         }
         // Owners the server cannot name are asked of the RDI master off the server thread; the page
         // follows once they are named or the lookup times out, still in order.
-        ownerNames.lookup(missing, fetchName).thenAccept { fetched ->
+        ownerNames.lookup(missing) { id -> fetchName(server, id) }.thenAccept { fetched ->
             server.execute {
                 if (!server.isRunning) return@execute
                 fetched.forEach { (id, name) -> server.profileCache?.add(GameProfile(id, name)) }

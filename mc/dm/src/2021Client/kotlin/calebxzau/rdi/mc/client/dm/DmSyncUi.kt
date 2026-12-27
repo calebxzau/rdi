@@ -8,7 +8,6 @@ import net.minecraft.ChatFormatting
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
-import net.minecraft.client.gui.components.events.GuiEventListener
 import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.gui.screens.PauseScreen
 import net.minecraft.network.Connection
@@ -86,7 +85,7 @@ object DmSyncUi {
         init { visible = false }
     }
 
-    internal fun onPauseMenu(screen: PauseScreen, add: (GuiEventListener) -> Unit) {
+    fun onPauseMenu(screen: PauseScreen, add: (Button) -> Unit) {
         val minecraft = Minecraft.getInstance()
         val listener = minecraft.connection ?: return
         val server = minecraft.singleplayerServer
@@ -113,7 +112,7 @@ object DmSyncUi {
         button.message = Component.literal("${count}个区块可能需要标记 · 查看详情").withStyle(ChatFormatting.YELLOW)
     }
 
-    internal fun renderPauseMenu(screen: PauseScreen, graphics: GuiGraphics) {
+    fun renderPauseMenu(screen: PauseScreen, graphics: GuiGraphics) {
         val minecraft = Minecraft.getInstance()
         val server = minecraft.getSingleplayerServer() ?: return
         if (DmHostService.hostedRoom(server) == null) return

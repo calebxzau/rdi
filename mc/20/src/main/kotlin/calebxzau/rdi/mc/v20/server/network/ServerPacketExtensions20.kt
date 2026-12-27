@@ -65,25 +65,25 @@ object ServerPacketExtensions20 {
         else -> Decision.Enable
     }
 
-    fun startBatching(channel: Channel, name: String, verifiedChannels: Set<String>) {
+    fun startBatching(channel: Channel, name: String, classify: (Channel, BatchSettings) -> Unit) {
         val settings = batchSettings()
-        configureBatching(channel, settings, verifiedChannels)
+        configureBatching(channel, settings, classify)
         logger.info("Player {} selective Zstd batching requested={}, long window={}, entity updates={}, handlers={}",
             name, settings.enabled, settings.longWindow, settings.entityBatching,
             ZstdCompressionPipeline.describeHandlers(channel))
     }
 
-    fun flushBatching(channel: Channel, settings: BatchSettings, verifiedChannels: Set<String>) {
+    fun flushBatching(channel: Channel, settings: BatchSettings, classify: (Channel, BatchSettings) -> Unit) {
         // Policy changes and flushes must stay ordered with the connection's writes.
         channel.eventLoop().execute {
             if (!channel.isActive) return@execute
-            configureBatching(channel, settings, verifiedChannels)
+            configureBatching(channel, settings, classify)
             if (settings.enabled) ZstdCompressionPipeline.flushAtTickEnd(channel)
         }
     }
 
-    private fun configureBatching(channel: Channel, settings: BatchSettings, verifiedChannels: Set<String>) {
-        PacketMetricsPipeline20.configureBatching(channel, settings.longWindow, verifiedChannels, settings.entityBatching)
+    private fun configureBatching(channel: Channel, settings: BatchSettings, classify: (Channel, BatchSettings) -> Unit) {
+        classify(channel, settings)
         if (ZstdCompressionPipeline.isOutboundBatchingEnabled(channel) != settings.enabled) {
             ZstdCompressionPipeline.setOutboundBatching(channel, settings.enabled)
         }

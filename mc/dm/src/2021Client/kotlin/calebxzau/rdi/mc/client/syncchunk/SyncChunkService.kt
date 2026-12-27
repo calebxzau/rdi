@@ -151,7 +151,7 @@ object SyncChunkService {
         return current.suggestions.unmarked(snapshot.chunks.mapTo(HashSet()) { it.key })
     }
 
-    internal fun recordPlacement(player: ServerPlayer, pos: BlockPos, previous: BlockState, placed: BlockState) {
+    fun recordPlacement(player: ServerPlayer, pos: BlockPos, previous: BlockState, placed: BlockState) {
         if (placed.isAir || placed.block == previous.block) return
         val current = binding?.takeIf { it.owner === player.server } ?: return
         val key = target(player.serverLevel(), pos)

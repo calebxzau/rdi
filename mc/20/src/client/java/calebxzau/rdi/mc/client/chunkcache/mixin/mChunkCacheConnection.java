@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.client.chunkcache.mixin;
 
 import calebxzau.rdi.mc.client.chunkcache.RdiChunkCache;
+import calebxzau.rdi.mc.client.dm.DmServerData;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.multiplayer.ServerData;
@@ -14,6 +15,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class mChunkCacheConnection {
     @Inject(method = "connect", at = @At("HEAD"))
     private void rdi$beginConnection(Minecraft minecraft, ServerAddress address, ServerData data, CallbackInfo ci) {
-        RdiChunkCache.beginConnection();
+        RdiChunkCache.beginConnection(data instanceof DmServerData dm ? dm.getHostId().toString() : null);
     }
 }

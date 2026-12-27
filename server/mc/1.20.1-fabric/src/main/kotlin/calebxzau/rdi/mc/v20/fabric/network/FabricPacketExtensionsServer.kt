@@ -2,6 +2,7 @@ package calebxzau.rdi.mc.v20.fabric.network
 
 import calebxzhou.rdi.mc.server.network.RServerIdle
 import calebxzau.rdi.mc.v20.protocol.PacketExtensions20
+import calebxzau.rdi.mc.v20.server.network.PacketMetricsPipeline20
 import calebxzau.rdi.mc.v20.server.network.ServerPacketExtensions20
 import calebxzau.rdi.mc.v20.server.network.ServerPersistentPackets20
 import calebxzau.rdi.mc.zstdcodec.PersistentPacketQuery
@@ -16,6 +17,7 @@ import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
 import net.minecraft.network.FriendlyByteBuf
 import net.minecraft.network.chat.Component
 import net.minecraft.resources.ResourceLocation
+import io.netty.channel.Channel
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerPlayer
 import org.slf4j.LoggerFactory
@@ -130,7 +132,7 @@ object FabricPacketExtensionsServer {
                 return@execute
             }
             if (accepted and ZstdInboundPreparation.BATCH != 0) {
-                ServerPacketExtensions20.startBatching(channel, name, emptySet())
+                ServerPacketExtensions20.startBatching(channel, name, ::configureBatching)
             }
             if (accepted and ZstdInboundPreparation.REFERENCES != 0) {
                 ServerPacketExtensions20.startReferences(channel, name, remotePresent = true)
@@ -144,8 +146,12 @@ object FabricPacketExtensionsServer {
             val channel = player.connection.connection.channel
             val accepted = channel.attr(negotiationKey).get()?.accepted?.getNow(0) ?: 0
             if (accepted and ZstdInboundPreparation.BATCH != 0) {
-                ServerPacketExtensions20.flushBatching(channel, settings, emptySet())
+                ServerPacketExtensions20.flushBatching(channel, settings, ::configureBatching)
             }
         }
+    }
+
+    private fun configureBatching(channel: Channel, settings: ServerPacketExtensions20.BatchSettings) {
+        PacketMetricsPipeline20.configureBatching(channel, settings.longWindow, emptySet(), settings.entityBatching)
     }
 }
