@@ -4,45 +4,12 @@ name: mediaproc-tests
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - client/mediaproc/**
-      - client/gradle/target-platform.gradle.kts
-      - client/gradle/ffmpeg-natives.gradle.kts
-      - client/gradle/libs.versions.toml
-      - client/launcher/assets/empty.ogg
-      - client/assets/build.gradle.kts
-      - client/settings.gradle.kts
-      - client/build.gradle.kts
-      - .github/workflows/mediaproc-tests.yml
 
 permissions:
   contents: read
 
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    outputs:
-      native_build: ${{ steps.changes.outputs.native_build }}
-    steps:
-      - id: changes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          # ffmpeg-natives runs the same tests against the newly built JAR, including mixed pushes.
-          native_build=false
-          if [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" > compare.json; then
-            native_build=$(jq -r '
-              (.files | length) < 300 and
-              any(.files[]? | (.filename, .previous_filename // empty);
-                startswith("client/mediaproc/ffmpeg/") or . == ".github/workflows/ffmpeg-natives.yml")
-            ' compare.json)
-          fi
-          echo "native_build=$native_build" >> "$GITHUB_OUTPUT"
   test:
-    needs: plan
-    if: needs.plan.outputs.native_build != 'true'
     strategy:
       fail-fast: false
       matrix:

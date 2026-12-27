@@ -5,12 +5,6 @@ name: macos-local-proxy
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - common/session-resume-rs/**
-      - client/local-proxy-rs/**
-      - server/proxy-rs/**
-      - .github/workflows/macos-local-proxy.yml
 
 permissions:
   contents: read

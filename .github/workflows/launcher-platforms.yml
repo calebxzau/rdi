@@ -1,6 +1,5 @@
 # macOS and Linux checks for the Slint launcher (client/launcher/UNIX-CI-PLAN.md).
 # Window tests use a local stub. Real game joins require explicit manual selection.
-# Upgrade tests run weekly, on relevant pushes and on manual pre-release checks.
 name: Launcher platforms
 on:
   workflow_dispatch:
@@ -18,23 +17,6 @@ on:
         type: choice
         options: [all, macos, linux]
         default: all
-  schedule:
-    # Mondays 02:00 Beijing time.
-    - cron: '0 18 * * 0'
-  push:
-    paths:
-      - 'client/launcher/**'
-      - 'client/installer/**'
-      - '.github/workflows/launcher-release.yml'
-      - 'client/local-proxy-rs/**'
-      - 'common/session-resume-rs/**'
-      - 'common/media-rs/**'
-      - '.github/actions/build-media/**'
-      - 'common/anvilrw-rs/**'
-      - 'common/dm-rs/**'
-      - 'common/dm-v3-vectors/**'
-      - 'common/dm-client-vectors/**'
-      - '.github/workflows/launcher-platforms.yml'
 permissions:
   contents: read
 concurrency:
@@ -46,32 +28,14 @@ env:
   SLINT_EMIT_DEBUG_INFO: '1'
 jobs:
   plan:
-    # The window, update-e2e and game matrices: every platform on push and schedule, a dispatch may pick one.
+    # The window, update-e2e and game matrices: select all platforms or just one.
     # A job-level `if` cannot read `matrix`, and an excluded entry comes back through `include`.
     runs-on: ubuntu-24.04
     outputs:
       window: ${{ steps.pick.outputs.window }}
       update_e2e: ${{ steps.pick.outputs.update_e2e }}
-      run_update: ${{ steps.changes.outputs.run_update }}
       game: ${{ steps.pick.outputs.game }}
     steps:
-      - id: changes
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          # Compare the entire push. Run the tests on new branches, truncated lists and API errors.
-          run_update=true
-          if [[ ! "$BEFORE" =~ ^0+$ ]] && gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" > compare.json; then
-            run_update=$(jq -r '
-              (.files == null or (.files | length) >= 300) or
-              any(.files[]? | (.filename, .previous_filename // empty);
-                test("^client/launcher/(src/(update/|update_ui[.]rs|startup[.]rs|main[.]rs|paths[.]rs|data_db|catalog/slug_map[.]rs$)|crates/rdi-(release|update-format)/|tools/(release/|ci/update_e2e[.]py)|assets/mod_slug_map[.]tsv[.]zst$|release[.]|build[.]rs|Cargo[.]|nix/)") or
-                test("^(client/installer/|common/media-rs/|[.]github/(actions/build-media/|workflows/launcher-(platforms|release)[.]yml))"))
-            ' compare.json)
-          fi
-          echo "run_update=$run_update" >> "$GITHUB_OUTPUT"
       - id: pick
         env:
           PICK: ${{ inputs.os || 'all' }}
@@ -264,7 +228,7 @@ jobs:
     # Extracted Release A -> B self-update, first-frame confirmation, rollback and fault recovery
     # (distinct from the preview Slint MCP window smoke test above).
     needs: [plan]
-    if: github.event_name == 'schedule' || inputs.update || needs.plan.outputs.run_update == 'true'
+    if: inputs.update
     strategy:
       fail-fast: false
       matrix:

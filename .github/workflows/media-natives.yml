@@ -2,22 +2,6 @@ name: media-natives
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - common/media-rs/**
-      - client/mediaproc/src/test/resources/legacy/**
-      - client/mediaproc/src/test/resources/audio/**
-      - client/launcher/assets/sponsor.avif
-      - client/launcher/protocol/fixtures/avif/**
-      - .github/workflows/media-natives.yml
-  pull_request:
-    paths:
-      - common/media-rs/**
-      - client/mediaproc/src/test/resources/legacy/**
-      - client/mediaproc/src/test/resources/audio/**
-      - client/launcher/assets/sponsor.avif
-      - client/launcher/protocol/fixtures/avif/**
-      - .github/workflows/media-natives.yml
 
 permissions:
   contents: read

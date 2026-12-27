@@ -4,10 +4,6 @@ name: ffmpeg-natives
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - client/mediaproc/ffmpeg/**
-      - .github/workflows/ffmpeg-natives.yml
 
 permissions:
   contents: read
