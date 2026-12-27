@@ -29,7 +29,7 @@ class DmHostTunnel internal constructor(
     private val listener: Listener,
     /** The takeover claim to register with. The master drops it once hosting starts, so reconnects go without it. */
     private var claimId: UUID? = null,
-    private val tickets: DmTicketSource = DmTickets,
+    private val tickets: DmTicketSource,
     private val direct: DmEndpoint = endpoint,
 ) {
     interface Listener {

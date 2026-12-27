@@ -22,7 +22,7 @@ internal object DmIpc {
     val launcherTunnel = launcherWriter && System.getProperty("rdi.dm.tunnel") == "launcher"
     private val networkMode = System.getProperty("rdi.dm.managedNetwork")
     val network by lazy {
-        DmNetwork.select(networkMode, launcherWriter, launcherTunnel, DmPrefetchMode.requested)
+        DmNetwork.select(networkMode, launcherWriter, launcherTunnel, DmPrefetchMode.requested, DmGame.requiresLauncher)
     }
     private val capabilities = when {
         launcherTunnel -> DmBridge.TUNNEL_CAPABILITIES
@@ -30,7 +30,6 @@ internal object DmIpc {
         DmPrefetchMode.requested -> DmBridge.VISITOR_CAPABILITIES
         else -> linkedSetOf("join", "host", "takeover")
     }
-    private const val LAYOUT = "1.21.1"
 
     data class Session(
         val host: UUID, val session: UUID?, val generation: Long, val leaving: Boolean, val state: DmHostService.State,
@@ -50,7 +49,7 @@ internal object DmIpc {
 
     fun hosting() = DmHostService.hosting()
 
-    private fun validateLauncher(config: DmConfig) {
+    fun validateLauncher(config: DmConfig) {
         network.validate(config, URI(RDI.IHQ_URL))
     }
 
@@ -108,7 +107,7 @@ internal object DmIpc {
                 it.session.identity.origin == cache.origin &&
                 (it.phase == Phase.Opening || (it.session === takeover && it.phase == Phase.Recovering))
         }
-        if (launcherWriter) {
+        if (launcherWriter || DmGame.requiresLauncher) {
             validateLauncher(cache.config)
             check(current?.confirmed != null) { "房间尚未经过启动器确认" }
         }
@@ -171,7 +170,7 @@ internal object DmIpc {
         return JsonObject().apply {
             addProperty("hosting", current != null)
             addProperty("writer", binding?.writer ?: if (launcherWriter) "launcher" else "game")
-            addProperty("layout", LAYOUT)
+            addProperty("layout", DmGame.layout)
             val hostId = current?.host ?: local?.hostId
             if (hostId != null) addProperty("hostId", hostId.toString())
             if (current != null) {
@@ -225,7 +224,7 @@ internal object DmIpc {
     }
 
     private fun identity(account: UUID, origin: String, host: UUID?) =
-        DmBridge.Identity(account, origin, host, LAYOUT, capabilities)
+        DmBridge.Identity(account, origin, host, DmGame.layout, capabilities)
 
     fun progress(phase: String, sync: String = "unknown", remainingMs: Long = 0) {
         if (System.getProperty("rdi.ipc.port") == null) return

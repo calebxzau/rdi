@@ -5,10 +5,7 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.components.MultiLineLabel
-import net.minecraft.client.gui.screens.ConnectScreen
 import net.minecraft.client.gui.screens.Screen
-import net.minecraft.client.multiplayer.ServerData
-import net.minecraft.client.multiplayer.resolver.ServerAddress
 import net.minecraft.network.chat.Component
 import org.slf4j.LoggerFactory
 import java.util.UUID
@@ -19,7 +16,7 @@ internal class DmJoinScreen(
     private val parent: Screen,
     val launch: DmLaunch? = null,
     val initialHostId: UUID? = launch?.id,
-) : Screen(Component.literal(launch?.label ?: "加入房间")) {
+) : DmScreen(Component.literal(launch?.label ?: "加入房间")) {
     private var autoJoin = initialHostId != null
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
@@ -76,8 +73,8 @@ internal class DmJoinScreen(
             return
         }
         try {
-            DmIpc.validateEntry(Minecraft.getInstance().user.profileId, config)
-            DmPrefetchMode.validate(config, id)
+            DmIpc.validateEntry(Minecraft.getInstance().dmAccountId(), config)
+            DmAutoOpenService.validatePrefetch(config, id)
         } catch (error: IllegalArgumentException) {
             message = Component.literal(error.message ?: "房间服务配置无效")
             return
@@ -90,7 +87,7 @@ internal class DmJoinScreen(
             runCatching {
                 val client = DmHttpClient(config)
                 val host = if (launch != null) {
-                    DmAutoOpenService.waitForHost(
+                    DmHostAvailability.waitForHost(
                         { client.getHost(id).onSuccess(launch::remember) },
                         { update(token, it) },
                     )
@@ -136,7 +133,7 @@ internal class DmJoinScreen(
                 val direct = serviceEndpoint ?: network.endpoint(client.info().getOrThrow(), config)
                 val endpoint = config.gateway?.reachableOr(direct) ?: direct
                 val joinTicket = DmTickets.joinTicket(id).getOrThrow()
-                JoinTarget(
+                DmJoinTarget(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,
                     endpoint.gameAddress(gamePort), joinTicket, null,
                 )
@@ -147,15 +144,7 @@ internal class DmJoinScreen(
                         setJoining(false)
                         return@execute
                     }
-                    DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
-                    ConnectScreen.startConnecting(
-                        parent,
-                        Minecraft.getInstance(),
-                        ServerAddress(target.host, target.port),
-                        DmServerData(target.name, target.address, target.routePort),
-                        false,
-                        null,
-                    )
+                    DmGame.connect(parent, target)
                 }
             }.onFailure { error ->
                 if (generation.get() != token) return@onFailure
@@ -255,33 +244,19 @@ internal class DmJoinScreen(
     /** Both null when the mods match the room's or the room has not recorded any. */
     private data class ModCheck(val difference: DmModFingerprint.Difference?, val detail: String?)
 
-    private data class JoinTarget(
-        val hostId: UUID,
-        val config: DmConfig,
-        val host: String,
-        val port: Int,
-        val routePort: Int,
-        val name: String,
-        val address: String,
-        val joinTicket: String,
-        val downloadBps: Long?,
-    )
-
     companion object {
         private val logger = LoggerFactory.getLogger(DmJoinScreen::class.java)
     }
 }
 
-internal fun DmHostInfo.joinPort(): Int? = gamePort?.takeIf { state == "Online" && it in 1..65535 }
-
-internal fun DmHostInfo.canOfferTakeover(): Boolean =
-    DmTakeoverService.canStartManually(this) && (takeover == null || takeover == "Electing")
-
-internal fun DmHostInfo.waitMessage(): String = when {
-    state == "Leaving" -> "房主正在保存，请稍后重试"
-    takeover != null -> "正在接管房间，请稍后重试"
-    else -> "暂时无法确认房间状态，请稍后重试"
-}
-
-/** Carries the logical port through the login attempt, including asynchronous DNS and TCP setup. */
-class DmServerData(name: String, address: String, val routePort: Int) : ServerData(name, address, ServerData.Type.OTHER)
+internal data class DmJoinTarget(
+    val hostId: UUID,
+    val config: DmConfig,
+    val host: String,
+    val port: Int,
+    val routePort: Int,
+    val name: String,
+    val address: String,
+    val joinTicket: String,
+    val downloadBps: Long?,
+)

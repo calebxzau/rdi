@@ -51,7 +51,10 @@ internal enum class DmNetwork {
     }
 
     companion object {
-        fun select(mode: String?, writer: Boolean, tunnel: Boolean, prefetch: Boolean): DmNetwork {
+        fun select(
+            mode: String?, writer: Boolean, tunnel: Boolean, prefetch: Boolean, requiresLauncher: Boolean = false,
+        ): DmNetwork {
+            require(!requiresLauncher || (writer && tunnel)) { "此游戏版本要求启用RDI启动器的存档同步和联机隧道" }
             require(!writer || !prefetch) { "启动器写入与访客预下载试验不能同时启用" }
             if (mode == null) return if (writer || prefetch) Local else Kotlin
             require(mode == "service" && writer && tunnel) { "启动器DM网络配置无效" }

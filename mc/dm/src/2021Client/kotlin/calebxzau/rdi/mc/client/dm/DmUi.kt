@@ -12,13 +12,13 @@ object DmUi {
     fun useLegacyHost(): Boolean = DmAutoOpenService.launch == null && System.getProperty("rdi.dm.pack") == null
 
     @JvmStatic
-    fun isEnabled(): Boolean = DmConfig.fromSystemProperty().fold(
-        onSuccess = { it != null },
-        onFailure = {
-            logger.error("Invalid rdi.dm.server; DM UI disabled", it)
-            false
-        },
-    )
+    fun isEnabled(): Boolean = DmConfig.fromSystemProperty().mapCatching { config ->
+        if (config != null && DmGame.requiresLauncher) DmIpc.validateLauncher(config)
+        config != null
+    }.getOrElse { error ->
+        logger.error("Invalid DM configuration; DM UI disabled", error)
+        false
+    }
 
     @JvmStatic
     fun createJoinButton(screenWidth: Int, hasHost: Boolean): Button = Button.builder(

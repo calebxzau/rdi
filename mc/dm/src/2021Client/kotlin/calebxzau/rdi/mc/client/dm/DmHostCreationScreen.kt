@@ -3,12 +3,11 @@ package calebxzau.rdi.mc.client.dm
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.components.MultiLineLabel
-import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.Minecraft
 import net.minecraft.network.chat.Component
 import java.util.UUID
 
-class DmHostCreationScreen : Screen(Component.literal("创建房间")) {
+class DmHostCreationScreen : DmScreen(Component.literal("创建房间")) {
     private lateinit var cancelButton: Button
     private lateinit var returnButton: Button
     private lateinit var copyButton: Button

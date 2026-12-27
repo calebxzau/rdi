@@ -11,7 +11,7 @@ import net.minecraft.network.chat.Component
 internal class DmRecoveryScreen(
     private val choice: Choice,
     private val decide: (Decision) -> Unit,
-) : Screen(Component.literal(when (choice) {
+) : DmScreen(Component.literal(when (choice) {
     Choice.CompleteUpload -> "本地存档尚未同步到云端"
     Choice.DamagedWorld -> "上次游戏可能没有正常保存"
     Choice.PreserveLocal -> "无法验证本地存档"

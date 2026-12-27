@@ -1,0 +1,51 @@
+package calebxzau.rdi.mc.client.dm
+
+import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.screens.ConnectScreen
+import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows
+import net.minecraft.client.multiplayer.ServerData
+import net.minecraft.client.multiplayer.resolver.ServerAddress
+import net.minecraft.client.server.IntegratedServer
+import net.minecraft.network.chat.ClickEvent
+import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.Style
+import net.minecraft.world.level.storage.LevelStorageSource
+import java.nio.file.Path
+import java.util.UUID
+
+internal fun Minecraft.dmAccountId(): UUID = user.profileId
+
+typealias DmScreen = Screen
+
+internal object DmGame {
+    const val layout = "1.21.1"
+    const val requiresLauncher = false
+
+    fun serverPaused(server: IntegratedServer): Boolean = server.isPaused
+
+    fun openWorld(minecraft: Minecraft, directory: Path, onFailure: () -> Unit) {
+        WorldOpenFlows(minecraft, LevelStorageSource.createDefault(directory))
+            .openWorld(DmWorldCache.WORLD_NAME) { onFailure() }
+    }
+
+    fun connect(parent: Screen, target: DmJoinTarget) {
+        DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
+        ConnectScreen.startConnecting(
+            parent,
+            Minecraft.getInstance(),
+            ServerAddress(target.host, target.port),
+            DmServerData(target.name, target.address, target.routePort),
+            false,
+            null,
+        )
+    }
+
+    fun copyable(style: Style, value: String, hint: String): Style =
+        style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, value))
+            .withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(hint)))
+}
+
+/** Carries the logical port through the login attempt, including asynchronous DNS and TCP setup. */
+class DmServerData(name: String, address: String, val routePort: Int) : ServerData(name, address, ServerData.Type.OTHER)
