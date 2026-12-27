@@ -1,9 +1,10 @@
 use super::repository::PlatformItem;
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Url, header::HeaderValue, redirect};
+use rdi_modpack::Platform;
+use reqwest::{Client, RequestBuilder, Response, Url, header, redirect};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 const MAX_CONCURRENT: usize = 4;
@@ -19,6 +20,7 @@ pub async fn verify(items: &[PlatformItem]) -> Result<()> {
         .user_agent("rdi5-dm-master/0.1")
         .https_only(true)
         .redirect(redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .no_proxy()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(60))
@@ -114,24 +116,15 @@ fn validate(item: &PlatformItem) -> Result<()> {
     Ok(())
 }
 
-fn official_url(url: &str, platform: &str) -> Result<Url> {
+fn official_url(url: &str, platform: Platform) -> Result<Url> {
     let url = Url::parse(url).context("下载地址无效")?;
-    let allowed = match (platform, url.host_str()) {
-        (
-            "curseforge",
-            Some("edge.forgecdn.net" | "media.forgecdn.net" | "mediafilez.forgecdn.net"),
-        ) => true,
-        ("modrinth", Some("cdn.modrinth.com" | "cdn-raw.modrinth.com")) => true,
-        (
-            "github",
-            Some(
-                "github.com"
-                | "release-assets.githubusercontent.com"
-                | "objects.githubusercontent.com",
-            ),
-        ) => true,
-        _ => false,
-    };
+    let host = url.host_str().context("下载地址缺少主机名")?;
+    let allowed = platform.allows_download_host(host)
+        || (platform == Platform::GitHub
+            && matches!(
+                host,
+                "release-assets.githubusercontent.com" | "objects.githubusercontent.com"
+            ));
     ensure!(
         allowed
             && url.scheme() == "https"
@@ -144,8 +137,77 @@ fn official_url(url: &str, platform: &str) -> Result<Url> {
     Ok(url)
 }
 
-async fn metadata<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
-    let mut response = request.header("Accept", "application/json").send().await?;
+fn retry_after(value: &header::HeaderValue) -> Option<Duration> {
+    let value = value.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(SystemTime::now())
+        .ok()
+}
+
+fn transient(error: &reqwest::Error) -> bool {
+    if let Some(status) = error.status() {
+        return matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+    }
+    // Response::chunk reports an interrupted stream as a decode error. JSON
+    // parsing uses serde_json separately and never enters this retry path.
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
+}
+
+/// Replay a single GET, including its body, under the existing publication deadline.
+async fn get_with_retry<T, F: Future<Output = Result<T>> + Send>(
+    request: RequestBuilder,
+    read: impl Fn(Response) -> F,
+) -> Result<T> {
+    let mut backoff = [1, 2].into_iter();
+    loop {
+        let mut hint = None;
+        let response = request
+            .try_clone()
+            .context("无法重建平台请求")?
+            .send()
+            .await
+            .and_then(|response| {
+                hint = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(retry_after);
+                response.error_for_status()
+            });
+        let result = match response {
+            Ok(response) => read(response).await,
+            Err(error) => Err(error.without_url().into()),
+        };
+        let Err(ref err) = result else { return result };
+        if !err.downcast_ref::<reqwest::Error>().is_some_and(transient) {
+            return result;
+        }
+        let Some(seconds) = backoff.next() else {
+            return result;
+        };
+        let delay = Duration::from_secs(seconds).max(hint.unwrap_or_default());
+        // Do not hammer a rate-limited service or stall the publication queue.
+        if delay > Duration::from_secs(60) {
+            return result;
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn metadata<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    let request = request.header(header::ACCEPT, "application/json");
+    let bytes = get_with_retry(request, read_metadata).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn read_metadata(mut response: Response) -> Result<Vec<u8>> {
     ensure!(
         response.status().is_success(),
         "平台访问失败 HTTP {}",
@@ -156,13 +218,13 @@ async fn metadata<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuild
         ensure!(bytes.len() + chunk.len() <= MAX_METADATA, "平台元数据过大");
         bytes.extend_from_slice(&chunk);
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 async fn verify_item(client: &Client, item: &PlatformItem) -> Result<()> {
     match item.platform.as_str() {
         "curseforge" => {
-            let mut key = HeaderValue::from_str(
+            let mut key = header::HeaderValue::from_str(
                 &std::env::var("RDI_CURSEFORGE_API_KEY").context("缺少服务端CurseForge API密钥")?,
             )?;
             key.set_sensitive(true);
@@ -208,6 +270,7 @@ struct CurseForgeFile {
     mod_id: u32,
     file_length: i64,
     file_fingerprint: u32,
+    file_name: Option<String>,
     download_url: Option<String>,
     is_available: bool,
 }
@@ -223,12 +286,12 @@ impl CurseForgeResponse {
                 && file.file_fingerprint.to_string() == item.hash,
             "CurseForge文件身份、大小或指纹不符"
         );
-        official_url(
-            file.download_url
-                .as_deref()
-                .context("CurseForge文件无公开下载地址")?,
-            "curseforge",
+        let url = rdi_modpack::curseforge_download_url(
+            file.id,
+            file.file_name.as_deref(),
+            file.download_url.as_deref(),
         )?;
+        official_url(&url, Platform::CurseForge)?;
         Ok(())
     }
 }
@@ -263,7 +326,7 @@ impl ModrinthVersion {
             .iter()
             .find(|f| f.hashes.sha1 == item.hash && f.size == item.file_size)
             .context("Modrinth文件大小或SHA-1不符")?;
-        official_url(&file.url, "modrinth")?;
+        official_url(&file.url, Platform::Modrinth)?;
         Ok(())
     }
 }
@@ -296,7 +359,7 @@ impl GitHubRelease {
             file.state == "uploaded" && file.size == item.file_size,
             "GitHub文件状态或大小不符"
         );
-        let url = official_url(&file.browser_download_url, "github")?;
+        let url = official_url(&file.browser_download_url, Platform::GitHub)?;
         let expected = Url::parse(&format!(
             "https://github.com/{}/releases/download/{}",
             item.project_id, item.file_id
@@ -315,35 +378,41 @@ impl GitHubRelease {
 
 async fn check_asset(client: &Client, mut url: Url, item: &PlatformItem) -> Result<()> {
     for _ in 0..3 {
-        let mut response = client.get(url).send().await?;
-        if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .context("GitHub重定向缺少地址")?
-                .to_str()?;
-            url = official_url(location, "github")?;
-            ensure!(url.host_str() != Some("github.com"), "GitHub重定向目标无效");
-            continue;
-        }
-        ensure!(
-            response.status() == reqwest::StatusCode::OK,
-            "GitHub文件下载失败"
-        );
-        let mut size = 0i64;
-        let mut hash = Sha256::new();
-        while let Some(chunk) = response.chunk().await? {
-            size += chunk.len() as i64;
-            ensure!(size <= item.file_size, "GitHub文件超出声明大小");
-            hash.update(chunk);
-        }
-        ensure!(
-            size == item.file_size && hex::encode(hash.finalize()) == item.hash,
-            "GitHub文件大小或SHA-256不符"
-        );
-        return Ok(());
+        let next =
+            get_with_retry(client.get(url), move |response| read_asset(response, item)).await?;
+        let Some(next) = next else { return Ok(()) };
+        url = next;
     }
     bail!("GitHub重定向次数过多")
+}
+
+async fn read_asset(mut response: Response, item: &PlatformItem) -> Result<Option<Url>> {
+    if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .context("GitHub重定向缺少地址")?
+            .to_str()?;
+        let url = official_url(location, Platform::GitHub)?;
+        ensure!(url.host_str() != Some("github.com"), "GitHub重定向目标无效");
+        return Ok(Some(url));
+    }
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "GitHub文件下载失败"
+    );
+    let mut size = 0i64;
+    let mut hash = Sha256::new();
+    while let Some(chunk) = response.chunk().await? {
+        size += chunk.len() as i64;
+        ensure!(size <= item.file_size, "GitHub文件超出声明大小");
+        hash.update(chunk);
+    }
+    ensure!(
+        size == item.file_size && hex::encode(hash.finalize()) == item.hash,
+        "GitHub文件大小或SHA-256不符"
+    );
+    Ok(None)
 }
 
 #[cfg(test)]

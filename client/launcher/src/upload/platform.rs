@@ -90,6 +90,7 @@ pub struct CfFile {
     pub hashes: Vec<CfHash>,
     #[serde(default)]
     pub download_url: Option<String>,
+    pub is_available: Option<bool>,
     #[serde(default)]
     pub game_versions: Vec<String>,
     pub file_fingerprint: i64,

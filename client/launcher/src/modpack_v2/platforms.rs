@@ -20,20 +20,17 @@ pub(super) fn digest(item: &Item) -> Result<Digest> {
     Digest::new(algo, &item.hash)
 }
 
-fn source(item: &Item, url: String) -> Result<Source> {
+fn source(platform: Platform, url: String) -> Result<Source> {
     let parsed = reqwest::Url::parse(&url)?;
-    let host = parsed.host_str().unwrap_or_default();
-    let allowed = match item.platform {
-        Platform::GitHub => host == "github.com",
-        Platform::CurseForge => host == "forgecdn.net" || host.ends_with(".forgecdn.net"),
-        Platform::Modrinth => host == "cdn.modrinth.com",
-    };
     ensure!(
-        allowed
+        parsed
+            .host_str()
+            .is_some_and(|host| platform.allows_download_host(host))
             && parsed.scheme() == "https"
             && parsed.username().is_empty()
             && parsed.password().is_none()
-            && parsed.port().is_none(),
+            && parsed.port_or_known_default() == Some(443)
+            && parsed.fragment().is_none(),
         "平台返回了无效的下载地址"
     );
     Ok(Source {
@@ -99,11 +96,16 @@ pub(super) async fn materialize(
                         let file = curse
                             .get(&item.file_id)
                             .filter(|f| {
-                                f.mod_id.to_string() == item.project_id
+                                f.is_available != Some(false)
+                                    && f.mod_id.to_string() == item.project_id
                                     && f.file_fingerprint.to_string() == item.hash
                             })
                             .with_context(missing)?;
-                        file.real_download_url()?
+                        rdi_modpack::curseforge_download_url(
+                            file.id.try_into()?,
+                            file.file_name.as_deref(),
+                            file.download_url.as_deref(),
+                        )?
                     }
                     Platform::Modrinth => {
                         let version = modrinth
@@ -123,7 +125,7 @@ pub(super) async fn materialize(
                         item.project_id, item.file_id
                     ),
                 };
-                sources.push(source(item, url)?);
+                sources.push(source(item.platform, url)?);
             }
             requests.push(Request {
                 id: item.target_path.clone(),
@@ -159,6 +161,33 @@ mod tests {
     use crate::{content_store::adopt, digests::hash, mcp::tests::FakeServer, test_dir::TestDir};
     use rdi_modpack::Kind;
     use std::fs;
+
+    #[test]
+    fn only_direct_platform_downloads_are_accepted() -> Result<()> {
+        for host in ["cdn.modrinth.com", "cdn-raw.modrinth.com"] {
+            let file = source(Platform::Modrinth, format!("https://{host}/a.jar"))?;
+            assert!(file.server.is_none() && file.headers.is_empty());
+        }
+        for bad in [
+            "https://cdn-raw.modrinth.com.invalid/a.jar",
+            "http://cdn-raw.modrinth.com/a.jar",
+            "https://user@cdn-raw.modrinth.com/a.jar",
+            "https://cdn-raw.modrinth.com:8443/a.jar",
+            "https://cdn.modrinth.com/a.jar#fragment",
+        ] {
+            assert!(source(Platform::Modrinth, bad.into()).is_err());
+        }
+        let fallback = rdi_modpack::curseforge_download_url(1234005, Some("a.jar"), None)?;
+        source(Platform::CurseForge, fallback)?;
+        assert!(
+            source(
+                Platform::CurseForge,
+                "https://other.forgecdn.net/a.jar".into()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reuse_verified_platform_files_under_new_names_without_network() -> Result<()> {
@@ -213,7 +242,13 @@ mod tests {
                 fs::read(dest.join(&item.target_path))?,
                 b"platform original"
             );
-            assert!(source(&item, "https://rdi.invalid/mod/download/file".into()).is_err());
+            assert!(
+                source(
+                    item.platform,
+                    "https://rdi.invalid/mod/download/file".into()
+                )
+                .is_err()
+            );
         }
         assert!(fake.hits.lock().unwrap().is_empty());
         Ok(())
