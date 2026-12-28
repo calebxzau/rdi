@@ -216,7 +216,27 @@ impl Transport for Http {
             _ => None,
         };
         let response = Handle::current().block_on(async {
-            let operation = self.exchange(request, check);
+            let retry = match (&request.auth, &request.body) {
+                (Auth::Api(_), Body::Json(body)) => Some(Request {
+                    path: request.path.clone(),
+                    body: Body::Json(body),
+                    ..request
+                }),
+                _ => None,
+            };
+            let started = Instant::now();
+            let operation = async {
+                let result = self.exchange(request, check).await;
+                if let Some(mut retry) = retry
+                    && result.as_ref().is_err_and(|e| e.reason() == Some("Unauthorized"))
+                    && let Some(remaining) = retry.timeout.checked_sub(started.elapsed())
+                {
+                    retry.timeout = remaining;
+                    check().map_err(invalid)?;
+                    return self.exchange(retry, check).await;
+                }
+                result
+            };
             tokio::pin!(operation);
             loop {
                 tokio::select! {
@@ -289,7 +309,14 @@ async fn send_stream(
                 }
                 return Ok(early);
             }
-            permit = tx.reserve() => permit?,
+            permit = tx.reserve() => match permit {
+                Ok(slot) => slot,
+                Err(_) => {
+                    let early = response.await?;
+                    ensure!(!early.status().is_success(), "DM服务提前确认上传");
+                    return Ok(early);
+                }
+            },
         };
         check()?;
         let mut bytes = vec![0; remaining.min(FRAME_BYTES as u64) as usize];

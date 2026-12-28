@@ -236,6 +236,12 @@ impl ServerApi {
         });
     }
 
+    pub(crate) fn renewal_backoff_active(&self) -> bool {
+        self.auth.token.read().unwrap().as_ref().is_some_and(|token| {
+            token.store.is_some() && !token.needs_password && Instant::now() < token.retry_at
+        })
+    }
+
     pub async fn current_jwt(&self) -> Result<String> {
         let needs_renewal = {
             let slot = self.auth.token.read().unwrap();

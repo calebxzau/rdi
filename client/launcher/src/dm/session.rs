@@ -149,7 +149,7 @@ impl Operation {
 
 struct Queue {
     worker: Arc<Mutex<Managed>>,
-    admission: Arc<std::sync::OnceLock<(Uuid, super::tunnel::Admission)>>,
+    admission: super::managed::AdmissionSlot,
     runtime: tokio::runtime::Handle,
     tail: Option<watch::Receiver<Outcome>>,
     uncertain: Arc<AtomicBool>,
@@ -159,7 +159,7 @@ impl Queue {
     // close() may be called on the child watcher, outside any Tokio context.
     // Finish exactly once, even if a detach reply is cancelled by disconnect.
     fn finish(&mut self) {
-        if let Some((_, gate)) = self.admission.get() {
+        if let Some((_, gate)) = self.admission.lock().unwrap().as_ref() {
             gate.stop_accepting_visitors();
         }
         let worker = self.worker.clone();
@@ -678,6 +678,15 @@ impl Session {
                 } else {
                     managed.run(&identity, &root, &method, &body, accepted, &stop)
                 };
+                if method == "dm.takeover.release"
+                    && let Some(tunnel) = managed.take_released_tunnel(host)
+                {
+                    // Drain disconnected/ready callbacks before the queue starts another claim.
+                    // They acquire the same writer lock.
+                    drop(managed);
+                    tokio::runtime::Handle::current().block_on(tunnel.shutdown())?;
+                    return result;
+                }
                 if result.is_err() && method == "dm.capture.seal" && !body["remainingMs"].is_null()
                 {
                     // Re-registration can settle a durable final packet while
@@ -755,7 +764,7 @@ impl Session {
                 let (previous, worker) = if let Some(queue) = &mut active.queue {
                     // Closing admission cannot wait behind a long-running upload.
                     if request["method"] == "dm.leaving"
-                        && let Some((bound, gate)) = queue.admission.get()
+                        && let Some((bound, gate)) = queue.admission.lock().unwrap().as_ref()
                         && host == Some(*bound)
                     {
                         gate.stop_accepting_visitors();

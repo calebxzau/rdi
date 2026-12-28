@@ -236,15 +236,19 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
             .timeout(Duration::from_secs(10))
             .send()
     };
-    let jwt = server.current_jwt().await.map_err(|_| LoginExpired)?;
+    let login_error = |error: anyhow::Error| -> anyhow::Error {
+        if server.renewal_backoff_active() || super::transport::transient(&error) {
+            error.context(super::transport::TemporaryFailure)
+        } else {
+            LoginExpired.into()
+        }
+    };
+    let jwt = server.current_jwt().await.map_err(login_error)?;
     ensure!(!jwt.trim().is_empty() && jwt != "0", LoginExpired);
     let mut response = send(jwt.clone()).await?;
     if response.status() == StatusCode::UNAUTHORIZED {
-        server
-            .renew_after_401(&jwt)
-            .await
-            .map_err(|_| LoginExpired)?;
-        response = send(server.current_jwt().await.map_err(|_| LoginExpired)?).await?;
+        server.renew_after_401(&jwt).await.map_err(login_error)?;
+        response = send(server.current_jwt().await.map_err(login_error)?).await?;
     }
     ensure!(
         !response.status().is_redirection(),
@@ -253,6 +257,9 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
     ensure!(response.url() == &url, "DM票据签发地址被重定向");
     let status = response.status();
     ensure!(status != StatusCode::UNAUTHORIZED, LoginExpired);
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(super::transport::TemporaryFailure.into());
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(chunk.len() <= 16 * 1024 - bytes.len(), "DM票据响应过大");

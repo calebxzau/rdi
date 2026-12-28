@@ -100,7 +100,17 @@ fn supervise(
             Ok(Command::Verify(reply)) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
         };
-        let renewal = check().and_then(|_| lease.renew(http, &check));
+        let mut renewal = check().and_then(|_| lease.renew(http, &check));
+        for delay in [200, 500, 1000] {
+            if !renewal
+                .as_ref()
+                .is_err_and(super::super::transport::transient)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            renewal = check().and_then(|_| lease.renew(http, &check));
+        }
         if let Some(reply) = reply {
             let _ = reply.send(
                 renewal

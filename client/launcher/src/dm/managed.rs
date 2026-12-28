@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -29,12 +29,14 @@ struct Frozen {
     capture: Capture,
 }
 
+pub(super) type AdmissionSlot = Arc<Mutex<Option<(Uuid, super::tunnel::Admission)>>>;
+
 pub(super) struct Managed {
     host: Option<Uuid>,
     claim: Option<Uuid>,
     attempt: Option<(Uuid, Version)>,
     pub(super) tunnel: Option<super::tunnel::HostTunnel>,
-    pub(super) admission: Arc<OnceLock<(Uuid, super::tunnel::Admission)>>,
+    pub(super) admission: AdmissionSlot,
     pub(super) final_result: Option<Version>,
     attempts: HashSet<Uuid>,
     ready: Option<Session>,
@@ -130,10 +132,7 @@ impl Managed {
             self.claim,
             field(body, "targetPort")?,
         )?;
-        ensure!(
-            self.admission.set((host, tunnel.admission())).is_ok(),
-            "隧道已启动"
-        );
+        *self.admission.lock().unwrap() = Some((host, tunnel.admission()));
         self.tunnel = Some(tunnel);
         Ok(json!({}))
     }
@@ -218,8 +217,25 @@ impl Managed {
         self.disconnect();
     }
 
+    pub(super) fn take_released_tunnel(
+        &mut self,
+        host: Option<Uuid>,
+    ) -> Option<super::tunnel::HostTunnel> {
+        if self.host != host || self.may_host || self.ready.is_some() || self.finalizing.is_some() {
+            return None;
+        }
+        self.admission.lock().unwrap().take();
+        self.tunnel.take()
+    }
+
     pub(super) fn waiting_for_final(&self) -> bool {
-        self.tunnel.is_some() && self.writer.final_pending()
+        self.writer.final_pending()
+            && self.tunnel.as_ref().is_some_and(|t| {
+                !matches!(
+                    *t.status().borrow(),
+                    super::tunnel::Status::Terminal { .. } | super::tunnel::Status::Stopped
+                )
+            })
     }
 
     fn disconnect(&mut self) {
@@ -470,19 +486,19 @@ impl Managed {
             | "dm.takeover.verify"
             | "dm.takeover.release" => {
                 ensure!(self.ready.is_none(), "房间已在托管");
-                let result = self
-                    .takeover
-                    .run(identity, root, host, method, body, stop)?;
+                let outcome = self.takeover.run(identity, root, host, method, body, stop);
+                if method == "dm.takeover.release" {
+                    self.may_host = false;
+                    self.claim = None;
+                    self.disconnect();
+                }
+                let result = outcome?;
                 if result["state"] == "Ready"
                     && matches!(method, "dm.takeover" | "dm.takeover.confirm")
                 {
                     self.claim = Some(field(&result, "claimId")?);
                     self.may_host = true;
                     self.writer.set_takeover(host);
-                } else if method == "dm.takeover.release" {
-                    self.may_host = false;
-                    self.claim = None;
-                    self.disconnect();
                 }
                 Ok(result)
             }

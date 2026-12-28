@@ -800,3 +800,18 @@ fn retry_backoff_has_separate_regular_and_claim_caps() {
     assert_eq!(reconnect_delay(3, true, HOST).as_millis(), 5000);
     assert_eq!(reconnect_delay(u32::MAX, false, HOST).as_millis(), 30000);
 }
+
+#[test]
+fn refused_visitors_leave_room_for_heartbeat() {
+    let (out, mut queue) = mpsc::channel(128);
+    for id in 0..512 {
+        enqueue(&out, ControlWrite::Failed(id)).unwrap();
+    }
+    enqueue(&out, ControlWrite::Pong).unwrap();
+    for _ in 0..124 {
+        assert!(matches!(queue.try_recv(), Ok(ControlWrite::Failed(_))));
+    }
+    assert!(matches!(queue.try_recv(), Ok(ControlWrite::Pong)));
+    drop(queue);
+    assert!(enqueue(&out, ControlWrite::Failed(1)).is_err());
+}

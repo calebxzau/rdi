@@ -14,6 +14,19 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug)]
+pub(super) struct TemporaryFailure;
+impl std::fmt::Display for TemporaryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DM服务暂时不可用")
+    }
+}
+impl std::error::Error for TemporaryFailure {}
+
+pub(super) fn transient(error: &anyhow::Error) -> bool {
+    error.is::<TemporaryFailure>() || error.is::<reqwest::Error>()
+}
+
 fn endpoint(value: &str, production: bool) -> Result<Url> {
     let url = Url::parse(value).context("DM服务地址无效")?;
     let valid = if production {
@@ -60,7 +73,7 @@ pub(super) fn client(production: bool) -> ClientBuilder {
         .retry(reqwest::retry::never())
         .no_gzip()
         .no_deflate()
-        .read_timeout(Duration::from_secs(30))
+        // All requests have total deadlines. A read timer can fire during a healthy upload.
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(if production { 2 } else { 0 })
 }
@@ -184,7 +197,9 @@ impl Route {
     /// Once the caller has received a response, only the transaction can
     /// restart a transfer using its verified objects or query a write receipt.
     pub(super) async fn chunk(&self, response: &mut Response) -> Result<Option<Bytes>> {
-        let chunk = response.chunk().await;
+        let chunk = tokio::time::timeout(Duration::from_secs(30), response.chunk())
+            .await
+            .context("DM下载超过30秒没有进展")?;
         if chunk.is_err() && response.url().origin() != self.direct.origin() {
             self.use_direct();
         }

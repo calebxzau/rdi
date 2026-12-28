@@ -93,7 +93,7 @@ impl Election {
                 method: Method::Get,
                 path: format!("/hosts/{}", self.host),
                 body: Body::Empty,
-                timeout: Duration::from_secs(10),
+                timeout: Duration::from_secs(60),
                 authenticated: true,
             },
             check,
@@ -169,60 +169,72 @@ impl Election {
             Method::Put => reqwest::Method::PUT,
             Method::Delete => reqwest::Method::DELETE,
         };
-        let ticket = if request.authenticated {
-            Some(self.identity.bound_api_ticket().await?)
-        } else {
-            None
-        };
-        let build = |url| {
-            let builder = self
-                .identity
-                .server
-                .http
-                .request(method.clone(), url)
-                .timeout(request.timeout)
-                .header(header::ACCEPT_ENCODING, "identity");
-            match &ticket {
-                Some(ticket) => builder.bearer_auth(ticket),
-                None => builder,
-            }
-        };
-        let mut response = if request.method == Method::Get {
-            self.route.read(&request.path, check, build).await?
-        } else {
-            let url = self.route.url(&request.path)?;
-            let builder = build(url.clone());
-            let builder = match request.body {
-                Body::Empty => builder,
-                Body::Json(body) => builder.json(body),
-                Body::Probe(size) => {
-                    let mut bytes = vec![0; size];
-                    OsRng
-                        .try_fill_bytes(&mut bytes)
-                        .map_err(|error| anyhow::anyhow!("DM测速数据生成失败，{error}"))?;
-                    builder
-                        .header(header::CONTENT_TYPE, "application/octet-stream")
-                        .body(bytes)
+        let deadline = tokio::time::Instant::now() + request.timeout;
+        let mut refreshed = false;
+        loop {
+            check()?;
+            let ticket = if request.authenticated {
+                Some(self.identity.bound_api_ticket().await?)
+            } else {
+                None
+            };
+            let build = |url| {
+                let builder = self
+                    .identity
+                    .server
+                    .http
+                    .request(method.clone(), url)
+                    .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                    .header(header::ACCEPT_ENCODING, "identity");
+                match &ticket {
+                    Some(ticket) => builder.bearer_auth(ticket),
+                    None => builder,
                 }
             };
-            check()?;
-            self.route
-                .finish_write(&url, builder.send().await.map_err(Into::into))?
-        };
-        if response.status() == StatusCode::UNAUTHORIZED {
-            if let Some(ticket) = ticket {
-                self.identity.invalidate_api_ticket(&ticket).await;
+            let mut response = if request.method == Method::Get {
+                self.route.read(&request.path, check, build).await?
+            } else {
+                let url = self.route.url(&request.path)?;
+                let builder = build(url.clone());
+                let builder = match request.body {
+                    Body::Empty => builder,
+                    Body::Json(body) => builder.json(body),
+                    Body::Probe(size) => {
+                        let mut bytes = vec![0; size];
+                        OsRng
+                            .try_fill_bytes(&mut bytes)
+                            .map_err(|error| anyhow::anyhow!("DM测速数据生成失败，{error}"))?;
+                        builder
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .body(bytes)
+                    }
+                };
+                check()?;
+                self.route
+                    .finish_write(&url, builder.send().await.map_err(Into::into))?
+            };
+            if response.status() == StatusCode::UNAUTHORIZED {
+                if let Some(ticket) = ticket {
+                    self.identity.invalidate_api_ticket(&ticket).await;
+                    if !refreshed && tokio::time::Instant::now() < deadline {
+                        refreshed = true;
+                        continue;
+                    }
+                }
+                anyhow::bail!("DM接管账号验证失败");
             }
-            anyhow::bail!("DM接管账号验证失败");
+            let status = response.status();
+            if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(super::transport::TemporaryFailure.into());
+            }
+            let bytes = self.route.bounded(&mut response, MAX_REPLY).await?;
+            let envelope: Value = serde_json::from_slice(&bytes).context("DM接管响应无效")?;
+            ensure!(
+                envelope["code"].is_i64() && (status == StatusCode::OK || envelope["code"] != 0),
+                "DM接管响应状态无效"
+            );
+            return Ok(envelope);
         }
-        let status = response.status();
-        let bytes = self.route.bounded(&mut response, MAX_REPLY).await?;
-        let envelope: Value = serde_json::from_slice(&bytes).context("DM接管响应无效")?;
-        ensure!(
-            envelope["code"].is_i64() && (status == StatusCode::OK || envelope["code"] != 0),
-            "DM接管响应状态无效"
-        );
-        Ok(envelope)
     }
 }
 

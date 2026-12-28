@@ -439,6 +439,11 @@ async fn forward(
 }
 
 fn enqueue(out: &mpsc::Sender<ControlWrite>, message: ControlWrite) -> io::Result<()> {
+    // A dropped FAILED expires at the gateway's pairing deadline. Keep
+    // heartbeat capacity available even while visitor admission is closed.
+    if matches!(message, ControlWrite::Failed(_)) && out.capacity() <= 4 && !out.is_closed() {
+        return Ok(());
+    }
     out.try_send(message)
         .map_err(|_| io::Error::other("DM control output queue unavailable"))
 }

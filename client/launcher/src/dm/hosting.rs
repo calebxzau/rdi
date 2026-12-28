@@ -57,7 +57,7 @@ impl Registration for Callbacks {
         })
         .await
         .map_err(|error| {
-            if error.is::<WaitingForOffline>() || error.is::<reqwest::Error>() {
+            if error.is::<WaitingForOffline>() || super::transport::transient(&error) {
                 RegistrationError::Retry(error)
             } else if error.is::<LoginExpired>() {
                 RegistrationError::Terminal(TerminalFailure::LoginExpired)

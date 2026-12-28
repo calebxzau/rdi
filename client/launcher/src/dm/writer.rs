@@ -138,7 +138,7 @@ impl Writer {
         if creation.receipt().is_none() {
             let mut input = creation.open_body()?;
             let len = input.metadata()?.len();
-            let result = remote::create(
+            let mut result = remote::create(
                 &mut transport,
                 identity.account_id,
                 &mut input,
@@ -146,6 +146,21 @@ impl Writer {
                 &|| stop.check(),
             );
             drop(input);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.reason() == Some("Unauthorized"))
+            {
+                stop.check()?;
+                // Reopen the same verified request only on explicit authentication rejection.
+                let mut retry = creation.open_body()?;
+                result = remote::create(
+                    &mut transport,
+                    identity.account_id,
+                    &mut retry,
+                    len,
+                    &|| stop.check(),
+                );
+            }
             if matches!(result, Err(Failure::Rejected { .. })) {
                 self.creation = None;
             }
