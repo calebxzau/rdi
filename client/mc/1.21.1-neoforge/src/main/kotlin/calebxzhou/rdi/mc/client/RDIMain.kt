@@ -50,6 +50,7 @@ class RDIMain {
     companion object {
         init {
             ZstdCompressionPipeline.verifyNativeLoaded()
+            calebxzau.rdi.mc.client.chunkcache.ClientRegionZstd.version()
         }
 
         val SCREENSHOT_EXECUTOR: ExecutorService =

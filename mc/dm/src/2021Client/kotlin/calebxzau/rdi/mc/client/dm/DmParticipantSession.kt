@@ -40,65 +40,26 @@ object DmParticipantSession {
         val hostId: UUID,
         val config: DmConfig,
         val address: String,
-        var joinTicket: String?,
         val downloadBps: Long?,
-        val serverData: ServerData? = null,
+        val serverData: ServerData,
     )
 
     private var expected: Expected? = null
     private var active: Session? = null
     private var pendingTakeover: Session? = null
-    private var helloTicket: String? = null
     @Volatile private var startupMillis: Long? = null
 
-    /** Called on the client thread right before connecting to a DM room at [address]. */
-    @Synchronized
-    fun expect(hostId: UUID, config: DmConfig, address: String, joinTicket: String, downloadBps: Long?) {
-        discardPending()
-        helloTicket = null
-        expected = Expected(hostId, config, address, joinTicket, downloadBps)
-    }
-
-    /** The 1.20.1 login listener owns the ticket together with its exact server data. */
+    /** Each connection attempt owns a different server data instance and ticket. */
     @Synchronized
     internal fun expect(target: DmJoinTarget, serverData: ServerData) {
         discardPending()
-        helloTicket = null
-        expected = Expected(target.hostId, target.config, target.address, null, target.downloadBps, serverData)
+        expected = Expected(target.hostId, target.config, target.address, target.downloadBps, serverData)
     }
-
-    /**
-     * A connection to [address] is starting. Any other server must never see a ticket: it would
-     * fail on the extra bytes, and a ticket works only once anyway.
-     */
-    @JvmStatic
-    @Synchronized
-    fun onConnecting(address: String?) {
-        discardPending()
-        val joining = expected?.takeIf { address != null && it.address == address && it.joinTicket != null }
-        expected = joining
-        helloTicket = joining?.joinTicket
-        joining?.joinTicket = null
-    }
-
-    /** The join ticket for the hello packet being written, handed out once. */
-    @JvmStatic
-    @Synchronized
-    fun takeHelloTicket(): String? {
-        val ticket = helloTicket
-        helloTicket = null
-        return ticket
-    }
-
-    /** The DM room about to be joined at [address], if any; its chunk cache is kept apart from other worlds. */
-    @Synchronized
-    fun expectedHostId(address: String?): UUID? = expected?.takeIf { address != null && it.address == address }?.hostId
 
     /** A cancelled login can return to the title before the hello packet was written. */
     @Synchronized
     fun onTitle() {
         expected = null
-        helloTicket = null
         discardPending()
         if (DmPrefetchMode.requested) stop()
     }
@@ -129,15 +90,14 @@ object DmParticipantSession {
     @Synchronized
     fun onLoggingIn(minecraft: Minecraft, connection: Connection) {
         if (minecraft.connection?.connection !== connection) return
-        val joining = expected?.takeIf { it.joinTicket == null && helloTicket == null }
+        val joining = expected
         expected = null
-        helloTicket = null
         discardPending()
         active?.cancel()
         active = null
         // A failed DM connection must not activate a later login that never sent this ticket.
         if (joining == null || minecraft.isLocalServer || minecraft.currentServer?.ip != joining.address) return
-        if (joining.serverData != null && !DmGame.signedIn(minecraft, joining.serverData)) return
+        if (!DmGame.signedIn(minecraft, joining.serverData)) return
         val participant = Participant(joining.hostId, joining.config, UUID.fromString(kotlin.uuid.Uuid.generateV7().toString()))
         if (DmPrefetchMode.requested) {
             try {
@@ -192,7 +152,6 @@ object DmParticipantSession {
     @Synchronized
     fun stop() {
         expected = null
-        helloTicket = null
         discardPending()
         active?.cancel()
         active = null

@@ -30,7 +30,7 @@ internal object DmGame {
         minecraft.disconnect(GenericMessageScreen(Component.translatable("menu.savingLevel")))
     }
 
-    fun signedIn(minecraft: Minecraft, data: ServerData): Boolean = minecraft.currentServer === data
+    fun signedIn(minecraft: Minecraft, data: ServerData): Boolean = minecraft.currentServer === data && data is DmServerData && data.ticketUsed
 
     fun openWorld(minecraft: Minecraft, directory: Path, onFailure: () -> Unit) {
         WorldOpenFlows(minecraft, LevelStorageSource.createDefault(directory))
@@ -38,12 +38,13 @@ internal object DmGame {
     }
 
     fun connect(parent: Screen, target: DmJoinTarget) {
-        DmParticipantSession.expect(target.hostId, target.config, target.address, target.joinTicket, target.downloadBps)
+        val server = DmServerData(target.name, target.address, target.routePort, target.hostId, target.joinTicket)
+        DmParticipantSession.expect(target, server)
         ConnectScreen.startConnecting(
             parent,
             Minecraft.getInstance(),
             ServerAddress(target.host, target.port),
-            DmServerData(target.name, target.address, target.routePort),
+            server,
             false,
             null,
         )
@@ -55,4 +56,9 @@ internal object DmGame {
 }
 
 /** Carries the logical port through the login attempt, including asynchronous DNS and TCP setup. */
-class DmServerData(name: String, address: String, val routePort: Int) : ServerData(name, address, ServerData.Type.OTHER)
+class DmServerData(name: String, address: String, val routePort: Int, val hostId: UUID, joinTicket: String) :
+    ServerData(name, address, ServerData.Type.OTHER) {
+    private val ticket = java.util.concurrent.atomic.AtomicReference<String?>(joinTicket)
+    internal val ticketUsed: Boolean get() = ticket.get() == null
+    fun takeJoinTicket(): String? = ticket.getAndSet(null)
+}

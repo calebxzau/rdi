@@ -56,31 +56,13 @@ class DmJoinScreenTest {
     }
 
     @Test
-    fun cancelledOrReplacedConnectionsCannotReuseTheGuestTicket() {
-        val config = DmConfig(URI("http://127.0.0.1:15566/"))
-        val address = "127.0.0.1:25565"
-        val guest = DmParticipantSession
-        try {
-            guest.expect(id, config, address, "first", null)
-            guest.onConnecting(address)
-            assertEquals(id, guest.expectedHostId(address))
-            guest.onTitle()
-            assertNull(guest.takeHelloTicket())
-            assertNull(guest.expectedHostId(address))
-            guest.expect(id, config, address, "second", null)
-            guest.onConnecting(address)
-            assertEquals("second", guest.takeHelloTicket())
-            assertNull(guest.takeHelloTicket())
-            guest.onConnecting(address)
-            assertNull(guest.expectedHostId(address))
-            guest.expect(id, config, address, "third", null)
-            guest.onConnecting("127.0.0.1:25566")
-            assertNull(guest.takeHelloTicket())
-            guest.onConnecting(address)
-            assertNull(guest.takeHelloTicket())
-        } finally {
-            guest.stop()
-        }
+    fun simultaneousConnectionsConsumeOnlyTheirOwnGuestTicket() {
+        val first = DmServerData("test", "localhost", 1, id, "first")
+        val second = DmServerData("test", "localhost", 2, id, "second")
+        assertEquals("second", second.takeJoinTicket())
+        assertEquals("first", first.takeJoinTicket())
+        assertNull(first.takeJoinTicket())
+        assertNull(second.takeJoinTicket())
     }
 
     @Test

@@ -30,7 +30,7 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent
 class DmClientEvents {
     companion object {
         fun hostCommandBranch(): com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack>? =
-            DmLifecycle.hostCommandBranch(SyncChunkIntegratedNeoForge.marking)
+            DmLifecycle.hostCommandBranch(SyncChunkIntegratedNeoForge.marking, clientCommand = true)
 
         @SubscribeEvent
         @JvmStatic

@@ -12,17 +12,32 @@ import net.minecraft.world.level.storage.LevelResource
 
 /** Client and integrated-server entry points shared by the loader integrations. */
 object DmLifecycle {
-    fun hostCommandBranch(marking: Boolean): LiteralArgumentBuilder<CommandSourceStack>? {
+    fun hostCommandBranch(marking: Boolean, clientCommand: Boolean = false): LiteralArgumentBuilder<CommandSourceStack>? {
         if (marking || !DmUi.isEnabled()) return null
         return Commands.literal("host")
+            .requires { source ->
+                clientCommand || (source.server is IntegratedServer &&
+                    (source.entity as? net.minecraft.server.level.ServerPlayer)?.connection?.connection?.isMemoryConnection == true)
+            }
             .then(Commands.literal("create").executes { context ->
-                val result = DmHostCreationService.create()
-                result.onFailure { context.source.sendFailure(Component.literal(it.message ?: "无法创建房间")) }
-                result.onSuccess { context.source.sendSuccess({ Component.literal("房间创建中") }, false) }
-                if (result.isSuccess) 1 else 0
+                onClientThread {
+                    val game = Minecraft.getInstance()
+                    if (clientCommand || game.singleplayerServer === context.source.server) {
+                        val message = DmHostCreationService.create().fold(
+                            { "房间创建中" }, { it.message ?: "无法创建房间" }
+                        )
+                        game.player?.displayClientMessage(Component.literal(message), false)
+                    }
+                }
+                1
             })
             .then(Commands.literal("status").executes { context ->
-                context.source.sendSuccess({ DmHostService.status() }, false)
+                onClientThread {
+                    val game = Minecraft.getInstance()
+                    if (clientCommand || game.singleplayerServer === context.source.server) {
+                        game.player?.displayClientMessage(DmHostService.status(), false)
+                    }
+                }
                 1
             })
     }

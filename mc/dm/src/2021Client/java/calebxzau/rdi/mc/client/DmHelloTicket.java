@@ -6,4 +6,5 @@ import org.jetbrains.annotations.Nullable;
 public interface DmHelloTicket {
     @Nullable
     String rdi$joinTicket();
+    void rdi$setJoinTicket(String ticket);
 }

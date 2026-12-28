@@ -39,6 +39,7 @@ class DmSyncChunkSessionController(
     private var loadedAt = Long.MIN_VALUE
     private var paused = false
     private var inFlight: Pending? = null
+    private var mutationDone = CompletableFuture<Result<DmSyncChunkMutation>>()
     private var recovering: Pending? = null
     private var lastUnavailableMessage: String? = null
     private val queue = ArrayDeque<DmSyncChunkOperation>()
@@ -103,14 +104,32 @@ class DmSyncChunkSessionController(
 
     /** Shutdown runs on the server thread after its tick loop, so callbacks can no longer run. */
     internal fun refreshForFinal(timeoutMillis: Long): Result<Unit> = runCatching {
-        check(canEdit() && inFlight == null && queue.isEmpty()) { "区块标记正在确认" }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        check(!paused && snapshot != null) { "标记列表不可用" }
         val host = checkNotNull(hostId)
         val session = checkNotNull(sessionId)
         token++
         refreshing = false
+        cancelQueued("房间正在关闭，尚未提交的标记已取消")
+        val pending = inFlight
+        val result = pending?.let { mutationDone.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) }
         val read = CompletableFuture.supplyAsync({ transport.get(host, session).getOrThrow() }, background)
-        val next = read.get(timeoutMillis, TimeUnit.MILLISECONDS)
+        val next = read.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
         checkRevision(next)
+        if (pending != null && result != null) {
+            result.onSuccess {
+                check(it.snapshot.revision == pending.revision + 1 && next.revision >= it.snapshot.revision &&
+                    (next.revision != it.snapshot.revision || next.chunks == it.snapshot.chunks)) { "标记列表版本异常" }
+            }.onFailure { error ->
+                val rejected = (error as? SyncChunkRequestError)?.reason in
+                    setOf("RevisionConflict", "OwnedByOther", "TotalLimitReached", "InvalidRequest")
+                check(rejected || next.revision > pending.revision) { "标记结果尚未确认" }
+            }
+            listener.onOperationReconciled(pending.operation, achieved(pending.operation, next))
+        }
+        inFlight = null
+        recovering = null
+        loading = false
         snapshot = next
     }
 
@@ -229,11 +248,14 @@ class DmSyncChunkSessionController(
         inFlight = pending
         val requestToken = token
         val operation = pending.operation
+        val done = CompletableFuture<Result<DmSyncChunkMutation>>()
+        mutationDone = done
         background.execute {
             val result = when (operation.kind) {
                 DmSyncChunkOperationKind.Add -> transport.add(host, session, pending.revision, operation.playerId, operation.chunk)
                 DmSyncChunkOperationKind.Remove -> transport.remove(host, session, pending.revision, operation.playerId, operation.chunk, pending.asOwner)
             }
+            done.complete(result)
             dispatch(Runnable { onMutation(requestToken, pending, result) })
         }
     }

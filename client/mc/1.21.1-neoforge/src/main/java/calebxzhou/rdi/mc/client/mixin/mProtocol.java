@@ -4,7 +4,12 @@ import calebxzau.rdi.mc.client.DmHelloTicket;
 import calebxzau.rdi.mc.client.dm.DmJoinCheck;
 import calebxzau.rdi.mc.client.dm.DmJoinGate;
 import calebxzau.rdi.mc.client.dm.DmJoinTicketVerifier;
-import calebxzau.rdi.mc.client.dm.DmParticipantSession;
+import calebxzau.rdi.mc.client.dm.DmAdmission;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.PacketSendListener;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.CommonListenerCookie;
 import calebxzhou.rdi.mc.common.RDI;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.mojang.authlib.GameProfile;
@@ -38,13 +43,18 @@ class mServerboundHelloPacket implements DmHelloTicket {
     // Only connections to a DM room have a ticket, so other servers see the plain vanilla packet.
     @Inject(method = "write", at = @At("TAIL"))
     private void RDI$WriteJoinTicket(FriendlyByteBuf buf, CallbackInfo ci) {
-        String ticket = DmParticipantSession.takeHelloTicket();
+        String ticket = rdi$joinTicket;
         if (ticket != null) buf.writeUtf(ticket, DmJoinTicketVerifier.MAX_TICKET_CHARS);
     }
 
     @Inject(method = "<init>(Lnet/minecraft/network/FriendlyByteBuf;)V", at = @At("TAIL"))
     private void RDI$ReadJoinTicket(FriendlyByteBuf buf, CallbackInfo ci) {
         if (buf.isReadable()) rdi$joinTicket = buf.readUtf(DmJoinTicketVerifier.MAX_TICKET_CHARS);
+    }
+
+    @Override
+    public void rdi$setJoinTicket(String ticket) {
+        rdi$joinTicket = ticket;
     }
 
     @Override
@@ -64,14 +74,15 @@ class mServerboundHelloPacket implements DmHelloTicket {
     }
 }
 /**
- * Worlds opened to others (DM rooms, LAN) skip the Mojang session check: players have RDI accounts,
+ * DM hosts skip the Mojang session check: players have RDI accounts,
  * and {@link mServerLoginPacketListener} takes their id from the hello packet instead.
  */
 @Mixin(IntegratedServer.class)
 class mIntegratedServerOffline {
     @Inject(method = "publishServer", at = @At("HEAD"))
     private void RDI$OfflineWhenPublished(GameType gameMode, boolean cheats, int port, CallbackInfoReturnable<Boolean> cir) {
-        ((IntegratedServer) (Object) this).setUsesAuthentication(false);
+        IntegratedServer server = (IntegratedServer) (Object) this;
+        if (DmJoinGate.isHosting(server)) server.setUsesAuthentication(false);
     }
 }
 /**
@@ -101,7 +112,7 @@ abstract class mServerLoginPacketListener {
     // A guest with the host's id would kick the host out of their own world.
     @Inject(method = "handleHello", at = @At("HEAD"), cancellable = true)
     private void RDI$CaptureSubmittedId(ServerboundHelloPacket packet, CallbackInfo ci) {
-        if (connection.isMemoryConnection()) return;
+        if (connection.isMemoryConnection() || !DmJoinGate.isHosting(server)) return;
         GameProfile submitted;
         if (rdi$pendingHello == packet && rdi$verifiedMember != null) {
             submitted = rdi$verifiedMember;
@@ -134,6 +145,7 @@ abstract class mServerLoginPacketListener {
                     } else if (session == null || !session.equals(DmJoinGate.sessionId(server))) {
                         disconnect(Component.literal("房间托管连接已变化，请重新加入"));
                     } else {
+                        connection.channel().attr(DmAdmission.SESSION).set(session);
                         rdi$verifiedMember = new GameProfile(allowed.getPlayerId(), allowed.getPlayerName());
                         listener.handleHello(packet);
                     }
@@ -149,6 +161,14 @@ abstract class mServerLoginPacketListener {
             return;
         }
         rdi$submittedProfile = submitted;
+    }
+
+    @Inject(method = "verifyLoginAndFinishConnectionSetup", at = @At("HEAD"), cancellable = true)
+    private void rdi$beforeAccept(GameProfile profile, CallbackInfo ci) {
+        if (!DmAdmission.valid(server, connection)) {
+            ci.cancel();
+            disconnect(Component.literal("房间托管连接已变化，请重新加入"));
+        }
     }
 
     // Every way in ends here, with or without a session check, so the offline id derived from the name never sticks.
@@ -167,11 +187,40 @@ abstract class mServerLoginPacketListener {
 
 @Mixin(Connection.class)
 class mHandshakeRoutePort {
+    @Unique private DmServerData rdi$target;
+
+    @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketSendListener;Z)V",
+            at = @At("HEAD"), cancellable = true)
+    private void rdi$attachTicket(Packet<?> packet, PacketSendListener callback, boolean flush, CallbackInfo ci) {
+        if (rdi$target == null || !(packet instanceof ServerboundHelloPacket)) return;
+        String ticket = rdi$target.takeJoinTicket();
+        if (ticket == null) {
+            ci.cancel();
+            ((Connection) (Object) this).disconnect(Component.literal("进入房间的凭证已失效，请重新加入"));
+            return;
+        }
+        ((DmHelloTicket) packet).rdi$setJoinTicket(ticket);
+    }
+
     @ModifyVariable(method = "initiateServerboundConnection", at = @At("HEAD"), argsOnly = true, ordinal = 0)
     private int rdi$routePort(int port, @Local(argsOnly = true) ClientboundPacketListener listener) {
         if (listener instanceof DmLoginServerAccessor login && login.rdi$getServerData() instanceof DmServerData dm) {
+            rdi$target = dm;
             return dm.getRoutePort();
         }
         return RDI.HOST_PORT;
+    }
+}
+
+@Mixin(PlayerList.class)
+abstract class mDmPlacement {
+    @Shadow @Final private MinecraftServer server;
+
+    @Inject(method = "placeNewPlayer", at = @At("HEAD"), cancellable = true)
+    private void rdi$validateSession(Connection connection, ServerPlayer player, CommonListenerCookie cookie, CallbackInfo ci) {
+        if (!DmAdmission.valid(server, connection)) {
+            ci.cancel();
+            connection.disconnect(Component.literal("房间托管连接已变化，请重新加入"));
+        }
     }
 }

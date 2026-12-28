@@ -231,6 +231,28 @@ class DmSyncChunkSessionControllerTest {
         assertEquals(1, snapshot.chunks.size)
     }
 
+    @Test
+    fun finalReadSettlesCompletedEditWithoutWaitingForServerTick() {
+        val transport = FakeTransport()
+        val listener = RecordingListener()
+        val callbacks = ArrayDeque<Runnable>()
+        val controller = DmSyncChunkSessionController(
+            transport, Executor { it.run() }, {}, { callbacks.addLast(it) }, listener
+        )
+        transport.getResults += Result.success(snapshot(1))
+        controller.begin(hostId, sessionId)
+        callbacks.removeFirst().run()
+        transport.addResults += Result.success(mutation(2, DmSyncChunkMutation.Outcome.Added, listOf(entry())))
+        assertTrue(controller.request(operation()))
+        transport.getResults += Result.success(snapshot(2, listOf(entry())))
+        controller.refreshForFinal(1_000).getOrThrow()
+        callbacks.removeFirst().run()
+        assertTrue(controller.canCapture())
+        assertEquals(2L, controller.currentSnapshot()?.revision)
+        assertEquals(listOf(true), listener.reconciled)
+        assertTrue(listener.accepted.isEmpty())
+    }
+
     private fun operation(
         target: SyncChunkKey = key,
     ) = DmSyncChunkOperation(DmSyncChunkOperationKind.Add, playerId, target)
