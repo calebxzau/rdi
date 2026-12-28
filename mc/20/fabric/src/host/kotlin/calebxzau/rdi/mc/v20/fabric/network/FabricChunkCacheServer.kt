@@ -13,7 +13,10 @@ import org.slf4j.LoggerFactory
 object FabricChunkCacheServer : ChunkCacheServerService.Transport {
     private val logger = LoggerFactory.getLogger(FabricChunkCacheServer::class.java)
 
-    fun register() {
+    private var allowed: (ServerPlayer) -> Boolean = { true }
+
+    fun register(eligible: (ServerPlayer) -> Boolean = { true }) {
+        allowed = eligible
         ChunkCacheServerService.transport = this
         for (message in FabricChunkCacheWire.serverbound) {
             ServerPlayNetworking.registerGlobalReceiver(message.id) { server, player, _, buffer, _ ->
@@ -22,7 +25,7 @@ object FabricChunkCacheServer : ChunkCacheServerService.Transport {
                     return@registerGlobalReceiver
                 }
                 server.execute {
-                    if (server.playerList.getPlayer(player.uuid) === player) ChunkCacheServerService.receive(player, payload)
+                    if (allowed(player) && server.playerList.getPlayer(player.uuid) === player) ChunkCacheServerService.receive(player, payload)
                 }
             }
         }
@@ -38,7 +41,7 @@ object FabricChunkCacheServer : ChunkCacheServerService.Transport {
     }
 
     override fun isRemotePresent(player: ServerPlayer): Boolean =
-        ServerPlayNetworking.canSend(player, FabricChunkCacheWire.Context.id) &&
+        allowed(player) && ServerPlayNetworking.canSend(player, FabricChunkCacheWire.Context.id) &&
             ServerPlayNetworking.canSend(player, FabricChunkCacheWire.Reuse.id) &&
             ServerPlayNetworking.canSend(player, FabricChunkCacheWire.Retire.id)
 

@@ -31,6 +31,8 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/20/src/server/kotlin'
     kotlin.srcDir '../../../mc/20/src/main/kotlin'
     kotlin.srcDir '../../../mc/20/forge/src/main/kotlin'
+    java.srcDir '../../../mc/20/forge/src/host/java'
+    kotlin.srcDir '../../../mc/20/forge/src/host/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/main/kotlin'
     java.srcDir '../../../mc/common/codec/src/server/java'
     kotlin.srcDir '../../../mc/common/codec/src/main/kotlin'

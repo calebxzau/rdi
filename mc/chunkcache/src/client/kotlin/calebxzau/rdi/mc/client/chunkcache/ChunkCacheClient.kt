@@ -134,6 +134,7 @@ object ChunkCacheClient {
             reportPause(listener, payload.epoch, capture)
             return
         }
+        RdiChunkCache.negotiated(capture)
         current = State(listener, level, capture, payload.epoch)
     }
 

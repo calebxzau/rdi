@@ -134,6 +134,10 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/20/kotlin'
     java.srcDir '../../../mc/chunkcache/src/client/java'
+    java.srcDir '../../../mc/chunkcache/src/server/java'
+    kotlin.srcDir '../../../mc/chunkcache/src/server/kotlin'
+    java.srcDir '../../../mc/20/src/server/java/calebxzau/rdi/mc/server/chunkcache'
+    kotlin.srcDir '../../../mc/20/src/server/kotlin/calebxzau/rdi/mc/server/chunkcache'
     kotlin.srcDir '../../../mc/chunkcache/src/client/kotlin'
     java.srcDir '../../../mc/common/codec/src/server/java'
     kotlin.srcDir '../../../mc/common/codec/src/main/kotlin'
@@ -143,6 +147,8 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/20/src/client/kotlin'
     kotlin.srcDir '../../../mc/20/src/main/kotlin'
     kotlin.srcDir '../../../mc/20/forge/src/main/kotlin'
+    java.srcDir '../../../mc/20/forge/src/host/java'
+    kotlin.srcDir '../../../mc/20/forge/src/host/kotlin'
     kotlin.srcDir '../../../mc/syncchunk/src/main/kotlin'
     kotlin.srcDir '../../../mc/syncchunk/src/2021/kotlin'
     kotlin.srcDir '../../../mc/syncchunk/src/20/kotlin'
@@ -189,6 +195,7 @@ mixin {
     config "rdi.mixins.json"
     config "rdi.v20.client.mixins.json"
     config "rdi.l2.client.mixins.json"
+    config "rdi.chunkcache.server.mixins.json"
     config "rdi.chunkcache.client.mixins.json"
     config "rdi.dm.client.mixins.json"
 }
@@ -302,6 +309,7 @@ legacyForge {
                     "-mixin.config=rdi.mixins.json",
                     "-mixin.config=rdi.v20.client.mixins.json",
                     "-mixin.config=rdi.l2.client.mixins.json",
+                    "-mixin.config=rdi.chunkcache.server.mixins.json",
                     "-mixin.config=rdi.chunkcache.client.mixins.json",
                     "-mixin.config=rdi.dm.client.mixins.json",
                     "--width",
@@ -498,7 +506,7 @@ jar {
                 "Implementation-Version"  : version,
                 "Implementation-Vendor"   : mod_authors,
                 "Implementation-Timestamp": new Date().format("yyyy-MM-dd'T'HH:mm:ssZ"),
-                "MixinConfigs": "rdi.mixins.json,rdi.v20.client.mixins.json,rdi.l2.client.mixins.json,rdi.chunkcache.client.mixins.json,rdi.dm.client.mixins.json"
+                "MixinConfigs": "rdi.mixins.json,rdi.v20.client.mixins.json,rdi.l2.client.mixins.json,rdi.chunkcache.client.mixins.json,rdi.chunkcache.server.mixins.json,rdi.dm.client.mixins.json"
         ])
     }
 }

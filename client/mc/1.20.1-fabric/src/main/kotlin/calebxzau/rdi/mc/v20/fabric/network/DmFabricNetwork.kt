@@ -27,6 +27,9 @@ object DmFabricNetwork {
 
     fun register() {
         DmSyncChunkNetwork.register()
+        FabricChunkCacheServer.register { player ->
+            !player.connection.connection.isMemoryConnection && DmJoinGate.isHosting(player.server)
+        }
         ServerLoginConnectionEvents.QUERY_START.register { handler, server, sender, synchronizer ->
             val connection = (handler as mDmLoginConnection20).`rdi$connection`()
             if (connection.isMemoryConnection || !DmJoinGate.isHosting(server)) return@register

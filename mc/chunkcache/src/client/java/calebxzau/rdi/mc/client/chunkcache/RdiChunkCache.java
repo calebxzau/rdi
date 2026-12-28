@@ -83,12 +83,24 @@ public final class RdiChunkCache {
 
     /** {@code roomId}, when given, names this connection's own cache, e.g. a DM room joined from inside the game. */
     public static void beginConnection(String roomId) {
+        beginConnection(roomId, false);
+    }
+
+    public static void beginConnection(String roomId, boolean waitForContext) {
         endConnection();
         // The launcher passes rdi.host.id only for room joins; other multiplayer joins share one cache.
         String hostId = roomId != null ? roomId : HOST_ID != null ? HOST_ID : SHARED_HOST_ID;
         Session session = new Session(hostId);
         current = session;
-        Path root = Path.of("rdi").resolve("hosts").resolve(hostId).resolve("world");
+        if (!waitForContext) startWriter(session);
+    }
+
+    public static void negotiated(PacketCaptureContext context) {
+        if (isCacheActive(context) && context.owner.writer == null) startWriter(context.owner);
+    }
+
+    private static void startWriter(Session session) {
+        Path root = Path.of("rdi").resolve("hosts").resolve(session.hostId).resolve("world");
         root.toFile().mkdirs();
         ClientChunkDeltaWriter writer = new ClientChunkDeltaWriter(root,
                 failure -> fail(session, failure), 4096, 256L * 1024 * 1024, false);
@@ -164,7 +176,7 @@ public final class RdiChunkCache {
     private static long capture(PacketCaptureContext context, Capture action) {
         if (context == null) return 0;
         Session session = context.owner;
-        if (session.closed || session.failed.get() || session.packetCaptureContext != context) return 0;
+        if (session.writer == null || session.closed || session.failed.get() || session.packetCaptureContext != context) return 0;
         long started = System.nanoTime();
         try {
             long copied = action.capture();
@@ -310,7 +322,7 @@ public final class RdiChunkCache {
 
     private static boolean isActiveLevel(Session session, ClientLevel level) {
         Minecraft minecraft = Minecraft.getInstance();
-        return isCurrent(session) && level != null && minecraft.level == level && !minecraft.hasSingleplayerServer();
+        return session.writer != null && isCurrent(session) && level != null && minecraft.level == level && !minecraft.hasSingleplayerServer();
     }
 
     /** Periodic observability only; no chunk or level data is read. */

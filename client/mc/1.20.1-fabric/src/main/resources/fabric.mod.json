@@ -20,6 +20,7 @@
     "rdi.fabric.save-import.mixins.json",
     "rdi.v20.client.mixins.json",
     "rdi.chunkcache.client.mixins.json",
+    "rdi.chunkcache.server.mixins.json",
     "rdi.dm.client.mixins.json"
   ],
   "depends": {

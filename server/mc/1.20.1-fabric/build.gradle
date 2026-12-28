@@ -47,6 +47,8 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/20/src/server/kotlin'
     kotlin.srcDir '../../../mc/20/src/main/kotlin'
     kotlin.srcDir '../../../mc/20/fabric/src/main/kotlin'
+    java.srcDir '../../../mc/20/fabric/src/host/java'
+    kotlin.srcDir '../../../mc/20/fabric/src/host/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/main/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/20/kotlin'
     kotlin.srcDir '../../../mc/chunkcache/src/server/kotlin'

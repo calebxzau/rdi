@@ -15,6 +15,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class mChunkCacheConnection {
     @Inject(method = "connect", at = @At("HEAD"))
     private void rdi$beginConnection(Minecraft minecraft, ServerAddress address, ServerData data, CallbackInfo ci) {
-        RdiChunkCache.beginConnection(data instanceof DmServerData dm ? dm.getHostId().toString() : null);
+        RdiChunkCache.beginConnection(data instanceof DmServerData dm ? dm.getHostId().toString() : null, data instanceof DmServerData);
     }
 }
