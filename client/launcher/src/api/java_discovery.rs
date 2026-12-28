@@ -64,6 +64,16 @@ pub fn candidate_paths() -> Vec<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn scan_launcher_jdks(root: &Path, candidates: &mut Vec<PathBuf>) {
+    scan_named_children(
+        root,
+        |name| name.to_ascii_lowercase().starts_with("jdk"),
+        &mut 0,
+        candidates,
+    );
+}
+
+#[cfg(any(windows, test))]
 fn scan_portable_jdks(root: &Path, candidates: &mut Vec<PathBuf>) {
     scan_named_children(
         root,
@@ -449,6 +459,19 @@ mod tests {
             fs::write(bin.join(file), b"fixture").unwrap();
         }
         bin.join("java.exe")
+    }
+
+    #[test]
+    fn launcher_scan_only_enters_jdk_prefixed_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let direct = create_jdk(&root.path().join("jdk-25.0.5.1+2"));
+        let nested = create_jdk(&root.path().join("JdK25/jdk-25.0.4.1+1"));
+        create_jdk(&root.path().join("Downloads/jdk-25"));
+        create_jdk(&root.path().join("openjdk-25"));
+        let mut candidates = Vec::new();
+        scan_launcher_jdks(root.path(), &mut candidates);
+        assert!(candidates.contains(&direct) && candidates.contains(&nested));
+        assert_eq!(candidates.len(), 2);
     }
 
     #[test]

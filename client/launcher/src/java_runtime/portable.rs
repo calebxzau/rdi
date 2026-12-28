@@ -272,6 +272,13 @@ mod tests {
         let next = super::super::find_best(&dir, &jdk.java_home).context("未复用免安装版")?;
         assert_eq!(next.java_home, jdk.java_home);
         println!("{} {}", next.java().display(), next.version_text);
+        #[cfg(windows)]
+        {
+            let extracted = dir.join("jdk-25.0.5.1+2");
+            fs::rename(&jdk.java_home, &extracted)?;
+            let found = super::super::find_best(&dir, &jdk.java_home).context("未识别启动器旁的JDK")?;
+            assert_eq!(found.java_home, extracted);
+        }
         Ok(())
     }
 

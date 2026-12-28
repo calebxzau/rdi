@@ -99,10 +99,12 @@ fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }
 
-/// `find_best_jdk25`: the cached list first, then the full search, which refreshes the cache.
+/// Check local and cached JDKs before the full search, which refreshes the cache.
 fn find_best(root: &Path, portable: &Path) -> Option<Jdk> {
     let cache = root.join("available_jdks.txt");
     let mut candidates = vec![portable.join("bin").join(exe("java"))];
+    #[cfg(windows)]
+    java_discovery::scan_launcher_jdks(root, &mut candidates);
     if let Ok(text) = std::fs::read_to_string(&cache) {
         candidates.extend(candidates_from_homes(text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty())));
     }
