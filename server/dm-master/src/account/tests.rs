@@ -184,6 +184,7 @@ pub(super) async fn service(pool: PgPool) -> Accounts {
         list_enabled: true,
         msa: msa::Verifier::new().unwrap(),
         limits: Default::default(),
+        receipts: Default::default(),
     });
     let fixture = contract();
     for (idx, identity) in fixture["identities"].as_array().unwrap().iter().enumerate() {

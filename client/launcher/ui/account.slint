@@ -6,6 +6,7 @@ import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { GlassSurface } from "components/surfaces.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { FigureTouchArea } from "components/figure_touch_area.slint";
+import { Spinner } from "components/spinner.slint";
 import { Theme } from "theme.slint";
 
 export global Account {
@@ -28,6 +29,10 @@ export global Account {
     in-out property <int> reset-mode;
     // The mail guide dialog.
     in-out property <bool> guide-open;
+    // 0 instructions, 1 receiving, 2 processing, 3 success, 4 failure.
+    in-out property <int> mail-stage;
+    in-out property <string> mail-message;
+    in-out property <bool> mail-slow;
     in-out property <string> guide-title;
     in-out property <string> guide-code;
     in-out property <string> guide-qq;
@@ -255,10 +260,59 @@ component DialogCard inherits Rectangle {
 }
 component DialogTitle inherits Text { font-size: 22px; font-weight: 600; color: Theme.ink; wrap: word-wrap; }
 
+component MailStep inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> done;
+    in property <bool> active;
+    in property <bool> failed;
+    spacing: 10px;
+    Rectangle {
+        width: 20px; height: 22px;
+        if root.active: Spinner { size: 16px; }
+        if !root.active: Text {
+            font-family: Theme.symbols;
+            text: root.done ? "\u{f00c}" : root.failed ? "\u{f00d}" : "\u{f10c}";
+            color: root.done ? Theme.accent : root.failed ? #ba3434 : #939997;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    Text { text: root.label; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
+        color: root.failed ? #ba3434 : root.active || root.done ? Theme.ink : #737875; }
+}
+
 // The dialogs of these pages; the shell dims the window behind them.
 export component AccountDialogs inherits Rectangle {
     // MailOperationGuideDialog.
-    if Account.guide-open: DialogCard { width: min(600px, root.width - 48px); height: guide-body.preferred-height;
+    if Account.guide-open && Account.mail-stage > 0: DialogCard {
+        width: min(440px, root.width - 48px); height: progress-body.preferred-height;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        progress-body := VerticalLayout { padding: 24px; spacing: 14px;
+            DialogTitle { text: Account.page == 2 ? "注册进度" : "重置密码进度"; }
+            MailStep { label: "已确认发送"; done: true; }
+            MailStep {
+                label: self.active ? "服务器接收邮件…（大约60~120秒）" : "服务器接收邮件";
+                active: Account.mail-stage == 1; done: Account.mail-stage > 1;
+            }
+            MailStep {
+                label: (Account.page == 2 ? "创建账号" : "重置密码") + (self.active ? "…" : "");
+                active: Account.mail-stage == 2; done: Account.mail-stage == 3; failed: Account.mail-stage == 4;
+            }
+            if Account.mail-message != "": Text {
+                text: Account.mail-message; wrap: word-wrap;
+                color: Account.mail-stage == 4 ? #ba3434 : Account.mail-stage == 3 ? Theme.accent : Theme.ink;
+            }
+            if Account.mail-slow && Account.mail-stage == 1: Text {
+                text: "已等待超过3分钟。请检查发件人、收件人和邮件标题，或继续等待。";
+                color: Theme.ink; wrap: word-wrap;
+            }
+            HorizontalLayout { alignment: end;
+                if Account.mail-stage < 3: GlassButton { label: "取消监听"; clicked => { Account.action("mail-cancel", ""); } }
+                if Account.mail-stage == 3: GlassButton { label: "去登录"; filled: true; clicked => { Account.action("mail-login", ""); } }
+                if Account.mail-stage == 4: GlassButton { label: "返回修改"; filled: true; clicked => { Account.action("guide-close", ""); } }
+            }
+        }
+    }
+    if Account.guide-open && Account.mail-stage == 0: DialogCard { width: min(600px, root.width - 48px); height: guide-body.preferred-height;
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         guide-body := VerticalLayout { padding: 24px; spacing: 12px;
             DialogTitle { text: "请登录QQ邮箱，发邮件"; }
@@ -281,11 +335,12 @@ export component AccountDialogs inherits Rectangle {
                 Text { text: " " + Account.guide-qq + "@qq.com "; color: Theme.ink; font-weight: 700; }
                 Text { text: "必须为纯数字QQ号"; color: Theme.ink; font-weight: 700; }
             }
-            Text { text: "发送两分钟后生效"; color: Theme.ink; }
+            Text { text: "发送邮件后，请回到这里点击“我已发送”。"; color: Theme.ink; }
             HorizontalLayout { spacing: 12px;
                 GlassButton { label: "关闭"; glyph: "\u{f00d}"; clicked => { Account.action("guide-close", ""); } }
                 Rectangle { horizontal-stretch: 1; }
-                GlassButton { label: "打开邮箱"; glyph: "\u{f42f}"; filled: true; clicked => { Account.action("open-mail", ""); } }
+                GlassButton { label: "打开邮箱"; glyph: "\u{f42f}"; clicked => { Account.action("open-mail", ""); } }
+                GlassButton { label: "我已发送"; filled: true; clicked => { Account.action("mail-sent", ""); } }
             }
         }
     }

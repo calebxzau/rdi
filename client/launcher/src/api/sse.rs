@@ -68,24 +68,32 @@ impl Parser {
 impl ServerApi {
     /// Reads `path` as an event stream until `on_event` returns false (`Ok(true)`), the server
     /// closes it (`Ok(false)`), or nothing arrives for `idle` (an error).
-    pub async fn sse(&self, path: &str, idle: Duration, mut on_event: impl FnMut(Event) -> bool) -> Result<bool> {
+    pub async fn sse(&self, path: &str, idle: Duration, on_event: impl FnMut(Event) -> bool) -> Result<bool> {
         let jwt = self.current_jwt().await?;
-        let response = self
-            .http
-            .get(self.api_url(path))
-            .bearer_auth(&jwt)
+        self.read_sse(path, Some(&jwt), idle, on_event).await
+    }
+
+    pub async fn receipt_events(&self, id: &str, on_event: impl FnMut(Event) -> bool) -> Result<bool> {
+        self.read_sse(&format!("/receipt/{id}/events"), None, Duration::from_secs(45), on_event).await
+    }
+
+    async fn read_sse(&self, path: &str, jwt: Option<&str>, idle: Duration, mut on_event: impl FnMut(Event) -> bool) -> Result<bool> {
+        let request = self.http.get(self.api_url(path));
+        let request = if let Some(jwt) = jwt { request.bearer_auth(jwt) } else { request };
+        let path = if jwt.is_some() { path } else { "/receipt/{id}/events" };
+        let response = tokio::time::timeout(idle, request
             .header(reqwest::header::ACCEPT, "text/event-stream")
             // The client's 60s limit covers whole requests; a stream lives as long as its page.
             .timeout(Duration::from_secs(7 * 24 * 3600))
-            .send()
-            .await
+            .send())
+            .await.map_err(|_| anyhow::anyhow!("连接超时"))?
             .map_err(|error| {
                 tracing::warn!(error = %error.without_url(), path, "服务器事件流连接失败");
                 anyhow::anyhow!("无法连接服务器 请检查网络连接")
             })?;
         let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.renew_after_401(&jwt).await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED && let Some(jwt) = jwt {
+            self.renew_after_401(jwt).await?;
             return Ok(false);
         }
         anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
@@ -159,6 +167,21 @@ mod tests {
         (ServerApi::with_token(&base, "fake-token"), task)
     }
     const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn receipt_stream_uses_dm_without_credentials() {
+        let (api, task) = serve(HEAD, vec!["event: receiving\ndata: {}\n\n", "event: success\ndata: {}\n\n"]).await;
+        let base = api.base();
+        let mut seen = Vec::new();
+        assert!(api.with_dm_origin(&base).receipt_events("abc", |e| {
+            seen.push(e.event.clone());
+            e.event != "success"
+        }).await.unwrap());
+        assert_eq!(seen, ["receiving", "success"]);
+        let request = task.await.unwrap();
+        assert!(request.starts_with("GET /receipt/abc/events "));
+        assert!(!request.to_lowercase().contains("authorization:"));
+    }
 
     #[tokio::test]
     async fn stops_when_the_caller_is_done_or_the_server_closes() {

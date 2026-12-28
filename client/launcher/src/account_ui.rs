@@ -38,6 +38,7 @@ enum Reply {
     Msa(u64, Purpose, Result<MsaProfile>),
     Registered(u64, Result<()>),
     Reset(u64, Result<()>),
+    Mail(u64, mail_op::Progress),
     Receipt(u64, Result<String>),
     /// The account the server sent after a profile change or a binding.
     Refreshed(u64, Purpose, Result<Value>),
@@ -65,6 +66,7 @@ pub struct AccountUi {
     /// Raised whenever a page closes, so late replies are dropped.
     epoch: u64,
     receipt_epoch: u64,
+    mail_job: Option<JoinHandle<()>>,
     msa_job: Option<JoinHandle<()>>,
     msa: Option<MsaProfile>,
     /// 「注册」 or 「重置密码」: the title of the receipt result.
@@ -100,6 +102,7 @@ impl AccountUi {
             rx,
             epoch: 0,
             receipt_epoch: 0,
+            mail_job: None,
             msa_job: None,
             msa: None,
             operation: "注册",
@@ -201,7 +204,7 @@ impl AccountUi {
     /// Cancels a Microsoft sign-in and drops every reply still on its way.
     fn stop(&mut self) {
         self.epoch += 1;
-        self.receipt_epoch += 1;
+        self.stop_mail();
         if let Some(job) = self.msa_job.take() {
             job.abort();
         }
@@ -221,6 +224,7 @@ impl AccountUi {
         g.set_pwd2("".into());
         g.set_reset_mode(0);
         g.set_guide_open(false);
+        g.set_mail_stage(0);
         g.set_guide_code("".into());
         g.set_receipt_open(false);
         g.set_receipt_busy(false);
@@ -296,7 +300,17 @@ impl AccountUi {
             "reset-submit" => self.submit_reset(&ui),
             "copied" => ui.invoke_notify(format!("{value}已复制到剪贴板").into()),
             "open-mail" => open(mail_op::QQ_MAIL_URL),
-            "guide-close" => g.set_guide_open(false),
+            "mail-sent" => self.watch_mail(&ui),
+            "mail-cancel" => {
+                self.stop_mail();
+                g.set_mail_stage(0);
+            }
+            "mail-login" => self.close_page(&ui),
+            "guide-close" => {
+                self.stop_mail();
+                g.set_mail_stage(0);
+                g.set_guide_open(false);
+            }
             "receipt-open" => {
                 g.set_receipt_title("".into());
                 g.set_receipt_error("".into());
@@ -329,7 +343,7 @@ impl AccountUi {
                 } else if g.get_profile_open() {
                     self.action("profile-cancel", "");
                 } else {
-                    g.set_guide_open(false);
+                    self.action("guide-close", "");
                 }
             }
             "bind-start" => {
@@ -451,6 +465,39 @@ impl AccountUi {
         g.set_guide_code(code.into());
         g.set_guide_qq(qq.trim().into());
         g.set_guide_open(true);
+    }
+
+    fn stop_mail(&mut self) {
+        self.receipt_epoch += 1;
+        if let Some(job) = self.mail_job.take() {
+            job.abort();
+        }
+    }
+
+    fn watch_mail(&mut self, ui: &AppWindow) {
+        let g = account(ui);
+        if !g.get_guide_open() || g.get_mail_stage() != 0 { return; }
+        let Ok(id) = mail_op::receipt_id(&g.get_guide_title()) else {
+            ui.invoke_notify("邮件标题无效，请重新生成".into());
+            return;
+        };
+        let server = match ServerApi::new(self.base.clone()) {
+            Ok(server) => server,
+            Err(error) => {
+                ui.invoke_notify(text(&error).into());
+                return;
+            }
+        };
+        self.stop_mail();
+        g.set_mail_stage(1);
+        g.set_mail_slow(false);
+        g.set_mail_message("".into());
+        let (tx, epoch) = (self.tx.clone(), self.receipt_epoch);
+        self.mail_job = Some(self.runtime.spawn(async move {
+            mail_op::listen(&server, &id, |update| {
+                let _ = tx.send(Reply::Mail(epoch, update));
+            }).await;
+        }));
     }
 
     fn query_receipt(&mut self, ui: &AppWindow) {
@@ -590,6 +637,25 @@ impl AccountUi {
                 match result {
                     Ok(()) => g.set_reset_done(true),
                     Err(error) => g.set_error(text(&error).into()),
+                }
+            }
+            Reply::Mail(epoch, update) if epoch == self.receipt_epoch => {
+                use mail_op::Progress::*;
+                match update {
+                    Receiving | Processing => {
+                        g.set_mail_stage(if update == Processing { 2 } else { 1 });
+                        g.set_mail_message("".into());
+                    }
+                    Success(message) => {
+                        g.set_mail_stage(3);
+                        g.set_mail_message(message.into());
+                    }
+                    Failed(message) => {
+                        g.set_mail_stage(4);
+                        g.set_mail_message(message.into());
+                    }
+                    Slow => g.set_mail_slow(true),
+                    Reconnecting => g.set_mail_message("进度连接中断，正在重连…".into()),
                 }
             }
             Reply::Receipt(epoch, result) if epoch == self.receipt_epoch => {

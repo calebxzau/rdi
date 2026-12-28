@@ -75,6 +75,15 @@ unseen messages by UID and marks them seen after the account and receipt
 transaction commits. Inspect persistent failures and incomplete receipts before
 resuming a stopped worker.
 
+The launcher follows a QQ registration or password reset through
+`GET /receipt/{id}/events` without a login token. Use the 24 hex digits after
+`rdi-opr-` in the subject. Each connection starts with the latest snapshot.
+`receiving` and `processing` carry `{}`. Once the transaction commits,
+`success` or `failed` carries a JSON `message` and ends the stream. Fast
+operations may skip intermediate snapshots. Reconnect with the same ID after
+an interruption. Closing the stream only stops notifications. The original
+`GET /receipt/{id}` remains available for manual lookup.
+
 ## Tests
 
 Run `cargo test` for tests that do not need a database. To include PostgreSQL

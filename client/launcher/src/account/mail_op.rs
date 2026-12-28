@@ -90,6 +90,57 @@ pub fn receipt_id(title: &str) -> Result<String, &'static str> {
     Ok(id.to_ascii_lowercase())
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Progress {
+    Receiving,
+    Processing,
+    Success(String),
+    Failed(String),
+    Reconnecting,
+    Slow,
+}
+
+impl Progress {
+    fn parse(event: crate::api::sse::Event) -> Option<Self> {
+        match event.event.as_str() {
+            "receiving" => Some(Self::Receiving),
+            "processing" => Some(Self::Processing),
+            "success" | "failed" => {
+                let body: serde_json::Value = serde_json::from_str(&event.data).ok()?;
+                let message = body["message"].as_str()?.to_owned();
+                Some(if event.event == "success" { Self::Success(message) } else { Self::Failed(message) })
+            }
+            _ => None,
+        }
+    }
+}
+
+pub async fn listen(server: &crate::api::server::ServerApi, id: &str, send: impl Fn(Progress)) {
+    use std::time::Duration;
+    let follow = async {
+        loop {
+            let result = server.receipt_events(id, |event| {
+                let Some(update) = Progress::parse(event) else { return true };
+                let done = matches!(update, Progress::Success(_) | Progress::Failed(_));
+                send(update);
+                !done
+            }).await;
+            match result {
+                Ok(true) => return,
+                Err(error) => tracing::warn!(%error, "回执监听中断"),
+                Ok(false) => {}
+            }
+            send(Progress::Reconnecting);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    };
+    tokio::pin!(follow);
+    if tokio::time::timeout(Duration::from_secs(180), &mut follow).await.is_err() {
+        send(Progress::Slow);
+        follow.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +172,32 @@ mod tests {
         assert_eq!(receipt_id("rdi-opr-6650A1B2C3D4E5F601234567").unwrap(), "6650a1b2c3d4e5f601234567");
         assert_eq!(receipt_id("hello").unwrap_err(), "标题必须以rdi-opr-开头");
         assert_eq!(receipt_id("rdi-opr-xyz").unwrap_err(), "标题里的回执ID无效");
+    }
+
+    #[tokio::test]
+    async fn follows_the_same_receipt_after_disconnect() {
+        use crate::api::server::{ServerApi, tests::read_request};
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        use Progress::*;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = ServerApi::with_token(&base, "unused").with_dm_origin(&base);
+        let task = tokio::spawn(async move {
+            for events in [
+                "event: receiving\ndata: {}\n\n",
+                "event: processing\ndata: {}\n\nevent: failed\ndata: {\"message\":\"昵称被占用\"}\n\n",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut socket).await.starts_with("GET /receipt/test/events "));
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{events}");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let seen = std::cell::RefCell::new(Vec::new());
+        tokio::time::timeout(std::time::Duration::from_secs(10), listen(&server, "test", |update| seen.borrow_mut().push(update)))
+            .await.unwrap();
+        task.await.unwrap();
+        assert_eq!(seen.into_inner(), [Receiving, Reconnecting, Processing, Failed("昵称被占用".into())]);
     }
 }

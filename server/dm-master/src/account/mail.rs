@@ -134,13 +134,15 @@ async fn collect<T: AsyncRead + AsyncWrite + Debug + Unpin + Send>(
         let Some(id) = receipt_id(&mail) else {
             continue;
         };
+        let progress = service.receipts.track(&id);
+        progress.processing();
         let op = if message.size == Some(raw.len() as u32) && raw.len() <= 65536 {
             operation(&mail)
         } else {
             Err("邮件内容过长或不完整")
         };
         if service
-            .process_mail(&id, mailbox, validity, uid, op)
+            .process_mail(&id, mailbox, validity, uid, op, &progress)
             .await
             .is_err()
         {
@@ -269,6 +271,7 @@ impl Service {
         validity: u32,
         uid: u32,
         op: std::result::Result<Operation, &'static str>,
+        progress: &super::receipts::Subscription,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query(
@@ -317,6 +320,7 @@ impl Service {
         sqlx::query("UPDATE public.receipt SET operation=$1,status=$2,msg=$3,finished_at=now(),expires_at=now()+interval '30 days' WHERE receipt_id=$4")
             .bind(operation).bind(status).bind(msg).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
+        progress.finish(status, msg);
         Ok(())
     }
 }
@@ -508,6 +512,50 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     #[ignore = "requires isolated PostgreSQL"]
+    async fn receipt_events_follow_commit_and_replay(pool: sqlx::PgPool) {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let service = super::super::tests::service(pool).await;
+        let router = super::super::router(service.clone());
+        let open = || {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/receipt/{ID}/events"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        async fn frame(body: &mut Body) -> String {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            String::from_utf8(frame.to_vec()).unwrap()
+        }
+        let mut body = open().await.unwrap().into_body();
+        assert!(frame(&mut body).await.contains("event: receiving"));
+        let work = service.receipts.track(ID);
+        work.processing();
+        assert!(frame(&mut body).await.contains("event: processing"));
+        service
+            .process_mail(ID, "mock/INBOX", 20, 34, Err("无效的操作内容"), &work)
+            .await
+            .unwrap();
+        drop(work);
+        let result = frame(&mut body).await;
+        assert!(result.contains("event: failed") && result.contains("无效的操作内容"));
+        assert!(body.frame().await.is_none());
+        let mut replay = open().await.unwrap().into_body();
+        assert_eq!(frame(&mut replay).await, result);
+        assert!(replay.frame().await.is_none());
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires isolated PostgreSQL"]
     async fn mail_retries_and_expiration(pool: sqlx::PgPool) {
         let service = super::super::tests::service(pool).await;
         sqlx::query("UPDATE account SET qq='12349' WHERE qq='12345'")
@@ -527,7 +575,14 @@ mod tests {
         };
         assert!(
             service
-                .process_mail(ID, "mock/INBOX", 20, 34, register())
+                .process_mail(
+                    ID,
+                    "mock/INBOX",
+                    20,
+                    34,
+                    register(),
+                    &service.receipts.track(ID)
+                )
                 .await
                 .is_err()
         );
@@ -555,16 +610,37 @@ mod tests {
             })
         };
         service
-            .process_mail(other_id, "mock/INBOX", 20, 35, op("new-only"))
+            .process_mail(
+                other_id,
+                "mock/INBOX",
+                20,
+                35,
+                op("new-only"),
+                &service.receipts.track(other_id),
+            )
             .await
             .unwrap();
         service
-            .process_mail(other_id, "mock/INBOX", 21, 35, op("must-not-apply"))
+            .process_mail(
+                other_id,
+                "mock/INBOX",
+                21,
+                35,
+                op("must-not-apply"),
+                &service.receipts.track(other_id),
+            )
             .await
             .unwrap();
         assert!(
             service
-                .process_mail(other_id, "mock/INBOX", 20, 34, op("must-not-apply"))
+                .process_mail(
+                    other_id,
+                    "mock/INBOX",
+                    20,
+                    34,
+                    op("must-not-apply"),
+                    &service.receipts.track(other_id)
+                )
                 .await
                 .is_err()
         );
@@ -585,7 +661,14 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
         service
-            .process_mail(other_id, "mock/INBOX", 20, 35, op("must-not-apply"))
+            .process_mail(
+                other_id,
+                "mock/INBOX",
+                20,
+                35,
+                op("must-not-apply"),
+                &service.receipts.track(other_id),
+            )
             .await
             .unwrap();
         let encrypted: String = sqlx::query_scalar("SELECT pwd FROM account WHERE id=$1")

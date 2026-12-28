@@ -4,6 +4,7 @@ mod login;
 mod mail;
 mod msa;
 mod profiles;
+mod receipts;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,7 @@ impl AccountConfig {
             list_enabled: self.list_enabled,
             msa: msa::Verifier::new()?,
             limits: Default::default(),
+            receipts: Default::default(),
         });
         service.cleanup().await?;
         if let Some(imap) = self.imap {
@@ -113,6 +115,7 @@ pub(crate) struct Service {
     list_enabled: bool,
     msa: msa::Verifier,
     limits: login::Limits,
+    receipts: receipts::Registry,
 }
 
 pub(crate) async fn require_loopback(
@@ -150,6 +153,7 @@ pub(crate) fn router(accounts: Accounts) -> Router {
         .route("/player/msid-match", post(profiles::msid_match))
         .route("/player/dm-ticket", post(ticket))
         .route("/receipt/{id}", get(mail::receipt))
+        .route("/receipt/{id}/events", get(receipts::events))
         .route(
             "/session/minecraft/profile/{uuid}",
             get(profiles::game_profile),
