@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
     origin: String,
@@ -27,6 +27,8 @@ struct Record {
     request: Uuid,
     sha1: Digest20,
     first: Option<FirstVersion>,
+    #[serde(default)]
+    installed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,19 +115,17 @@ impl Creation {
         };
         let request = request_id(&meta, account)?;
         let workspace = workspace(game, request)?;
-        ensure!(
-            !fs::checked_dir(&workspace.directory)?,
-            "DM creation already exists, resume it"
-        );
-        fs::create_dir(&workspace.directory)?;
-        let creation = Self {
-            directory: workspace.directory,
+        let temporary =
+            super::layout::private_dir(workspace.directory.parent().unwrap(), "building-")?;
+        let mut creation = Self {
+            directory: temporary.path().to_owned(),
             record: Record {
                 account,
                 origin: origin.to_owned(),
                 request,
                 sha1,
                 first: None,
+                installed: false,
             },
             cancelled: Box::new(cancelled),
             _lock: workspace.guard,
@@ -138,6 +138,23 @@ impl Creation {
         )?;
         creation.verify(None)?;
         creation.save()?;
+        creation.active()?;
+        let directory = workspace.directory;
+        if fs::checked_dir(&directory)? {
+            // A legacy interruption has no origin record. Only bind it to a
+            // fresh local request when its entire sealed content agrees.
+            ensure!(
+                std::fs::read_dir(&directory)?.count() == 1
+                    && fs::plain_file(&directory.join("initial.dmin"))?.is_some(),
+                "DM creation already exists, resume it"
+            );
+            creation.directory = directory;
+            creation.verify(None)?;
+            creation.save()?;
+        } else {
+            fs::move_directory(temporary.path(), &directory)?;
+            creation.directory = directory;
+        }
         Ok(creation)
     }
 
@@ -170,8 +187,27 @@ impl Creation {
             cancelled: Box::new(cancelled),
             _lock: workspace.guard,
         };
-        creation.verify(None)?;
+        if creation.record.installed {
+            let first = creation
+                .record
+                .first
+                .context("missing completed DM receipt")?;
+            check_id(first.host)?;
+            ensure!(first.version.sequence == 1, "invalid completed DM receipt");
+            creation.cleanup_body();
+        } else {
+            creation.verify(None)?;
+        }
         Ok(creation)
+    }
+
+    // A locked file can be retried on reopen without invalidating the durable receipt.
+    fn cleanup_body(&self) {
+        if let Err(error) =
+            fs::remove_file(&self.body()).and_then(|_| fs::sync_dir(&self.directory))
+        {
+            eprintln!("DM creation cleanup deferred: {error:#}");
+        }
     }
 
     fn body(&self) -> PathBuf {
@@ -299,6 +335,9 @@ impl Creation {
                 .is_none_or(|m| m.version().is_ok_and(|v| v == first.version)),
             "DM cache has advanced"
         );
+        if self.record.installed {
+            return pool.current(true)?.context("missing installed DM cache");
+        }
         let manifest = self.verify(Some(pool))?;
         pool.stage(&manifest)?;
         pool.publish(&manifest)?;
@@ -428,6 +467,18 @@ impl Creation {
             #[cfg(windows)]
             drop(_lock);
         }
+        if !self.record.installed {
+            let completed = Record {
+                installed: true,
+                ..self.record.clone()
+            };
+            fs::publish(
+                &self.directory.join("request.json"),
+                &serde_json::to_vec(&completed)?,
+                || self.active(),
+            )?;
+        }
+        self.cleanup_body();
         Ok(receipt.version)
     }
 }

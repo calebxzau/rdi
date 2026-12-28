@@ -27,15 +27,35 @@ impl WorldPool {
         } else {
             HOST_CACHE_MAX
         };
-        let available = fs::available_space(&self.paths.cache)?;
+        let mut available = fs::available_space(&self.paths.cache)?;
+        let mut used = 0;
+        let mut total = 0;
+        if mode == Mode::Prefetch {
+            used = size(&self.paths.cache, &|| self.active())?;
+            total = size(&self.paths.dm.join("cache"), &|| self.active())?;
+        }
+        if (available < reserve + missing
+            || (mode == Mode::Prefetch
+                && (used.saturating_add(missing) > HOST_CACHE_MAX
+                    || total.saturating_add(missing) > TOTAL_CACHE_MAX)))
+            && let Some(id) = self.read_pointer()?
+            && let Some(current) = self.read_manifest(&self.manifest(id))?
+            && current.version()? == id
+        {
+            self.collect(&current, Some(manifest))?;
+            available = fs::available_space(&self.paths.cache)?;
+            if mode == Mode::Prefetch {
+                used = size(&self.paths.cache, &|| self.active())?;
+                total = size(&self.paths.dm.join("cache"), &|| self.active())?;
+            }
+        }
         ensure!(available >= reserve + missing, "insufficient DM disk space");
         if mode == Mode::Prefetch {
-            let used = size(&self.paths.cache, &|| self.active())?;
             ensure!(
                 used.saturating_add(missing) <= HOST_CACHE_MAX,
                 "DM host cache exceeds its size limit"
             );
-            let total = size(&self.paths.dm.join("cache"), &|| self.active())?;
+
             ensure!(
                 total.saturating_add(missing) <= TOTAL_CACHE_MAX,
                 "DM cache exceeds its total size limit"

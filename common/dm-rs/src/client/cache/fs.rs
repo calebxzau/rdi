@@ -374,7 +374,7 @@ pub(super) fn available_space(path: &Path) -> Result<u64> {
     Ok(available)
 }
 
-pub(super) fn clean_object_parts(path: &Path) -> Result<()> {
+pub(in crate::client) fn clean_object_parts(path: &Path) -> Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if entry.file_name().to_str().is_some_and(|name| {

@@ -3,6 +3,7 @@
 pub(super) mod archive;
 mod evidence;
 mod install;
+pub mod rescue;
 pub use install::resume_install;
 #[cfg(test)]
 mod tests;
@@ -177,7 +178,7 @@ fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
         manifest.version()? == authoritative,
         "DM cache version changed"
     );
-    let meta = pool.read_session_meta()?;
+    let mut meta = pool.read_session_meta()?;
     if let Some(meta) = &meta {
         ensure!(
             meta.last_confirmed == authoritative
@@ -193,10 +194,11 @@ fn check(pool: &WorldPool, authoritative: Version) -> Result<Checked> {
     } else {
         None
     };
-    if let Some(meta) = &meta
+    if let Some(meta) = &mut meta
         && meta.last_confirmed == authoritative
     {
         super::submit::finish_settled(pool, meta)?;
+        super::submit::recover_stage(pool, meta, &manifest)?;
     }
     let evidence = Evidence::read(pool)?;
     let mut overlay = None;

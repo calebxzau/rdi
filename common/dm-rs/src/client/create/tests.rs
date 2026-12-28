@@ -97,6 +97,11 @@ fn complete_copy_and_metadata_are_published_together_after_authority_check() -> 
         receipt.version
     );
     assert!(!copy.exists());
+    assert!(!creation.body().exists());
+    drop(creation);
+    let creation = Creation::resume(game.path(), ORIGIN, id(3), id(1), || false)?;
+    assert_eq!(creation.receipt(), Some(receipt));
+    assert!(creation.open_body().is_err());
     assert_eq!(
         creation.install_copy(&pool, || Ok(receipt.version))?,
         receipt.version
@@ -151,5 +156,16 @@ fn damaged_request_or_old_marker_alone_cannot_be_replayed() -> Result<()> {
     stdfs::write(directory.join("upload.started"), [1])?;
     assert!(Creation::resume(game.path(), ORIGIN, id(3), id(1), || false).is_err());
     assert_eq!(stdfs::read(path)?, original);
+    Ok(())
+}
+
+#[test]
+fn legacy_creation_requires_matching_sealed_input() -> Result<()> {
+    let game = tempdir()?;
+    let (creation, bytes, _) = fixture(game.path())?;
+    stdfs::remove_file(creation.directory.join("request.json"))?;
+    drop(creation);
+    let (creation, _, _) = fixture(game.path())?;
+    assert_eq!(stdfs::read(creation.body())?, bytes);
     Ok(())
 }

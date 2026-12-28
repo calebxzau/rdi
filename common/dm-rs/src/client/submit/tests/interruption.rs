@@ -102,7 +102,7 @@ fn interrupt(game: &Path, phase: &str) -> Result<(WorldPool, Version, Version, V
 }
 
 #[test]
-fn orphan_body_is_never_replayed_or_deleted() -> Result<()> {
+fn interrupted_body_requires_verified_intent_and_recovery_choice() -> Result<()> {
     let game = tempdir()?;
     let (pool, base, target, bytes) = interrupt(game.path(), "orphan")?;
     assert_eq!(metadata(&pool)?.last_confirmed, base);
@@ -120,6 +120,11 @@ fn orphan_body_is_never_replayed_or_deleted() -> Result<()> {
         .is_err()
     );
     assert_eq!(disk::read(body(&pool))?, bytes);
+    use crate::client::session::{Choice, inspect};
+    drop(pool);
+    let pool = WorldPool::open(paths(game.path())?, || false)?;
+    assert_eq!(inspect(&pool, base)?.choice(), Choice::CompleteUpload);
+    assert_eq!(metadata(&pool)?.pending_upload.unwrap().target, target);
     Ok(())
 }
 
@@ -176,7 +181,8 @@ fn publication_and_cleanup_are_recoverable_without_a_second_post() -> Result<()>
         assert_eq!(meta.last_confirmed, target);
         assert!(meta.pending_upload.is_none());
         assert!(!body(&pool).parent().unwrap().exists());
-        assert_eq!(pool.get(Key(Kind::Raw, Object::of(b"old")?))?, b"old");
+        // The rescue contains a complete world and no pending packet.
+        assert!(!pool.verify(Key(Kind::Raw, Object::of(b"old")?))?);
         assert_eq!(pool.get(Key(Kind::Raw, Object::of(b"new")?))?, b"new");
         assert_eq!(
             disk::read(

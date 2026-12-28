@@ -443,3 +443,48 @@ class CacheLockProbe {
     }
     Ok(())
 }
+
+#[test]
+fn clean_rescues_do_not_pin_old_objects_but_pending_rescues_do() -> Result<()> {
+    let game = tempdir()?;
+    let pool = WorldPool::open(paths(game.path()), || false)?;
+    let mut m = one_manifest();
+    let raw = key(Kind::Raw, RAW);
+    pool.put(raw, RAW, None)?;
+    pool.put(key(Kind::Nbt, NBT), NBT, None)?;
+    pool.publish(&m)?;
+    let base = m.version()?;
+    let rescue = pool
+        .paths
+        .dm()
+        .join("rescue")
+        .join(format!("{}-test", pool.paths.host()));
+    stdfs::create_dir_all(rescue.join("pending-upload"))?;
+    stdfs::write(rescue.join("unmarked"), b"keep")?;
+    let meta = SessionMeta {
+        opened_base: base,
+        last_confirmed: base,
+        state: SessionState::Clean,
+        pending_upload: None,
+    };
+    pool.write_session_meta(&rescue, &meta)?;
+    m.records.files.remove("a");
+    m.records.files.remove("b");
+    for i in 1..=100 {
+        m.sequence += 1;
+        m.cycle = id(100 + i);
+        pool.publish(&m)?;
+        pool.finish_publication(&m)?;
+    }
+    assert_eq!(pool.get(raw)?, RAW);
+    assert_eq!(
+        stdfs::read_dir(pool.paths.root().join("manifests"))?.count(),
+        2
+    );
+    stdfs::remove_dir(rescue.join("pending-upload"))?;
+    pool.finish_publication(&m)?;
+    assert!(pool.get(raw).is_err());
+    assert!(!pool.manifest(base).exists());
+    assert_eq!(stdfs::read(rescue.join("unmarked"))?, b"keep");
+    Ok(())
+}

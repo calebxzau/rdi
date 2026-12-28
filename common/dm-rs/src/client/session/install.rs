@@ -185,6 +185,7 @@ impl RecoveryPlan<'_> {
             pending_upload: None,
         };
         if self.decision == Decision::RestoreUpload {
+            meta.state = SessionState::FinalUploadTimedOut;
             meta.pending_upload = self
                 .recovery
                 .meta
@@ -251,7 +252,7 @@ impl RecoveryPlan<'_> {
 }
 
 /// Recheck the journal identity and all files under the same two DM locks.
-/// A conflicting directory or a changed authority is left for explicit recovery.
+/// Roll back only when a verified, newer cache matches live authority.
 pub fn resume_install(
     pool: &WorldPool,
     mut refresh: impl FnMut() -> Result<Version>,
@@ -275,6 +276,18 @@ pub fn resume_install(
         "DM installation belongs to another account, host or server"
     );
     crate::wire::check_id(journal.operation)?;
+    let current = pool
+        .current(true)?
+        .context("missing verified DM cache")?
+        .version()?;
+    if current.sequence > journal.authoritative.sequence {
+        journal.rollback(pool, || {
+            pool.active()?;
+            ensure!(refresh()? == current, "DM host changed during rollback");
+            pool.active()
+        })?;
+        return Ok(None);
+    }
     journal.complete(pool, None, &mut refresh).map(Some)
 }
 
@@ -288,6 +301,76 @@ impl Journal {
             .dm()
             .join("rescue")
             .join(format!("{}-{}", self.host, self.operation))
+    }
+
+    // Each move is idempotent. A crash may leave either name present.
+    // The superseded candidate may contain unsubmitted local changes.
+    fn rollback(&self, pool: &WorldPool, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+        let paths = pool.paths();
+        let hosting = paths.hosting();
+        let staged = self.staged(pool);
+        let backup = self.backup(pool);
+        let retired = backup.with_file_name(format!("{}-{}-stale", self.host, self.operation));
+        let saved = fs::checked_chain(paths.dm(), &backup, false)?;
+        let retired_exists = fs::checked_chain(paths.dm(), &retired, false)?;
+        let staged_exists = fs::checked_dir(&staged)?;
+        let installed = fs::checked_chain(paths.dm(), hosting, false)?;
+        ensure!(
+            !(retired_exists && staged_exists),
+            "conflicting DM candidates"
+        );
+        let current_candidate = !retired_exists && !staged_exists;
+        ensure!(
+            installed == (current_candidate || (self.previous.is_some() && !saved))
+                && (!saved || self.previous.is_some())
+                && (!current_candidate || saved || self.previous.is_none()),
+            "unexpected DM rollback directories"
+        );
+        let candidate = if retired_exists {
+            &retired
+        } else if staged_exists {
+            &staged
+        } else {
+            hosting
+        };
+        let mut lock = world_lock(candidate)?;
+        ensure!(
+            lock.is_some() && Evidence::at(pool, candidate, false)? == self.candidate,
+            "DM candidate changed"
+        );
+        let original = if saved { &backup } else { hosting };
+        let mut old = None;
+        if let Some(previous) = &self.previous {
+            old = world_lock(original)?;
+            ensure!(
+                Evidence::at(pool, original, false)? == *previous,
+                "previous DM session changed"
+            );
+        }
+        if !retired_exists {
+            fs::checked_chain(paths.dm(), retired.parent().unwrap(), true)?;
+            move_session(
+                pool,
+                candidate,
+                &retired,
+                &mut lock,
+                &self.candidate,
+                &mut check,
+            )?;
+        }
+        if let Some(previous) = &self.previous {
+            if saved {
+                move_session(pool, &backup, hosting, &mut old, previous, &mut check)?;
+            }
+            ensure!(Evidence::read(pool)? == *previous, "DM rollback changed");
+        }
+        ensure!(
+            Evidence::at(pool, &retired, false)? == self.candidate,
+            "DM retired candidate changed"
+        );
+        check()?;
+        fs::remove_file(&journal_path(pool))?;
+        fs::sync_dir(&transaction_dir(pool))
     }
 
     fn complete(

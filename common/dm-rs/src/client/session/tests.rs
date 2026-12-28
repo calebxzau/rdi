@@ -374,6 +374,7 @@ fn restored_final_upload_survives_reopen_and_settles_against_the_new_session() -
     let world = plan.install(WorldLayout::Anvil1211, || Ok(version))?;
     drop(pool);
     let pool = WorldPool::open(paths, || false)?;
+    assert_eq!(inspect(&pool, version)?.choice(), Choice::CompleteUpload);
     let registered = submit::registration_base(&pool, version)?;
     let session = Session {
         account: id(1),
@@ -582,5 +583,69 @@ fn rescue_local_copies_world_and_removes_singleplayer_identity_in_private_copy()
             original
         );
     }
+    Ok(())
+}
+
+#[test]
+fn newer_authority_rolls_back_at_each_move_and_after_another_interruption() -> Result<()> {
+    use crate::client::layout::WorldLayout;
+    for stop_at in [2, 3, 4] {
+        let game = tempdir()?;
+        let (pool, mut base) = cache(&paths(game.path())?)?;
+        local_world(&pool, &base)?;
+        let version = base.version()?;
+        let plan = inspect(&pool, version)?.confirm(&pool, version, Decision::UseHost)?;
+        let mut calls = 0;
+        assert!(
+            plan.install(WorldLayout::Anvil1211, || {
+                calls += 1;
+                if calls == stop_at {
+                    anyhow::bail!("interrupted");
+                }
+                Ok(version)
+            })
+            .is_err()
+        );
+        base.sequence += 1;
+        base.cycle = id(9);
+        pool.publish(&base)?;
+        let latest = base.version()?;
+        let mut checks = 0;
+        assert!(
+            resume_install(&pool, || {
+                checks += 1;
+                if checks == 2 {
+                    anyhow::bail!("lost lease");
+                }
+                Ok(latest)
+            })
+            .is_err()
+        );
+        assert_eq!(resume_install(&pool, || Ok(latest))?, None);
+        assert_eq!(
+            stdfs::read(pool.paths().hosting().join("world/data.bin"))?,
+            b"original"
+        );
+        inspect(&pool, latest)?;
+        assert_eq!(resume_install(&pool, || Ok(latest))?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn export_preserves_unmarked_files_before_explicit_removal() -> Result<()> {
+    let game = tempdir()?;
+    let (pool, base) = cache(&paths(game.path())?)?;
+    local_world(&pool, &base)?;
+    let v = base.version()?;
+    inspect(&pool, v)?
+        .confirm(&pool, v, Decision::UseHost)?
+        .install(crate::client::layout::WorldLayout::Anvil1211, || Ok(v))?;
+    let copies = rescue::list(&pool)?;
+    assert_eq!(copies.len(), 1);
+    let dest = rescue::export(&pool, &copies[0].name, game.path(), true)?;
+    assert!(!dest.join("world/session.lock").exists());
+    assert_eq!(stdfs::read(dest.join("world/data.bin"))?, b"original");
+    assert!(rescue::list(&pool)?.is_empty());
     Ok(())
 }

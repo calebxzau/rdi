@@ -314,16 +314,44 @@ impl WorldPool {
         }
         fs::remove_file(&self.target())?;
         fs::remove_file(&self.repair())?;
-        if self.paths.has_preserved_world()? {
+        self.collect(manifest, None)
+    }
+
+    // Caller holds operation. Keep both the published head and any download
+    // that has already started or is about to be admitted under the quota.
+    fn collect(&self, manifest: &Manifest, incoming: Option<&Manifest>) -> Result<()> {
+        let Some(mut protected) = self.paths.protected_versions()? else {
+            return Ok(());
+        };
+        let staged = self.read_manifest(&self.target())?;
+        if staged.is_none() && fs::plain_file(&self.target())?.is_some() {
             return Ok(());
         }
-        let live = manifest.records.entries(None).map(|(key, _)| key).collect();
+        let mut live = HashSet::new();
+        let mut files = HashSet::new();
+        for m in [Some(manifest), incoming, staged.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            files.insert(self.manifest(m.version()?));
+            live.extend(m.records.entries(None).map(|(key, _)| key));
+        }
+        protected.dedup();
+        for version in protected {
+            let path = self.manifest(version);
+            if files.insert(path.clone()) && fs::plain_file(&path)?.is_some() {
+                let Some(m) = self.read_manifest(&path)? else {
+                    return Ok(());
+                };
+                ensure!(m.version()? == version, "DM recovery manifest changed");
+                live.extend(m.records.entries(None).map(|(key, _)| key));
+            }
+        }
         self.objects.gc(&live, &|| self.active())?;
-        let file = self.manifest(id);
         for entry in std::fs::read_dir(self.paths.cache.join("manifests"))? {
             self.active()?;
             let path = entry?.path();
-            if path != file && path.extension().is_some_and(|s| s == "bin") {
+            if !files.contains(&path) && path.extension().is_some_and(|s| s == "bin") {
                 fs::remove_file(&path)?;
             }
         }

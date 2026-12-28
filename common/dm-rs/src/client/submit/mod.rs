@@ -71,6 +71,65 @@ pub fn open(pool: &WorldPool, base: Version) -> Result<()> {
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Intent {
+    account: Uuid,
+    origin: String,
+    host: Uuid,
+    base: Version,
+    target: Version,
+    sha1: Digest20,
+    final_upload: bool,
+}
+
+// Called only during inspection under both DM locks and the save lock.
+// Never infer finality or ownership from an old packet alone.
+pub(super) fn recover_stage(
+    pool: &WorldPool,
+    meta: &mut SessionMeta,
+    base: &crate::wire::Manifest,
+) -> Result<()> {
+    let paths = pool.paths();
+    let dir = paths.hosting().join("pending-upload");
+    if meta.pending_upload.is_some()
+        || !fs::checked_dir(&dir)?
+        || meta.last_confirmed != base.version()?
+    {
+        return Ok(());
+    }
+    let marker = dir.join("intent.json");
+    let fs::Bounded::Bytes(bytes) = fs::read_bounded(&marker, 1, 16 << 10)? else {
+        return Ok(());
+    };
+    let intent: Intent = serde_json::from_slice(&bytes)?;
+    if intent.host != paths.host()
+        || intent.account != paths.account()
+        || intent.origin != paths.origin()
+        || intent.base != meta.last_confirmed
+        || !matches!(
+            meta.state,
+            SessionState::Hosting | SessionState::FinalSaveFailed
+        )
+        || fs::plain_file(&dir.join("settled.json"))?.is_some()
+    {
+        return Ok(());
+    }
+    let upload = PendingUpload {
+        target: intent.target,
+        sha1: intent.sha1,
+        final_upload: intent.final_upload,
+    };
+    if archive::verify(pool, base, &upload)?.is_some() {
+        if upload.final_upload {
+            meta.state = SessionState::FinalUploadTimedOut;
+        }
+        meta.pending_upload = Some(upload);
+        pool.save_session_meta(meta)?;
+        fs::remove_file(&marker)?;
+    }
+    Ok(())
+}
+
 pub fn stage(pool: &WorldPool, sealed: &Sealed, final_upload: bool) -> Result<()> {
     stage_file(
         pool,
@@ -109,11 +168,36 @@ fn stage_file(
     let mut input = fs::open_file(path)?;
     let destination = body(pool);
     let directory = destination.parent().unwrap();
+    if fs::checked_dir(directory)? && fs::plain_file(&destination)?.is_none() {
+        fs::clean_object_parts(directory)?;
+        fs::remove_file(&directory.join("intent.json"))?;
+    }
+    if fs::checked_dir(directory)? && std::fs::read_dir(directory)?.next().is_some() {
+        // Preserve unproven legacy bytes separately. Never submit them by filename.
+        ensure!(
+            std::fs::read_dir(directory)?.count() == 1 && fs::plain_file(&destination)?.is_some(),
+            "DM upload directory contains unconfirmed data"
+        );
+        archive::verify(pool, &base, &pending)?.context("unrecognized legacy DM upload")?;
+        let rescue = pool.paths().dm().join("rescue");
+        fs::create_dir(&rescue)?;
+        fs::move_directory(
+            directory,
+            &rescue.join(format!("{}-orphan-{}", pool.paths().host(), Uuid::now_v7())),
+        )?;
+    }
     fs::create_dir(directory)?;
-    ensure!(
-        std::fs::read_dir(directory)?.next().is_none(),
-        "DM upload directory contains unconfirmed data"
-    );
+    let intent = Intent {
+        account: pool.paths().account(),
+        origin: pool.paths().origin().into(),
+        host: pool.paths().host(),
+        base: meta.last_confirmed,
+        target,
+        sha1,
+        final_upload,
+    };
+    let marker = directory.join("intent.json");
+    fs::publish(&marker, &serde_json::to_vec(&intent)?, || pool.active())?;
     fs::publish_stream(
         &destination,
         || pool.active(),
@@ -128,7 +212,8 @@ fn stage_file(
     if final_upload {
         meta.state = SessionState::FinalUploadTimedOut;
     }
-    pool.save_session_meta(&meta)
+    pool.save_session_meta(&meta)?;
+    fs::remove_file(&marker)
 }
 
 /// A failed save must retain a final packet that may already be committed remotely.
@@ -153,7 +238,7 @@ fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Versi
         .take()
         .context("missing pending DM upload")?;
     let current = pool.current(true)?.context("missing verified DM cache")?;
-    if current.version()? != pending.target {
+    let published = if current.version()? != pending.target {
         ensure!(
             current.version()? == meta.last_confirmed,
             "DM cache moved to another version"
@@ -168,7 +253,10 @@ fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Versi
             pool.put(key, &overlay.get(key)?, frame.as_deref())?;
         }
         pool.publish(&overlay.target)?;
-    }
+        overlay.target
+    } else {
+        current
+    };
     meta.last_confirmed = pending.target;
     if pending.final_upload {
         meta.state = if clean {
@@ -178,6 +266,10 @@ fn confirm(pool: &WorldPool, mut meta: SessionMeta, clean: bool) -> Result<Versi
         };
     }
     settlement::commit(pool, &meta, &pending)?;
+    // GC is retryable. Never turn a durable receipt into an ambiguous upload.
+    if let Err(error) = pool.finish_publication(&published) {
+        eprintln!("DM cache cleanup deferred: {error:#}");
+    }
     Ok(pending.target)
 }
 
@@ -231,6 +323,9 @@ fn resolve_registration(
         "local DM cache has advanced unexpectedly"
     );
     settlement::finish(pool, &meta)?;
+    if let Err(error) = pool.finish_publication(&current) {
+        eprintln!("DM cache cleanup deferred: {error:#}");
+    }
     Ok(authoritative)
 }
 

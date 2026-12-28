@@ -70,7 +70,7 @@ impl WorldPool {
 
 impl CachePaths {
     /// Reads the older game's confirmed state without changing the saved record.
-    pub(super) fn read_session_meta(&self) -> Result<Option<SessionMeta>> {
+    pub(in crate::client) fn read_session_meta(&self) -> Result<Option<SessionMeta>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Record {
@@ -128,27 +128,56 @@ impl CachePaths {
         }))
     }
 
-    pub(super) fn has_preserved_world(&self) -> Result<bool> {
-        if fs::checked_chain(&self.dm, &self.hosting, false)? {
-            return Ok(true);
+    /// A rescued world is self-contained. Only a pending packet depends on
+    /// the cache. Read its own identity record before marking that base.
+    pub(super) fn protected_versions(&self) -> Result<Option<Vec<Version>>> {
+        let journal = self
+            .dm
+            .join("locks")
+            .join(self.host.to_string())
+            .join("install.json");
+        if fs::plain_file(&journal)?.is_some() {
+            return Ok(None);
         }
+        let mut versions = Vec::new();
+        let mut sessions = vec![self.hosting.clone()];
         let rescue = self.dm.join("rescue");
-        if !fs::checked_dir(&rescue)? {
-            return Ok(false);
-        }
-        let host = self.host.to_string();
-        let prefix = format!("{host}-");
-        for entry in std::fs::read_dir(rescue)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name == host || name.starts_with(&prefix))
-                && fs::checked_dir(&entry.path())?
-            {
-                return Ok(true);
+        if fs::checked_dir(&rescue)? {
+            let prefix = format!("{}-", self.host);
+            for item in std::fs::read_dir(rescue)? {
+                let item = item?;
+                if item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s == self.host.to_string() || s.starts_with(&prefix))
+                {
+                    sessions.push(item.path());
+                }
             }
         }
-        Ok(false)
+        for directory in sessions {
+            if !fs::checked_chain(&self.dm, &directory, false)? {
+                continue;
+            }
+            let pending = fs::checked_dir(&directory.join("pending-upload"))?;
+            if !pending && directory != self.hosting {
+                continue;
+            }
+            let mut paths = self.clone();
+            paths.hosting = directory;
+            let Some(meta) = paths.read_session_meta()? else {
+                if pending {
+                    return Ok(None);
+                }
+                continue;
+            };
+            if pending || meta.pending_upload.is_some() {
+                versions.push(meta.last_confirmed);
+                if let Some(upload) = meta.pending_upload {
+                    versions.push(upload.target);
+                }
+            }
+        }
+        Ok(Some(versions))
     }
 }

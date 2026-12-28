@@ -7,7 +7,7 @@ use uuid::Uuid;
 pub struct CachePaths {
     pub(super) dm: PathBuf,
     pub(super) cache: PathBuf,
-    pub(super) hosting: PathBuf,
+    pub(in crate::client) hosting: PathBuf,
     pub(super) origin: String,
     pub(super) account: Uuid,
     pub(super) host: Uuid,

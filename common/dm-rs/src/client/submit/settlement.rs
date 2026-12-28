@@ -136,6 +136,7 @@ pub(in crate::client) fn finish(pool: &WorldPool, meta: &SessionMeta) -> Result<
     }
     fs::sync_dir(&pending)?;
     pool.active()?;
+    fs::remove_file(&pending.join("intent.json"))?;
     fs::remove_file(&marker)?;
     if std::fs::read_dir(&pending)?.next().is_none() {
         std::fs::remove_dir(&pending)?;
