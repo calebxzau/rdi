@@ -689,16 +689,25 @@ pub(crate) mod tests {
             "无法连接服务器 请检查网络连接"
         );
     }
+    pub(super) const ISSUED: u64 = 1_700_000_000;
+
+    pub(super) fn login_jwt(iat: u64, exp: u64) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload = json!({"iss":"dm-master","iat":iat,"exp":exp});
+        format!("e30.{}.test", URL_SAFE_NO_PAD.encode(payload.to_string()))
+    }
+
     #[tokio::test]
     async fn dm_list_switch_is_read_at_login_and_defaults_to_enabled() {
         let body = login_response();
+        let jwt = login_jwt(ISSUED, ISSUED + 3600);
         for (header, enabled) in [
             ("", true),
             ("X-RDI-DM-List-Enabled: true\r\n", true),
             ("X-RDI-DM-List-Enabled: false\r\n", false),
             ("X-RDI-DM-List-Enabled: unknown\r\n", true),
         ] {
-            let (mut api, task) = mock_with_headers("200 OK", Some("application/json"), &body, Some("fake-jwt"), header).await;
+            let (mut api, task) = mock_with_headers("200 OK", Some("application/json"), &body, Some(&jwt), header).await;
             let dm_base = api.dm_base().unwrap();
             api.login("typed", "fake-typed", None).await.unwrap();
             task.await.unwrap();
@@ -712,7 +721,7 @@ pub(crate) mod tests {
     fn login_response() -> String {
         json!({"code":0,"data":{"_id":"0123456789abcdef01234567","qq":"1","name":"玩家",
             "uuid":"01a2ce8b-d541-7345-8abc-5f23ac19105f",
-            "expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+3600}}).to_string()
+            "expiresAt":ISSUED+3600}}).to_string()
     }
     #[test]
     fn authentication_is_direct_and_does_not_follow_the_game_node() {
@@ -732,6 +741,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn login_contract() {
         let good = login_response();
+        let valid = login_jwt(ISSUED, ISSUED + 3600);
         for (body, jwt, expected) in [
             (r#"{"code":0,"msg":"无账号"}"#, Some("fake"), Some("无账号")),
             (
@@ -747,6 +757,11 @@ pub(crate) mod tests {
             (
                 good.as_str(),
                 Some("fake-jwt"),
+                Some("登录凭据格式错误"),
+            ),
+            (
+                good.as_str(),
+                Some(valid.as_str()),
                 None,
             ),
         ] {

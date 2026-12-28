@@ -1,8 +1,9 @@
 use super::{ServerApi, Session, connection_error, decode};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -28,7 +29,6 @@ struct Token {
     uuid: Uuid,
     legacy_oid: String,
     jwt: String,
-    expires_at: u64,
     deadline: Instant,
     retry_at: Instant,
     failures: u32,
@@ -37,25 +37,43 @@ struct Token {
     store: Option<crate::credentials::Store>,
 }
 
-fn unix_time() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+// These claims only schedule renewal. The server verifies the signature and expiry.
+fn login_deadline(session: &Session, jwt: &str, started: Instant) -> Result<Instant> {
+    #[derive(serde::Deserialize)]
+    struct Times {
+        iat: u64,
+        exp: u64,
+    }
+
+    const INVALID: &str = "登录凭据格式错误";
+    let mut parts = jwt.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!(INVALID);
+    };
+    ensure!(!header.is_empty() && !signature.is_empty(), INVALID);
+    let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| anyhow::anyhow!(INVALID))?;
+    let Times { iat, exp } = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(INVALID))?;
+    let expires_at = session.account["expiresAt"].as_u64().context("登录凭据缺少到期时间")?;
+    ensure!(expires_at == exp, "登录凭据到期时间不一致");
+    let seconds = exp.checked_sub(iat).filter(|s| (1..=3600).contains(s))
+        .context("登录凭据有效期异常")?;
+    let deadline = started + Duration::from_secs(seconds);
+    ensure!(deadline > Instant::now(), "登录凭据已过期，请重新登录");
+    Ok(deadline)
 }
 
 impl Token {
     fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(self.expires_at.saturating_sub(unix_time())))
     }
 
     fn usable(&self) -> bool {
         !self.rejected && !self.remaining().is_zero()
     }
 
-    fn from_session(session: &Session, jwt: String) -> Result<Self> {
-        let expires_at = session.account["expiresAt"].as_u64().context("登录凭据缺少到期时间")?;
-        let seconds = expires_at.saturating_sub(unix_time());
-        ensure!((1..=3660).contains(&seconds), "登录凭据已过期或本机时间不正确");
-        let now = Instant::now();
+    fn from_session(session: &Session, jwt: String, deadline: Instant) -> Result<Self> {
         let account = &session.account;
         let profile = Profile {
             name: account["name"].as_str().unwrap_or_default().into(),
@@ -68,9 +86,8 @@ impl Token {
             uuid: session.uuid()?,
             legacy_oid: session.uid()?.to_owned(),
             jwt,
-            expires_at,
-            deadline: now + Duration::from_secs(seconds),
-            retry_at: now,
+            deadline,
+            retry_at: Instant::now(),
             failures: 0,
             needs_password: false,
             rejected: false,
@@ -122,10 +139,10 @@ impl ServerApi {
     pub(super) fn set_test_token(&mut self, jwt: &str) {
         let account = json!({
             "_id": "66a000000000000000000001",
-            "uuid": "66a00000-0000-0000-0000-000100000000",
-            "expiresAt": unix_time()+3600
+            "uuid": "66a00000-0000-0000-0000-000100000000"
         });
-        *self.auth.token.write().unwrap() = Some(Token::from_session(&Session { account }, jwt.into()).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        *self.auth.token.write().unwrap() = Some(Token::from_session(&Session { account }, jwt.into(), deadline).unwrap());
     }
 
     pub async fn login(&mut self, usr: &str, pwd: &str, spec: Option<Value>) -> Result<Session> {
@@ -156,10 +173,13 @@ impl ServerApi {
     }
 
     async fn authenticate(&self, body: &Value) -> Result<(Session, Token, bool)> {
-        let request = self.http.post(self.api_url("/player/login")).json(body);
-        let response = match request.send().await {
-            Err(error) if error.is_connect() || error.is_timeout() =>
-                self.http.post(self.api_url("/player/login")).json(body).send().await.map_err(connection_error)?,
+        let send = || self.http.post(self.api_url("/player/login")).json(body).send();
+        let mut started = Instant::now();
+        let response = match send().await {
+            Err(error) if error.is_connect() || error.is_timeout() => {
+                started = Instant::now();
+                send().await.map_err(connection_error)?
+            }
             result => result.map_err(connection_error)?,
         };
         let status = response.status();
@@ -180,7 +200,9 @@ impl ServerApi {
         let id = session.uid()?;
         ensure!(id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             && session.account.get("pwd").is_none(), "服务器数据格式不兼容");
-        let token = Token::from_session(&session, jwt.context("登录凭据缺失")?)?;
+        let jwt = jwt.context("登录凭据缺失")?;
+        let deadline = login_deadline(&session, &jwt, started)?;
+        let token = Token::from_session(&session, jwt, deadline)?;
         Ok((session, token, enabled))
     }
 
@@ -310,6 +332,7 @@ impl ServerApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::{ISSUED, login_jwt};
     use crate::{credentials::Store, test_dir::TestDir};
     use tokio::{io::AsyncWriteExt, net::TcpListener};
 
@@ -317,7 +340,59 @@ mod tests {
     const ID: &str = "6b36ec80c0804a2bd5000001";
 
     fn session() -> Session {
-        Session { account: json!({"_id":ID, "uuid":UUID, "name":"New_1", "qq":"12345", "expiresAt":unix_time()+3600}) }
+        Session { account: json!({"_id":ID, "uuid":UUID, "name":"New_1", "qq":"12345", "expiresAt":ISSUED+3600}) }
+    }
+
+    #[tokio::test]
+    async fn login_uses_server_lifetime_even_with_eight_hours_of_clock_skew() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        for issued in [now - 8 * 3600, now + 8 * 3600] {
+            let mut account = session().account;
+            account["expiresAt"] = json!(issued + 3600);
+            let jwt = login_jwt(issued, issued + 3600);
+            let (mut api, request) = super::super::tests::mock("200 OK", Some("application/json"),
+                &json!({"code":0,"data":account}).to_string(), Some(&jwt)).await;
+            let before = Instant::now();
+            api.login("New_1", "testonly", None).await?;
+            request.await?;
+            let auth = api.auth.token.read().unwrap();
+            let token = auth.as_ref().unwrap();
+            assert!(token.deadline >= before + Duration::from_secs(3600));
+            assert!(token.deadline <= Instant::now() + Duration::from_secs(3600));
+            assert!(token.remaining() > RENEW_BEFORE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn login_counts_request_time_and_rejects_elapsed_or_invalid_lifetimes() -> Result<()> {
+        let session = session();
+        let exp = ISSUED + 3600;
+        let started = Instant::now() - Duration::from_secs(5);
+        let jwt = login_jwt(exp - 60, exp);
+        assert_eq!(login_deadline(&session, &jwt, started)?, started + Duration::from_secs(60));
+        for iat in [ISSUED - 1, exp - 5, exp, exp + 1] {
+            assert!(login_deadline(&session, &login_jwt(iat, exp), started).is_err());
+        }
+        assert!(login_deadline(&session, &login_jwt(ISSUED, exp - 1), started).is_err());
+        for malformed in ["a.!.b", "a.e30.b", "a.e30.b.c"] {
+            assert!(login_deadline(&session, malformed, started).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_rejection_forces_renewal_even_if_local_deadline_has_not_passed() -> Result<()> {
+        let next = login_jwt(ISSUED, ISSUED + 3600);
+        let (mock, request) = super::super::tests::mock("200 OK", Some("application/json"),
+            &json!({"code":0,"data":session().account}).to_string(), Some(&next)).await;
+        let (_dir, api) = api(&mock.base())?;
+        assert_eq!(api.current_jwt().await?, "first");
+        api.renew_after_401("first").await?;
+        assert_eq!(api.current_jwt().await?, next);
+        request.await?;
+        Ok(())
     }
 
     fn api(origin: &str) -> Result<(TestDir, ServerApi)> {
@@ -390,19 +465,20 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_renewals_share_a_single_request_and_ignore_stale_401() -> Result<()> {
+        let next = login_jwt(ISSUED, ISSUED + 3600);
         let (mock, request) = super::super::tests::mock("200 OK", Some("application/json"),
-            &json!({"code":0,"data":session().account}).to_string(), Some("next")).await;
+            &json!({"code":0,"data":session().account}).to_string(), Some(&next)).await;
         let (_dir, api) = api(&mock.base())?;
         let clone = api.clone();
         make_due(&api);
         let (first, second) = tokio::join!(api.current_jwt(), clone.current_jwt());
-        assert_eq!(first?, "next");
-        assert_eq!(second?, "next");
+        assert_eq!(first?, next);
+        assert_eq!(second?, next);
         let raw = request.await?;
         let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1)?;
         assert_eq!(body, json!({"uuid":UUID,"pwd":"testonly","renew":true}));
         api.renew_after_401("first").await?;
-        assert_eq!(clone.jwt().as_deref(), Some("next"));
+        assert_eq!(clone.jwt().as_deref(), Some(next.as_str()));
         api.logout();
         assert!(clone.jwt().is_none());
         Ok(())
