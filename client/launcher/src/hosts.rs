@@ -11,33 +11,23 @@ pub const MINE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 pub const MINE_REFRESH_GAP: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Hosts {
-    pub items: BTreeMap<String, HostBrief>,
+    pub mine: BTreeMap<String, HostBrief>,
+    others: BTreeMap<String, HostBrief>,
     pub next_page: usize,
     pub ended: bool,
 }
 impl Hosts {
-    pub fn merge(&mut self, values: Vec<HostBrief>) {
-        for h in values {
-            self.items.insert(h.id.clone(), h);
-        }
+    pub fn reset_pages(&mut self) {
+        self.others.clear();
+        self.next_page = 0;
+        self.ended = false;
     }
-    /// A later `/host/my`: it replaces the playable rooms and keeps the pages of other rooms, so
-    /// a room that started, stopped, gained players or was deleted by someone else shows up.
-    /// Returns whether anything changed.
     pub fn replace_mine(&mut self, mine: Vec<HostBrief>) -> bool {
-        let mut items: BTreeMap<_, _> = self
-            .items
-            .iter()
-            .filter(|(_, host)| !host.playable)
-            .map(|(id, host)| (id.clone(), host.clone()))
-            .collect();
-        for host in mine {
-            items.insert(host.id.clone(), host);
-        }
-        if items == self.items {
+        let items: BTreeMap<_, _> = mine.into_iter().map(|host| (host.id.clone(), host)).collect();
+        if self.mine == items {
             return false;
         }
-        self.items = items;
+        self.mine = items;
         true
     }
     pub fn page(&mut self, values: Vec<HostBrief>) {
@@ -46,18 +36,18 @@ impl Hosts {
         // The legacy paginated endpoint returns the rooms outside /host/my.
         for mut host in values {
             host.playable = false;
-            self.items.entry(host.id.clone()).or_insert(host);
+            self.others.entry(host.id.clone()).or_insert(host);
         }
     }
     pub fn shown(&self, include_other_rooms: bool) -> Vec<&HostBrief> {
-        let mut v: Vec<_> = self
-            .items
-            .values()
-            .rev()
-            .filter(|h| include_other_rooms || h.playable)
+        let mut rooms: Vec<_> = self.mine.values().rev()
+            .filter(|host| include_other_rooms || host.playable)
             .collect();
-        v.sort_by_key(|h| !h.playable);
-        v
+        if include_other_rooms {
+            // A page can arrive before /host/my reports a membership change.
+            rooms.extend(self.others.values().rev().filter(|h| !self.mine.contains_key(&h.id)));
+        }
+        rooms
     }
 }
 /// When the home 多人房间 tab asks `/host/my` again: when it comes back on screen (a tab switch, a
@@ -113,8 +103,8 @@ mod tests {
     #[test]
     fn merging_order_filter_and_end() {
         let mut h = Hosts::default();
-        h.merge(vec![host("01", true), host("03", false), host("02", true)]);
-        h.page(vec![host("02", false), host("04", true)]);
+        h.replace_mine(vec![host("01", true), host("02", true)]);
+        h.page(vec![host("02", false), host("03", false), host("04", true)]);
         let ids = |v: Vec<&HostBrief>| v.into_iter().map(|h| h.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(h.shown(true)), ["02", "01", "04", "03"]);
         assert_eq!(ids(h.shown(false)), ["02", "01"]);
@@ -122,6 +112,23 @@ mod tests {
         assert!(!h.ended);
         h.page(vec![]);
         assert!(h.ended);
+    }
+    #[test]
+    fn reopening_restarts_pages_even_after_the_last_page_or_a_quick_reopen() {
+        let mut h = Hosts::default();
+        h.replace_mine(vec![host("01", true)]);
+        h.page(vec![host("02", false)]);
+        h.page(vec![]);
+        for _ in 0..2 {
+            h.reset_pages();
+            assert_eq!((h.next_page, h.ended), (0, false));
+            assert_eq!(h.shown(true), h.shown(false));
+            h.page(vec![host("01", false), host("03", false)]);
+            assert_eq!(h.shown(true).len(), 2);
+        }
+        h.replace_mine(vec![]);
+        assert_eq!(h.shown(true)[1].id, "01");
+        assert!(!h.shown(true)[1].playable);
     }
     fn running(id: &str, players: &[&str]) -> HostBrief {
         serde_json::from_value(serde_json::json!({"_id":id,"name":id,"modpackName":"m",
@@ -131,14 +138,14 @@ mod tests {
     #[test]
     fn replacing_mine_keeps_other_pages_and_drops_gone_rooms() {
         let mut h = Hosts::default();
-        h.merge(vec![host("01", true), host("02", true)]);
+        h.replace_mine(vec![host("01", true), host("02", true)]);
         h.page(vec![host("09", false)]);
         assert!(!h.replace_mine(vec![host("01", true), host("02", true)]));
         assert!(h.replace_mine(vec![running("02", &["p1"]), host("03", true)]));
         let ids = |v: Vec<&HostBrief>| v.into_iter().map(|h| h.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(h.shown(true)), ["03", "02", "09"]);
-        assert_eq!(h.items["02"].status, crate::api::model::HostStatus::Started);
-        assert_eq!(h.items["02"].online_player_ids, ["p1"]);
+        assert_eq!(h.mine["02"].status, crate::api::model::HostStatus::Started);
+        assert_eq!(h.mine["02"].online_player_ids, ["p1"]);
         assert_eq!((h.next_page, h.ended), (1, false));
         // An invite turns an other room into a playable one.
         assert!(h.replace_mine(vec![running("02", &["p1"]), host("03", true), host("09", true)]));

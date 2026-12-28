@@ -191,12 +191,10 @@ enum Event {
     Online(u64, Result<Vec<String>>),
     Art(u64, String, Art),
     Icon(u64, String, Option<image::RgbaImage>),
-    /// `/host/my` again: `reset` after this player created, deleted or left a room, otherwise the
-    /// home 多人房间 tab's refresh. Only the reply to the latest request (`seq`) is used.
+    /// Only the reply to the latest /host/my request is used.
     Mine {
         epoch: u64,
         seq: u64,
-        reset: bool,
         result: Result<Vec<HostBrief>>,
     },
     /// U4e2: the account's new skin and cape after 确认使用 or 导入正版皮肤.
@@ -1118,7 +1116,7 @@ impl App {
         let (Some(api), Some(ui)) = (self.api.clone(), self.ui.upgrade()) else {
             return;
         };
-        if ui.get_loading() || !(uuid::Uuid::parse_str(id).is_ok() || self.hosts.items.get(id).is_some_and(|host| host.playable)) {
+        if ui.get_loading() || !(uuid::Uuid::parse_str(id).is_ok() || self.hosts.mine.get(id).is_some_and(|host| host.playable)) {
             return;
         }
         let _ = api;
@@ -1196,6 +1194,12 @@ impl App {
             return;
         };
         if reset {
+            self.page_seq += 1;
+            if let Some(job) = self.page_job.take() {
+                job.abort();
+            }
+            self.page_failed = false;
+            self.hosts.reset_pages();
             self.reset_directory();
             self.load_page();
         }
@@ -1211,7 +1215,7 @@ impl App {
             tokio::join!(
                 async {
                     let result = api.get("/host/my").await;
-                    let _ = tx.send(Event::Mine { epoch, seq, reset, result });
+                    let _ = tx.send(Event::Mine { epoch, seq, result });
                 },
                 async {
                     let result = fetch_dm_hosts(&api).await;
@@ -1300,10 +1304,11 @@ impl App {
         let mut pending = vec![];
         let list_visible = ui.get_host_list_visible();
         if list_visible != self.host_list_open {
-            // A later invitation must not be hidden by a locked row from a closed list.
-            self.reset_directory();
             if list_visible {
-                self.load_page();
+                self.fetch_mine(true);
+            } else {
+                // A later invitation must not be hidden by a locked row from a closed list.
+                self.reset_directory();
             }
         }
         self.host_list_open = list_visible;
@@ -1779,7 +1784,7 @@ impl App {
                         Ok(page) => {
                             self.hosts.page(page);
                             tracing::info!(
-                                hosts = self.hosts.items.len(),
+                                page = self.hosts.next_page - 1,
                                 ended = self.hosts.ended,
                                 "Host page merged"
                             );
@@ -1850,32 +1855,17 @@ impl App {
                         Err(error) => tracing::debug!(%error, "DM房间列表仍不可用"),
                     }
                 }
-                Event::Mine { epoch, seq, reset, result } if epoch == self.epoch && seq == self.mine_seq => {
+                Event::Mine { epoch, seq, result } if epoch == self.epoch && seq == self.mine_seq => {
                     self.mine_job = None;
                     ui.set_host_notice(if result.is_ok() { "".into() } else { "旧房间暂时不可用".into() });
                     match result {
-                        Ok(mine) if !reset => {
+                        Ok(mine) => {
                             if self.hosts.replace_mine(mine) {
-                                tracing::info!(hosts = self.hosts.items.len(), "My rooms changed on the server");
+                                tracing::info!(hosts = self.hosts.mine.len(), "My rooms changed on the server");
                                 dirty = true;
                             }
                         }
-                        Ok(mine) => {
-                            // A deleted or left room must disappear, so the list starts over.
-                            if let Some(job) = self.page_job.take() {
-                                job.abort();
-                            }
-                            self.page_seq += 1;
-                            self.page_failed = false;
-                            self.show_page_status(&ui);
-                            self.hosts = Hosts::default();
-                            self.hosts.merge(mine);
-                            dirty = true;
-                            if ui.get_host_list_near_end() {
-                                self.load_page();
-                            }
-                        }
-                        Err(error) => tracing::warn!(error = ?error, reset, "刷新我的房间失败"),
+                        Err(error) => tracing::warn!(error = ?error, "刷新我的房间失败"),
                     }
                 }
                 Event::Art(epoch, key, art)
