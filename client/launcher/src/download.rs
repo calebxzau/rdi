@@ -296,6 +296,21 @@ impl Downloader {
         }
         probes
     }
+    /// One ordinary GET into caller-owned staging. No Range probe, resume or retry.
+    pub(crate) async fn stream_once(
+        &self,
+        source: &Source,
+        size: u64,
+        path: &Path,
+        cancel: &Cancellation,
+        progress: &(dyn Fn(Progress) + Sync),
+    ) -> Result<()> {
+        cancellable(cancel, self.stream(
+            source, Some(size), None, path, &mut Resume::default(), cancel, progress,
+            Duration::from_secs(600),
+        )).await
+    }
+
     async fn stream(
         &self,
         source: &Source,
