@@ -128,6 +128,7 @@ async fn receive_body(
     {
         return Err(oversized());
     }
+    let mut budget = 0u64;
     let temp = TempFile::new(
         state
             .store
@@ -151,6 +152,29 @@ async fn receive_body(
             total += bytes.len() as u64;
             if total > limit {
                 return Err(oversized());
+            }
+            if total > budget {
+                let root = state.store.staging_path().to_owned();
+                let remaining = request
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .unwrap_or(total)
+                    .saturating_sub(total)
+                    .max(8 << 20);
+                let bytes_len = bytes.len() as u64;
+                let free = tokio::task::spawn_blocking(move || {
+                    snapshot_io::check_space(&root, remaining + bytes_len)
+                })
+                .await
+                .map_err(recovering)?;
+                match free {
+                    Ok(()) => budget = total + (8 << 20),
+                    Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+                        return Err(fail(StatusCode::INSUFFICIENT_STORAGE, "StorageFull"));
+                    }
+                    Err(e) => return Err(recovering(e)),
+                }
             }
             hash.update(&bytes);
             file.write_all(&bytes).await.map_err(recovering)?;
@@ -350,19 +374,59 @@ fn journal_files(root: &std::path::Path) -> Result<Vec<PathBuf>> {
 }
 
 impl AppState {
-    // Called under host_gate after access validation. A cold download must
-    // verify the committed revision and recover its journal before taking a reader.
-    async fn ensure_world_loaded(&self, host: Uuid) -> Result<(), HttpResponse> {
-        if self.worlds.latest(host).is_some() {
+    // Never queue a cold read behind disk I/O while holding the global gateway
+    // barrier. The writer permit serializes recovery and protects GC/deletion.
+    // Recheck identity after waiting, and again in the caller before serving.
+    pub(super) async fn prepare_read(
+        &self,
+        host: Uuid,
+        player: Uuid,
+        reconcile: bool,
+    ) -> Result<(), HttpResponse> {
+        if !reconcile && self.worlds.latest(host).is_some() {
             return Ok(());
         }
-        let slot = self
-            .host_upload_slot(host)
+        // Queue readers and claims together. A real upload still returns Busy immediately.
+        let recovery = Self::lock_host(&self.recovery_gates, host).await;
+        let slots = self.host_upload_slot(host);
+        let slot = slots.clone().try_acquire_owned().map_err(|_| busy())?;
+        {
+            let _gate = self.host_gate(host).await;
+            accessible_host(self, host, player).await?;
+            if !Arc::ptr_eq(&slots, &self.host_upload_slot(host)) {
+                return Err(busy());
+            }
+        }
+        let cold = self.worlds.latest(host).is_none();
+        if !cold {
+            if !reconcile {
+                return Ok(());
+            }
+            let root = self.store.host_root(host);
+            if !tokio::task::spawn_blocking(move || has_pending_journal(&root))
+                .await
+                .map_err(recovering)?
+                .map_err(recovering)?
+            {
+                return Ok(());
+            }
+        }
+        let capacity = self
+            .limits
+            .cold
+            .clone()
             .try_acquire_owned()
             .map_err(|_| busy())?;
-        self.reconcile_checkpoint(host, slot)
-            .await
-            .map_err(recovering)
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _capacity = capacity;
+            let _recovery = recovery;
+            let _slot = slot;
+            state.flush_checkpoint(host).await
+        })
+        .await
+        .map_err(recovering)?
+        .map_err(recovering)
     }
 
     // Keep the host exclusive even when the caller disconnects during disk I/O.
@@ -654,14 +718,20 @@ async fn accessible_host(
 }
 // The bounded bridge applies backpressure to the blocking codec without
 // retaining a registry lock or buffering an entire DMWD in memory.
-struct DownloadWriter(tokio::io::DuplexStream, Duration);
+struct DownloadWriter(tokio::io::DuplexStream, Duration, tokio::time::Instant);
 
 impl std::io::Write for DownloadWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         tokio::runtime::Handle::current().block_on(async {
-            tokio::time::timeout(self.1, self.0.write(data))
-                .await
-                .map_err(|_| std::io::ErrorKind::TimedOut)?
+            if tokio::time::Instant::now() >= self.2 {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::timeout_at(
+                self.2.min(tokio::time::Instant::now() + self.1),
+                self.0.write(data),
+            )
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?
         })
     }
 
@@ -680,6 +750,7 @@ fn stream(
     // Hold capacity until both encoding and response consumption finish. The writer
     // has its own stall timeout because Hyper may stop polling a slow response.
     let permit = Arc::new(permit);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     let encoding = permit.clone();
     let (progress, mut observed) = tokio::sync::watch::channel(());
     let reader = InspectReader::new(reader, move |_| {
@@ -688,13 +759,18 @@ fn stream(
     tokio::spawn(async move {
         let _permit = permit;
         while matches!(
-            tokio::time::timeout(idle, observed.changed()).await,
+            tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + idle),
+                observed.changed()
+            )
+            .await,
             Ok(Ok(()))
         ) {}
     });
     tokio::task::spawn_blocking(move || {
         let _permit = encoding;
-        let mut writer = std::io::BufWriter::with_capacity(64 << 10, DownloadWriter(writer, idle));
+        let mut writer =
+            std::io::BufWriter::with_capacity(64 << 10, DownloadWriter(writer, idle, deadline));
         if let Err(e) = send(&ObjectStore::reader(&root), &mut writer)
             .and_then(|_| Ok(std::io::Write::flush(&mut writer)?))
         {
@@ -749,36 +825,44 @@ pub(super) async fn sync_world(
         Some(r) => r,
         None => return invalid("sync"),
     };
-    let _gate = state.host_gate(id).await;
-    let record = match accessible_host(&state, id, player.id).await {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    if req.mode == v3::Mode::Takeover {
-        if !matches!(state.presence.state_for(id).await.0, PresenceState::Offline)
-            || state.registration_pending(id)
-        {
-            return fail(StatusCode::CONFLICT, "HostOnline");
-        }
-        if !state
-            .takeovers
-            .can_download_latest(id, req.candidate, player.id, record.last_host_id)
-        {
-            return fail(StatusCode::CONFLICT, "ClaimRequired");
-        }
-        let Ok(slot) = state.host_upload_slot(id).try_acquire_owned() else {
-            return busy();
+    let mut loaded = false;
+    let plan = loop {
+        let _gate = state.host_gate(id).await;
+        let record = match accessible_host(&state, id, player.id).await {
+            Ok(r) => r,
+            Err(e) => return e,
         };
-        if let Err(e) = state.reconcile_checkpoint(id, slot).await {
-            return recovering(e);
+        if req.mode == v3::Mode::Takeover {
+            if !matches!(state.presence.state_for(id).await.0, PresenceState::Offline)
+                || state.registration_pending(id)
+            {
+                return fail(StatusCode::CONFLICT, "HostOnline");
+            }
+            if !state.takeovers.can_download_latest(
+                id,
+                req.candidate,
+                player.id,
+                record.last_host_id,
+            ) {
+                return fail(StatusCode::CONFLICT, "ClaimRequired");
+            }
         }
-    } else if let Err(e) = state.ensure_world_loaded(id).await {
-        return e;
-    }
-    let Some(plan) = state.worlds.with(id, |v| v.plan(&req)) else {
+        if !loaded {
+            loaded = true;
+            drop(_gate);
+            if let Err(e) = state
+                .prepare_read(id, player.id, req.mode == v3::Mode::Takeover)
+                .await
+            {
+                return e;
+            }
+            continue;
+        }
+        break state.worlds.with(id, |v| v.plan(&req));
+    };
+    let Some(plan) = plan else {
         return busy();
     };
-    drop(_gate);
     if let Plan::Ahead(seq) = plan {
         return (
             StatusCode::CONFLICT,
@@ -814,23 +898,38 @@ pub(super) async fn entries(
     if let Err(e) = accessible_host(&state, id, player.id).await {
         return e;
     }
-    if let Err(e) = state.ensure_world_loaded(id).await {
+    drop(_gate);
+    if let Err(e) = state.prepare_read(id, player.id, false).await {
+        return e;
+    }
+    let _gate = state.host_gate(id).await;
+    if let Err(e) = accessible_host(&state, id, player.id).await {
         return e;
     }
     let Some(r) = state.worlds.with(id, |v| v.target(req.target)).flatten() else {
         return fail(StatusCode::GONE, "TargetExpired");
     };
     drop(_gate);
-    if let Err(e) = req.keys(&r.manifest) {
-        return invalid(e);
-    }
     let Some(permit) = state.limits.download(player.id) else {
         return busy();
+    };
+    let (permit, req, r, keys) = match tokio::task::spawn_blocking(move || {
+        let keys = req.keys(&r.manifest)?;
+        Ok::<_, anyhow::Error>((permit, req, r, keys))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => return invalid(e),
+        Err(e) => return recovering(e),
     };
     stream(
         permit,
         Duration::from_secs(30),
         state.store.host_root(id),
-        move |store, mut out| store.respond(&req, &r, &mut out),
+        move |store, mut out| {
+            let _reader = r;
+            store.respond(&req, keys, &mut out)
+        },
     )
 }

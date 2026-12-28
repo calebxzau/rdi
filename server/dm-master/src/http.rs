@@ -46,6 +46,8 @@ use sync_chunks::*;
 use takeover::*;
 use worlds::*;
 
+type HostGates = Arc<StdMutex<HashMap<Uuid, std::sync::Weak<Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     modpacks: Option<Arc<modpacks::Service>>,
@@ -65,7 +67,8 @@ pub struct AppState {
     // Full gateway reconciliation replaces all sessions. Other mutations only
     // serialize on the host they affect. A stream owns its revision independently.
     gateway_sync_gate: Arc<RwLock<()>>,
-    host_gates: Arc<StdMutex<HashMap<Uuid, std::sync::Weak<Mutex<()>>>>>,
+    host_gates: HostGates,
+    recovery_gates: HostGates,
     pub takeovers: Takeovers,
 }
 
@@ -178,6 +181,7 @@ impl AppState {
             host_upload_slots: Arc::default(),
             gateway_sync_gate: Arc::default(),
             host_gates: Arc::default(),
+            recovery_gates: Arc::default(),
             takeovers: Takeovers::default(),
         }
     }
@@ -222,8 +226,13 @@ impl AppState {
     }
 
     async fn host_gate(&self, id: Uuid) -> (OwnedMutexGuard<()>, RwLockReadGuard<'_, ()>) {
+        let guard = Self::lock_host(&self.host_gates, id).await;
+        (guard, self.gateway_sync_gate.read().await)
+    }
+
+    async fn lock_host(registry: &HostGates, id: Uuid) -> OwnedMutexGuard<()> {
         let gate = {
-            let mut gates = self.host_gates.lock().unwrap();
+            let mut gates = registry.lock().unwrap();
             gates.retain(|_, g| g.strong_count() > 0);
             let weak = gates.entry(id).or_default();
             weak.upgrade().unwrap_or_else(|| {
@@ -232,8 +241,7 @@ impl AppState {
                 gate
             })
         };
-        let guard = gate.lock_owned().await;
-        (guard, self.gateway_sync_gate.read().await)
+        gate.lock_owned().await
     }
 
     fn host_upload_slot(&self, host_id: Uuid) -> Arc<Semaphore> {
@@ -385,8 +393,26 @@ async fn limit_session_source(
         .split('/')
         .nth(2)
         .and_then(|id| Uuid::parse_str(id).ok());
-    let active = match (host, header_session(request.headers())) {
-        (Some(id), Ok(session)) => state.presence.has_active_session(id, session).await,
+    let mut request = request;
+    let mut session = header_session(request.headers()).ok();
+    if request.uri().path().ends_with("/sync-chunks")
+        && matches!(
+            *request.method(),
+            axum::http::Method::PUT | axum::http::Method::DELETE
+        )
+    {
+        let body = std::mem::replace(request.body_mut(), Body::empty());
+        let bytes = match limits::body(Request::new(body), 16 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(e) => return state.limits.anonymous(&request).err().unwrap_or(e),
+        };
+        session = serde_json::from_slice::<crate::model::SyncChunkMutationRequest>(&bytes)
+            .ok()
+            .map(|r| r.session_id);
+        *request.body_mut() = Body::from(bytes);
+    }
+    let active = match (host, session) {
+        (Some(id), Some(session)) => state.presence.has_active_session(id, session).await,
         _ => false,
     };
     if !active {

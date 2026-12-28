@@ -65,6 +65,10 @@ pub(super) async fn claim_takeover(
     Path(host_id): Path<String>,
     SafeJson(request): SafeJson<TakeoverRequest>,
 ) -> HttpResponse {
+    let Ok(id) = Uuid::parse_str(&host_id) else {
+        return takeover_error(TakeoverErrorReason::InvalidRequest, "invalid host id");
+    };
+    let _recovery = AppState::lock_host(&state.recovery_gates, id).await;
     let (host, _gate) = match takeover_host(&state, &host_id, player.id).await {
         Ok(value) => value,
         Err(response) => return response,

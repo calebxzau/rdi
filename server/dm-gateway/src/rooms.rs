@@ -25,6 +25,26 @@ use crate::{
 const EVENT_CAPACITY: usize = 128;
 const CONTROL_CAPACITY: usize = 128;
 const MAX_CONNECTIONS: usize = 128;
+const MAX_HOSTS: usize = 256;
+const MAX_GUESTS: usize = 256;
+const HANDSHAKES_PER_IP: usize = 32;
+
+// No persistent source buckets. Clients behind a shared relay can still
+// connect together, but a single source cannot take every handshake slot.
+#[derive(Default)]
+struct Sources(HashMap<std::net::IpAddr, std::sync::Weak<Semaphore>>);
+impl Sources {
+    fn acquire(&mut self, peer: SocketAddr) -> Option<OwnedSemaphorePermit> {
+        self.0.retain(|_, v| v.strong_count() > 0);
+        let entry = self.0.entry(peer.ip().to_canonical()).or_default();
+        let slots = entry.upgrade().unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(HANDSHAKES_PER_IP));
+            *entry = Arc::downgrade(&slots);
+            slots
+        });
+        slots.try_acquire_owned().ok()
+    }
+}
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A host that silently lost its network is dropped 15-20s later, so guests can take over sooner;
@@ -90,6 +110,7 @@ enum GatewayEvent {
     Guest {
         port: u16,
         handshake: Vec<u8>,
+        permit: OwnedSemaphorePermit,
         stream: TcpStream,
     },
     SessionEnded {
@@ -111,7 +132,7 @@ struct SessionHandle {
 }
 
 enum SessionCommand {
-    Guest(TcpStream, Vec<u8>),
+    Guest(TcpStream, Vec<u8>, OwnedSemaphorePermit),
     Attach { connection: u64, stream: TcpStream },
     Control(HostMessage),
     IoClosed(String),
@@ -249,6 +270,10 @@ async fn run_until(
     let pending_offline_hosts: PendingOffline = Arc::default();
     let pending_auth = PendingAuth::default();
     let handshake_slots = Arc::new(Semaphore::new(EVENT_CAPACITY));
+    let mut sources = Sources::default();
+    let guests = Arc::new(Semaphore::new(MAX_GUESTS));
+    let mut accept_at = time::Instant::now();
+    let mut accept_delay = Duration::from_millis(25);
     let mut tasks = JoinSet::new();
     let mut master_auth =
         reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.master_token))
@@ -295,7 +320,10 @@ async fn run_until(
         let wake = tokio::select! {
             result = &mut signal, if !draining => GatewayWake::Shutdown(result),
             _ = &mut drain_timeout, if draining => GatewayWake::DrainTimeout,
-            accepted = tunnel.accept(), if !draining => GatewayWake::TunnelAccepted(accepted),
+            accepted = async {
+                if accept_at > time::Instant::now() {time::sleep_until(accept_at).await;}
+                tunnel.accept().await
+            }, if !draining => GatewayWake::TunnelAccepted(accepted),
             event = events.1.recv() => GatewayWake::Event(event),
             completed = tasks.join_next(), if !tasks.is_empty() => GatewayWake::ChildCompleted(completed),
         };
@@ -321,19 +349,26 @@ async fn run_until(
             }
             GatewayWake::TunnelAccepted(accepted) => match accepted {
                 Ok((stream, peer)) => {
-                    let permit = match handshake_slots.clone().try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            tracing::warn!(%peer, "dropping tunnel connection because handshake capacity is full");
-                            continue;
-                        }
+                    accept_delay = Duration::from_millis(25);
+                    let Ok(permit) = handshake_slots.clone().try_acquire_owned() else {
+                        continue;
                     };
+                    let Some(source) = sources.acquire(peer) else {
+                        continue;
+                    };
+                    let guests = guests.clone();
+                    let keys = config.ticket_keys.clone();
                     let tx = events.0.clone();
                     tasks.spawn(async move {
-                        tunnel_handshake(stream, peer, tx, permit).await;
+                        let _source = source;
+                        tunnel_handshake(stream, peer, tx, permit, guests, keys).await;
                     });
                 }
-                Err(error) => tracing::error!(%error, "accept tunnel connection failed"),
+                Err(error) => {
+                    tracing::error!(%error, ?accept_delay,"accept tunnel connection failed");
+                    accept_at = time::Instant::now() + accept_delay;
+                    accept_delay = (accept_delay * 2).min(Duration::from_secs(2));
+                }
             },
             GatewayWake::Event(event) => {
                 let Some(event) = event else {
@@ -401,6 +436,8 @@ async fn tunnel_handshake(
     peer: SocketAddr,
     tx: mpsc::Sender<GatewayEvent>,
     _permit: OwnedSemaphorePermit,
+    guests: Arc<Semaphore>,
+    keys: Arc<dm_config::tickets::TicketKeys>,
 ) {
     let handshake = timeout(IO_TIMEOUT, async {
         let mut prefix = [0; 4];
@@ -414,6 +451,13 @@ async fn tunnel_handshake(
                     base,
                     ticket,
                 } => {
+                    if keys
+                        .verify(&ticket, dm_config::tickets::AUDIENCE_TUNNEL, Some(host))
+                        .is_err()
+                    {
+                        protocol::write_status(&mut stream, protocol::TICKET_REFUSED).await?;
+                        anyhow::bail!("invalid tunnel ticket");
+                    }
                     rdi_proxy_rs::configure_socket(&stream)
                         .context("configure host control stream")?;
                     GatewayEvent::Register {
@@ -436,7 +480,9 @@ async fn tunnel_handshake(
         } else {
             let raw = rdi_proxy_rs::read_frame(&mut input, 4096, IO_TIMEOUT).await?;
             let packet = rdi_proxy_rs::parse_handshake(raw)?;
+            anyhow::ensure!(packet.next_state != 1, "server list ping");
             GatewayEvent::Guest {
+                permit: guests.try_acquire_owned().context("guest capacity")?,
                 port: packet.port,
                 handshake: packet.raw,
                 stream,
@@ -496,6 +542,10 @@ fn handle_event(
                 send_status(tasks, stream, protocol::BUSY);
                 return;
             }
+            if rooms.len() >= MAX_HOSTS {
+                send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
+                return;
+            }
             let Some(authorization) = Authorization::begin(host, pending_auth, synced_rx.clone())
             else {
                 send_status(tasks, stream, protocol::MASTER_UNAVAILABLE);
@@ -524,7 +574,8 @@ fn handle_event(
             result,
         } => {
             let host = authorization.host;
-            if !authorization.current()
+            if rooms.len() >= MAX_HOSTS
+                || !authorization.current()
                 || rooms.contains_key(&host)
                 || pending_offline_hosts.lock().unwrap().contains_key(&host)
             {
@@ -602,6 +653,7 @@ fn handle_event(
         GatewayEvent::Guest {
             port,
             handshake,
+            permit,
             stream,
         } => {
             let Some(&session) = routes.get(&port) else {
@@ -614,7 +666,7 @@ fn handle_event(
             if handle.tx.capacity() <= 4
                 || handle
                     .tx
-                    .try_send(SessionCommand::Guest(stream, handshake))
+                    .try_send(SessionCommand::Guest(stream, handshake, permit))
                     .is_err()
             {
                 tracing::warn!(port, %session, "dropping guest because host queue is full");
@@ -629,10 +681,11 @@ fn handle_event(
                 tracing::debug!(%session, connection, "closing attach for unknown session");
                 return;
             };
-            if handle
-                .tx
-                .try_send(SessionCommand::Attach { connection, stream })
-                .is_err()
+            if handle.tx.capacity() <= 4
+                || handle
+                    .tx
+                    .try_send(SessionCommand::Attach { connection, stream })
+                    .is_err()
             {
                 tracing::warn!(%session, connection, "dropping attach because host queue is full");
             }
@@ -793,7 +846,8 @@ async fn session_actor(
         }
     });
     let _ = out_tx.try_send(OutboundControl::Ready { session, port });
-    let mut pending: HashMap<u64, (TcpStream, Vec<u8>, Instant)> = HashMap::new();
+    let mut pending: HashMap<u64, (TcpStream, Vec<u8>, Instant, OwnedSemaphorePermit)> =
+        HashMap::new();
     let mut relays: JoinSet<Result<(u64, u64)>> = JoinSet::new();
     let mut expiry = time::interval(Duration::from_secs(1));
     let mut ping = time::interval(PING_INTERVAL);
@@ -801,36 +855,31 @@ async fn session_actor(
     let mut next_connection: u64 = 1;
     let mut reason = "control closed".to_string();
     'actor: loop {
-        while let Some(result) = relays.try_join_next() {
-            match result {
-                Ok(Ok((to_host, to_guest))) => {
-                    tracing::debug!(%host, %session, to_host, to_guest, "guest relay ended")
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(%host, %session, %error, "guest relay ended with I/O error")
-                }
-                Err(error) => {
-                    tracing::debug!(%host, %session, %error, "guest relay task cancelled")
-                }
-            }
-        }
         tokio::select! {
+            Some(result) = relays.join_next(), if !relays.is_empty() => match result {
+                Ok(Ok((to_host, to_guest))) =>
+                    tracing::debug!(%host, %session, to_host, to_guest, "guest relay ended"),
+                Ok(Err(error)) =>
+                    tracing::warn!(%host, %session, %error, "guest relay ended with I/O error"),
+                Err(error) =>
+                    tracing::debug!(%host, %session, %error, "guest relay task cancelled"),
+            },
             command = commands.recv() => match command {
-                Some(SessionCommand::Guest(guest, handshake)) => {
+                Some(SessionCommand::Guest(guest, handshake, permit)) => {
                     if pending.len() + relays.len() >= MAX_CONNECTIONS {
                         tracing::warn!(%host, %session, "dropping guest because session capacity is full");
                     } else {
                         let connection = next_connection;
                         next_connection = next_connection.wrapping_add(1);
                         match queue_open(&out_tx, connection) {
-                            Ok(true) => { pending.insert(connection, (guest, handshake, Instant::now() + PAIRING_TIMEOUT)); }
+                            Ok(true) => { pending.insert(connection, (guest, handshake, Instant::now() + PAIRING_TIMEOUT, permit)); }
                             Ok(false) => tracing::debug!(%host, %session, "dropping new guest to preserve control capacity"),
                             Err(()) => { reason = "control writer closed".to_string(); break 'actor; }
                         }
                     }
                 }
                 Some(SessionCommand::Attach { connection, stream }) => {
-                    let Some((guest, handshake, deadline)) = pending.remove(&connection) else {
+                    let Some((guest, handshake, deadline, permit)) = pending.remove(&connection) else {
                         tracing::debug!(%host, %session, connection, "dropping unknown or late attach");
                         continue;
                     };
@@ -840,7 +889,10 @@ async fn session_actor(
                         tracing::warn!(%host, %session, connection, "dropping attach because relay capacity is full");
                     } else {
                         let label = relay::RelayLabel { host, session, connection };
-                        relays.spawn(async move { relay::relay(guest, stream, handshake, label).await });
+                        relays.spawn(async move {
+                            let _permit = permit;
+                            relay::relay(guest, stream, handshake, label).await
+                        });
                     }
                 }
                 Some(SessionCommand::Control(message)) => match message {
@@ -856,7 +908,7 @@ async fn session_actor(
                     reason = "host heartbeat timed out".to_string();
                     break 'actor;
                 }
-                pending.retain(|connection, (_, _, deadline)| {
+                pending.retain(|connection, (_, _, deadline, _)| {
                     if *deadline <= now { tracing::debug!(%host, %session, connection, "guest pairing timed out"); false } else { true }
                 });
             }
@@ -1653,7 +1705,14 @@ mod registration_tests {
         let (url, _, server) = mock_master(state.clone()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        use dm_config::tickets::{
+            AUDIENCE_TUNNEL, TicketKeys,
+            test_support::{test_key, valid_ticket},
+        };
+        let mut keys = TicketKeys::default();
+        keys.add(test_key().verifying_key());
         let config = crate::config::ServeConfig {
+            ticket_keys: Arc::new(keys),
             tunnel_listen: address,
             master_url: url,
             master_token: "test".into(),
@@ -1665,9 +1724,17 @@ mod registration_tests {
         }));
         let mut request = protocol::PREFACE.to_vec();
         request.push(protocol::ROLE_CONTROL);
-        request.extend_from_slice(Uuid::now_v7().as_bytes());
-        request.extend_from_slice(b"\x00\x06ticket");
+        let id = Uuid::now_v7();
+        request.extend_from_slice(id.as_bytes());
+        let ticket = valid_ticket(AUDIENCE_TUNNEL, Uuid::now_v7(), Some(id));
+        request.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
+        request.extend_from_slice(ticket.as_bytes());
         request.extend_from_slice(&[1; 37]);
+        let mut wrong_host = request.clone();
+        wrong_host[5..21].copy_from_slice(Uuid::now_v7().as_bytes());
+        let mut rejected = TcpStream::connect(address).await.unwrap();
+        rejected.write_all(&wrong_host).await.unwrap();
+        assert_eq!(rejected.read_u8().await.unwrap(), protocol::TICKET_REFUSED);
         let mut host = timeout(IO_TIMEOUT, async {
             loop {
                 let mut stream = TcpStream::connect(address).await.unwrap();
@@ -1880,5 +1947,57 @@ mod registration_tests {
         let _ = stop_tx.send(true);
         rep.await.unwrap();
         server.abort();
+    }
+}
+
+#[test]
+fn handshake_budget_is_per_address_and_releases_slots() {
+    let mut sources = Sources::default();
+    let first = "127.0.0.1:2345".parse().unwrap();
+    let slots: Vec<_> = (0..HANDSHAKES_PER_IP)
+        .map(|_| sources.acquire(first).unwrap())
+        .collect();
+    assert!(sources.acquire("127.0.0.1:9999".parse().unwrap()).is_none());
+    assert!(sources.acquire("127.0.0.2:2345".parse().unwrap()).is_some());
+    drop(slots);
+    assert!(sources.acquire(first).is_some());
+    assert_eq!(sources.0.len(), 1);
+}
+
+#[tokio::test]
+async fn status_ping_never_reaches_host_and_login_permit_follows_guest() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guests = Arc::new(Semaphore::new(1));
+    let (tx, mut rx) = mpsc::channel(1);
+    for state in [1, 2] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        client
+            .write_all(&[8, 0, 0xfb, 5, 1, b'x', 0, 1, state])
+            .await
+            .unwrap();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        tunnel_handshake(
+            stream,
+            peer,
+            tx.clone(),
+            permit,
+            guests.clone(),
+            Arc::default(),
+        )
+        .await;
+        if state == 1 {
+            assert!(rx.try_recv().is_err());
+        } else {
+            assert_eq!(guests.available_permits(), 0);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(GatewayEvent::Guest { port: 1, .. })
+            ));
+        }
+        assert_eq!(guests.available_permits(), 1);
     }
 }

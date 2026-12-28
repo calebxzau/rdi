@@ -16,6 +16,9 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
+[dev-dependencies]
+dm-config = { path = "../dm-config", features = ["test-support"] }
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

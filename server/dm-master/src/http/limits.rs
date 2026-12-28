@@ -83,8 +83,11 @@ impl Rates {
     }
 }
 
+const DOWNLOAD_SLOTS: usize = 16;
+
 pub(super) struct Limits {
     rates: StdMutex<Rates>,
+    pub(super) cold: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
     accounts: StdMutex<HashMap<Uuid, std::sync::Weak<Semaphore>>>,
 }
@@ -93,7 +96,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             rates: StdMutex::default(),
-            downloads: Arc::new(Semaphore::new(128)),
+            cold: Arc::new(Semaphore::new(4)),
+            downloads: Arc::new(Semaphore::new(DOWNLOAD_SLOTS)),
             accounts: StdMutex::default(),
         }
     }
@@ -102,6 +106,11 @@ impl Default for Limits {
 pub(super) type Download = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 impl Limits {
+    #[cfg(test)]
+    pub(super) fn has_bucket(&self, key: Key) -> bool {
+        self.rates.lock().unwrap().buckets.contains_key(&key)
+    }
+
     pub(super) fn check(&self, key: Key) -> Result<(), HttpResponse> {
         self.rates
             .lock()
@@ -184,7 +193,7 @@ mod tests {
     #[test]
     fn downloads_are_bounded_by_account_and_process() {
         let limits = Limits::default();
-        let slots: Vec<_> = (0..32)
+        let slots: Vec<_> = (0..DOWNLOAD_SLOTS / 4)
             .flat_map(|_| {
                 let id = Uuid::now_v7();
                 let held: Vec<_> = (0..4).map(|_| limits.download(id).unwrap()).collect();

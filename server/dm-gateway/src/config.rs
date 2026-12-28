@@ -5,6 +5,7 @@ pub struct ServeConfig {
     pub tunnel_listen: SocketAddr,
     pub master_url: String,
     pub master_token: String,
+    pub ticket_keys: std::sync::Arc<dm_config::tickets::TicketKeys>,
 }
 
 pub fn parse_args() -> Result<Option<ServeConfig>> {
@@ -25,7 +26,12 @@ pub fn parse_args() -> Result<Option<ServeConfig>> {
             && parsed.fragment().is_none(),
         "invalid gateway.master_url"
     );
+    let mut keys = dm_config::tickets::TicketKeys::default();
+    for key in &settings.auth.ticket_public_keys {
+        keys.add_base64(key)?;
+    }
     Ok(Some(ServeConfig {
+        ticket_keys: std::sync::Arc::new(keys),
         tunnel_listen: ([0, 0, 0, 0], settings.gateway.port).into(),
         master_url: url.trim_end_matches('/').to_owned(),
         master_token: settings.auth.gateway_token,

@@ -48,7 +48,7 @@ pub struct TicketKeys {
 }
 
 impl TicketKeys {
-    pub(crate) fn contains(&self, key: &VerifyingKey) -> bool {
+    pub fn contains(&self, key: &VerifyingKey) -> bool {
         self.keys.contains(key)
     }
 
@@ -71,7 +71,7 @@ impl TicketKeys {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn add(&mut self, key: VerifyingKey) {
         self.keys.push(key);
     }
@@ -140,7 +140,7 @@ pub fn unix_seconds() -> i64 {
         .map_or(0, |value| value.as_secs() as i64)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};

@@ -25,6 +25,7 @@ impl HostDiskStore {
         for dir in [&store.hosts, &store.staging, &store.pending_create] {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
+        crate::snapshot_io::clean_temps(&store.pending_create)?;
         Ok(store)
     }
 

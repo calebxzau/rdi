@@ -130,6 +130,7 @@ async fn gateway_registration(
     else {
         return refused(RegistrationRefusal::Ticket);
     };
+    let _recovery = AppState::lock_host(&state.recovery_gates, id).await;
     let _gate = state.host_gate(id).await;
     if !state.presence.is_instance_accepted(instance).await {
         return service_unavailable("stale gateway instance");

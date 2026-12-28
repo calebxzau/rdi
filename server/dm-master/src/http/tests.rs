@@ -1142,6 +1142,8 @@ async fn sync_chunk_api_requires_session_and_returns_revisioned_mutations(pool: 
         )
         .await
         .unwrap();
+    let limits = state.limits.clone();
+    let peer: std::net::SocketAddr = "127.0.0.1:2345".parse().unwrap();
     let app = authed_router(state);
     let get_without_session = app
         .clone()
@@ -1178,6 +1180,7 @@ async fn sync_chunk_api_requires_session_and_returns_revisioned_mutations(pool: 
         .oneshot(
             Request::builder()
                 .method("PUT")
+                .extension(axum::extract::ConnectInfo(peer))
                 .uri(format!("/hosts/{host_id}/sync-chunks"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -1191,6 +1194,7 @@ async fn sync_chunk_api_requires_session_and_returns_revisioned_mutations(pool: 
     assert_eq!(value["code"], 0);
     assert_eq!(value["data"]["revision"], 1);
     assert_eq!(value["data"]["outcome"], "Added");
+    assert!(!limits.has_bucket(limits::Key::Anonymous(peer.ip())));
 
     let get = app
         .oneshot(
@@ -2460,5 +2464,5 @@ async fn gateway_restart_clears_orphaned_registering_and_fences_stale_instance(p
 }
 
 mod modpacks_v2;
-mod sync_chunks;
 mod public_hosts;
+mod sync_chunks;

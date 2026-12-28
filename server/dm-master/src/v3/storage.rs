@@ -119,13 +119,11 @@ impl ObjectStore {
         }
         Ok(())
     }
-    pub fn respond(
-        &self,
-        request: &Entries,
-        revision: &Revision,
-        out: &mut impl Write,
-    ) -> Result<()> {
-        let keys = request.keys(&revision.manifest)?;
+    pub fn respond(&self, request: &Entries, keys: Vec<Key>, out: &mut impl Write) -> Result<()> {
+        ensure!(
+            keys.len() == request.indices.len(),
+            "entry index count changed"
+        );
         out.byte(1)?;
         for (i, k) in request.indices.iter().zip(keys) {
             let (mut codec, mut bytes) = self.payload(k)?;
@@ -143,6 +141,15 @@ pub struct Scratch(pub PathBuf);
 impl Scratch {
     /// Only run during exclusive startup, before any requests. The durable journal is separate.
     pub fn clean_interrupted(parent: &Path) -> Result<()> {
+        for dir in ["", "journal", "history", "manifests"] {
+            crate::snapshot_io::clean_temps(&parent.join(dir))?;
+        }
+        let objects = parent.join("objects");
+        if fs::symlink_metadata(&objects).is_ok_and(|m| m.is_dir()) {
+            for bucket in 0..16 {
+                crate::snapshot_io::clean_temps(&objects.join(format!("{bucket:x}")))?;
+            }
+        }
         for entry in fs::read_dir(parent)? {
             let item = entry?;
             let name = item.file_name();
@@ -198,6 +205,7 @@ impl Prepared {
         // root has no object pool and must never be treated as a base.
         let pool = ObjectStore::reader(root);
         let file = BufReader::new(fs::File::open(path)?);
+        let mut budget = 0u64;
         let envelope = Envelope::decode_frames(
             file,
             ty,
@@ -207,6 +215,12 @@ impl Prepared {
                 if base.is_some() && pool.exists(k)? {
                     k.1.verify(raw, Some(&pool.get(k)?))
                 } else {
+                    let bytes = raw.len() as u64 + 4096;
+                    if budget < bytes {
+                        budget = bytes.max(8 << 20);
+                        crate::snapshot_io::check_space(root, budget)?;
+                    }
+                    budget -= bytes;
                     incoming.put(k, raw, frame)
                 }
             },

@@ -11,5 +11,5 @@ pub mod snapshot_io;
 pub mod store;
 pub mod sync_chunks;
 pub mod takeover;
-pub mod tickets;
+pub use dm_config::tickets;
 pub mod v3;

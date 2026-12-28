@@ -1,6 +1,7 @@
 //! Durable file writing and publication for world checkpoint data.
 
 use anyhow::{Context, Result};
+use std::io;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -8,6 +9,73 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use uuid::Uuid;
+
+#[cfg(unix)]
+fn available(path: &Path) -> io::Result<u64> {
+    let stats = rustix::fs::statvfs(path)?;
+    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+}
+
+#[cfg(windows)]
+fn available(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // The path is NUL terminated and free is writable for the duration of the call.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
+// Leave room for durable receipts, journal cleanup and other host saves.
+pub fn check_space(path: &Path, additional: u64) -> io::Result<()> {
+    if available(path)? < additional.saturating_add(256 << 20) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient world storage space",
+        ));
+    }
+    Ok(())
+}
+
+// Only called before serving. Restrict cleanup to the exact format generated
+// by atomic_write. Never follow links or touch journals and committed files.
+pub fn clean_temps(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some((id, counter)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(".state.tmp-"))
+            .and_then(|s| s.rsplit_once('-'))
+            && Uuid::parse_str(id).is_ok_and(|v| v.get_version_num() == 7 && v.to_string() == id)
+            && counter
+                .parse::<u64>()
+                .is_ok_and(|n| n.to_string() == counter)
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -188,4 +256,32 @@ mod tests {
         drop(TempFile::new(path.clone()));
         assert!(!path.exists());
     }
+}
+
+#[test]
+fn startup_only_removes_generated_temp_files_and_preserves_receipts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let temp = root.join(format!(".state.tmp-{}-9", Uuid::now_v7()));
+    fs::write(&temp, b"partial")?;
+    let keep = ["state", ".state.tmp-manual-9", "2.dmup", "2.sha1"];
+    for name in keep {
+        fs::write(root.join(name), b"keep")?;
+    }
+    clean_temps(root)?;
+    assert!(!temp.exists());
+    for name in keep {
+        assert_eq!(fs::read(root.join(name))?, b"keep");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_writes_exceeding_remaining_disk_space() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    assert_eq!(
+        check_space(dir.path(), u64::MAX).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    Ok(())
 }

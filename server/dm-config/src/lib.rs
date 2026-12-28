@@ -1,3 +1,5 @@
+pub mod tickets;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{

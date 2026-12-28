@@ -166,29 +166,26 @@ pub(super) async fn get_host(
     Extension(player): Extension<TicketPlayer>,
     SafePath(id): SafePath<Uuid>,
 ) -> HttpResponse {
-    // Serialize the presence snapshot and offline recovery with takeover and registration.
+    let gate = state.host_gate(id).await;
+    if let Err(e) = require_access(&state, id, player.id).await {
+        return e;
+    }
+    let initial = state.presence.state_for(id).await.0;
+    let offline =
+        matches!(initial, crate::model::PresenceState::Offline) && !state.registration_pending(id);
+    drop(gate);
+    let unavailable = (offline || matches!(initial, crate::model::PresenceState::Online))
+        && state.prepare_read(id, player.id, offline).await.is_err();
     let _gate = state.host_gate(id).await;
     let role = match require_access(&state, id, player.id).await {
         Ok(role) => role,
-        Err(response) => return response,
+        Err(e) => return e,
     };
     let (mut presence, game_port) = state.presence.state_for(id).await;
     if matches!(presence, crate::model::PresenceState::Offline) && state.registration_pending(id) {
         presence = crate::model::PresenceState::Leaving;
-    }
-    if matches!(presence, crate::model::PresenceState::Offline)
-        || (matches!(presence, crate::model::PresenceState::Online)
-            && state.worlds.latest(id).is_none())
-    {
-        let slot = state.host_upload_slot(id);
-        if let Ok(upload) = slot.try_acquire_owned() {
-            if let Err(err) = state.reconcile_checkpoint(id, upload).await {
-                tracing::warn!(host = %id, %err, "cannot reconcile world checkpoint");
-                presence = crate::model::PresenceState::Unavailable;
-            }
-        } else {
-            presence = crate::model::PresenceState::Unavailable;
-        }
+    } else if unavailable {
+        presence = crate::model::PresenceState::Unavailable;
     }
     let (host, fingerprint) = match state.repo.get(id).await {
         Ok(Some(host)) => match state.repo.mods(id).await {
