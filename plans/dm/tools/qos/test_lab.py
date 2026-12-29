@@ -9,6 +9,7 @@ import time
 import unittest
 
 from lab import Lab, _Bandwidth
+from events import Events
 
 
 class Echo(socketserver.BaseRequestHandler):
@@ -22,6 +23,16 @@ class Echo(socketserver.BaseRequestHandler):
 
 def connect(port):
     return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+def read_exact(client, size):
+    data = bytearray()
+    while len(data) < size:
+        part = client.recv(size - len(data))
+        if not part:
+            break
+        data.extend(part)
+    return data
 
 
 def exchange(port, data):
@@ -122,6 +133,96 @@ class LabTest(unittest.TestCase):
                 lab.set_fault("host", "direct", "normal")
                 self.assertEqual(exchange(direct, b"recovered"), b"recovered")
 
+    def test_error_events_keep_direction_and_omit_messages(self):
+        events = Events()
+        flow = events.connect("guest", "accelerated", "gateway")
+        error = ExceptionGroup("trace-secret", [ConnectionResetError("ticket-secret")])
+        events.record(flow, "down", "pipe-error", error=error)
+        snapshot = events.snapshot()
+        event, = snapshot["events"]
+        self.assertEqual(event["direction"], "down")
+        self.assertEqual(event["error_type"], "ConnectionResetError")
+        self.assertNotIn("secret", json.dumps(snapshot))
+
+    def test_event_history_is_bounded(self):
+        events = Events(limit=2)
+        flow = events.connect("host", "direct", "gateway")
+        for direction in ("up", "down", "both"):
+            events.record(flow, direction, "sample")
+        snapshot = events.snapshot()
+        self.assertEqual(snapshot["events_dropped"], 1)
+        self.assertEqual([x["direction"] for x in snapshot["events"]], ["down", "both"])
+        self.assertLessEqual(*[x["monotonic_ns"] for x in snapshot["events"]])
+
+    def test_disconnect_is_local_to_one_host(self):
+        with Lab() as lab:
+            ports = {f"host-{i}": lab.listen(f"host-{i}", "direct", "gateway", self.backend)
+                     for i in range(3)}
+            clients = {name: connect(port) for name, port in ports.items()}
+            for client in clients.values():
+                self.addCleanup(client.close)
+                client.sendall(b"before")
+                self.assertEqual(read_exact(client, 6), b"before")
+            lab.set_fault("host-0", "direct", "disconnect", service="gateway")
+            self.assert_closed(clients["host-0"])
+            for name in ("host-1", "host-2"):
+                clients[name].sendall(b"after")
+                self.assertEqual(read_exact(clients[name], 5), b"after")
+            lab.set_fault("host-0", "direct", "normal", service="gateway")
+            self.assertEqual(exchange(ports["host-0"], b"recovered"), b"recovered")
+            events = lab.stats()["events"]
+            self.assertEqual([x["role"] for x in events if x["phase"] == "disconnect"], ["host-0"])
+            self.assertEqual(sum(x["phase"] == "accepted" for x in events), 4)
+
+    def test_only_host_control_recovers_after_ready(self):
+        with socket.socket() as source, Lab(cut_control=True) as lab:
+            source.bind(("127.0.0.1", 0))
+            source.listen()
+            source.settimeout(3)
+            backend = source.getsockname()[1]
+            fast = lab.listen("host", "accelerated", "gateway", backend)
+            direct = lab.listen("host", "direct", "gateway", backend)
+            guest = lab.listen("guest", "accelerated", "gateway", self.backend)
+            self.assertEqual(exchange(guest, b"DMG2\x01ticket"), b"DMG2\x01ticket")
+            for role in (2, 4):
+                data = b"DMG2" + bytes([role]) + b"\x01" * 19 + b"\x07"
+                with connect(fast) as client:
+                    client.sendall(data)
+                    server, _ = source.accept()
+                    with server:
+                        self.assertEqual(read_exact(server, len(data)), data)
+                        server.sendall(data)
+                        self.assertEqual(read_exact(client, len(data)), data)
+            for index, port in enumerate((fast, direct)):
+                with connect(port) as client:
+                    server, _ = source.accept()
+                    with server:
+                        request = b"DMG2\x01secret-ticket"
+                        client.sendall(request[:3])
+                        self.assertEqual(read_exact(server, 3), request[:3])
+                        client.sendall(request[3:])
+                        self.assertEqual(read_exact(server, len(request) - 3), request[3:])
+                        ready = b"\x01" + bytes([index]) * 16 + b"\x01\x02"
+                        server.sendall(ready[:10])
+                        self.assertEqual(read_exact(client, 10), ready[:10])
+                        server.sendall(ready[10:] + b"\x06")
+                        self.assertEqual(read_exact(client, 10), ready[10:] + b"\x06")
+                        failed = b"\x05" + b"\x07" * 8
+                        client.sendall(failed)
+                        self.assertEqual(read_exact(server, 9), failed)
+                        client.sendall(b"\x07")
+                        self.assertEqual(server.recv(1), b"\x07")
+                        if index == 0:
+                            self.assert_closed(client)
+                        else:
+                            server.sendall(b"\x06")
+                            self.assertEqual(client.recv(1), b"\x06")
+            events = lab.stats()["events"]
+            phases = [e["phase"] for e in events if e["phase"].startswith("control-")]
+            self.assertEqual(phases, ["control-ready", "control-pong", "control-cut",
+                                      "control-ready", "control-pong", "control-recovered"])
+            self.assertNotIn("ticket", json.dumps(events))
+
     def assert_closed(self, client):
         try:
             self.assertEqual(client.recv(1), b"")
@@ -211,9 +312,12 @@ class LabTest(unittest.TestCase):
             port = lab.listen("guest", "accelerated", "master", unavailable.getsockname()[1])
             with connect(port) as client:
                 self.assert_closed(client)
-            listener = lab.stats()["listeners"][0]
+            stats = lab.stats()
+            listener = stats["listeners"][0]
             self.assertEqual(listener["errors"], 1)
-            self.assertTrue(listener["last_error"])
+            failure, = (event for event in stats["events"] if event["phase"] == "error")
+            self.assertEqual(failure["error_type"], listener["last_error"])
+            self.assertGreater(failure["time_ns"], 0)
 
 
 if __name__ == "__main__":

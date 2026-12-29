@@ -294,6 +294,8 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
     if tls_issuer:
         if os.environ.get("RDI_DM_LIVE_QOS"):
             jvm.insert(-1, "-Dprobe.qosPublicKey=" + public_key)
+            if role == "guest" and os.environ.get("RDI_DM_LIVE_QOS_FAULT") == "guest-refusal":
+                jvm.insert(-1, "-Dprobe.loginRefusal=true")
         jvm = [arg for arg in jvm if not arg.startswith("-Drdi.dm.ticketPublicKey=")]
         jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
         jvm.insert(-1, "-Djavax.net.ssl.trustStorePassword=isolated")
@@ -723,14 +725,24 @@ port={gateway}
         routes = {}
         openssl = os.environ.get("RDI_DM_LIVE_TLS_OPENSSL")
         if profile := os.environ.get("RDI_DM_LIVE_QOS"):
-            from local_qos import services
+            from local_qos import HOST_FAULTS, services
+            qos_fault = os.environ.get("RDI_DM_LIVE_QOS_FAULT")
+            cases = ("rust-rotation", "rust-pressure", "rust-takeover")
+            if case == "rust-title":
+                require(profile == "Q0" and not qos_fault and
+                        os.environ.get("RDI_DM_LIVE_MANUAL_REJOIN") == "1",
+                        "use Q0 and manual rejoin for the title screen measurement")
+                cases = ("rust-title",)
+            if qos_fault in HOST_FAULTS:
+                cases = ("rust-host",) if qos_fault == "control-ready" else ("rust-host", "rust-rotation")
+                require(profile == "Q0" and os.environ.get("RDI_DM_LIVE_TUNNEL") == "1",
+                        "one-shot host faults require Q0 and the launcher tunnel")
             require(openssl and os.environ.get("RDI_DM_LIVE_DEFAULT") == "1" and meter is None and
-                    case in ("rust-rotation", "rust-pressure", "rust-takeover") and
+                    case in cases and
                     (root / "classes/ipcprobe/mixin/LocalQoSTickets.class").exists(),
-                    "prepare the default TLS QoS fixture for rotation, pressure or takeover")
+                    "prepare the default TLS QoS fixture for a supported case")
             routes = listeners.enter_context(services(
-                root, master, gateway, dict(zip(roles, map(int, ports))), openssl, profile,
-                os.environ.get("RDI_DM_LIVE_QOS_FAULT")))
+                root, master, gateway, dict(zip(roles, map(int, ports))), openssl, profile, qos_fault))
         elif openssl:
             from local_tls import services
             require(os.environ.get("RDI_DM_LIVE_DEFAULT") == "1" and case in ("rust-title", "rust-host")
@@ -896,7 +908,7 @@ port={gateway}
         if routes and result.returncode == 0:
             from local_qos import verify
             listeners.close()
-            verify(root)
+            verify(root, manual_rejoin=case == "rust-title")
         return result.returncode
     finally:
         try:

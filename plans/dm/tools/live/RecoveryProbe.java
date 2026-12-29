@@ -6,13 +6,28 @@ import java.nio.file.Path;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 
 // Only the isolated test JAR sees this class. Use actual screen callbacks.
 final class RecoveryProbe {
     private static boolean done;
+    private static boolean checkRefusal = Boolean.getBoolean("probe.loginRefusal");
+    private static long refusedAt;
 
     static void tick(Minecraft mc) throws java.io.IOException {
+        if (checkRefusal && mc.screen instanceof DisconnectedScreen screen
+                && screen.getNarrationMessage().getString().contains("DM test login refusal")) {
+            long now = System.nanoTime();
+            if (refusedAt == 0) refusedAt = now;
+            if (now - refusedAt >= 3_000_000_000L) {
+                checkRefusal = false;
+                WorldProbe.report("manual-after-refusal", "login refusal remained visible for three seconds");
+                var host = UUID.fromString(System.getProperty("rdi.dm.open"));
+                mc.setScreen(new DmJoinScreen(new TitleScreen(), null, host, null));
+            }
+            return;
+        }
         if (mc.screen instanceof TitleScreen && mc.getOverlay() == null && Files.exists(Path.of("manual-rejoin"))) {
             var host = UUID.fromString(Files.readString(Path.of("manual-rejoin")));
             Files.delete(Path.of("manual-rejoin"));

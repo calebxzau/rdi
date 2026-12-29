@@ -7,6 +7,13 @@ import random
 import threading
 import time
 
+if __package__:
+    from .control import ControlFault
+    from .events import Events
+else:
+    from control import ControlFault
+    from events import Events
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -93,7 +100,7 @@ class _Bandwidth:
 
 
 class _Listener:
-    def __init__(self, player, path, service, backend_port, channels, profile, rng):
+    def __init__(self, player, path, service, backend_port, channels, profile, rng, events, control):
         self.player = player
         self.path = path
         self.service = service
@@ -101,6 +108,8 @@ class _Listener:
         self.channels = channels
         self.profile = profile
         self.rng = rng
+        self.events = events
+        self.control = control
         self.connections = set()
         self.blackholes = set()
         self.override = False
@@ -113,6 +122,9 @@ class _Listener:
         self.transferred = {"up": 0, "down": 0}
 
     def set_fault(self, fault):
+        if self.fault != fault:
+            route = dict(role=self.player, path=self.path, service=self.service, connection=None)
+            self.events.record(route, "both", fault)
         self.fault = fault
         if fault == "normal":
             self.resume.set()
@@ -127,19 +139,26 @@ class _Listener:
 
     def accept(self, client, front):
         self.accepted += 1
+        flow = self.events.connect(self.player, self.path, self.service)
+        self.events.record(flow, "both", "accepted")
         if self.fault == "disconnect":
+            self.events.record(flow, "both", "rejected")
             front.transport.abort()
             return
-        task = asyncio.create_task(self.relay(client, front))
+        task = asyncio.create_task(self.relay(client, front, flow))
         self.connections.add(task)
         if self.fault == "blackhole":
             self.blackholes.add(task)
         task.add_done_callback(self.connections.discard)
         task.add_done_callback(self.blackholes.discard)
         # A task cancelled before its first step never enters relay's finally block.
-        task.add_done_callback(lambda _: front.transport.abort())
+        def closed(task):
+            front.transport.abort()
+            self.events.record(flow, "both", "aborted" if task.cancelled() else "closed")
 
-    async def relay(self, client, front):
+        task.add_done_callback(closed)
+
+    async def relay(self, client, front, flow):
         backend = None
         try:
             if asyncio.current_task() in self.blackholes:
@@ -149,18 +168,22 @@ class _Listener:
                 return
             await self.resume.wait()
             remote, backend = await asyncio.open_connection(LOOPBACK, self.backend_port)
+            control = self.control.observe(flow) if self.control else None
+            owner = asyncio.current_task()
             async with asyncio.TaskGroup() as pipes:
-                pipes.create_task(self.pipe(client, backend, "up"))
-                pipes.create_task(self.pipe(remote, front, "down"))
+                pipes.create_task(self.pipe(client, backend, "up", flow, control, owner))
+                pipes.create_task(self.pipe(remote, front, "down", flow, control, owner))
         except Exception as error:
             self.errors += 1
-            self.last_error = repr(error)
+            self.last_error = type(error).__name__
+            self.events.record(flow, "both", "error", error=error)
         finally:
             if backend is not None:
                 backend.transport.abort()
 
-    async def pipe(self, reader, writer, direction):
+    async def pipe(self, reader, writer, direction, flow, control, owner):
         channel = self.channels[direction]
+        transferred = 0
         # Count a chunk only after asyncio has flushed its write buffer to the socket.
         writer.transport.set_write_buffer_limits(high=0)
         pending = asyncio.Queue(maxsize=0 if channel.fifo_bytes else 16)
@@ -195,10 +218,20 @@ class _Listener:
                     await self.resume.wait()
                     writer.write(data)
                     await writer.drain()
+                    if not transferred:
+                        self.events.record(flow, direction, "first-bytes", size=len(data))
+                    transferred += len(data)
                     self.transferred[direction] += len(data)
                     channel.total += len(data)
                     channel.release(ticket, queued.pop(ticket))
+                    if control and control.forwarded(direction, data):
+                        owner.cancel()
+                        break
+        except Exception as error:
+            self.events.record(flow, direction, "pipe-error", size=transferred, error=error)
+            raise
         finally:
+            self.events.record(flow, direction, "pipe-end", size=transferred)
             for ticket, size in queued.items():
                 channel.release(ticket, size)
 
@@ -215,7 +248,7 @@ class _Listener:
 class Lab:
     """Synchronous context manager. All socket and counter access is serialized on the loop."""
 
-    def __init__(self, profile="Q0", *, seed=0, upload_fifo_bytes=0):
+    def __init__(self, profile="Q0", *, seed=0, upload_fifo_bytes=0, cut_control=False):
         if type(upload_fifo_bytes) is not int or not (upload_fifo_bytes == 0 or
                                                       32768 <= upload_fifo_bytes <= 16 * 1024**2):
             raise ValueError("upload_fifo_bytes must be zero or between 32 KiB and 16 MiB")
@@ -223,6 +256,8 @@ class Lab:
         self.profile = profile
         self.config = PROFILES[profile]
         self.rng = random.Random(seed)
+        self.events = Events()
+        self.control = ControlFault(self.events) if cut_control else None
         self.listeners = []
         self.players = {}
         self.loop = None
@@ -273,8 +308,9 @@ class Lab:
                 "up": _Bandwidth(self.config.up_bps, self.upload_fifo_bytes),
                 "down": _Bandwidth(self.config.down_bps),
             }
+        control = self.control if player == "host" and service == "gateway" else None
         listener = _Listener(player, path, service, backend_port, self.players[player],
-                             self.config, self.rng)
+                             self.config, self.rng, self.events, control)
         listener.set_fault(self.cycle_fault)
         listener.server = await asyncio.start_server(listener.accept, LOOPBACK, port)
         listener.port = listener.server.sockets[0].getsockname()[1]
@@ -327,7 +363,7 @@ class Lab:
                 players[player][direction + "_queue_bytes"] = channel.queued
                 players[player][direction + "_peak_queue_bytes"] = channel.peak
         return {"profile": self.profile, "players": players, "upload_fifo_bytes": self.upload_fifo_bytes,
-                "listeners": [listener.stats() for listener in self.listeners]}
+                "listeners": [listener.stats() for listener in self.listeners], **self.events.snapshot()}
 
     async def _close(self):
         tasks = [self.cycle] if self.cycle else []

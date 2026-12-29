@@ -1,6 +1,6 @@
 # DM回环弱网实验
 
-在本目录运行 `py -3.13 -B -m unittest -v test_lab`。Linux用 `python3` 代替 `py -3.13`。测试只启动本地TCP回显服务。
+在本目录运行 `py -3.13 -B -m unittest -v test_lab test_periodic`。Linux用 `python3` 代替 `py -3.13`。测试只启动本地回环服务，覆盖共享带宽、故障隔离、上传截断及丢回执后的恢复。
 
 ```python
 from lab import Lab
@@ -37,6 +37,29 @@ with Lab("Q2", seed=7) as lab:
 
 `lab.stats()` 返回可序列化字典。按监听器记录已接受、活跃连接、错误次数、最近错误和各方向转发字节。按玩家记录速率上限、累计转发字节以及当前和峰值排队字节。转发量以写入目标TCP套接字的完整分块计量，排队量只含模拟器队列，系统套接字缓冲另计。
 
+`events`最多保留最近4096条事件，`events_dropped`记录淘汰数。可按`connection`、`role`、`path`、`service`、`direction`和`phase`筛选，按`monotonic_ns`算间隔，按`time_ns`对照游戏日志。传输失败看`pipe-error`和`error_type`，只记录异常类名，不记录异常消息、请求头或正文。一次失败可能同时产生方向事件和连接结束事件，按连接号核对。
+
+## 真实时间验证HTTP恢复
+
+先按[实机工具说明](../live/README.md)构建NeoForge开发JAR并导出类路径。用该文的`$core`、`$classpath`和JDK 25在仓库根目录执行以下命令。探针调用游戏里的`DmHttpRoute`，两个HTTP监听器都只绑定回环，不需要启动Minecraft。
+
+```powershell
+$deps = ((Get-Content $classpath -Last 1).Split(';') |
+    Where-Object { $_ -match '/(slf4j-api|kotlin-stdlib)/' }) -join ';'
+java.exe -cp "$core;$deps" plans/dm/tools/qos/RealCooldown.java
+if ($LASTEXITCODE) { throw 'Real cooldown check failed' }
+```
+
+首次加速GET收到504后读请求转直连。实际等待5分钟后先发一次POST，仍须走直连。接下来的GET探测成功后，下一次POST才回加速。两条线路应各收到3个请求，并打印`real cooldown OK`。
+
 ## Linux包级验证
 
 在支持非特权用户和网络命名空间的Linux上运行 `timeout 30 sh netem.sh`。依赖 `unshare`、`ip`、`tc`、`python3` 和内核netem。脚本只在临时网络命名空间的回环接口设置20ms±2ms延迟和2%随机丢包，退出时自动回收。检查100次TCP回显与 `tc -s` 输出的 `dropped` 计数。短样本可能出现零次丢包。上面的Python模拟器只处理TCP字节流，包级丢包和重传由此独立实验测量。
+
+要在同一命名空间验证实际隧道，在`common/dm-rs`执行`cargo test --locked --offline --features client --lib --no-run`，在`server/dm-gateway`执行`cargo test --locked --offline --no-run`。将两次输出的测试二进制路径依次传给脚本。
+
+```sh
+timeout 90 sh netem.sh "$DM_TEST_BINARY" "$GATEWAY_TEST_BINARY"
+```
+
+脚本核对测试名，依次验证加速入口不可达后的回退、多访客双向转发和半关闭、切线后重新确认、探活不占访客名额。内核丢包随机，记录末尾的实际丢包数。
