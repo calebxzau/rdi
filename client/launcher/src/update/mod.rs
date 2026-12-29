@@ -62,6 +62,8 @@ pub enum State {
     Idle,
     Checking,
     Downloading { version: String, done: u64, total: u64 },
+    /// Disabled, no published version or a skipped release. No current version was verified.
+    Unverified,
     UpToDate,
     /// Installed. `restart`: a startup file changed, such as the launcher or DXC.
     Updated { version: String, restart: bool },
@@ -82,7 +84,7 @@ impl Status {
 
     /// For builds that never update (dev builds, unsupported platforms): settled from the start.
     pub fn disabled() -> Self {
-        Self(Arc::new(Mutex::new(State::UpToDate)), None)
+        Self(Arc::new(Mutex::new(State::Unverified)), None)
     }
 }
 
@@ -277,7 +279,7 @@ pub fn start(install: Install, api: crate::api::server::ServerApi, software: boo
         tracing::info!(state = ?shared.get(), elapsed_ms = started.elapsed().as_millis(), "启动器更新检查结束");
         drop(runtime);
         // Either the check or the first frame can finish first. Only the worker waits.
-        if matches!(shared.get(), State::UpToDate | State::Updated { restart: false, .. })
+        if matches!(shared.get(), State::Unverified | State::UpToDate | State::Updated { restart: false, .. })
             && shown.recv_timeout(Duration::from_secs(60)).is_ok()
             && let Err(error) = compose_cleanup::run(&install, compose_cleanup::recycle)
         {
@@ -322,14 +324,14 @@ async fn install_latest(
         fetch::Latest::Release(manifest) => manifest,
         fetch::Latest::None(message) => {
             tracing::info!(message, "服务器没有启动器更新");
-            status.set(State::UpToDate);
+            status.set(State::Unverified);
             return Ok(());
         }
     };
     manifest.validate(platform).context("服务器的启动器版本清单无效")?;
     if pending::is_skipped(install, &manifest.version) {
         tracing::warn!(version = %manifest.version, "这个版本上次没能打开或没通过自检，不再安装");
-        status.set(State::UpToDate);
+        status.set(State::Unverified);
         return Ok(());
     }
     let version = manifest.version.clone();

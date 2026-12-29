@@ -6,7 +6,7 @@ import "../assets/fonts/jetbrainsmono.ttf";
 // Symbols Nerd Font from build.rs in OUT_DIR (on the include path); the release layout cuts it to
 // the icons in use.
 import "symbols-icons.ttf";
-import { LoginScreen, LoginAccount } from "login.slint";
+import { LoginScreen, LoginAccount, RegistrationDialog } from "login.slint";
 import { LocalModpackInstall, ModpackLocalAdvanceOption, LocalPlay, CandidateRow, OptionDraft } from "packs.slint";
 import { GlassSurface } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
@@ -36,7 +36,7 @@ import { WardrobeScreen, WardrobeItem } from "wardrobe.slint";
 import { ModpackPlaza, ModpackDetails, ModpackUploaders, PlazaCard, PlazaFilters, PlazaPack, PlazaVersion, PlazaEdit, PlazaEditDialogs, ModEditRow, PlazaChoice, PlazaUploader } from "plaza.slint";
 import { ModTile } from "components/mod_grid.slint";
 import { Rooms, RoomDetails, RoomForm, RoomDialogs, RoomInfo, RoomMember, RoomMenuEntry, RoomFriend, RoomFormView, RoomRule, RoomWorld } from "rooms.slint";
-import { Account, AccountForm, PlayerInfoPage, AccountDialogs } from "account.slint";
+import { Account, RegistrationForm, ResetPasswordForm, PlayerInfoPage, AccountDialogs } from "account.slint";
 import { Inbox, MailRow, MailPage, MailDialogs } from "mail.slint";
 import { Settings, SettingsPage, SettingsDialogs } from "settings.slint";
 import { RoomPages, RoomBackend, RoomWorldPage, RoomRollbackPage, RoomModsPage, RoomPageDialogs, RollbackRow, RoomModRow, GithubAssetRow } from "room_pages.slint";
@@ -56,6 +56,7 @@ component MenuTileGrid inherits TileGrid {
 
 export component AppWindow inherits Window {
     in property <string> login-version;
+    in property <string> login-update-status;
     in property <bool> login-visible;
     in property <bool> login-busy;
     in-out property <string> login-account;
@@ -376,8 +377,8 @@ export component AppWindow inherits Window {
     property <length> room-grid-space: self.height - root.room-grid-top - 86px;
     private property <length> ai-link-center: min(root.height * 0.89, root.height - root.parade-height - 14px);
     private property <length> shortcut-bottom: root.mcp-connected ? root.height - 56px : root.ai-link-center - 18px;
-    // Read each frame by the parade renderer: the players show on the host tab and the login screen only.
-    out property <bool> parade-visible: (home-page.visible && root.tab-position < 1) || root.login-visible;
+    // Read each frame by the parade renderer: keep the login and registration cards clear.
+    out property <bool> parade-visible: (home-page.visible && root.tab-position < 1) || (root.login-visible && Account.page == 3);
     // Read each tick: the 多人房间 grid on screen, so src/app.rs asks /host/my again (src/hosts.rs MineRefresh).
     out property <bool> host-tab-shown: root.home-active && root.selected == 0 && !root.loading && root.error == "";
     private property <length> shortcut-size: 48px;
@@ -409,14 +410,16 @@ export component AppWindow inherits Window {
     private property <int> room-screen: Rooms.screen * 10 + RoomPages.screen;
     changed room-screen => { if !root.modal-open {shell-focus.focus();} }
     // Room dialogs focus their own fields; Escape then reaches shell-focus, which dismisses them.
-    changed modal-open => { Hint.clear(); if root.pack-menu || root.pack-delete {} else if root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible && Account.page == 0 {login-view.focus-account();} else {shell-focus.focus();} }
+    changed modal-open => { Hint.clear(); if root.pack-menu || root.pack-delete || root.login-register {} else if root.modal-open && !root.share-open && !root.upload-guide && !Rooms.modal && !RoomPages.modal && !SaveImport.modal && !Account.modal && !Inbox.modal && !Settings.modal && !Content.modal && !PlazaEdit.modal && !Worlds.modal && !Closet.modal {dialog.focus-dialog();} else if root.login-visible { if Account.page == 0 { login-view.focus-account(); } } else {shell-focus.focus();} }
     changed logical-width => {root.scroll-changed();}
     changed logical-height => {root.scroll-changed();}
     forward-focus: shell-focus;
     window-content := Rectangle {
         x: 0px; y: 0px; width: root.width; height: root.height;
         border-radius: root.window-maximized ? 0px : 24px;
-        background: Theme.backdrop;
+        background: root.login-visible && Account.page != 3
+            ? @linear-gradient(145deg, #e8ecde, Theme.backdrop 47%, #f5ebd9)
+            : Theme.backdrop;
         clip: true;
     shell-focus := FocusScope { x: 0px; y: 0px; width: root.width; height: root.height;
         key-pressed(e) => {
@@ -432,7 +435,7 @@ export component AppWindow inherits Window {
         }
     if root.parade-visible: Image { x: root.login-visible ? 0px : home-page.x - root.tab-position * root.width; opacity: root.login-visible ? 1 : home-page.opacity * (1 - root.tab-position); y: parent.height - root.parade-height; width: parent.width; height: root.parade-height; source: root.parade-revision >= 0 ? root.parade : root.parade; image-fit: fill; }
     title-bar := TitleBar { y: 0px; width: parent.width; player-name: root.player-name; head: root.player-head; account => {if !root.login-visible {root.account-menu = !root.account-menu;}} action(a) => {root.window-action(a);} can-back: root.can-back; host-list-visible: root.host-list-visible; gallery-enabled: root.gallery-enabled; navigate(s) => {root.navigate(s);}
-        home: root.home-active; tabs-enabled: menu.enabled; window-radius: window-content.border-radius;
+        home: root.home-active; show-brand: !root.login-visible; tabs-enabled: menu.enabled; window-radius: window-content.border-radius;
         selected: root.selected; tab-position: root.tab-position;
         select-tab(t) => { root.select-tab(t); }
         mcp-state: root.mcp-state;
@@ -596,15 +599,20 @@ export component AppWindow inherits Window {
     if root.tab-position > 0 && root.tab-position < 1: TouchArea {}
     }
     login-view := LoginScreen { visible: root.login-visible && Account.page == 0; enabled: !root.modal-open;
-        x: (root.width - self.width) / 2; y: 40px + (root.height - 40px - self.height) / 2;
-        width: min(480px, root.width - 32px); height: min(520px, root.height - 72px);
-        version: root.login-version;
+        x: 0px; y: 40px; width: root.width; height: root.height - 40px;
+        version: root.login-version; update-status: root.login-update-status;
         account <=> root.login-account; password <=> root.login-password; saved-id <=> root.login-saved-id;
         history <=> root.login-history; busy: root.login-busy; accounts: root.login-accounts;
         submit => {root.login-submit();} select(id) => {root.login-select(id);} remove(id) => {root.login-remove(id);}
         register => {root.login-register = true;} forgot => {Account.action("open-reset", "");}
     }
-    account-form := AccountForm { visible: root.login-visible && Account.page != 0; enabled: !root.modal-open;
+    if root.login-visible && (Account.page == 1 || Account.page == 2): RegistrationForm {
+        enabled: !root.modal-open;
+        x: (root.width - self.width) / 2; y: 40px + (root.height - 40px - self.height) / 2;
+        width: 448px; height: 488px;
+    }
+    if root.login-visible && Account.page == 3: ResetPasswordForm {
+        enabled: !root.modal-open;
         x: (root.width - self.width) / 2; y: 40px + (root.height - 40px - self.height) / 2;
         width: min(560px, root.width - 32px); height: min(640px, root.height - 72px);
     }
@@ -860,7 +868,7 @@ export component AppWindow inherits Window {
             else { root.game-confirm-id = id; root.game-confirm-title = title; root.game-confirm = kind; }
         }
     }
-    if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
+    if root.modal-open && !(Rooms.menu-open && !Rooms.dialog): Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: root.login-register ? #15161560 : #0009; TouchArea { clicked => {if root.pack-menu {root.pack-menu = false;}} } }
     dialog := SharedDialog {
         width: min(480px, root.width - 48px);
         x: (parent.width - self.width) / 2;
@@ -918,15 +926,10 @@ export component AppWindow inherits Window {
         }
         copy-request => { mcp-clip.text = root.task-request != "" ? root.task-request : root.upload-guide-request; mcp-clip.select-all(); mcp-clip.copy(); mcp-clip.clear-selection(); root.mcp-copied(); }
     }
-    if root.login-register: Rectangle { x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; width: min(560px, root.width - 48px); height: 192px; border-radius: 24px; background: #f7faf0ff;
-        VerticalLayout { padding: 24px; spacing: 16px;
-            Text { text: "请选择注册方式"; font-size: 22px; color: Theme.ink; }
-            HorizontalLayout { spacing: 8px;
-                GlassButton { label: "用微软MC正版号注册"; filled: true; clicked => {root.login-register = false; Account.action("open-register", "msa");} }
-                GlassButton { label: "用QQ邮箱注册"; clicked => {root.login-register = false; Account.action("open-register", "qq");} }
-            }
-            GlassButton { label: "取消"; clicked => {root.login-register = false;} }
-        }
+    if root.login-register: RegistrationDialog {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        dismiss => { root.login-register = false; }
+        choose(method) => { root.login-register = false; Account.action("open-register", method); }
     }
     if root.share-open: ShareDialog {
         x: (root.width - self.width) / 2;

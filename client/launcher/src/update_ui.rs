@@ -10,6 +10,18 @@ use std::time::Duration;
 const TASK_TITLE: &str = "更新启动器";
 const TASK_KEY: &str = "launcher-update";
 
+fn login_status(state: &State) -> &'static str {
+    match state {
+        State::Idle | State::Unverified => "",
+        State::Checking => "正在检查更新…",
+        State::UpToDate => "已是最新",
+        State::Downloading { .. } => "正在更新…",
+        State::Updated { restart: true, .. } => "重启后生效",
+        State::Updated { restart: false, .. } => "已更新",
+        State::Failed(_) => "更新失败",
+    }
+}
+
 /// Keeps the polling timer alive.
 pub struct UpdateUi {
     _timer: slint::Timer,
@@ -39,9 +51,11 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
         if waiting.get() && busy() {
             return;
         }
-        match status.get() {
+        let state = status.get();
+        ui.set_login_update_status(login_status(&state).into());
+        match state {
             State::Idle | State::Checking => {}
-            State::UpToDate => settled.set(true),
+            State::Unverified | State::UpToDate => settled.set(true),
             State::Downloading { version, done, total } => {
                 let mut task = task.borrow_mut();
                 if task.is_none() {
@@ -73,7 +87,7 @@ pub fn wire(ui: &AppWindow, status: Status, tasks: crate::tasks::Manager, restar
             }
             State::Failed(message) => {
                 settled.set(true);
-                // A failed check before any download (offline, no release) stays in the log only.
+                // Show only a short status on the login screen. Keep details in the log or task.
                 if let Some(task) = task.borrow_mut().take() {
                     task.complete(Err(anyhow::anyhow!(message)));
                 }
@@ -125,7 +139,18 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Texts, download_notice};
+    use super::{State, Texts, download_notice, login_status};
+
+    #[test]
+    fn login_shows_only_verified_update_results() {
+        assert_eq!(login_status(&crate::update::Status::disabled().get()), "");
+        assert_eq!(login_status(&State::Checking), "正在检查更新…");
+        assert_eq!(login_status(&State::UpToDate), "已是最新");
+        assert_eq!(login_status(&State::Downloading { version: "6.8.1".into(), done: 1, total: 2 }), "正在更新…");
+        assert_eq!(login_status(&State::Updated { version: "6.8.1".into(), restart: true }), "重启后生效");
+        assert_eq!(login_status(&State::Updated { version: "6.8.1".into(), restart: false }), "已更新");
+        assert_eq!(login_status(&State::Failed("internal error".into())), "更新失败");
+    }
 
     #[test]
     fn only_filling_the_running_version_shows_a_notice() {

@@ -1,0 +1,130 @@
+import { Theme } from "../theme.slint";
+import { Spinner } from "spinner.slint";
+
+export component LoginCard inherits Rectangle {
+    border-radius: 24px; background: #fffdf9; border-width: 1px; border-color: #e5e0d5;
+    drop-shadow-blur: 24px; drop-shadow-offset-y: 14px; drop-shadow-color: #493c2414;
+    @children
+}
+
+export component LoginAction inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    out property <bool> hovered: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    out property <bool> focused: focus.has-focus;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: focus;
+    border-color: Theme.accent;
+    border-width: root.focused ? 2px : 0px;
+    background: root.pressed ? #446c4920 : root.hovered ? #446c4910 : transparent;
+    @children
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Space || e.text == Key.Return { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component LoginField inherits Rectangle {
+    in property <bool> enabled;
+    in property <bool> password;
+    in property <bool> confirm;
+    in property <bool> show-history;
+    in property <bool> qq;
+    in property <string> placeholder;
+    in property <bool> saved;
+    in property <bool> expanded;
+    in-out property <string> text;
+    private property <bool> reveal;
+    callback edited();
+    callback accepted();
+    callback history();
+    forward-focus: edit;
+    preferred-height: 46px; border-radius: 12px;
+    if edit.has-focus: Rectangle {
+        x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
+        border-radius: 15px; border-width: 3px; border-color: #446c491c;
+    }
+    background: edit.has-focus ? #fffefa : #f6f3eb;
+    border-width: edit.has-focus ? 1.5px : 1px; border-color: edit.has-focus || root.expanded ? Theme.accent : #ddd8cc;
+    changed saved => { root.reveal = false; }
+    changed enabled => { if !root.enabled { root.reveal = false; } }
+    changed text => { if root.text == "" { root.reveal = false; } }
+
+    Path {
+        x: 15px; width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+        stroke: #7b8680; stroke-width: 1.3px; stroke-line-cap: round;
+        commands: root.qq ? "M4 4 H20 Q22 4 22 6 V18 Q22 20 20 20 H4 Q2 20 2 18 V6 Q2 4 4 4 Z M2 7 L11 12 Q12 13 13 12 L22 7"
+            : root.confirm ? "M12 2 L20 5 V11 Q20 18 12 22 Q4 18 4 11 V5 Z M9 11 L11 13 L15 9"
+            : root.password
+            ? "M5 11 H19 Q21 11 21 13 V20 Q21 22 19 22 H5 Q3 22 3 20 V13 Q3 11 5 11 Z M7 11 V7 A5 5 0 0 1 17 7 V11"
+            : "M8 7 A4 4 0 1 1 16 7 A4 4 0 1 1 8 7 Z M5 21 V19 Q5 15 9 15 H15 Q19 15 19 19 V21";
+    }
+    edit := TextInput {
+        x: 43px; width: parent.width - self.x - (root.qq ? 88px : root.show-history || root.password ? 50px : 16px); height: parent.height;
+        single-line: true; vertical-alignment: center;
+        font-size: 15px; color: Theme.ink; enabled: root.enabled;
+        accessible-label: root.placeholder;
+        input-type: root.password && !root.reveal ? InputType.password : InputType.text;
+        text <=> root.text;
+        accepted => { root.accepted(); }
+        edited => { root.edited(); }
+    }
+    if root.text == "" && !root.saved: Text {
+        x: edit.x; text: root.placeholder; font-size: 14px; color: #8d978f;
+    }
+    // A saved login has an ID only. Never copy a stored password into the editor.
+    if root.saved && root.text == "": HorizontalLayout {
+        x: edit.x; height: 22px; spacing: 12px; alignment: start;
+        HorizontalLayout { spacing: 6px;
+            for i in 8: Rectangle { width: 3.5px; height: 3.5px; cross-axis-self-alignment: center; border-radius: 2px; background: Theme.ink; }
+        }
+        Rectangle { width: 50px; border-radius: 11px; background: #edf4ed;
+            Text { text: "已保存"; color: Theme.accent; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    if root.qq: Rectangle {
+        x: parent.width - 78px; height: 20px; width: 1px; background: #e0dbd0;
+        Text { x: 10px; text: "@qq.com"; font-family: "JetBrains Mono"; font-size: 12px; color: #78827c; }
+    }
+    if root.show-history || root.password: LoginAction {
+        x: parent.width - 45px; width: 30px; height: 30px; border-radius: 8px;
+        enabled: root.enabled && !root.saved;
+        label: !root.password ? "历史账号" : root.reveal ? "隐藏密码" : "显示密码";
+        background: self.pressed || root.expanded ? #e0e5db : self.hovered || !root.password ? #edece4 : transparent;
+        clicked => { if root.password { root.reveal = !root.reveal; } else { root.history(); } }
+        Path {
+            width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24;
+            stroke: #69756e; stroke-width: 1.4px; stroke-line-cap: round;
+            commands: !root.password ? (root.expanded ? "M6 15 L12 9 L18 15" : "M6 9 L12 15 L18 9")
+                : "M1 12 C5 2 19 2 23 12 C19 22 5 22 1 12 Z M9 12 A3 3 0 1 1 15 12 A3 3 0 1 1 9 12 Z";
+        }
+        if root.reveal: Path { width: 14px; height: 14px; stroke: #69756e; stroke-width: 1.5px; commands: "M0 0 L14 14"; }
+    }
+}
+
+export component LoginPrimaryButton inherits LoginAction {
+    in property <bool> busy;
+    in property <bool> login-icon;
+    height: 46px; border-radius: 12px;
+    background: self.pressed ? #36593b : self.hovered ? #507d55 : @linear-gradient(180deg, #48724e, Theme.accent);
+    border-width: self.focused ? 2px : 1px; border-color: self.focused ? Theme.ink : #395e3f;
+    drop-shadow-blur: 12px; drop-shadow-offset-y: 5px; drop-shadow-color: #25452a28;
+    HorizontalLayout { alignment: center; spacing: 8px;
+        if root.busy: Spinner { size: 16px; ink: white; cross-axis-self-alignment: center; }
+        if !root.busy && root.login-icon: Path {
+            width: 16px; height: 16px; cross-axis-self-alignment: center;
+            viewbox-width: 24; viewbox-height: 24; stroke: white; stroke-width: 1.5px; stroke-line-cap: round;
+            commands: "M14 2 H20 Q22 2 22 4 V20 Q22 22 20 22 H14 M2 12 H15 M9 6 L15 12 L9 18";
+        }
+        Text { text: root.label; color: white; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+    }
+}

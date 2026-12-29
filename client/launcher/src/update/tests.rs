@@ -458,7 +458,7 @@ async fn a_launcher_that_fails_its_self_check_is_kept_out_and_its_release_skippe
     let never = |_: &std::path::Path, _: &plan::Plan| -> anyhow::Result<()> { panic!("6.8.1 is skipped") };
     let status = super::Status::default();
     super::install_latest(&install, PLATFORM_WINDOWS_X64, &mock.server(), &status, &never).await.unwrap();
-    assert_eq!(status.get(), super::State::UpToDate);
+    assert_eq!(status.get(), super::State::Unverified);
     assert_eq!(mock.requests(), ["/update2/windows-x64/latest"]);
     // A fixed release has a new version and installs.
     mock.publish("6.8.2", &release(3), &[]);

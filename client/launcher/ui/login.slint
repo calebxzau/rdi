@@ -1,11 +1,13 @@
-import { GlassSurface } from "components/surfaces.slint";
-import { TextField, PasswordField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
+import { LoginAction, LoginCard, LoginField, LoginPrimaryButton } from "components/login_controls.slint";
 import { Theme } from "theme.slint";
 import { ListView } from "std-widgets.slint";
+
 export struct LoginAccount { id: string, label: string }
-export component LoginScreen inherits GlassSurface {
+
+export component LoginScreen inherits Rectangle {
     in property <string> version;
+    in property <string> update-status;
     in property <bool> busy;
     in property <bool> enabled: true;
     in property <[LoginAccount]> accounts;
@@ -18,48 +20,153 @@ export component LoginScreen inherits GlassSurface {
     callback remove(string);
     callback register();
     callback forgot();
-    tint: #ffffffb0;
+    private property <bool> active: root.enabled && !root.busy;
     public function focus-account() { account-field.focus(); }
-    VerticalLayout { padding: 18px; spacing: 12px;
-        Rectangle { vertical-stretch: 1; }
-        Text { text: "RDi"; font-size: 24px; font-weight: 700; horizontal-alignment: center; color: Theme.ink; }
-        Rectangle { height: 8px; }
-        HorizontalLayout { alignment: center;
-            VerticalLayout { width: parent.width * 0.82; spacing: 12px;
-                account-box := Rectangle { height: account-field.height;
-                    account-field := TextField { x: 0px; y: 0px; width: parent.width; reserve-error: false; enabled: root.enabled && !root.busy; hint: "RDID/QQ号"; trailing-space: 40px;
-                        text <=> root.account; accepted => {root.submit();} edited(value) => {root.saved-id = "";}
-                    }
-                    CircleIconButton { x: parent.width - 44px; y: (parent.height - self.height) / 2; glyph: "\u{f0d7}"; accessible-label: "历史账号"; enabled: root.enabled && !root.busy; clicked => {root.history = !root.history;} }
-                }
-                PasswordField { enabled: root.enabled && !root.busy; label: ""; reserve-error: false; hint: root.saved-id != "" ? "••••••••（已保存）" : "密码";
-                    text <=> root.password; accepted => {root.submit();} edited(value) => {root.saved-id = "";}
-                }
-                HorizontalLayout { alignment: center; spacing: 8px;
-                    CircleIconButton { width: 80px; label: root.busy ? "登录中.." : "登录"; glyph: "\u{f090}"; filled: true; busy: root.busy; clicked => {root.history = false; root.submit();} }
-                    CircleIconButton { width: 80px; filled: true; label: "注册"; glyph: "\u{f234}"; enabled: root.enabled && !root.busy; clicked => {root.history = false; root.register();} }
-                }
-                HorizontalLayout { alignment: center;
-                    CircleIconButton { width: 112px; filled: true; label: "忘记密码"; glyph: "\u{f084}"; enabled: root.enabled && !root.busy; clicked => {root.forgot();} }
-                }
+    function login() { if root.active { root.history = false; root.submit(); } }
+    changed active => { if !root.active { root.history = false; } }
+
+    card := LoginCard {
+        width: 418px; height: 480px; y: (root.height - self.height - 44px) / 2;
+        Rectangle {
+            y: 41px; background: #fffdf9; width: 60px; height: 60px; border-radius: 15px;
+            drop-shadow-blur: 12px; drop-shadow-offset-y: 6px; drop-shadow-color: #30271729;
+            Rectangle { border-radius: 15px; clip: true;
+                Image { width: 100%; height: 100%; source: @image-url("../assets/icon.png"); }
             }
         }
-        Rectangle { vertical-stretch: 1; }
-        Text { text: "v" + root.version; font-size: 12px; horizontal-alignment: center; color: Theme.ink; }
+        Text { y: 110px; height: 38px; text: "RDi"; color: Theme.ink; font-size: 26px; font-weight: 700; vertical-alignment: center; }
+        Text { y: 148px; height: 20px; text: "和朋友一起探索方块世界"; color: #77817b; font-size: 13px; vertical-alignment: center; }
+        account-field := LoginField {
+            y: 196px; height: 46px; placeholder: "RDID/QQ号"; show-history: true; width: parent.width - 74px; enabled: root.active;
+            text <=> root.account; expanded: root.history;
+            accepted => { root.login(); } edited => { root.saved-id = ""; }
+            history => { root.history = !root.history; }
+        }
+        LoginField {
+            y: 254px; height: 46px; placeholder: "密码"; width: account-field.width; enabled: root.active;
+            password: true; saved: root.saved-id != ""; text <=> root.password;
+            accepted => { root.login(); } edited => { root.saved-id = ""; }
+        }
+        LoginAction {
+            x: account-field.x + account-field.width - self.width; y: 300px;
+            width: 76px; height: 32px; border-radius: 8px;
+            enabled: root.active; label: "忘记密码？"; clicked => { root.forgot(); }
+            Text { text: parent.label; font-size: 12px; color: parent.hovered ? Theme.accent : #68746d; }
+        }
+        LoginPrimaryButton {
+            y: 345px; width: account-field.width; login-icon: true;
+            enabled: root.active; busy: root.busy; label: root.busy ? "登录中…" : "登录";
+            clicked => { root.login(); }
+        }
+        LoginAction {
+            y: 401px; width: account-field.width; height: 44px; border-radius: 12px;
+            enabled: root.active; label: "注册新账号";
+            background: self.pressed ? #eeeae2 : self.hovered ? #faf8f3 : white;
+            border-width: 1px; border-color: self.focused || self.hovered ? Theme.accent : #ded8cb;
+            clicked => { root.register(); }
+            Text { text: parent.label; color: Theme.ink; font-size: 15px; }
+        }
     }
-    if root.history: Rectangle { x: 0px; y: 0px; width: root.width; height: root.height;
-        TouchArea { clicked => {root.history = false;} }
-        // Anchor below the account field like Compose's DropdownMenu instead of spanning and covering the password field.
-        Rectangle { x: account-box.absolute-position.x - root.absolute-position.x; y: account-box.absolute-position.y - root.absolute-position.y + account-box.height + 4px;
-            width: min(account-box.width, 280px); height: min(220px, max(44px, root.accounts.length * 44px)); background: #f0f5eaff; border-radius: 12px; border-width: 1px; border-color: #c4c8bc;
-            if root.accounts.length == 0: GlassButton { height: 44px; width: parent.width; label: "暂无历史账号"; clicked => {root.history = false;} }
+    HorizontalLayout {
+        y: card.y + card.height + 16px; height: 24px; alignment: center; spacing: 10px;
+        Text { text: root.version == "" ? "" : "v" + root.version; font-family: "JetBrains Mono"; color: #929d95; font-size: 14px; vertical-alignment: center; }
+        if root.update-status != "": Text { text: root.update-status; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
+    }
+    if root.history: Rectangle {
+        TouchArea { clicked => { root.history = false; } }
+        Rectangle {
+            x: card.x + account-field.x; y: card.y + account-field.y + account-field.height + 4px;
+            width: account-field.width; height: min(220px, max(44px, root.accounts.length * 44px));
+            background: #fffdf9; border-radius: 12px; border-width: 1px; border-color: #ddd8cc;
+            drop-shadow-blur: 12px; drop-shadow-offset-y: 5px; drop-shadow-color: #30271720;
+            if root.accounts.length == 0: GlassButton { height: 44px; width: parent.width; label: "暂无历史账号"; clicked => { root.history = false; } }
             ListView { visible: root.accounts.length > 0;
                 for account in root.accounts: HorizontalLayout {
                     height: 44px;
-                    GlassButton { horizontal-stretch: 1; label: account.label; clicked => {root.select(account.id); root.history = false;} }
-                    CircleIconButton { glyph: "\u{f1f8}"; hint: "移除本机账号"; accessible-label: "移除本机账号"; clicked => {root.history = false; root.remove(account.id);} }
+                    GlassButton { horizontal-stretch: 1; label: account.label; clicked => { root.select(account.id); root.history = false; } }
+                    CircleIconButton { glyph: "\u{f1f8}"; hint: "移除本机账号"; accessible-label: "移除本机账号"; clicked => { root.history = false; root.remove(account.id); } }
                 }
             }
+        }
+    }
+}
+
+component RegistrationChoice inherits LoginAction {
+    in property <bool> microsoft;
+    height: 82px; border-radius: 16px;
+    background: self.pressed ? #e4eee5 : self.hovered ? #eef6ee : root.microsoft ? #f6f9f5 : white;
+    border-width: self.focused || self.hovered || root.microsoft ? 1.5px : 1px;
+    border-color: self.focused || self.hovered ? Theme.accent : root.microsoft ? #a6c8aa : #e5dfd3;
+    drop-shadow-offset-y: 4px; drop-shadow-blur: 10px; drop-shadow-color: #3a341612;
+
+    Rectangle {
+        x: 20px; width: 46px; height: 46px; border-radius: 12px;
+        background: root.microsoft ? #e1efe4 : #f2efe7;
+        border-width: 1px; border-color: root.microsoft ? #cfe2d2 : #e8e4da;
+        if root.microsoft: Rectangle {
+            width: 20px; height: 20px;
+            for tint[i] in [#ed572b, #78aa36, #2798da, #ecac1e]: Rectangle {
+                x: mod(i, 2) * 11px; y: floor(i / 2) * 11px;
+                width: 9px; height: 9px; border-radius: 1.5px; background: tint;
+            }
+        }
+        if !root.microsoft: Path {
+            width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
+            stroke: #49564e; stroke-width: 1.8px;
+            commands: "M4 4 H20 Q22 4 22 6 V18 Q22 20 20 20 H4 Q2 20 2 18 V6 Q2 4 4 4 Z M2 7 L11 12 Q12 13 13 12 L22 7";
+        }
+    }
+    title := Text { x: 82px; text: root.label; font-size: 15px; font-weight: 650; color: Theme.ink; }
+    if root.microsoft: Rectangle {
+        x: title.x + title.width + 10px; width: 40px; height: 21px; border-radius: 11px; background: Theme.accent;
+        Text { text: "推荐"; color: white; font-size: 11px; font-weight: 600; }
+    }
+    Path {
+        x: parent.width - 37px; width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24;
+        stroke: root.microsoft || root.hovered ? Theme.accent : #9ba59e; stroke-width: 1.6px; stroke-line-cap: round;
+        commands: "M9 5 L16 12 L9 19";
+    }
+}
+
+export component RegistrationDialog inherits Rectangle {
+    callback choose(string);
+    callback dismiss();
+    width: 480px; height: 304px; border-radius: 24px; background: #fffdf9;
+    drop-shadow-blur: 30px; drop-shadow-offset-y: 16px; drop-shadow-color: #211b1726;
+    accessible-role: groupbox; accessible-label: "选择注册方式";
+    init => { microsoft.focus(); }
+    FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.dismiss(); return accept; }
+            if e.text == Key.Tab {
+                if microsoft.focused { if e.modifiers.shift { close.focus(); } else { qq.focus(); } }
+                else if qq.focused { if e.modifiers.shift { microsoft.focus(); } else { close.focus(); } }
+                else if e.modifiers.shift { qq.focus(); } else { microsoft.focus(); }
+                return accept;
+            }
+            return reject;
+        }
+        Text { x: 30px; y: 25px; height: 36px; vertical-alignment: center; text: "选择注册方式"; font-size: 20px; font-weight: 650; color: Theme.ink; }
+        close := LoginAction {
+            x: parent.width - 64px; y: 25px; width: 34px; height: 34px; border-radius: 17px;
+            background: self.hovered ? #e5e1d7 : #f2efe7;
+            border-width: 1px; border-color: self.focused ? Theme.accent : #e8e4da;
+            label: "关闭"; clicked => { root.dismiss(); }
+            Path { width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24;
+                stroke: #49564e; stroke-width: 1.5px; stroke-line-cap: round; commands: "M6 6 L18 18 M6 18 L18 6"; }
+        }
+        microsoft := RegistrationChoice {
+            y: 76px; width: parent.width - 60px; microsoft: true;
+            label: "微软MC账号"; clicked => { root.choose("msa"); }
+        }
+        qq := RegistrationChoice {
+            y: 170px; width: microsoft.width; label: "QQ邮箱"; clicked => { root.choose("qq"); }
+        }
+        HorizontalLayout { y: 268px; height: 18px; alignment: center; spacing: 7px;
+            Path { width: 14px; height: 14px; cross-axis-self-alignment: center; viewbox-width: 24; viewbox-height: 24;
+                stroke: #87918a; stroke-width: 1.2px; stroke-line-cap: round;
+                commands: "M2 12 A10 10 0 1 1 22 12 A10 10 0 1 1 2 12 Z M12 11 V16 M12 7 V7.5"; }
+            Text { text: "QQ邮箱注册后，也可随时绑定微软账号"; font-size: 12px; color: #808982; vertical-alignment: center; }
         }
     }
 }

@@ -78,6 +78,7 @@ impl LoginUi {
     ) -> Rc<RefCell<Self>> {
         let (tx, rx) = mpsc::channel();
         let model = Rc::new(VecModel::default());
+        ui.set_login_version(env!("RDI_APP_VERSION").into());
         ui.set_login_accounts(ModelRc::from(model.clone()));
         let state = Rc::new(RefCell::new(Self {
             ui: ui.as_weak(),
@@ -242,7 +243,6 @@ impl LoginUi {
             ui.set_login_busy(false);
             match event {
                 Event::Ready(Ok(accounts)) => {
-                    ui.set_login_version(env!("RDI_APP_VERSION").into());
                     self.model.set_vec(
                         accounts
                             .accounts
