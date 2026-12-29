@@ -1,13 +1,21 @@
 package ipcprobe;
 
+import io.netty.channel.ChannelFuture;
+import io.netty.util.NetUtil;
+import java.lang.ref.WeakReference;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.client.server.LanServerPinger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
-import java.util.UUID;
+import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -35,6 +43,49 @@ public class WorldProbe {
     private static UUID markedGuest;
     private static long guestJoinedAt;
     private static boolean guestVerified;
+    private static WeakReference<IntegratedServer> checked = new WeakReference<>(null);
+
+    public static boolean checkingLan() {
+        return checkingLan;
+    }
+
+    private static void verifyPublication(IntegratedServer server, boolean lan) {
+        if (!Boolean.getBoolean("probe.verifyPublication") || server == null || !server.isPublished()
+                || checked.get() == server) return;
+        checked = new WeakReference<>(server);
+        try {
+            // NoLanBroadcast suppresses real broadcasts, so check the constructor's effect directly.
+            var pinger = java.util.Arrays.stream(IntegratedServer.class.getDeclaredFields())
+                .filter(field -> field.getType() == LanServerPinger.class).findFirst().orElseThrow();
+            pinger.setAccessible(true);
+            if ((pinger.get(server) != null) != lan) throw new IllegalStateException("Unexpected LAN pinger");
+            if (lan) {
+                report("lan-listener", "wildcard requested, pinger created, test isolated");
+                return;
+            }
+            // Check Netty's bound socket, not just the arguments passed to Minecraft.
+            var expected = new InetSocketAddress(NetUtil.LOCALHOST4, server.getPort());
+            int listeners = 0;
+            for (var field : ServerConnectionListener.class.getDeclaredFields()) {
+                if (field.getType() != List.class) continue;
+                field.setAccessible(true);
+                var list = (List<?>) field.get(server.getConnection());
+                synchronized (list) {
+                    for (var entry : list) {
+                        if (entry instanceof ChannelFuture future
+                                && future.channel().localAddress() instanceof InetSocketAddress bound) {
+                            if (!expected.equals(bound)) throw new IllegalStateException("Unexpected DM bind " + bound);
+                            listeners++;
+                        }
+                    }
+                }
+            }
+            if (listeners != 1) throw new IllegalStateException("Expected one DM listener, got " + listeners);
+            report("dm-listener", expected + " pinger absent");
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            report("failed", error.toString());
+        }
+    }
 
     static void report(String name, String message) {
         try {
@@ -47,6 +98,7 @@ public class WorldProbe {
 
     public static void onTick() throws java.io.IOException {
         var mc = Minecraft.getInstance();
+        if (!checkingLan) verifyPublication(mc.getSingleplayerServer(), false);
         RecoveryProbe.tick(mc);
         if ("rust-esc".equals(System.getProperty("probe.case")) && !HOST && mc.screen != null
                 && mc.screen.getClass().getSimpleName().equals("DmRecoveryScreen")
@@ -102,6 +154,7 @@ public class WorldProbe {
                 report("failed", "unexpected singleplayer or LAN player limit");
                 return;
             }
+            verifyPublication(server, true);
             report("lan-limit", "8 before and after LAN publication");
             mc.level.disconnect();
             ProbePlatform.leave(mc);

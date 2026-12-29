@@ -23,6 +23,7 @@
     "mDmLevel",
     "mDmPlayer",
     "mDmPlayerLimit",
+    "mDmPublishServer",
     "mDmRegionFileStorage",
     "mDmReplace",
     "mDmSavedData",

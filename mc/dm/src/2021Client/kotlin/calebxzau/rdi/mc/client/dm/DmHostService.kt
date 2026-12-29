@@ -3,6 +3,7 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.dm.DmBridge
 import calebxzau.rdi.mc.client.dm.v3.Version
 import com.google.gson.JsonParser
+import io.netty.util.NetUtil
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import net.minecraft.ChatFormatting
@@ -12,9 +13,9 @@ import net.minecraft.client.gui.screens.TitleScreen
 import net.minecraft.client.server.IntegratedServer
 import net.minecraft.network.chat.Component
 import net.minecraft.network.chat.MutableComponent
-import net.minecraft.util.HttpUtil
 import net.minecraft.world.level.storage.LevelResource
 import org.slf4j.LoggerFactory
+import java.net.ServerSocket
 import java.util.Collections
 import java.util.UUID
 import java.util.WeakHashMap
@@ -29,7 +30,7 @@ object DmHostService {
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
     @Volatile
     private var active: Hosting? = null
-    // A published LAN socket can still accept logins while the integrated server is saving and stopping.
+    // A published socket can still accept logins while the integrated server is saving and stopping.
     private val retiredRooms = Collections.synchronizedMap(WeakHashMap<IntegratedServer, UUID>())
 
     enum class State { Connecting, Retrying, Connected }
@@ -86,7 +87,7 @@ object DmHostService {
         val server = minecraft.getSingleplayerServer()
             ?: return Result.failure(IllegalStateException("找不到当前单人世界服务器"))
         if (retiredRooms.containsKey(server)) return Result.failure(IllegalStateException("请重新打开房间"))
-        if (DmGame.requiresLauncher && server.isPublished) {
+        if (server.isPublished) {
             return Result.failure(IllegalStateException("请先关闭局域网世界，再重新打开房间"))
         }
         val cache = DmWorldCache(minecraft.gameDirectory.toPath(), hostId, config, minecraft.dmAccountId())
@@ -180,10 +181,10 @@ object DmHostService {
             info.serverTimeSeconds?.let(DmJoinGate::syncClock)
             val server = hosting.owner
             // A LAN publication can race with the room and fingerprint checks above.
-            check(!DmGame.requiresLauncher || !server.isPublished) { "请先关闭局域网世界，再重新打开房间" }
-            if (!server.isPublished) {
-                check(server.publishServer(null, false, HttpUtil.getAvailablePort())) { "无法开放单人世界" }
-            }
+            check(!server.isPublished) { "请先关闭局域网世界，再重新打开房间" }
+            // Vanilla probes a wildcard socket. Use the same IPv4 loopback as the DM tunnel.
+            val port = ServerSocket(0, 1, NetUtil.LOCALHOST4).use { it.localPort }
+            check(server.publishServer(null, false, port)) { "无法开放单人世界" }
             startTunnel(minecraft, hosting, endpoint)
         }
     }

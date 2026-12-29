@@ -87,3 +87,12 @@ Q2下每隔4秒启动下一位访客。房主检查8名访客都在场，用额�
 另用NeoForge、`launcher`和`--capture`运行Kotlin写入，再按[冻结批次说明](tools/live/README.md#冻结批次与rust独立写入)启用`RDI_DM_COMPARE_BYTES=1`。大包使用同文档的`payload_http.py`与`payload.rs`。计时和内核实验见[弱网工具](tools/qos/README.md)，合成对照在该目录执行`python3 -B upload.py Q3 --fifo-mib 1 --short`。
 
 Windows游戏实验模拟TCP字节流，Linux内核丢包实验运行Rust测试程序。两者没有合并为Windows内核丢包测试。实机结束后检查本轮临时数据库及测试进程，均已退出。真实SakuraFrp转发、运营商晚高峰、共享出口的多房同时重连和公网恢复时间留待独立验证。
+
+## DM监听与普通局域网对照
+
+2026-12-29在`71fa31ef`加回环监听改动上验证。按上面的实机步骤设置`RDI_DM_LIVE_VERIFY_PUBLICATION=1`，使用启动器隧道。此时`LocalBind`遇到非回环的DM监听请求会直接报错，原样传递正确的地址。`WorldProbe`检查每次发布后Netty实际绑定的地址、端口和局域网广播对象。
+
+- `rust-title`使用Q0和`RDI_DM_LIVE_MANUAL_REJOIN=1`。普通局域网测试保留通配地址请求、广播对象和8人上限，测试工具在实际绑定前改为回环并阻止组播。随后建房、回标题和重开都检查DM监听。
+- `rust-takeover`使用Q2并清除`RDI_DM_LIVE_MANUAL_REJOIN`。访客经网关加入，在线超过75秒后接管。检查`host/dm-listener`、`guest/dm-listener`和`receipts.txt`。
+
+1.20.1 Forge、1.20.1 Fabric和1.21.1 NeoForge均通过两项测试。原房主和接管者都只有一个绑定到`127.0.0.1`的游戏TCP监听，未创建`LanServerPinger`，退出存档均已确认。测试机的Windows防火墙已关闭，未验证授权弹窗。

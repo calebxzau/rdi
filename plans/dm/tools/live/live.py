@@ -305,6 +305,8 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
     if role == "host" and (root / "classes/ipcprobe/mixin/InspectProbe.class").is_file():
         jvm.insert(-1, "-Dprobe.inspect=true")
     case = os.environ.get("RDI_DM_LIVE_CASE")
+    if os.environ.get("RDI_DM_LIVE_VERIFY_PUBLICATION") == "1":
+        jvm.insert(-1, "-Dprobe.verifyPublication=true")
     if os.environ.get("RDI_DM_LIVE_IDLE") == "1" and role in ("guest", "host"):
         require(case in ("rotation", "rust-rotation") and os.environ.get("RDI_DM_LIVE_ROUNDS") == "1",
                 "idle probe requires a single rotation")
@@ -802,6 +804,12 @@ port={gateway}
                 failure = root / role / "failed"
                 if failure.exists():
                     raise RuntimeError(f"{role} probe failed: " + failure.read_text(encoding="utf-8"))
+            if os.environ.get("RDI_DM_LIVE_VERIFY_PUBLICATION") == "1":
+                require((root / "host/dm-listener").is_file(), "missing DM publication check")
+                if os.environ.get("RDI_DM_LIVE_MANUAL_REJOIN") == "1":
+                    require((root / "host/lan-listener").is_file(), "missing ordinary LAN check")
+                if case == "rust-takeover":
+                    require((root / "guest/dm-listener").is_file(), "missing new host publication check")
             sequence, upload, manifest = receipt.split("|")
             interrupted = case in ("force", "rust-force", "rust-esc", "rust-fault-timeout", "payload")
             if case in ("rust-force", "rust-fault-timeout") and os.environ.get("RDI_DM_LIVE_RECOVERY") and not recovery_fault:
