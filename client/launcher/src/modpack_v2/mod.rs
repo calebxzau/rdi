@@ -108,7 +108,7 @@ pub(crate) async fn publish(
     cancel: &Cancellation,
 ) -> Result<Receipt> {
     cancel.check()?;
-    request.check(i64::MAX as u64)?;
+    request.check_for_player(i64::MAX as u64, api.is_dav())?;
     let pre = request.preflight()?;
     let missing = match post::<PreflightResult>(api, "/modpacks/preflight", &pre).await? {
         PreflightResult::Submitted { receipt } => {

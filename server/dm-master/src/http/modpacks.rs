@@ -141,7 +141,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
 }
 
 type ApiResult = Result<HttpResponse, ApiError>;
-struct ApiError(String);
+pub(super) struct ApiError(String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> HttpResponse {
         error(self.0)
@@ -338,8 +338,13 @@ async fn prepare(
     }
 }
 
-fn publication(p: wire::Publish) -> Result<db::Publication, ApiError> {
-    p.check(i64::MAX as u64).map_err(invalid)?;
+pub(super) fn publication(
+    p: wire::Publish,
+    player: &TicketPlayer,
+) -> Result<db::Publication, ApiError> {
+    // The verified ticket carries the account name, independent of the upload body.
+    p.check_for_player(i64::MAX as u64, player.name == "davickk")
+        .map_err(invalid)?;
     let digest = sha1(&p.fingerprint().map_err(invalid)?)?;
     let content = p.draft.content;
     let platform = content
@@ -400,10 +405,11 @@ async fn publish(
     Extension(player): Extension<TicketPlayer>,
     SafeJson(p): SafeJson<wire::Publish>,
 ) -> ApiResult {
-    let request = tokio::task::spawn_blocking(move || publication(p))
+    let actor = player.id;
+    let request = tokio::task::spawn_blocking(move || publication(p, &player))
         .await
         .map_err(|_| invalid("整合包校验中断"))??;
-    let r = s.repo.submit(player.id, &request).await?;
+    let r = s.repo.submit(actor, &request).await?;
     s.notify.notify_one();
     ok(as_receipt(r)?)
 }

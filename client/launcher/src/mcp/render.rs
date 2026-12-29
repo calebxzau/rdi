@@ -816,6 +816,7 @@ fn checked(v: &Value) -> String {
     } else {
         let _ = write!(out, "\n{UPLOAD_FLOW}");
     }
+    out.push_str("\nOnly if davickk asks to skip the test, set skip_test=true on modpack_upload_draft_submit for this submission.");
     if let Some(task) = present(&v["reading_task_id"]) {
         let _ = write!(out, "\nNext: task_get id={task}, then modpack_upload_draft_query action=get.");
     }

@@ -92,7 +92,7 @@ fn retry_after_lost_publication_response_never_reposts_or_requires_the_upload_ar
         let deps = e.deps.clone();
         let needs = submit::Needs { api: crate::api::Client::for_test(deps.server.clone(), "tester", "tester"),
             deps, runtime_dir: PathBuf::new(), tools: PathBuf::new() };
-        let submit::Started::Task(task) = e.deps.runtime.block_on(submit::start(&drafts, &id, needs)).unwrap()
+        let submit::Started::Task(task) = e.deps.runtime.block_on(submit::start(&drafts, &id, needs, Default::default())).unwrap()
             else { panic!("expected retry") };
         wait(&e.deps, &task)
     };

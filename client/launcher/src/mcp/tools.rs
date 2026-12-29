@@ -308,6 +308,7 @@ impl InternalOp {
         },"required":["draft_id","command"],"additionalProperties":false}),
             DraftSubmit => json!({"type":"object","properties":{
                 "draft_id":{"type":"string"},
+                "skip_test":{"type":"boolean","default":false,"description":"Only davickk may skip the V1 join or V2 singleplayer test for this submission."},
                 "install":{"type":"boolean","description":"Optional V2 local installation after publication. Retry resumes installation only."}
             },"required":["draft_id"],"additionalProperties":false}),
             DraftDiscard => draft_id_schema(),
@@ -1066,21 +1067,20 @@ async fn upload_modpack_edit(context: &Context, arguments: &Value) -> Result<Val
 
 async fn upload_modpack(context: &Context, arguments: &Value) -> Result<Value> {
     let id = draft_id(arguments)?.to_owned();
-    context.drafts.with(&id, |_| Ok(()))?;
-    let account = signed_in(context).await?;
-    let deps = install_deps(context).await?;
+    let options = crate::upload::submit::Options {
+        skip_test: arguments.get("skip_test").map(|_| bool_arg(arguments, "skip_test")).transpose()?,
+        install: bool_arg(arguments, "install")?,
+    };
+    let v2 = context.drafts.peek(&id, |draft| Ok(draft.v2.is_some()))?;
+    // Use one signed-in session for both the permission check and upload dependencies.
+    let kit = context.bridge.install().await?.context(NOT_SIGNED_IN)?;
     let needs = crate::upload::submit::Needs {
-        api: account.api,
-        deps,
+        api: kit.api,
+        deps: tokio::task::spawn_blocking(kit.deps).await.context("准备读取整合包失败")?,
         runtime_dir: crate::play::runtime::default_dir(),
         tools: crate::paths::data_dir().join("tools"),
     };
-    let v2 = context.drafts.peek(&id, |draft| Ok(draft.v2.is_some()))?;
-    let started = if v2 {
-        crate::upload::submit::start_v2(&context.drafts, &id, needs, bool_arg(arguments, "install")?)?
-    } else {
-        crate::upload::submit::start(&context.drafts, &id, needs).await?
-    };
+    let started = crate::upload::submit::start(&context.drafts, &id, needs, options).await?;
     let (result, task) = match started {
         crate::upload::submit::Started::Task(task) => ("started", task),
         crate::upload::submit::Started::Running(task) => ("already_running", task),

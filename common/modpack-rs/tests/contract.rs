@@ -20,10 +20,10 @@ fn publication() -> Publish {
     Publish {
         metadata: None,
         publication_id: Uuid::now_v7(),
-        test: TestResult {
+        test: PublicationTest::Passed(TestResult {
             test_key: draft.test_key().unwrap(),
             healthy_millis: 10000,
-        },
+        }),
         draft,
         changelog: String::new(),
         note: String::new(),
@@ -187,6 +187,22 @@ fn exact_file_and_byte_limits() {
 }
 
 #[test]
+fn skipping_is_explicit_and_never_waives_content_checks() {
+    let mut p = publication();
+    let normal = serde_json::to_value(&p).unwrap();
+    assert_eq!(normal["test"]["healthyMillis"], 10000);
+    assert!(normal["test"]["testKey"].is_string());
+    p.test = PublicationTest::Skipped;
+    let skipped = serde_json::to_value(&p).unwrap();
+    assert_eq!(skipped["test"], "skipped");
+    assert_eq!(serde_json::from_value::<Publish>(skipped).unwrap(), p);
+    assert!(p.check(DEFAULT_BYTES).is_err());
+    p.check_for_player(DEFAULT_BYTES, true).unwrap();
+    p.draft.version_name.clear();
+    assert!(p.check_for_player(DEFAULT_BYTES, true).is_err());
+}
+
+#[test]
 fn test_evidence_tracks_only_the_playable_draft() {
     let mut p = publication();
     let raw = serde_json::to_string(&p).unwrap();
@@ -196,9 +212,16 @@ fn test_evidence_tracks_only_the_playable_draft() {
     p.note = "修复脚本".into();
     p.check(DEFAULT_BYTES).unwrap();
     assert_ne!(p.fingerprint().unwrap(), key);
-    p.test.healthy_millis = 9999;
+    let PublicationTest::Passed(test) = &mut p.test else {
+        unreachable!()
+    };
+    test.healthy_millis = 9999;
     assert!(p.check(DEFAULT_BYTES).is_err());
-    p.test.healthy_millis = 10000;
+    assert!(p.check_for_player(DEFAULT_BYTES, true).is_err());
+    let PublicationTest::Passed(test) = &mut p.test else {
+        unreachable!()
+    };
+    test.healthy_millis = 10000;
     p.draft.content.loader_version = "21.1.266".into();
     assert!(p.check(DEFAULT_BYTES).is_err());
     p.draft.content.loader_version = "21.1.265".into();
@@ -247,7 +270,10 @@ fn metadata_changes_publication_but_keeps_world_test() {
     p.draft.target = Target::NewVersion {
         modpack_id: Uuid::now_v7(),
     };
-    p.test.test_key = p.draft.test_key().unwrap();
+    let PublicationTest::Passed(test) = &mut p.test else {
+        unreachable!()
+    };
+    test.test_key = p.draft.test_key().unwrap();
     assert!(p.check(DEFAULT_BYTES).is_err());
     assert!(
         PackInfo {

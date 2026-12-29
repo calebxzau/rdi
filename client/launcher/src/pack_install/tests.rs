@@ -1625,7 +1625,7 @@ fn loopback_master_updates() {
     let next: String = e.deps.runtime.block_on(e.deps.server.post("/test/republish", &json!({}))).unwrap();
     assert_eq!(next, "second");
     let (drafts, id, needs) = crate::upload::submit::restored_for_test(&e.deps, &pack, "same", &next);
-    let crate::upload::submit::Started::Task(task) = e.deps.runtime.block_on(crate::upload::submit::start(&drafts, &id, needs)).unwrap()
+    let crate::upload::submit::Started::Task(task) = e.deps.runtime.block_on(crate::upload::submit::start(&drafts, &id, needs, Default::default())).unwrap()
         else { panic!("expected local retry") };
     let status = wait(&e.deps, &task);
     assert_eq!(status["publication"]["local_status"], "repaired", "{status}");

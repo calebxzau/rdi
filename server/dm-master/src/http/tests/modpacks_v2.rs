@@ -25,6 +25,58 @@ async fn post(app: &Router, path: &str, data: &impl serde::Serialize) -> Value {
     send(app, "POST", path, serde_json::to_vec(data).unwrap()).await
 }
 
+fn publication_fixture() -> wire::Publish {
+    let mut draft = wire::Draft {
+        target: wire::Target::NewPack {
+            name: "本地端到端".into(),
+            visibility: wire::Visibility::Unlisted,
+        },
+        version_name: "1.0".into(),
+        start: wire::Start::Create,
+        worlds: vec![],
+        content: serde_json::from_str::<wire::InstallManifest>(include_str!(
+            "../../../../../common/modpack-rs/tests/fixtures/installed.json"
+        ))
+        .unwrap()
+        .content,
+    };
+    draft.content.items.clear();
+    wire::Publish {
+        metadata: Some(wire::PackInfo {
+            summary: Some("支持本地联机".into()),
+            icon_url: Some("https://cdn.modrinth.com/test.png".into()),
+            source_url: Some("https://modrinth.com/modpack/test".into()),
+            categories: Some(vec!["TECH".into()]),
+            ..Default::default()
+        }),
+        publication_id: Uuid::now_v7(),
+        test: wire::PublicationTest::Passed(wire::TestResult {
+            test_key: draft.test_key().unwrap(),
+            healthy_millis: 10_000,
+        }),
+        draft,
+        changelog: String::new(),
+        note: String::new(),
+    }
+}
+
+#[test]
+fn skip_test_uses_only_the_authenticated_player() {
+    let mut p = publication_fixture();
+    p.test = wire::PublicationTest::Skipped;
+    p.draft.target = wire::Target::NewPack {
+        name: "davickk".into(),
+        visibility: wire::Visibility::Listed,
+    };
+    let mut player = TicketPlayer {
+        id: TEST_PLAYER,
+        name: "Steve".into(),
+    };
+    assert!(modpacks::publication(p.clone(), &player).is_err());
+    player.name = "davickk".into();
+    assert!(modpacks::publication(p, &player).is_ok());
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires an isolated local PostgreSQL test server"]
 async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
@@ -46,39 +98,8 @@ async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     let app = authed_router(state);
-    let mut draft = wire::Draft {
-        target: wire::Target::NewPack {
-            name: "本地端到端".into(),
-            visibility: wire::Visibility::Unlisted,
-        },
-        version_name: "1.0".into(),
-        start: wire::Start::Create,
-        worlds: vec![],
-        content: serde_json::from_str::<wire::InstallManifest>(include_str!(
-            "../../../../../common/modpack-rs/tests/fixtures/installed.json"
-        ))
-        .unwrap()
-        .content,
-    };
-    draft.content.items.clear();
-    let hash = draft.content.files[0].sha1.clone();
-    let mut p = wire::Publish {
-        metadata: Some(wire::PackInfo {
-            summary: Some("支持本地联机".into()),
-            icon_url: Some("https://cdn.modrinth.com/test.png".into()),
-            source_url: Some("https://modrinth.com/modpack/test".into()),
-            categories: Some(vec!["TECH".into()]),
-            ..Default::default()
-        }),
-        publication_id: Uuid::now_v7(),
-        test: wire::TestResult {
-            test_key: draft.test_key().unwrap(),
-            healthy_millis: 10_000,
-        },
-        draft,
-        changelog: String::new(),
-        note: String::new(),
-    };
+    let mut p = publication_fixture();
+    let hash = p.draft.content.files[0].sha1.clone();
     let pre = p.preflight().unwrap();
     let r = post(&app, "/modpacks/preflight", &pre).await;
     assert_eq!(r["data"]["missing"], json!([hash]), "{r}");
@@ -95,9 +116,15 @@ async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
     }
     let r = post(&app, &blob, &json!({"path":"config/a.txt"})).await;
     assert_eq!(r["code"], 0, "{r}");
-    p.test.healthy_millis = 9999;
+    let wire::PublicationTest::Passed(test) = &mut p.test else {
+        unreachable!()
+    };
+    test.healthy_millis = 9999;
     assert_eq!(post(&app, "/modpacks/publish", &p).await["code"], -1);
-    p.test.healthy_millis = 10000;
+    let wire::PublicationTest::Passed(test) = &mut p.test else {
+        unreachable!()
+    };
+    test.healthy_millis = 10000;
     let r = post(&app, "/modpacks/publish", &p).await;
     assert_eq!(r["data"]["status"], "building", "{r}");
     assert!(service.verify_pending().await.unwrap());
@@ -201,4 +228,37 @@ async fn publish_install_and_pin_on_the_player_router(pool: sqlx::PgPool) {
         0
     );
     assert_eq!(send(&app, "POST", "/hosts", create).await, host);
+
+    // Same upload and account ID, with the role determined by the verified ticket.
+    let mut skipped = publication_fixture();
+    skipped.draft.target = wire::Target::NewVersion { modpack_id: pack };
+    skipped.draft.version_name = "2.0".into();
+    skipped.metadata = None;
+    skipped.test = wire::PublicationTest::Skipped;
+    let pre = post(&app, "/modpacks/preflight", &skipped.preflight().unwrap()).await;
+    assert_eq!(pre["data"]["missing"], json!([]), "{pre}");
+    let denied = post(&app, "/modpacks/publish", &skipped).await;
+    assert_eq!(denied["code"], -1, "{denied}");
+    assert!(
+        denied["msg"].as_str().unwrap().contains("davickk"),
+        "{denied}"
+    );
+    let dav = app.layer(axum::middleware::map_request(
+        |mut request: Request| async move {
+            let token = tickets::test_support::sign(
+                &test_key(),
+                &json!({
+                    "v":1, "aud":tickets::AUDIENCE_API, "sub":TEST_PLAYER, "name":"davickk",
+                    "room":null, "exp":tickets::unix_seconds()+60
+                }),
+            );
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            request
+        },
+    ));
+    let accepted = post(&dav, "/modpacks/publish", &skipped).await;
+    assert_eq!(accepted["data"]["status"], "building", "{accepted}");
 }

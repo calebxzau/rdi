@@ -168,6 +168,16 @@ pub struct TestResult {
     pub healthy_millis: u64,
 }
 
+/// Keep the original result object on the wire. A waiver is explicit and
+/// carries no fabricated test key or elapsed time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PublicationTest {
+    Skipped,
+    #[serde(untagged)]
+    Passed(TestResult),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Publish {
@@ -175,7 +185,7 @@ pub struct Publish {
     pub metadata: Option<crate::PackInfo>,
     pub publication_id: Uuid,
     pub draft: Draft,
-    pub test: TestResult,
+    pub test: PublicationTest,
     pub changelog: String,
     pub note: String,
 }
@@ -183,6 +193,10 @@ pub struct Publish {
 impl Publish {
     /// A client test is evidence of a matching local run, never authorization.
     pub fn check(&self, max_bytes: u64) -> Result<()> {
+        self.check_for_player(max_bytes, false)
+    }
+
+    pub fn check_for_player(&self, max_bytes: u64, is_dav: bool) -> Result<()> {
         ensure!(
             self.publication_id.get_version_num() == 7,
             "发布标识必须为UUIDv7"
@@ -195,11 +209,14 @@ impl Publish {
             );
             info.check()?;
         }
-        ensure!(
-            u128::from(self.test.healthy_millis) >= HEALTHY_FOR.as_millis()
-                && self.test.test_key == self.draft.test_key()?,
-            "请按当前草稿重新完成单人世界测试"
-        );
+        match &self.test {
+            PublicationTest::Skipped => ensure!(is_dav, "仅davickk可跳过整合包测试"),
+            PublicationTest::Passed(test) => ensure!(
+                u128::from(test.healthy_millis) >= HEALTHY_FOR.as_millis()
+                    && test.test_key == self.draft.test_key()?,
+                "请按当前草稿重新完成单人世界测试"
+            ),
+        }
         Ok(())
     }
 

@@ -67,10 +67,10 @@ async fn publish(host: &Instance, previous: Option<Revision>) -> Result<Revision
     let request = Publish {
         publication_id: Uuid::now_v7(),
         metadata: None,
-        test: TestResult {
+        test: rdi_modpack::PublicationTest::Passed(TestResult {
             test_key: draft.test_key()?,
             healthy_millis: 10_000,
-        },
+        }),
         draft,
         changelog: String::new(),
         note: String::new(),

@@ -890,7 +890,10 @@ impl Drafts {
                     return Ok(slot.remove(id).expect("checked above"));
                 }
                 if let Some(state) = &draft.v2 {
-                    ensure!(!draft.tests.busy() && state.test.is_some(), "请先完成当前草稿的单人世界测试");
+                    ensure!(draft.phase == Phase::Ready, "请先完成草稿读取");
+                    ensure!(!draft.tests.busy(), "单人世界测试进行中");
+                    let published = state.receipt.as_ref().is_some_and(|r| r.status == rdi_modpack::Status::Ready);
+                    ensure!(published || waived || state.test.is_some(), "请先完成当前草稿的单人世界测试");
                     Self::save(draft)?;
                     return Ok(slot.remove(id).expect("checked above"));
                 }

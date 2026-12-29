@@ -44,6 +44,8 @@ pub(super) fn english(text: &str) -> String {
         "整合包读取完成" => "Finished reading the modpack.",
         "服务端整合包读取完成" => "Finished reading the server pack.",
         "请先完成进服测试并通过" => "Pass the join test before uploading.",
+        "仅davickk可使用skip_test跳过整合包测试" => "Only davickk can use skip_test=true. Run the required test before submitting.",
+        "请先完成当前草稿的单人世界测试" => "Pass the singleplayer test for the current draft before uploading.",
         "进服测试已经在运行中" => "The join test is already running.",
         "测试服务器已经在运行中" => "The test server is already running.",
         "测试客户端崩溃" => "The test client crashed.",

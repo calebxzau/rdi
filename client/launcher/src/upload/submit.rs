@@ -2,9 +2,7 @@
 //! `createUploadModpackTask2`: the task `上传并安装整合包 {name} {version}` with the steps 上传整合包
 //! (archive, chunked upload, publish), 等待广场构建 and 同步本地整合包.
 //!
-//! Stage A6: without a server pack the client and server tests must have passed with the draft's
-//! current mods and sides (owner decision E1), unless `RDI_IGNORE_MODPACK_TEST=1` waives them
-//! (owner decision E8, Kotlin `rdi.ignoreModpackTest`).
+//! Only the signed-in Dav account can explicitly skip tests for this submission.
 use super::drafts::{self, Draft, Drafts, Publication};
 use super::publish::{self, HttpPublishApi, NewPack, Run, Target};
 use super::{archive, media};
@@ -17,8 +15,7 @@ use std::sync::Arc;
 pub const IGNORE_TESTS: &str = "RDI_IGNORE_MODPACK_TEST";
 pub const STEPS: [&str; 3] = ["上传整合包", "等待广场构建", "同步本地整合包"];
 
-/// `IGNORE_MODPACK_TEST`.
-pub fn tests_waived() -> bool {
+fn legacy_waiver() -> bool {
     std::env::var(IGNORE_TESTS).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
@@ -55,13 +52,23 @@ pub enum Started {
     Running(String),
 }
 
+#[derive(Default)]
+pub struct Options {
+    pub skip_test: Option<bool>,
+    pub install: bool,
+}
+
 /// `submitUpload` from the draft checks on, then `queueUpload`.
-pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
+pub async fn start(drafts: &Drafts, id: &str, needs: Needs, options: Options) -> Result<Started> {
+    let is_dav = needs.api.is_dav();
+    let skip_test = options.skip_test == Some(true);
+    anyhow::ensure!(!skip_test || is_dav, "仅davickk可使用skip_test跳过整合包测试");
     if drafts.peek(id, |draft| Ok(draft.v2.is_some()))? {
-        return start_v2(drafts, id, needs, false);
+        return start_v2(drafts, id, needs, options.install, skip_test);
     }
-    let waived = tests_waived();
+    let waived = is_dav && options.skip_test.unwrap_or_else(legacy_waiver);
     let (snapshot, summary, published) = drafts.with(id, |draft| {
+        anyhow::ensure!(draft.v2.is_none(), "上传目标已变化，请重新提交");
         let update = draft.update.is_some();
         if draft.published.is_none() {
             let problems = super::draft::problems(&draft.form, update);
@@ -100,19 +107,22 @@ pub async fn start(drafts: &Drafts, id: &str, needs: Needs) -> Result<Started> {
     Ok(Started::Task(queue(drafts.clone(), draft, needs, Some(encoders), key)))
 }
 
-pub fn start_v2(drafts: &Drafts, id: &str, needs: Needs, install: bool) -> Result<Started> {
-    let form = drafts.with(id, |draft| Ok(draft.form_state()))?;
+fn start_v2(drafts: &Drafts, id: &str, needs: Needs, install: bool, skip_test: bool) -> Result<Started> {
+    let form = drafts.with(id, |draft| {
+        anyhow::ensure!(draft.v2.is_some(), "上传目标已变化，请重新提交");
+        Ok(draft.form_state())
+    })?;
     let key = format!("modpack-v2-publish:{id}");
     if let Some(task) = needs.deps.tasks.active(&key) {
         return Ok(Started::Running(task));
     }
-    let draft = drafts.take(id, &form, None, false)?;
+    let draft = drafts.take(id, &form, None, skip_test)?;
     let mut checkout = Checkout { drafts: drafts.clone(), draft: Some(draft) };
     let tasks = needs.deps.tasks.clone();
     let runtime = needs.deps.runtime.clone();
     let task = tasks.submit(&runtime, format!("发布整合包 {} {}", form.form.name, form.form.version), key, move |ctx| {
         let draft = checkout.draft.as_mut().unwrap();
-        let result = publish_v2(&needs, &ctx, draft, install);
+        let result = publish_v2(&needs, &ctx, draft, install, skip_test);
         if let Err(error) = &result {
             draft.notice = Some(format!("已保留草稿和发布标识。{error:#}"));
             draft.dirty = true;
@@ -126,15 +136,15 @@ pub fn start_v2(drafts: &Drafts, id: &str, needs: Needs, install: bool) -> Resul
     Ok(Started::Task(task))
 }
 
-fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, install: bool) -> Result<()> {
-    use rdi_modpack::{Publish, Status};
+fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, install: bool, skip_test: bool) -> Result<()> {
+    use rdi_modpack::{PublicationTest, Publish, Status};
     use anyhow::ensure;
     if let Some(receipt) = draft.v2.as_ref().and_then(|state| state.receipt.as_ref())
         && receipt.status == Status::Ready {
         return finish_v2(needs, ctx, receipt, install);
     }
     let input = super::v2::stage::Input::from_draft(draft)?;
-    ctx.progress("复核原始地图、文件和单人测试记录", None);
+    ctx.progress(if skip_test { "跳过单人测试，复核原始地图和文件" } else { "复核原始地图、文件和单人测试记录" }, None);
     let mut stage = input.build(&needs.deps, ctx)?;
     let publishing = stage.draft.take().context("缺少发布清单")?;
     let metadata = input.metadata.clone();
@@ -142,17 +152,31 @@ fn publish_v2(needs: &Needs, ctx: &crate::tasks::Context, draft: &mut Draft, ins
         metadata,
         publication_id: uuid::Uuid::now_v7(),
         draft: publishing,
-        test: input.state.test.context("请先完成单人世界测试")?,
+        test: if skip_test {
+            PublicationTest::Skipped
+        } else {
+            PublicationTest::Passed(input.state.test.context("请先完成单人世界测试")?)
+        },
         changelog: String::new(),
         note: String::new(),
     };
-    request.check(i64::MAX as u64)?;
+    request.check_for_player(i64::MAX as u64, needs.api.is_dav())?;
     let fingerprint = request.fingerprint()?;
     if let Some((id, previous)) = &input.state.publication {
         ensure!(previous == &fingerprint, "草稿已变化，请先核对原发布回执");
         request.publication_id = *id;
+    } else if skip_test {
+        // Normally singleplayer preparation checks these before the publication ID
+        // locks edits. A skipped run must still allow fixing the target or quota.
+        let target = needs.deps.runtime.block_on(crate::modpack_v2::check_target(
+            &needs.api, &request.draft.target, &request.draft.version_name,
+        ))?;
+        ensure!(target == rdi_modpack::TargetCheck::Available, "{}", super::v2::CHOOSE_REVISION);
     }
     if let Some(preflight) = super::v2::stage::oversize_request(&draft.work_dir, &request.draft, request.metadata.as_ref(), input.state.publication.as_ref().map(|p|p.0))? {
+        if skip_test && input.state.publication.is_none() {
+            needs.deps.runtime.block_on(crate::modpack_v2::check_allowance(&needs.api, &preflight))?;
+        }
         request.publication_id = preflight.publication_id;
     }
     let state = draft.v2.as_mut().context("草稿已切换目标")?;
@@ -472,6 +496,33 @@ pub(crate) fn restored_for_test(deps: &Deps, pack: &str, version: &str, publicat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiver_cannot_interrupt_a_test_or_mark_it_as_passed() {
+        use super::super::testrun::Target;
+        let dir = crate::test_dir::TestDir::new("skip-test");
+        let drafts = Drafts::new(dir.join("root"));
+        for v2 in [false, true] {
+            let id = drafts.insert_read(super::super::drafts_tests::loaded("neoforge", vec![], false), &dir.join("cache"));
+            let (form, tests) = drafts.with(&id, |draft| {
+                if v2 {
+                    draft.v2 = Some(super::super::v2::State::new(rdi_modpack::Target::NewVersion {
+                        modpack_id: uuid::Uuid::now_v7(),
+                    }));
+                }
+                Ok((draft.form_state(), draft.tests.clone()))
+            }).unwrap();
+            let run = tests.begin(Target::Join, "test".into()).unwrap();
+            assert!(drafts.take(&id, &form, None, true).is_err());
+            tests.end(Target::Join, run, None, Some("failed".into()));
+            assert!(drafts.take(&id, &form, None, false).is_err());
+            let draft = drafts.take(&id, &form, None, true).unwrap();
+            assert_eq!(draft.tests.state(Target::Join).error.as_deref(), Some("failed"));
+            if v2 {
+                assert!(draft.v2.unwrap().test.is_none());
+            }
+        }
+    }
 
     #[test]
     fn cancelled_checkout_retains_draft_and_pending_publication_blocks_changes() {

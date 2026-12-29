@@ -99,6 +99,62 @@ fn discovery_and_initialization_share_one_catalog() {
 }
 
 #[test]
+fn skip_test_uses_the_upload_account_and_only_applies_to_one_submit() {
+    let dir = temp();
+    let (mut context, ui) = context_with_ui();
+    let id = draft_edit_fixture(&mut context, &dir);
+    context.drafts.with(&id, |draft| {
+        draft.form.name = "test".into();
+        draft.form.version = "1".into();
+        draft.form.info = "a local test pack".into();
+        draft.form.icon_url = "https://cdn.modrinth.com/test.png".into();
+        draft.form.categories = vec!["TECH".into()];
+        // Stop at the next validation after the join test, before any real upload.
+        draft.summary.loader = "unsupported".into();
+        Ok(())
+    }).unwrap();
+    let live = Live::with_context(context.clone());
+    let tool = "modpack_upload_draft_submit";
+    let list = tools::list(&context);
+    let definition = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap();
+    assert_eq!(definition["inputSchema"]["properties"]["skip_test"], json!({"type":"boolean","default":false}));
+    let login = |name| {
+        let mut deps = super::super::mod_search_tests::deps(&dir, &live.runtime);
+        deps.server = crate::api::server::ServerApi::with_token("http://127.0.0.1:1", "fixture");
+        deps.tasks = context.tasks.clone();
+        let api = crate::api::Client::for_test(deps.server.clone(), PACK, name);
+        assert_eq!(api.account_name(), name);
+        // A display name alone must never grant the waiver.
+        *ui.account.lock().unwrap() = Some((api.clone(), "davickk".into()));
+        *ui.install.lock().unwrap() = Some(Box::new(move || {
+            let deps = deps.clone();
+            bridge::InstallKit { api: api.clone(), deps: Box::new(move || deps) }
+        }));
+    };
+    let skip = || live.wire(tool, json!({"draft_id":id,"skip_test":true}), true);
+    login("Steve");
+    assert!(live.wire(tool, json!({"draft_id":id,"skip_test":"true"}), true).contains("skip_test"));
+    assert!(live.wire(tool, json!({"draft_id":id,"skip_test":true,"isDav":true}), true).contains("Unexpected"));
+    assert!(skip().contains("Only davickk"));
+    let required = live.wire(tool, json!({"draft_id":id}), true);
+    assert!(required.contains("join test"), "{required}");
+    login("davickk");
+    let skipped = skip();
+    assert!(skipped.contains("unsupported"), "{skipped}");
+    assert!(live.wire(tool, json!({"draft_id":id,"skip_test":false}), true).contains("join test"));
+    context.drafts.with(&id, |draft| {
+        draft.v2 = Some(crate::upload::v2::State::new(rdi_modpack::Target::NewVersion {
+            modpack_id: uuid::Uuid::now_v7(),
+        }));
+        Ok(())
+    }).unwrap();
+    assert!(live.wire(tool, json!({"draft_id":id}), true).contains("singleplayer test"));
+    login("Steve");
+    assert!(skip().contains("Only davickk"));
+    assert!(context.tasks.list().is_empty());
+}
+
+#[test]
 fn host_creation_advertises_cloud_and_requires_explicit_dm() {
     let live = Live::start();
     let list = rpc(&live, true, "tools/list", json!({}));
