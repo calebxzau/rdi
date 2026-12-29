@@ -29,6 +29,27 @@ const MAX_HOSTS: usize = 256;
 const MAX_GUESTS: usize = 256;
 const HANDSHAKES_PER_IP: usize = 32;
 
+/// Keep one sample per failure reason without retaining addresses or handshake payloads.
+#[derive(Default)]
+struct FailureLog(StdMutex<HashMap<&'static str, (Instant, u64)>>);
+
+impl FailureLog {
+    fn record(&self, reason: &'static str) -> Option<u64> {
+        let mut entries = self.0.lock().unwrap();
+        let now = Instant::now();
+        let Some((last, suppressed)) = entries.get_mut(reason) else {
+            entries.insert(reason, (now, 0));
+            return Some(0);
+        };
+        if now.duration_since(*last) < Duration::from_secs(10) {
+            *suppressed += 1;
+            return None;
+        }
+        *last = now;
+        Some(std::mem::take(suppressed))
+    }
+}
+
 // No persistent source buckets. Clients behind a shared relay can still
 // connect together, but a single source cannot take every handshake slot.
 #[derive(Default)]
@@ -270,6 +291,7 @@ async fn run_until(
     let pending_offline_hosts: PendingOffline = Arc::default();
     let pending_auth = PendingAuth::default();
     let handshake_slots = Arc::new(Semaphore::new(EVENT_CAPACITY));
+    let failures = Arc::new(FailureLog::default());
     let mut sources = Sources::default();
     let guests = Arc::new(Semaphore::new(MAX_GUESTS));
     let mut accept_at = time::Instant::now();
@@ -351,17 +373,24 @@ async fn run_until(
                 Ok((stream, peer)) => {
                     accept_delay = Duration::from_millis(25);
                     let Ok(permit) = handshake_slots.clone().try_acquire_owned() else {
+                        if let Some(suppressed) = failures.record("capacity") {
+                            tracing::warn!(%peer, suppressed, "gateway handshake capacity exceeded");
+                        }
                         continue;
                     };
                     let Some(source) = sources.acquire(peer) else {
+                        if let Some(suppressed) = failures.record("source") {
+                            tracing::warn!(%peer, suppressed, "gateway handshake limit per IP exceeded");
+                        }
                         continue;
                     };
+                    let failures = failures.clone();
                     let guests = guests.clone();
                     let keys = config.ticket_keys.clone();
                     let tx = events.0.clone();
                     tasks.spawn(async move {
                         let _source = source;
-                        tunnel_handshake(stream, peer, tx, permit, guests, keys).await;
+                        tunnel_handshake(stream, peer, tx, permit, guests, keys, &failures).await;
                     });
                 }
                 Err(error) => {
@@ -438,13 +467,22 @@ async fn tunnel_handshake(
     _permit: OwnedSemaphorePermit,
     guests: Arc<Semaphore>,
     keys: Arc<dm_config::tickets::TicketKeys>,
+    failures: &FailureLog,
 ) {
+    let started = Instant::now();
+    let mut stage = "preface";
     let handshake = timeout(IO_TIMEOUT, async {
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).await?;
         let mut input = prefix.as_slice().chain(&mut stream);
         let event = if &prefix == protocol::PREFACE {
+            stage = "DMG2";
             match protocol::read_tunnel_handshake(&mut input).await? {
+                TunnelHandshake::Probe(nonce) => {
+                    stage = "probe";
+                    protocol::write_probe_reply(&mut stream, nonce).await?;
+                    return Ok(None);
+                }
                 TunnelHandshake::Register {
                     host,
                     claim,
@@ -478,6 +516,7 @@ async fn tunnel_handshake(
                 },
             }
         } else {
+            stage = "guest";
             let raw = rdi_proxy_rs::read_frame(&mut input, 4096, IO_TIMEOUT).await?;
             let packet = rdi_proxy_rs::parse_handshake(raw)?;
             anyhow::ensure!(packet.next_state != 1, "server list ping");
@@ -488,17 +527,28 @@ async fn tunnel_handshake(
                 stream,
             }
         };
-        Ok::<_, anyhow::Error>(event)
+        Ok::<_, anyhow::Error>(Some(event))
     })
     .await;
     match handshake {
-        Ok(Ok(event)) => {
-            if tx.try_send(event).is_err() {
-                tracing::warn!(%peer, "dropping handshake because gateway queue is full");
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(event))) => {
+            if tx.try_send(event).is_err()
+                && let Some(suppressed) = failures.record("queue")
+            {
+                tracing::warn!(%peer, suppressed, "dropping handshake because gateway queue is full");
             }
         }
-        Ok(Err(error)) => tracing::debug!(%peer, %error, "invalid gateway handshake"),
-        Err(_) => tracing::debug!(%peer, "gateway handshake timed out"),
+        Ok(Err(error)) => {
+            if let Some(suppressed) = failures.record("rejected") {
+                tracing::warn!(%peer, stage, elapsed_ms = started.elapsed().as_millis() as u64, suppressed, %error, "gateway handshake rejected");
+            }
+        }
+        Err(_) => {
+            if let Some(suppressed) = failures.record("timeout") {
+                tracing::warn!(%peer, stage, elapsed_ms = started.elapsed().as_millis() as u64, suppressed, "gateway handshake timed out");
+            }
+        }
     }
 }
 
@@ -853,6 +903,7 @@ async fn session_actor(
     let mut ping = time::interval(PING_INTERVAL);
     let mut last_pong = Instant::now();
     let mut next_connection: u64 = 1;
+    let failures = FailureLog::default();
     let mut reason = "control closed".to_string();
     'actor: loop {
         tokio::select! {
@@ -880,11 +931,15 @@ async fn session_actor(
                 }
                 Some(SessionCommand::Attach { connection, stream }) => {
                     let Some((guest, handshake, deadline, permit)) = pending.remove(&connection) else {
-                        tracing::debug!(%host, %session, connection, "dropping unknown or late attach");
+                        if let Some(suppressed) = failures.record("unknown") {
+                            tracing::warn!(%host, %session, connection, suppressed, "dropping unknown or late attach");
+                        }
                         continue;
                     };
                     if deadline <= Instant::now() {
-                        tracing::debug!(%host, %session, connection, "dropping attach after pairing deadline");
+                        if let Some(suppressed) = failures.record("late") {
+                            tracing::warn!(%host, %session, connection, suppressed, "dropping attach after pairing deadline");
+                        }
                     } else if relays.len() >= MAX_CONNECTIONS {
                         tracing::warn!(%host, %session, connection, "dropping attach because relay capacity is full");
                     } else {
@@ -897,7 +952,11 @@ async fn session_actor(
                 }
                 Some(SessionCommand::Control(message)) => match message {
                     HostMessage::Pong => last_pong = Instant::now(),
-                    HostMessage::Failed(connection) => { pending.remove(&connection); tracing::debug!(%host, %session, connection, "host reported connection failure"); }
+                    HostMessage::Failed(connection) => {
+                        if pending.remove(&connection).is_some() && let Some(suppressed) = failures.record("failed") {
+                            tracing::warn!(%host, %session, connection, suppressed, "host reported guest pairing failure");
+                        }
+                    }
                 },
                 Some(SessionCommand::IoClosed(error)) => { reason = error; break 'actor; }
                 None => break 'actor,
@@ -909,7 +968,11 @@ async fn session_actor(
                     break 'actor;
                 }
                 pending.retain(|connection, (_, _, deadline, _)| {
-                    if *deadline <= now { tracing::debug!(%host, %session, connection, "guest pairing timed out"); false } else { true }
+                    if *deadline > now { return true; }
+                    if let Some(suppressed) = failures.record("timeout") {
+                        tracing::warn!(%host, %session, connection, suppressed, "guest pairing timed out");
+                    }
+                    false
                 });
             }
             _ = ping.tick() => {
@@ -1951,6 +2014,16 @@ mod registration_tests {
 }
 
 #[test]
+fn repeated_failures_are_sampled_per_reason() {
+    let failures = FailureLog::default();
+    assert_eq!(failures.record("timeout"), Some(0));
+    assert_eq!(failures.record("timeout"), None);
+    assert_eq!(failures.record("rejected"), Some(0));
+    failures.0.lock().unwrap().get_mut("timeout").unwrap().0 -= Duration::from_secs(10);
+    assert_eq!(failures.record("timeout"), Some(1));
+}
+
+#[test]
 fn handshake_budget_is_per_address_and_releases_slots() {
     let mut sources = Sources::default();
     let first = "127.0.0.1:2345".parse().unwrap();
@@ -1962,6 +2035,44 @@ fn handshake_budget_is_per_address_and_releases_slots() {
     drop(slots);
     assert!(sources.acquire(first).is_some());
     assert_eq!(sources.0.len(), 1);
+}
+
+#[tokio::test]
+async fn probe_echoes_nonce_without_routing_or_guest_capacity() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let slots = Arc::new(Semaphore::new(1));
+    for request in [&b"DMG2\x04abcdefgh"[..], &b"DMG2\x04abc"[..]] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        client.write_all(request).await.unwrap();
+        client.shutdown().await.unwrap();
+        tunnel_handshake(
+            stream,
+            peer,
+            tx.clone(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Arc::new(Semaphore::new(0)),
+            Arc::default(),
+            &FailureLog::default(),
+        )
+        .await;
+        let mut reply = Vec::new();
+        timeout(IO_TIMEOUT, client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        if request.len() == 13 {
+            assert_eq!(reply, b"DMG2\x0eabcdefgh");
+        } else {
+            assert!(reply.is_empty());
+        }
+        assert_eq!(slots.available_permits(), 1);
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
@@ -1987,6 +2098,7 @@ async fn status_ping_never_reaches_host_and_login_permit_follows_guest() {
             permit,
             guests.clone(),
             Arc::default(),
+            &FailureLog::default(),
         )
         .await;
         if state == 1 {

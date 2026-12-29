@@ -7,6 +7,7 @@ pub const ROLE_CONTROL: u8 = 1;
 pub const ROLE_ATTACH: u8 = 2;
 /// A control connection that also carries the takeover claim it was elected with.
 pub const ROLE_CONTROL_CLAIM: u8 = 3;
+pub const ROLE_PROBE: u8 = 4;
 
 pub const READY: u8 = 1;
 pub const BUSY: u8 = 2;
@@ -23,10 +24,12 @@ pub const TICKET_REFUSED: u8 = 11;
 /// Without a takeover claim, only the room's last host may register.
 pub const VERSION_OUTDATED: u8 = 13;
 pub const NOT_OWNER: u8 = 12;
+pub const PROBE_REPLY: u8 = 14;
 
 const MAX_TICKET_BYTES: usize = 2048;
 
 pub enum TunnelHandshake {
+    Probe(u64),
     Register {
         host: Uuid,
         claim: Option<Uuid>,
@@ -56,6 +59,7 @@ pub async fn read_tunnel_handshake<R: AsyncRead + Unpin>(
         .await
         .context("read DM gateway role")?;
     match role[0] {
+        ROLE_PROBE => Ok(TunnelHandshake::Probe(read_u64(reader).await?)),
         ROLE_CONTROL => {
             let mut uuid = [0u8; 16];
             reader.read_exact(&mut uuid).await.context("read host id")?;
@@ -133,6 +137,13 @@ async fn read_ticket<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
         .await
         .context("read ticket")?;
     String::from_utf8(ticket).context("ticket is not text")
+}
+
+pub async fn write_probe_reply<W: AsyncWrite + Unpin>(writer: &mut W, nonce: u64) -> Result<()> {
+    writer.write_all(PREFACE).await?;
+    writer.write_u8(PROBE_REPLY).await?;
+    writer.write_u64(nonce).await?;
+    writer.flush().await.context("flush probe response")
 }
 
 pub async fn write_ready<W: AsyncWrite + Unpin>(
