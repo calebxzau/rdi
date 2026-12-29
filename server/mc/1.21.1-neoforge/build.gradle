@@ -112,6 +112,7 @@ sourceSets.named('main') {
     java.srcDir '../../../mc/common/2021/src/main/java'
     kotlin.srcDir '../../../mc/common/2021/src/main/kotlin'
     java.srcDir '../../../mc/common/codec/src/server/java'
+    java.srcDirs '../../../mc/common/codec/src/main/java', '../../../mc/common/codec/src/dedicated/java'
     kotlin.srcDir '../../../mc/common/codec/src/main/kotlin'
     kotlin.srcDir '../../../mc/common/codec/src/netty41/kotlin'
     kotlin.srcDir '../../../mc/common/codec/src/21/kotlin'

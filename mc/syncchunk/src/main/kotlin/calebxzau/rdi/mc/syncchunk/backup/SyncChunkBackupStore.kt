@@ -1,8 +1,8 @@
 package calebxzau.rdi.mc.syncchunk.backup
 
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
-import com.github.luben.zstd.ZstdCompressCtx
-import com.github.luben.zstd.ZstdInputStream
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstdInputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -67,7 +67,7 @@ class SyncChunkBackupStore private constructor(
     /** The raw bytes of an object; zstd verifies the frame checksum, so damage fails instead of returning garbage. */
     fun readObject(hash: String): Result<ByteArray> = runCatching {
         require(hash in objectSizes) { "备份对象不存在：${hash}" }
-        ZstdInputStream(Files.newInputStream(objectPath(hash))).use { input ->
+        RdiZstdInputStream(Files.newInputStream(objectPath(hash))).use { input ->
             val bytes = input.readNBytes(MAX_OBJECT_BYTES + 1)
             if (bytes.size > MAX_OBJECT_BYTES) throw IOException("备份对象超过大小上限：${hash}")
             bytes
@@ -415,7 +415,7 @@ class SyncChunkBackupStore private constructor(
                 store to report
             }
 
-        private fun compress(raw: ByteArray): ByteArray = ZstdCompressCtx().use { ctx ->
+        private fun compress(raw: ByteArray): ByteArray = RdiZstdCompressCtx().use { ctx ->
             ctx.setLevel(ZSTD_LEVEL)
             ctx.setChecksum(true)
             ctx.compress(raw)

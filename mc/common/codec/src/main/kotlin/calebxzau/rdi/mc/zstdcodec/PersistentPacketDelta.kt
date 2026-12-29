@@ -1,7 +1,7 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.ZstdCompressCtx
-import com.github.luben.zstd.ZstdDecompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstdDecompressCtx
 
 /**
  * Compresses a packet against an older version of it: the older bytes become the raw content
@@ -24,7 +24,7 @@ internal object PersistentPacketDelta {
     fun encode(base: ByteArray, target: ByteArray): ByteArray {
         require(isUsableBase(base)) { "A persistent packet base must not start with the Zstd dictionary magic" }
         val windowLog = windowLog(base.size.toLong() + target.size)
-        return ZstdCompressCtx().use { context ->
+        return RdiZstdCompressCtx().use { context ->
             context.setLevel(LEVEL)
                 .setChecksum(false)
                 .setContentSize(true)
@@ -37,7 +37,7 @@ internal object PersistentPacketDelta {
 
     fun decode(base: ByteArray, delta: ByteArray, targetSize: Int): ByteArray {
         require(isUsableBase(base)) { "A persistent packet base must not start with the Zstd dictionary magic" }
-        val decoded = ZstdDecompressCtx().use { context ->
+        val decoded = RdiZstdDecompressCtx().use { context ->
             context.loadDict(base)
             context.decompress(delta, targetSize)
         }

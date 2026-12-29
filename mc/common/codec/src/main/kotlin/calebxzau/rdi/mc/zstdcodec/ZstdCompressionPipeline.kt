@@ -1,6 +1,6 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.Zstd
+import calebxzau.rdi.mc.zstd.RdiZstd
 import io.netty.channel.Channel
 import io.netty.channel.ChannelPipeline
 import io.netty.channel.local.LocalChannel
@@ -51,7 +51,7 @@ object ZstdCompressionPipeline {
      */
     @JvmStatic
     fun verifyNativeLoaded(): Int {
-        val magicNumber = Zstd.magicNumber()
+        val magicNumber = RdiZstd.magicNumber()
         check(magicNumber == ZSTD_MAGIC_NUMBER) {
             "zstd-jni returned an invalid native magic number: $magicNumber"
         }

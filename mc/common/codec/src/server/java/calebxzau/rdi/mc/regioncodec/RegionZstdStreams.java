@@ -1,9 +1,8 @@
 package calebxzau.rdi.mc.regioncodec;
 
-import com.github.luben.zstd.EndDirective;
-import com.github.luben.zstd.ZstdCompressCtx;
-import com.github.luben.zstd.RecyclingBufferPool;
-import com.github.luben.zstd.ZstdInputStream;
+import calebxzau.rdi.mc.zstd.RdiEndDirective;
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx;
+import calebxzau.rdi.mc.zstd.RdiZstdInputStream;
 
 import java.io.DataOutput;
 import java.io.DataOutputStream;
@@ -45,7 +44,7 @@ public final class RegionZstdStreams {
     /** Keeps the caller's buffering strategy inside the checksum-validating close. */
     public static InputStream wrapInput(InputStream input, UnaryOperator<InputStream> bufferWrapper) throws IOException {
         Objects.requireNonNull(bufferWrapper, "bufferWrapper");
-        ZstdInputStream zstd = new ZstdInputStream(input, RecyclingBufferPool.INSTANCE);
+        RdiZstdInputStream zstd = new RdiZstdInputStream(input, true);
         try {
             return new ValidatingInputStream(Objects.requireNonNull(bufferWrapper.apply(zstd), "buffered input"));
         } catch (RuntimeException | Error failure) {
@@ -143,7 +142,7 @@ public final class RegionZstdStreams {
     }
 
     private static final class CompressionState {
-        private ZstdCompressCtx context = new ZstdCompressCtx();
+        private RdiZstdCompressCtx context = new RdiZstdCompressCtx();
         private ByteBuffer input = ByteBuffer.allocateDirect(STREAM_BUFFER_SIZE);
         private ByteBuffer output = ByteBuffer.allocateDirect(STREAM_BUFFER_SIZE);
         private byte[] transfer = new byte[STREAM_BUFFER_SIZE];
@@ -162,7 +161,7 @@ public final class RegionZstdStreams {
             }
             try {
                 if (context == null) {
-                    context = new ZstdCompressCtx();
+                    context = new RdiZstdCompressCtx();
                 }
                 context.reset();
                 context.setLevel(COMPRESSION_LEVEL).setChecksum(true);
@@ -175,7 +174,7 @@ public final class RegionZstdStreams {
             }
         }
 
-        private void compress(OutputStream target, EndDirective directive) throws IOException {
+        private void compress(OutputStream target, RdiEndDirective directive) throws IOException {
             input.flip();
             try {
                 while (true) {
@@ -183,7 +182,7 @@ public final class RegionZstdStreams {
                     int sourcePosition = input.position();
                     boolean complete;
                     try {
-                        if (!frameStarted && directive == EndDirective.END) {
+                        if (!frameStarted && directive == RdiEndDirective.END) {
                             context.setPledgedSrcSize(input.remaining());
                         }
                         complete = context.compressDirectByteBufferStream(output, input, directive);
@@ -196,7 +195,7 @@ public final class RegionZstdStreams {
                     int produced = output.position();
                     output.flip();
                     drainOutput(target);
-                    if (directive == EndDirective.CONTINUE && !input.hasRemaining()) {
+                    if (directive == RdiEndDirective.CONTINUE && !input.hasRemaining()) {
                         return;
                     }
                     if (complete) {
@@ -223,7 +222,7 @@ public final class RegionZstdStreams {
         }
 
         private Throwable discardContext() {
-            ZstdCompressCtx previous = context;
+            RdiZstdCompressCtx previous = context;
             context = null;
             if (previous != null) {
                 try {
@@ -273,7 +272,7 @@ public final class RegionZstdStreams {
                 ensureStarted();
                 state.input.put((byte) value);
                 if (!state.input.hasRemaining()) {
-                    state.compress(target, EndDirective.CONTINUE);
+                    state.compress(target, RdiEndDirective.CONTINUE);
                 }
             } catch (Throwable failure) {
                 fail(failure);
@@ -312,7 +311,7 @@ public final class RegionZstdStreams {
                     position += count;
                     remaining -= count;
                     if (!state.input.hasRemaining()) {
-                        state.compress(target, EndDirective.CONTINUE);
+                        state.compress(target, RdiEndDirective.CONTINUE);
                     }
                 }
             } catch (Throwable failure) {
@@ -332,7 +331,7 @@ public final class RegionZstdStreams {
             }
             try {
                 ensureStarted();
-                state.compress(target, EndDirective.END);
+                state.compress(target, RdiEndDirective.END);
                 releaseState();
                 target.close();
             } catch (Throwable failure) {
@@ -349,7 +348,7 @@ public final class RegionZstdStreams {
             ensureOpen();
             try {
                 if (state != null) {
-                    state.compress(target, EndDirective.FLUSH);
+                    state.compress(target, RdiEndDirective.FLUSH);
                 }
                 target.flush();
             } catch (Throwable failure) {

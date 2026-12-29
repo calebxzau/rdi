@@ -1,9 +1,9 @@
 package calebxzau.rdi.mc.zstdcodec.v1710
 
+import calebxzau.rdi.mc.zstd.RdiZstd
 import calebxzau.rdi.mc.zstdcodec.ZstdCompressionPipeline
 import calebxzau.rdi.mc.zstdcodec.ZstdPacketLimits
 import calebxzau.rdi.mc.zstdcodec.ZstdStreamFormat
-import com.github.luben.zstd.Zstd
 import org.apache.logging.log4j.LogManager
 
 /** Compression settings shared by the two 1.7.10 adapters. */
@@ -22,7 +22,7 @@ object Zstd1710 {
     fun verifyNativeLoaded() {
         val logger = LogManager.getLogger("rdi")
         try {
-            logger.info("Zstd native owner: classLoader={}", Zstd::class.java.classLoader)
+            logger.info("Zstd native owner: classLoader={}", RdiZstd.loader())
             ZstdCompressionPipeline.verifyNativeLoaded()
             logger.info("Zstd native self-test passed for Minecraft1.7.10")
         } catch (error: Throwable) {

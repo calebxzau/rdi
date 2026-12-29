@@ -1,6 +1,6 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.Zstd
+import calebxzau.rdi.mc.zstd.RdiZstd
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -59,7 +59,7 @@ class PersistentPacketStore(private val root: Path, private val keepPerKind: Int
         if (!Files.exists(file)) {
             val temporary = Files.createTempFile(directory, hash.toHex(), TEMPORARY_SUFFIX)
             try {
-                Files.write(temporary, Zstd.compress(content, DISK_LEVEL))
+                Files.write(temporary, RdiZstd.compress(content, DISK_LEVEL))
                 moveIntoPlace(temporary, file)
             } finally {
                 Files.deleteIfExists(temporary)
@@ -92,11 +92,11 @@ class PersistentPacketStore(private val root: Path, private val keepPerKind: Int
             .sortedByDescending { it.modified }
 
     private fun decompress(stored: ByteArray): ByteArray {
-        val size = Zstd.getFrameContentSize(stored)
+        val size = RdiZstd.getFrameContentSize(stored)
         require(size in 1..ZstdCompressionPipeline.MAXIMUM_UNCOMPRESSED_LENGTH.toLong()) {
             "Persistent packet frame declares ${size} bytes"
         }
-        return Zstd.decompress(stored, size.toInt())
+        return RdiZstd.decompress(stored, size.toInt())
     }
 
     private fun removeCorrupt(file: Path) {

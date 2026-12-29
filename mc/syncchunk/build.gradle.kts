@@ -7,7 +7,7 @@ repositories {
 }
 
 dependencies {
-    // Minecraft ships Gson and every loader build already depends on zstd-jni.
+    // The standalone backup tools supply their own Zstd runtime.
     implementation("com.google.code.gson:gson:2.10")
     implementation("com.github.luben:zstd-jni:1.5.7-11")
     testImplementation(kotlin("test"))
@@ -16,6 +16,10 @@ dependencies {
 
 kotlin {
     jvmToolchain(25)
+}
+
+sourceSets.main {
+    java.srcDirs("../common/codec/src/main/java", "../common/codec/src/dedicated/java")
 }
 
 tasks.test {

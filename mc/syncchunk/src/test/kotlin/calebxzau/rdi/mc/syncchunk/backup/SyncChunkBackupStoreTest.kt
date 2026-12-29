@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.syncchunk.backup
 
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
+import com.github.luben.zstd.ZstdCompressCtx
 import com.github.luben.zstd.ZstdInputStream
 import java.nio.file.Files
 import java.nio.file.Path
@@ -62,14 +63,20 @@ class SyncChunkBackupStoreTest {
         val store = open()
         val raw = "inventory-v1".repeat(100).toByteArray()
         capture(store) { putFile(player, raw).getOrThrow() }
-        val file = objectFile(store.latest()!!.files.single().hash)
+        val hash = store.latest()!!.files.single().hash
+        val file = objectFile(hash)
         val stored = Files.readAllBytes(file)
         assertTrue(stored.size < raw.size)
         assertContentEquals(raw, ZstdInputStream(Files.newInputStream(file)).use { it.readBytes() })
 
-        // A flipped byte must fail the frame checksum instead of decoding to wrong data.
-        stored[stored.size - 6] = (stored[stored.size - 6].toInt() xor 0x01).toByte()
-        assertTrue(runCatching { ZstdInputStream(stored.inputStream()).use { it.readBytes() } }.isFailure)
+        val reference = ZstdCompressCtx().use { it.setChecksum(true).compress(raw) }
+        Files.write(file, reference)
+        assertContentEquals(raw, store.readObject(hash).getOrThrow())
+
+        // Corrupt only the checksum so decompression must reach the trailer to detect damage.
+        stored[stored.lastIndex] = (stored.last().toInt() xor 1).toByte()
+        Files.write(file, stored)
+        assertTrue(store.readObject(hash).isFailure)
     }
 
     @Test

@@ -57,10 +57,11 @@ configurations.named("implementation") {
     extendsFrom(shaded)
 }
 
+apply(from = "../../gradle/target-platform.gradle.kts")
+apply(from = "../common/zstd.gradle")
+val rdiZstdPath: Provider<String> by extra
+
 dependencies {
-    compileOnly("com.github.luben:zstd-jni:1.5.7-11")
-    runtimeOnly("com.github.luben:zstd-jni:1.5.7-11")
-    testImplementation("com.github.luben:zstd-jni:1.5.7-11")
     testImplementation("io.netty:netty-all:4.0.10.Final")
     testImplementation(kotlin("test-junit5"))
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.1")
@@ -101,6 +102,7 @@ val selectedPlayArg = when {
 }
 
 tasks.named<RunMinecraftTask>("runClient21") {
+    systemProperty("rdi.zstd.path", rdiZstdPath.get())
     systemProperty("rdi.play", encodePlayArg(selectedPlayArg))
     systemProperty("rdi.debug",true)
     systemProperty("mixin.hotSwap", "true")

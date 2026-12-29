@@ -1,7 +1,7 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.Zstd
-import com.github.luben.zstd.ZstdDecompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstd
+import calebxzau.rdi.mc.zstd.RdiZstdDecompressCtx
 import io.netty.buffer.ByteBuf
 import io.netty.channel.ChannelHandlerContext
 import io.netty.handler.codec.ByteToMessageDecoder
@@ -32,7 +32,7 @@ internal class ZstdCompressionDecoder(
     private val varIntCodec: MinecraftVarIntCodec,
     private val limits: ZstdPacketLimits = ZstdPacketLimits.DEFAULT,
 ) : ByteToMessageDecoder() {
-    private val decompressionContext = ZstdDecompressCtx()
+    private val decompressionContext = RdiZstdDecompressCtx()
     private var handlerContext: ChannelHandlerContext? = null
     @Volatile
     private var batchingEnabled = false
@@ -44,7 +44,7 @@ internal class ZstdCompressionDecoder(
     private var streamState = ExtensionState.Idle
 
     /** The connection's Zstd stream; non-null exactly in [ExtensionState.Active], see [ZstdStreamFormat]. */
-    private var streamContext: ZstdDecompressCtx? = null
+    private var streamContext: RdiZstdDecompressCtx? = null
 
     @Volatile
     private var zlibTailReady = false
@@ -395,7 +395,7 @@ internal class ZstdCompressionDecoder(
         if (input.isReadable) {
             throw DecoderException("STREAM_START carries ${input.readableBytes()} trailing bytes")
         }
-        val stream = ZstdDecompressCtx()
+        val stream = RdiZstdDecompressCtx()
         try {
             stream.setMagicless(true)
         } catch (error: Throwable) {
@@ -547,7 +547,7 @@ internal class ZstdCompressionDecoder(
                 input.skipBytes(compressedSize)
                 return decoded
             }
-            val frameSize = Zstd.findFrameCompressedSize(source)
+            val frameSize = RdiZstd.findFrameCompressedSize(source)
             if (frameSize != compressedSize.toLong()) {
                 throw DecoderException(
                     "Badly compressed packet - expected one Zstd frame of $compressedSize bytes, found $frameSize"

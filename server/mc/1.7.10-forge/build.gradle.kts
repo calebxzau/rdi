@@ -22,6 +22,7 @@ version = "5-mc-server-1.7.10-forge"
 group = "calebxzhou.rdi"
 
 sourceSets.named("main") {
+    java.srcDirs("../../../mc/common/codec/src/main/java", "../../../mc/common/codec/src/dedicated/java")
     java.srcDir(commonProject.file("src/main/java"))
     java.srcDir(file("../common2/src/main/java"))
     resources.srcDir(commonProject.file("src/main/resources"))

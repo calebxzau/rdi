@@ -1,9 +1,9 @@
 package calebxzau.rdi.mc.client.dm.v3
 
+import calebxzau.rdi.mc.zstd.RdiZstd
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstdInputStream
 import com.dynatrace.hash4j.hashing.Hashing
-import com.github.luben.zstd.Zstd
-import com.github.luben.zstd.ZstdCompressCtx
-import com.github.luben.zstd.ZstdInputStreamNoFinalizer
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -107,7 +107,7 @@ internal fun sha1(block: DataOutputStream.() -> Unit): ByteArray {
 }
 
 internal fun pack(raw: ByteArray, level: Int, dict: ByteArray? = null, max: Int = MAX_PACKED): ByteArray =
-    ZstdCompressCtx().use { ctx ->
+    RdiZstdCompressCtx().use { ctx ->
         ctx.setLevel(level).setChecksum(true).setWindowLog(23)
         if (dict != null) ctx.loadDict(dict)
         ctx.compress(raw).also { require(it.size <= max) }
@@ -117,8 +117,8 @@ internal val zstdMagic = byteArrayOf(0x28, 0xb5.toByte(), 0x2f, 0xfd.toByte())
 
 internal fun unpack(frame: ByteArray, max: Int = MAX_MANIFEST, dict: ByteArray? = null): ByteArray {
     require(frame.size >= 5 && frame.copyOfRange(0, 4).contentEquals(zstdMagic))
-    require(Zstd.findFrameCompressedSize(frame) == frame.size.toLong()) { "Trailing Zstd data" }
-    return ZstdInputStreamNoFinalizer(frame.inputStream()).use { input ->
+    require(RdiZstd.findFrameCompressedSize(frame) == frame.size.toLong()) { "Trailing Zstd data" }
+    return RdiZstdInputStream(frame.inputStream()).use { input ->
         input.setLongMax(23)
         if (dict != null) input.setDict(dict)
         input.readNBytes(max + 1).also { require(it.size <= max) { "Zstd expansion limit" } }

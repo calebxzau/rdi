@@ -1,5 +1,8 @@
 package calebxzau.rdi.mc.zstdcodec
 
+import com.github.luben.zstd.Zstd
+import com.github.luben.zstd.ZstdCompressCtx
+import com.github.luben.zstd.ZstdDecompressCtx
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelInboundHandlerAdapter
@@ -198,6 +201,38 @@ class PersistentPacketTest {
         } finally {
             pair.close()
         }
+    }
+
+    @Test
+    fun `persistent deltas interoperate with the standard Zstd dictionary codec`() {
+        val base = table(seed = 51, bytes = 64 * 1024)
+        val target = base + "minecraft:new_recipe".toByteArray()
+        val delta = PersistentPacketDelta.encode(base, target)
+        ZstdDecompressCtx().use { reference ->
+            reference.loadDict(base)
+            assertContentEquals(target, reference.decompress(delta, target.size))
+        }
+
+        val referenceDelta = ZstdCompressCtx().use { reference ->
+            reference.loadDict(base)
+            reference.compress(target)
+        }
+        assertContentEquals(target, PersistentPacketDelta.decode(base, referenceDelta, target.size))
+    }
+
+    @Test
+    fun `the store reads existing Zstd frames and writes frames readable by the standard codec`() {
+        val store = PersistentPacketStore(directory, keepPerKind = 2)
+        val kind = PersistentPacketKind.TAGS
+        val content = table(seed = 52, bytes = 6000)
+        val hash = PersistentPacketHash.of(content)
+        val file = Files.createDirectories(directory.resolve("tags")).resolve("${hash.toHex()}.bin")
+        file.writeBytes(Zstd.compress(content, 3))
+        assertContentEquals(content, store.load(kind, hash).getOrThrow())
+
+        Files.delete(file)
+        store.save(kind, hash, content).getOrThrow()
+        assertContentEquals(content, Zstd.decompress(Files.readAllBytes(file), content.size))
     }
 
     @Test

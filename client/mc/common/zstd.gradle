@@ -1,0 +1,38 @@
+// A dev run uses the same private loader as an installed Core. Never extend the game classpath.
+def codec = file('../../../mc/common/codec/src')
+sourceSets.matching { it.name == 'main' || it.name == 'zstdTest' }.all {
+    java.srcDirs new File(codec, 'main/java'), new File(codec, 'client/java')
+}
+sourceSets.test.kotlin.srcDir new File(codec, 'clientTest/kotlin')
+
+def zstdJar = configurations.create('rdiZstd') {
+    canBeConsumed = false
+    transitive = false
+}
+def version = libs.versions.zstd.get()
+dependencies {
+    add('rdiZstd', "com.github.luben:zstd-jni:${version}:${zstdClassifier}")
+    // Independent reference for interop and class isolation tests.
+    testImplementation 'com.github.luben:zstd-jni:1.5.7-11'
+}
+def override = providers.gradleProperty('rdi.zstd.path').map { file(it).absolutePath }
+def jarPath = override.orElse(zstdJar.elements.map { it.first().asFile.absolutePath })
+ext.rdiZstdPath = jarPath
+tasks.withType(Test).configureEach {
+    inputs.file(jarPath)
+    systemProperty 'rdi.zstd.path', jarPath.get()
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+}
+
+// JVM symbolic references use internal names. The bridge only uses dotted names for dynamic lookup.
+def classes = sourceSets.main.output.classesDirs.asFileTree.matching { include '**/*.class' }
+def verifyZstd = tasks.register('verifyZstdIsolation') {
+    group = 'verification'
+    dependsOn tasks.named('classes')
+    inputs.files(classes)
+    doLast {
+        def direct = classes.findAll { it.getText('ISO-8859-1').contains('com/github/luben/zstd/') }
+        if (direct) throw new GradleException("Core直接依赖了zstd-jni，必须通过RdiZstd调用：${direct}")
+    }
+}
+tasks.named('check') { dependsOn verifyZstd }

@@ -119,6 +119,8 @@ jar {
     }
 }
 
+apply from: '../../gradle/target-platform.gradle.kts'
+apply from: '../common/zstd.gradle'
 def mediaLibrary = file(providers.gradleProperty('rdi.media.path')
         .getOrElse('../../../common/media-rs/target/release/' + System.mapLibraryName('rdi_media')))
 tasks.withType(Test).configureEach {
@@ -185,6 +187,8 @@ neoForge {
             systemProperty 'rdi.media.path', mediaLibrary.absolutePath
         }
         configureEach {
+            systemProperties.put('rdi.zstd.path', project.rdiZstdPath)
+            jvmArgument '--enable-native-access=ALL-UNNAMED'
             systemProperty 'forge.logging.markers', 'REGISTRIES'
             logLevel = org.slf4j.event.Level.DEBUG
         }
@@ -201,7 +205,6 @@ neoForge {
 def localRuntimeConfiguration = configurations.maybeCreate('localRuntime')
 def librariesConfiguration = configurations.maybeCreate('libraries')
 def shadedConfiguration = configurations.maybeCreate('shaded')
-apply from: '../../gradle/target-platform.gradle.kts'
 
 configurations.named('runtimeClasspath') {
     extendsFrom localRuntimeConfiguration
@@ -328,9 +331,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
     // Source: https://mvnrepository.com/artifact/org.jetbrains.kotlinx/kotlinx-coroutines-core
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    //mount from ui in production
-    implementation(/*jarJar*/("com.github.luben:zstd-jni:1.5.7-11:win_amd64"))
-    additionalRuntimeClasspath("com.github.luben:zstd-jni:1.5.7-11:win_amd64")
     //KOTAML yml
 
 

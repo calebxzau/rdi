@@ -78,6 +78,7 @@ def playArg = [
         selectedPlayerName
 ].join("\n")
 apply from: '../../gradle/target-platform.gradle.kts'
+apply from: '../common/zstd.gradle'
 
 java {
     toolchain {
@@ -303,9 +304,10 @@ legacyForge {
             client()
             systemProperty("rdi.play", Base64.encoder.encodeToString(playArg.getBytes(StandardCharsets.UTF_8)))
             systemProperty 'rdi.media.path', mediaLibrary.absolutePath
+            systemProperties.put('rdi.zstd.path', project.rdiZstdPath)
+            jvmArgument '--enable-native-access=ALL-UNNAMED'
             //systemProperty("mixin.hotSwap", "true")
             programArguments = [
-                    "--enable-native-access=ALL",
                     "-mixin.config=rdi.mixins.json",
                     "-mixin.config=rdi.v20.client.mixins.json",
                     "-mixin.config=rdi.l2.client.mixins.json",
@@ -366,9 +368,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     additionalRuntimeClasspath("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    //正式运行由RDI启动器提供，以下依赖用于Windows开发和测试。
-    implementation("com.github.luben:zstd-jni:1.5.7-11:win_amd64")
-    additionalRuntimeClasspath("com.github.luben:zstd-jni:1.5.7-11:win_amd64")
     // implementation(jarJar("org.iq80.leveldb:leveldb-api:0.12"))
     // implementation(jarJar("org.iq80.leveldb:leveldb:0.12"))
     // additionalRuntimeClasspath("org.iq80.leveldb:leveldb:0.12")

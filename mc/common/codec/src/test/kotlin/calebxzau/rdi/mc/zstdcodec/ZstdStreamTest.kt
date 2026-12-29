@@ -1,5 +1,6 @@
 package calebxzau.rdi.mc.zstdcodec
 
+import com.github.luben.zstd.ZstdDecompressCtx
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
@@ -9,6 +10,7 @@ import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.handler.codec.DecoderException
 import io.netty.handler.codec.protobuf.ProtobufVarint32FrameDecoder
 import io.netty.handler.codec.protobuf.ProtobufVarint32LengthFieldPrepender
+import java.nio.ByteBuffer
 import java.util.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -72,6 +74,36 @@ class ZstdStreamTest {
             assertTrue(streamed.none(::hasZstdMagic))
             assertTrue(streamed[1].readableBytes() < 32, "second segment=${streamed[1].readableBytes()}")
             assertRecords(listOf(packet, packet), pair.deliver(streamed))
+        } finally {
+            pair.close()
+        }
+    }
+
+    @Test
+    fun `a standard Zstd decoder reads consecutive magicless segments with shared history`() {
+        val pair = StreamPair(threshold = 64)
+        try {
+            val packet = randomBytes(Random(7), 4096)
+            pair.start()
+            ZstdDecompressCtx().use { reference ->
+                reference.setMagicless(true)
+                repeat(2) {
+                    pair.sendImmediate(packet)
+                    val frame = pair.drain().single()
+                    try {
+                        assertEquals(packet.size, TEST_VAR_INT.read(frame))
+                        val source = frame.nioBuffer()
+                        val decoded = ByteBuffer.allocateDirect(packet.size + 1)
+                        reference.decompressDirectByteBufferStream(decoded, source)
+                        assertFalse(source.hasRemaining())
+                        assertEquals(packet.size, decoded.position())
+                        decoded.flip()
+                        assertContentEquals(packet, ByteArray(packet.size).also { decoded.get(it) })
+                    } finally {
+                        frame.release()
+                    }
+                }
+            }
         } finally {
             pair.close()
         }

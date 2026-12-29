@@ -96,6 +96,10 @@ application {
 
 val runDir = layout.projectDirectory.dir("run").asFile
 
+sourceSets.main {
+    java.srcDirs("../../mc/common/codec/src/main/java", "../../mc/common/codec/src/dedicated/java")
+}
+
 kotlin {
     jvmToolchain(25)
     sourceSets.named("main") {

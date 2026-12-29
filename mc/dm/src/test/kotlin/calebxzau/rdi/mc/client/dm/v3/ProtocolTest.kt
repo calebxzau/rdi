@@ -1,5 +1,7 @@
 package calebxzau.rdi.mc.client.dm.v3
 
+import com.github.luben.zstd.ZstdCompressCtx
+import com.github.luben.zstd.ZstdInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
@@ -238,6 +240,19 @@ class ProtocolTest {
         val malformed = base.encode()
         malformed.fill(-1, 38, 41)
         assertTrue(Manifest.decode(malformed).isFailure)
+    }
+
+    @Test
+    fun dictionaryFramesInteroperateWithZstd() {
+        val dict = kotlin.random.Random(42).nextBytes(4096)
+        val raw = dict.copyOf().apply { this[100] = 0 }
+        val frame = pack(raw, 3, dict)
+        assertContentEquals(raw, ZstdInputStream(frame.inputStream()).use { it.setDict(dict).readBytes() })
+
+        val reference = ZstdCompressCtx().use { it.setChecksum(true).loadDict(dict).compress(raw) }
+        assertContentEquals(raw, unpack(reference, raw.size, dict))
+        assertFails { unpack(reference, raw.size - 1, dict) }
+        assertFails { unpack(reference, raw.size) }
     }
 
     @Test

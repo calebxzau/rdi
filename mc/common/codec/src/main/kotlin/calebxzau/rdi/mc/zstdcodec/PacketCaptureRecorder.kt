@@ -1,7 +1,7 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.Zstd
-import com.github.luben.zstd.ZstdCompressCtx
+import calebxzau.rdi.mc.zstd.RdiZstd
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx
 import io.netty.buffer.ByteBuf
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -368,7 +368,7 @@ private class PacketCaptureFileWriter(
     private val addDropped: (Int) -> Unit,
     private val releaseWritten: (Long, Int) -> Unit,
 ) {
-    private val compression = ZstdCompressCtx()
+    private val compression = RdiZstdCompressCtx()
         .setLevel(3)
         .setMagicless(false)
         .setChecksum(true)
@@ -524,7 +524,7 @@ private class PacketCaptureFileWriter(
     private fun fits(compressedDataBytes: Int): Boolean =
         fileBytes + compressedDataBytes + footerBound() <= limits.maxFileBytes
 
-    private fun footerBound(): Long = Zstd.compressBound(FOOTER_BODY_BYTES.toLong())
+    private fun footerBound(): Long = RdiZstd.compressBound(FOOTER_BODY_BYTES.toLong())
 
     private fun compress(body: ByteArray): ByteArray = compression.compress(body)
 

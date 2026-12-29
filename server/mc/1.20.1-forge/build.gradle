@@ -35,6 +35,7 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/20/forge/src/host/kotlin'
     kotlin.srcDir '../../../mc/common/2021/src/main/kotlin'
     java.srcDir '../../../mc/common/codec/src/server/java'
+    java.srcDirs '../../../mc/common/codec/src/main/java', '../../../mc/common/codec/src/dedicated/java'
     kotlin.srcDir '../../../mc/common/codec/src/main/kotlin'
     kotlin.srcDir '../../../mc/common/codec/src/netty41/kotlin'
     kotlin.srcDir '../../../mc/common/network-metrics/src/main/kotlin'
@@ -45,6 +46,7 @@ sourceSets.main {
     kotlin.srcDir '../../../mc/rmcp/server/src/main/kotlin'
 }
 sourceSets.create('zstdTest') {
+    java.srcDirs '../../../mc/common/codec/src/main/java', '../../../mc/common/codec/src/dedicated/java'
     kotlin.srcDir '../../../mc/common/codec/src/main/kotlin'
     kotlin.srcDir '../../../mc/common/codec/src/netty41/kotlin'
     kotlin.srcDir '../../../mc/common/codec/src/test/kotlin'

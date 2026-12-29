@@ -1,6 +1,7 @@
 package calebxzau.rdi.mc.regioncodec
 
 import com.github.luben.zstd.Zstd
+import com.github.luben.zstd.ZstdInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -44,6 +45,7 @@ class RegionZstdStreamsTest {
             RegionZstdStreams.wrapOutput(compressed).use { it.write(source) }
             val frame = compressed.toByteArray()
             assertTrue(frame.isNotEmpty())
+            assertContentEquals(source, ZstdInputStream(frame.inputStream()).use { it.readAllBytes() })
             RegionZstdStreams.wrapInput(ByteArrayInputStream(frame), ::bufferInput).use { decoded ->
                 assertContentEquals(source, decoded.readAllBytes())
             }

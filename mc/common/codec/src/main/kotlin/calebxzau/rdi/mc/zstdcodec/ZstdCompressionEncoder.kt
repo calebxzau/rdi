@@ -1,8 +1,8 @@
 package calebxzau.rdi.mc.zstdcodec
 
-import com.github.luben.zstd.EndDirective
-import com.github.luben.zstd.Zstd
-import com.github.luben.zstd.ZstdCompressCtx
+import calebxzau.rdi.mc.zstd.RdiEndDirective
+import calebxzau.rdi.mc.zstd.RdiZstd
+import calebxzau.rdi.mc.zstd.RdiZstdCompressCtx
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
@@ -24,7 +24,7 @@ internal class ZstdCompressionEncoder(
     private val nanoTime: () -> Long = System::nanoTime,
     private val limits: ZstdPacketLimits = ZstdPacketLimits.DEFAULT,
 ) : ChannelDuplexHandler() {
-    private val compressionContext = ZstdCompressCtx()
+    private val compressionContext = RdiZstdCompressCtx()
         .setLevel(COMPRESSION_LEVEL)
         .setMagicless(false)
         .setChecksum(false)
@@ -53,7 +53,7 @@ internal class ZstdCompressionEncoder(
      * The connection's Zstd stream; non-null once STREAM_START has been written. Every compressed payload
      * from then on must reach the wire in the order it was compressed, see [ZstdStreamFormat].
      */
-    private var streamContext: ZstdCompressCtx? = null
+    private var streamContext: RdiZstdCompressCtx? = null
     @Volatile
     private var streamEnabled = false
 
@@ -342,9 +342,9 @@ internal class ZstdCompressionEncoder(
         if (failed != null) return
 
         val acceptedWindowLog = windowLog.coerceIn(ZstdStreamFormat.MINIMUM_WINDOW_LOG, ZstdStreamFormat.MAXIMUM_WINDOW_LOG)
-        val stream: ZstdCompressCtx
+        val stream: RdiZstdCompressCtx
         try {
-            stream = ZstdCompressCtx()
+            stream = RdiZstdCompressCtx()
             stream.setLevel(COMPRESSION_LEVEL)
                 .setMagicless(true)
                 .setChecksum(false)
@@ -539,7 +539,7 @@ internal class ZstdCompressionEncoder(
                 varIntCodec.write(header, records.size)
                 val headerBytes = header.readableBytes()
                 val stream = if (raw) null else streamContext
-                val capacity = headerBytes + if (raw) payloadBytes else Zstd.compressBound(payloadBytes.toLong()).toInt()
+                val capacity = headerBytes + if (raw) payloadBytes else RdiZstd.compressBound(payloadBytes.toLong()).toInt()
                 val block = if (stream == null) {
                     context.alloc().directBuffer(capacity, capacity)
                 } else {
@@ -1102,11 +1102,11 @@ internal class ZstdCompressionEncoder(
      * Smallest payload that leaves compressed. On a stream a repeat compresses to a few bytes, so payloads
      * from [ZstdStreamFormat.MINIMUM_SEGMENT_BYTES] up are compressed even below the threshold.
      */
-    private fun compressionFloor(stream: ZstdCompressCtx? = streamContext): Int =
+    private fun compressionFloor(stream: RdiZstdCompressCtx? = streamContext): Int =
         if (stream == null) threshold else minOf(threshold, ZstdStreamFormat.MINIMUM_SEGMENT_BYTES)
 
-    private fun compressLegacy(context: ChannelHandlerContext, input: ByteBuf, size: Int, stream: ZstdCompressCtx?): ByteBuf {
-        val compressedCapacity = Zstd.compressBound(size.toLong()).toInt()
+    private fun compressLegacy(context: ChannelHandlerContext, input: ByteBuf, size: Int, stream: RdiZstdCompressCtx?): ByteBuf {
+        val compressedCapacity = RdiZstd.compressBound(size.toLong()).toInt()
         val capacity = ZstdBatchFormat.varIntSize(size) + compressedCapacity
         val output = if (stream == null) {
             context.alloc().directBuffer(capacity, capacity)
@@ -1141,13 +1141,13 @@ internal class ZstdCompressionEncoder(
      * Appends the next segment of the connection's Zstd stream to [output]. The flush ends the segment on
      * a block boundary, so the peer restores every byte of [source] from this frame and the earlier ones.
      */
-    private fun appendStreamSegment(stream: ZstdCompressCtx, output: ByteBuf, source: ByteBuffer) {
+    private fun appendStreamSegment(stream: RdiZstdCompressCtx, output: ByteBuf, source: ByteBuffer) {
         while (true) {
-            output.ensureWritable(Zstd.compressBound(source.remaining().toLong()).toInt() + STREAM_SEGMENT_SLACK_BYTES)
+            output.ensureWritable(RdiZstd.compressBound(source.remaining().toLong()).toInt() + STREAM_SEGMENT_SLACK_BYTES)
             val destination = output.nioBuffer(output.writerIndex(), output.writableBytes())
             val destinationStart = destination.position()
             val sourceStart = source.position()
-            val flushed = stream.compressDirectByteBufferStream(destination, source, EndDirective.FLUSH)
+            val flushed = stream.compressDirectByteBufferStream(destination, source, RdiEndDirective.FLUSH)
             val produced = destination.position() - destinationStart
             output.writerIndex(output.writerIndex() + produced)
             if (flushed) return

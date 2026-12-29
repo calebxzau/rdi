@@ -1,7 +1,7 @@
 package calebxzau.rdi.mc.client.dm.v3
 
-import com.github.luben.zstd.ZstdInputStreamNoFinalizer
-import com.github.luben.zstd.ZstdOutputStreamNoFinalizer
+import calebxzau.rdi.mc.zstd.RdiZstdInputStream
+import calebxzau.rdi.mc.zstd.RdiZstdOutputStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -270,7 +270,7 @@ internal fun writeWorld(output: OutputStream, manifest: Manifest, source: Lookup
         override fun close() = Unit
         override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
     }
-    ZstdOutputStreamNoFinalizer(shield, 3).use { enc ->
+    RdiZstdOutputStream(shield, 3).use { enc ->
         enc.setChecksum(true).setWindowLog(23)
         val w = DataOutputStream(enc)
         manifest.records.entries().forEachIndexed { i, (k, _) ->
@@ -280,7 +280,7 @@ internal fun writeWorld(output: OutputStream, manifest: Manifest, source: Lookup
     }
 }
 
-// ZstdInputStream transparently concatenates frames. Expose exactly one checked
+// RdiZstdInputStream transparently concatenates frames. Expose exactly one checked
 // frame to it without buffering a world or reading past the final checksum.
 private class WorldFrame(private val input: DataInputStream) : InputStream() {
     private var chunk: ByteArray
@@ -336,7 +336,7 @@ internal fun readWorldStaged(input: InputStream, expected: Version, onManifest: 
     manifest.host.checkV7()
     require(manifest.version() == expected)
     onManifest(manifest)
-    ZstdInputStreamNoFinalizer(WorldFrame(r)).use { dec ->
+    RdiZstdInputStream(WorldFrame(r)).use { dec ->
         dec.setLongMax(23)
         val data = DataInputStream(dec)
         manifest.records.entries().forEachIndexed { i, (k, _) ->

@@ -44,6 +44,9 @@ kotlin {
     jvmToolchain(25)
 }
 
+apply from: '../../gradle/target-platform.gradle.kts'
+apply from: '../common/zstd.gradle'
+
 def mediaLibrary = file(providers.gradleProperty('rdi.media.path')
         .getOrElse('../../../common/media-rs/target/release/' + System.mapLibraryName('rdi_media')))
 tasks.withType(Test).configureEach {
@@ -73,6 +76,11 @@ loom {
             vmArg "-Drdi.play=${Base64.encoder.encodeToString(playArg.getBytes(StandardCharsets.UTF_8))}"
         }
     }
+}
+
+// Loom finishes configuring its remapped repositories before we resolve private libraries.
+afterEvaluate {
+    loom.runs.client.vmArg "-Drdi.zstd.path=" + project.rdiZstdPath.get()
 }
 
 sourceSets.test.kotlin.srcDir '../../../mc/20/src/test/kotlin'
@@ -162,7 +170,6 @@ dependencies {
     testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:6.1.1'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:6.1.1'
 
-    modImplementation('com.github.luben:zstd-jni:1.5.7-11')
     include(implementation('com.dynatrace.hash4j:hash4j:0.31.0'))
 }
 
