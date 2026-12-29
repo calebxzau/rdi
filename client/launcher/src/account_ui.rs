@@ -16,8 +16,10 @@ use anyhow::{Context, Result};
 use rdi_renderer::scene::player::Appearance;
 use serde_json::Value;
 use slint::ComponentHandle;
-use std::{cell::RefCell, rc::Rc, sync::mpsc};
+use std::{cell::RefCell, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use tokio::{runtime::Handle, task::JoinHandle};
+
+const MAIL_WAIT: Duration = Duration::from_secs(30);
 
 /// 个人信息's 3D player in logical pixels (`ui/account.slint`).
 pub const FIGURE_WIDTH: f32 = 200.;
@@ -66,6 +68,7 @@ pub struct AccountUi {
     /// Raised whenever a page closes, so late replies are dropped.
     epoch: u64,
     receipt_epoch: u64,
+    mail_ready_at: Option<Instant>,
     mail_job: Option<JoinHandle<()>>,
     msa_job: Option<JoinHandle<()>>,
     msa: Option<MsaProfile>,
@@ -102,6 +105,7 @@ impl AccountUi {
             rx,
             epoch: 0,
             receipt_epoch: 0,
+            mail_ready_at: None,
             mail_job: None,
             msa_job: None,
             msa: None,
@@ -407,10 +411,13 @@ impl AccountUi {
             return;
         }
         let (name, qq, pwd, pwd2) = (g.get_name().to_string(), g.get_qq().to_string(), g.get_pwd().to_string(), g.get_pwd2().to_string());
-        if let Err(error) = validate::register(&name, &qq, &pwd, &pwd2) {
-            g.set_error(error.into());
-            return;
-        }
+        let qq = match validate::register(&name, &qq, &pwd, &pwd2) {
+            Ok(number) => number,
+            Err(error) => {
+                g.set_error(error.into());
+                return;
+            }
+        };
         g.set_error("".into());
         if g.get_page() == 2 {
             // 注册 with QQ mail: the player mails the code; nothing is sent from here.
@@ -459,15 +466,18 @@ impl AccountUi {
         }
     }
 
-    fn show_guide(&self, ui: &AppWindow, qq: &str, code: String) {
+    fn show_guide(&mut self, ui: &AppWindow, qq: &str, code: String) {
         let g = account(ui);
         g.set_guide_title(mail_op::new_title().into());
         g.set_guide_code(code.into());
         g.set_guide_qq(qq.trim().into());
+        self.mail_ready_at = Some(Instant::now() + MAIL_WAIT);
+        g.set_mail_wait_seconds(MAIL_WAIT.as_secs() as i32);
         g.set_guide_open(true);
     }
 
     fn stop_mail(&mut self) {
+        self.mail_ready_at = None;
         self.receipt_epoch += 1;
         if let Some(job) = self.mail_job.take() {
             job.abort();
@@ -476,7 +486,9 @@ impl AccountUi {
 
     fn watch_mail(&mut self, ui: &AppWindow) {
         let g = account(ui);
-        if !g.get_guide_open() || g.get_mail_stage() != 0 { return; }
+        if !g.get_guide_open() || g.get_mail_stage() != 0 || self.mail_ready_at.is_some() {
+            return;
+        }
         let Ok(id) = mail_op::receipt_id(&g.get_guide_title()) else {
             ui.invoke_notify("邮件标题无效，请重新生成".into());
             return;
@@ -570,6 +582,16 @@ impl AccountUi {
 
     pub fn tick(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        if let Some(ready_at) = self.mail_ready_at {
+            let seconds = ready_at.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as i32;
+            let g = account(&ui);
+            if g.get_mail_wait_seconds() != seconds {
+                g.set_mail_wait_seconds(seconds);
+            }
+            if seconds == 0 {
+                self.mail_ready_at = None;
+            }
+        }
         for action in std::mem::take(&mut self.pending_nav) {
             ui.invoke_navigate(action.into());
         }

@@ -30,6 +30,7 @@ export global Account {
     in-out property <int> reset-mode;
     // The mail guide dialog.
     in-out property <bool> guide-open;
+    in-out property <int> mail-wait-seconds;
     // 0 instructions, 1 receiving, 2 processing, 3 success, 4 failure.
     in-out property <int> mail-stage;
     in-out property <string> mail-message;
@@ -477,7 +478,12 @@ component MailGuide inherits DialogCard {
                         stroke: #89948c; stroke-width: 1.3px; commands: "M14 3 H21 V10 M21 3 L10 14 M10 5 H4 V20 H19 V14"; }
                 }
             }
-            LoginPrimaryButton { label: "我已发送，开始验证"; horizontal-stretch: 1; clicked => { Account.action("mail-sent", ""); }
+            LoginPrimaryButton {
+                enabled: Account.mail-wait-seconds == 0;
+                label: self.enabled ? "我已发送，开始验证" : "我已发送（" + Account.mail-wait-seconds + "秒）";
+                opacity: self.enabled ? 1 : 0.55;
+                horizontal-stretch: 1;
+                clicked => { Account.action("mail-sent", ""); }
                 Path { width: 16px; height: 16px; cross-axis-self-alignment: center; viewbox-width: 24; viewbox-height: 24;
                     stroke: white; stroke-width: 1.8px; stroke-line-cap: round; commands: "M4 12 L9 17 L20 6"; }
             }

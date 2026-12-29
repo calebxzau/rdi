@@ -62,15 +62,17 @@ fn blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// RegisterScreen `validateRegisterInput`, in the same order.
-pub fn register(name: &str, qq: &str, pwd: &str, pwd2: &str) -> Result<(), String> {
+/// Validate both registration methods and return the normalized QQ number.
+pub fn register(name: &str, number: &str, pwd: &str, pwd2: &str) -> Result<String, String> {
     if pwd != pwd2 {
         return Err("两次输入的密码不一致".into());
     }
-    if blank(name) || blank(qq) || blank(pwd) {
+    if blank(name) || blank(number) || blank(pwd) {
         return Err("未填写完整".into());
     }
-    player_name(name)
+    player_name(name)?;
+    new_password(pwd, pwd2)?;
+    qq(number)
 }
 
 /// ResetPasswordScreen `validateNewPassword`.
@@ -127,11 +129,19 @@ mod tests {
         assert!(player_name("\u{20000}\u{20001}").is_ok(), "extension B");
     }
     #[test]
-    fn register_checks_in_compose_order() {
+    fn register_checks_fields_before_creating_mail() {
         assert_eq!(register("", "", "a", "b").unwrap_err(), "两次输入的密码不一致");
         assert_eq!(register("玩家", " ", "pw", "pw").unwrap_err(), "未填写完整");
         assert_eq!(register("a!", "1", "pw", "pw").unwrap_err(), "昵称只能包含字母数字汉字_");
-        assert!(register("玩家", "12345", "pw", "pw").is_ok(), "length is the server's check");
+        for pwd in ["1", "12345", "12345678901234567"] {
+            assert_eq!(register("玩家", "12345", pwd, pwd).unwrap_err(), "密码长度须在6~16个字符");
+        }
+        for pwd in ["123456", "1234567890123456"] {
+            assert_eq!(register("玩家", " 12345 ", pwd, pwd).unwrap(), "12345");
+        }
+        for number in ["1234", "12a45", "12345678901"] {
+            assert_eq!(register("玩家", number, "123456", "123456").unwrap_err(), "QQ号格式不正确");
+        }
     }
     #[test]
     fn new_passwords_and_qq_numbers() {
