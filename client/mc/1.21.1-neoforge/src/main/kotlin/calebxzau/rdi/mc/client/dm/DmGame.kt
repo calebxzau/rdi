@@ -41,16 +41,17 @@ internal object DmGame {
         val minecraft = Minecraft.getInstance()
         if (minecraft.screen is ConnectScreen) return
         val server = DmServerData(target.name, target.address, target.routePort, target.hostId, target.joinTicket)
+        val address = ServerAddress(target.host, target.port)
         ConnectScreen.startConnecting(
             parent,
             minecraft,
-            ServerAddress(target.host, target.port),
+            address,
             server,
             false,
             null,
         )
         val screen = minecraft.screen as? ConnectScreen ?: return
-        DmParticipantSession.expect(target, server, parent, screen)
+        DmParticipantSession.expect(target, server, parent, screen, address)
     }
 
     fun copyable(style: Style, value: String, hint: String): Style =

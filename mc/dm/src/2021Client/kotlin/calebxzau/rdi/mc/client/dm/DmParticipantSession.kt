@@ -12,6 +12,7 @@ import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
 import net.minecraft.client.multiplayer.ServerData
+import net.minecraft.client.multiplayer.resolver.ServerAddress
 import net.minecraft.client.gui.screens.ConnectScreen
 import net.minecraft.client.gui.screens.DisconnectedScreen
 import net.minecraft.client.gui.screens.Screen
@@ -47,7 +48,12 @@ object DmParticipantSession {
         val retry: Retry?,
     )
 
-    private data class Retry(val screen: ConnectScreen, val parent: Screen, val target: DmJoinTarget)
+    private data class Retry(
+        val screen: ConnectScreen,
+        val parent: Screen,
+        val target: DmJoinTarget,
+        val address: ServerAddress,
+    )
 
     private var expected: Expected? = null
     private var active: Session? = null
@@ -56,9 +62,15 @@ object DmParticipantSession {
 
     /** Each connection attempt owns a different server data instance and ticket. */
     @Synchronized
-    internal fun expect(target: DmJoinTarget, serverData: ServerData, parent: Screen, screen: ConnectScreen) {
+    internal fun expect(
+        target: DmJoinTarget,
+        serverData: ServerData,
+        parent: Screen,
+        screen: ConnectScreen,
+        address: ServerAddress,
+    ) {
         discardPending()
-        val retry = target.direct?.let { Retry(screen, parent, target) }
+        val retry = target.direct?.let { Retry(screen, parent, target, address) }
         expected = Expected(target.hostId, target.config, target.address, target.downloadBps, serverData, retry)
     }
 
@@ -68,12 +80,16 @@ object DmParticipantSession {
     fun onJoinFailed(minecraft: Minecraft, failed: DisconnectedScreen) {
         val joining = expected ?: return
         val retry = joining.retry ?: return
-        if (minecraft.screen !== retry.screen || !(retry.screen as DmConnectAttempt).networkFailure()) return
+        if (minecraft.screen !== retry.screen) return
+        @Suppress("CAST_NEVER_SUCCEEDS") // mDmJoinAddress adds this interface to ServerAddress at runtime.
+        val dnsFailure = (retry.address as DmJoinResolution).dnsFailure
+        if (!(retry.screen as DmConnectScreenAttempt).networkFailure(dnsFailure)) return
         minecraft.tell {
             synchronized(this) {
                 if (expected !== joining || minecraft.screen !== failed || minecraft.connection != null) return@tell
+                if (!(retry.screen as DmConnectScreenAttempt).networkFailure(dnsFailure)) return@tell
                 expected = null
-                minecraft.setScreen(DmJoinScreen(retry.parent, initialHostId = joining.hostId, retry = retry.target))
+                minecraft.setScreen(retry.target.retryScreen(retry.parent))
             }
         }
     }

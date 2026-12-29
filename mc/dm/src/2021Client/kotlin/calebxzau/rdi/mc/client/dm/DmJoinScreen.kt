@@ -16,9 +16,10 @@ internal class DmJoinScreen(
     private val parent: Screen,
     val launch: DmLaunch? = null,
     val initialHostId: UUID? = launch?.id,
-    private val retry: DmJoinTarget? = null,
+    retry: DmJoinTarget? = null,
 ) : DmScreen(Component.literal(launch?.label ?: "加入房间")) {
     private var autoJoin = initialHostId != null
+    private var pendingRetry = retry
     private val generation = AtomicLong()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
     private var hostIdBox: EditBox? = null
@@ -60,8 +61,16 @@ internal class DmJoinScreen(
         }
     }
 
+    /** Consume on the UI thread before validation or ticket renewal can fail. */
+    internal fun consumeRetry(): DmJoinTarget? {
+        val retry = pendingRetry
+        pendingRetry = null
+        return retry
+    }
+
     private fun join() {
         if (joining) return
+        val retry = consumeRetry()
         val id = initialHostId ?: runCatching { UUID.fromString(requireNotNull(hostIdBox).value.trim()) }.getOrElse {
             message = Component.literal("房间ID格式无效")
             return
@@ -139,6 +148,7 @@ internal class DmJoinScreen(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,
                     endpoint.gameAddress(gamePort), joinTicket, null,
                     direct.takeIf { endpoint != direct },
+                    launch,
                 )
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
@@ -263,7 +273,15 @@ internal data class DmJoinTarget(
     val joinTicket: String,
     val downloadBps: Long?,
     val direct: DmEndpoint? = null,
+    val launch: DmLaunch? = null,
 ) {
+    fun retryScreen(parent: Screen) = DmJoinScreen(
+        parent,
+        launch = launch?.takeIf { it.id == hostId },
+        initialHostId = hostId,
+        retry = this,
+    )
+
     fun retryDirect(tickets: DmTicketSource): DmJoinTarget {
         val endpoint = requireNotNull(direct)
         return copy(

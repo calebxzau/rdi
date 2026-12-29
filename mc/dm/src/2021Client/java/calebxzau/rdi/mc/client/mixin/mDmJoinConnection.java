@@ -36,7 +36,7 @@ public abstract class mDmJoinConnection implements DmConnectAttempt {
     }
 
     @Override
-    public boolean networkFailure() {
-        return rdi$transport.networkFailure();
+    public boolean networkFailure(boolean channelClosed) {
+        return rdi$transport.networkFailure(channelClosed);
     }
 }

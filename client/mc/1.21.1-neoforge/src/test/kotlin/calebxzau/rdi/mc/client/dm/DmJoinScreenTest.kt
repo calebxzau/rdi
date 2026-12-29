@@ -26,9 +26,11 @@ import java.net.URI
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DmJoinScreenTest {
@@ -53,6 +55,27 @@ class DmJoinScreenTest {
         assertEquals(launch, retry.launch)
         assertNull(launch.screen(parent, automatic = true))
         assertIs<DisconnectedScreen>(DmLaunch("invalid").screen(parent))
+    }
+
+    @Test
+    fun failedDirectTicketRenewalReturnsToNormalJoinWithOnlyTheMatchingLaunch() {
+        val parent = object : Screen(Component.empty()) {}
+        val launch = DmLaunch(id.toString())
+        val accelerated = DmJoinTarget(
+            id, DmConfig(URI("https://master.test/")), "forwarder.test", 32847, 35001, "房间",
+            "forwarder.test:35001", "first", null, DmEndpoint.parse("direct.test:15567").getOrThrow(), launch,
+        )
+        val screen = accelerated.retryScreen(parent)
+        assertSame(launch, screen.launch)
+        assertEquals(id, screen.initialHostId)
+        val tickets = DmTicketClient({ _, _ -> Result.failure(DmLoginExpiredException()) })
+        assertFailsWith<DmLoginExpiredException> { screen.consumeRetry()!!.retryDirect(tickets) }
+        assertNull(screen.consumeRetry())
+
+        val manual = accelerated.copy(launch = null).retryScreen(parent)
+        assertNull(manual.launch)
+        assertEquals(id, manual.initialHostId)
+        assertNull(accelerated.copy(launch = DmLaunch(UUID(1, 2).toString())).retryScreen(parent).launch)
     }
 
     @Test
