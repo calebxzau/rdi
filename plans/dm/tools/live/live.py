@@ -148,6 +148,7 @@ def prepare(options):
         "compatibilityLevel": "JAVA_17" if legacy_mc else "JAVA_21",
         "client": ["LocalBind", "NoLanBroadcast", "BlockAutoStart"] +
         (["ClientProbe", "ServerProbe"] if legacy_mc else []) +
+        (["LocalQoSTickets"] if os.environ.get("RDI_DM_LIVE_QOS") else []) +
         (["CaptureProbe"] if options.capture else []) + (["InspectProbe"] if options.inspect else []) +
         (["CaptureMarker", "DelayedMarker"] if marker_race else []),
         "injectors": {"defaultRequire": 1},
@@ -183,6 +184,7 @@ def prepare(options):
                       if legacy_mc else [TOOLS / "FrameProbe.java", TOOLS / "ProbePlatform.java"]),
                     TOOLS / "PayloadCodec.java", TOOLS / "NoLanBroadcast.java", TOOLS / "IdleProbe.java",
                     TOOLS / "BlockAutoStart.java", TOOLS / "LocalTickets.java",
+                    *([TOOLS / "LocalQoSTickets.java"] if os.environ.get("RDI_DM_LIVE_QOS") else []),
                     *([TOOLS / "CaptureMarker.java", TOOLS / "DelayedMarker.java"] if marker_race else []),
                     *([TOOLS / "CaptureProbe.java"] if options.capture else []),
                     *([TOOLS / "InspectProbe.java"] if options.inspect else [])], cwd=root, check=True)
@@ -290,6 +292,8 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
     if runtime[0] == "1.20.1":
         jvm = [arg for arg in jvm if not arg.startswith("-Dfml.modFolders=")]
     if tls_issuer:
+        if os.environ.get("RDI_DM_LIVE_QOS"):
+            jvm.insert(-1, "-Dprobe.qosPublicKey=" + public_key)
         jvm = [arg for arg in jvm if not arg.startswith("-Drdi.dm.ticketPublicKey=")]
         jvm.insert(-1, "-Djavax.net.ssl.trustStore=" + str(root / "test.p12"))
         jvm.insert(-1, "-Djavax.net.ssl.trustStorePassword=isolated")
@@ -716,12 +720,25 @@ port={gateway}
             meter = Traffic(root, master, int(os.environ.get("RDI_DM_LIVE_BYTES_PER_SEC", "0")))
         origin = f"http://127.0.0.1:{meter.port if meter else master}/"
         tls_issuer = None
-        if openssl := os.environ.get("RDI_DM_LIVE_TLS_OPENSSL"):
+        routes = {}
+        openssl = os.environ.get("RDI_DM_LIVE_TLS_OPENSSL")
+        if profile := os.environ.get("RDI_DM_LIVE_QOS"):
+            from local_qos import services
+            require(openssl and os.environ.get("RDI_DM_LIVE_DEFAULT") == "1" and meter is None and
+                    case in ("rust-rotation", "rust-pressure", "rust-takeover") and
+                    (root / "classes/ipcprobe/mixin/LocalQoSTickets.class").exists(),
+                    "prepare the default TLS QoS fixture for rotation, pressure or takeover")
+            routes = listeners.enter_context(services(
+                root, master, gateway, dict(zip(roles, map(int, ports))), openssl, profile,
+                os.environ.get("RDI_DM_LIVE_QOS_FAULT")))
+        elif openssl:
             from local_tls import services
             require(os.environ.get("RDI_DM_LIVE_DEFAULT") == "1" and case in ("rust-title", "rust-host")
                     and meter is None and not (root / "rollback-core").exists(), "TLS supports single-host scenarios")
             origin, tls_issuer = listeners.enter_context(services(root, master, int(ports[0]), openssl))
         for role, number in zip(roles, ports):
+            if routes:
+                origin, tls_issuer = routes[role]
             game_config(root, role, account[role], legacy[account[role]], origin, int(number), key, roles, tls_issuer)
         if len(roles) > 2:
             (root / "expected-players").write_text("\n".join(
@@ -876,6 +893,10 @@ port={gateway}
             sequence, upload, manifest = receipt.split("|")
             require(int(sequence) > periodic and upload == manifest == "t", "missing final server receipt")
             print("legacy final checkpoint confirmed", sequence, flush=True)
+        if routes and result.returncode == 0:
+            from local_qos import verify
+            listeners.close()
+            verify(root)
         return result.returncode
     finally:
         try:

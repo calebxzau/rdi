@@ -196,7 +196,11 @@ pub(crate) fn loopback_tls_client(ca: &[u8]) -> Result<reqwest::Client> {
 
 #[cfg(test)]
 pub(crate) fn bind_loopback_tls(identity: &mut Identity, game: &Path) -> Result<()> {
-    ensure!(identity.origin == "https://127.0.0.2:15566/");
+    let origin = reqwest::Url::parse(&identity.origin)?;
+    ensure!(
+        origin.scheme() == "https" && origin.host_str() == Some("127.0.0.2")
+            && origin.path() == "/" && origin.port().is_some()
+    );
     ensure!(identity.server.base().starts_with("https://127.0.0.2:"));
     if !identity.managed {
         // A separate observer checks the last version after returning to title.

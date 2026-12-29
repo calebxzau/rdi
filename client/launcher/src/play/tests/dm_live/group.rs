@@ -110,7 +110,7 @@ fn players(root: &Path, count: usize) -> Result<Vec<Player>> {
             session: Value::Null,
         });
     }
-    ensure!(group.iter().all(|p| p.game.origin == group[0].game.origin));
+    ensure!(group.iter().all(|p| p.game.shares_master(&group[0].game)));
     Ok(group)
 }
 

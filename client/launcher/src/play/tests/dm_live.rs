@@ -48,13 +48,22 @@ impl Instance {
         ensure!(config.cwd.canonicalize()?.starts_with(root.canonicalize()?));
         for address in [&config.ticket_url, &config.origin] {
             let url = reqwest::Url::parse(address)?;
-            if config.origin == "https://127.0.0.2:15566/" {
+            if config.origin.starts_with("https://127.0.0.2:") {
                 ensure!(url.scheme() == "https" && url.host_str() == Some("127.0.0.2"));
             } else {
                 ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
             }
         }
         Ok(config)
+    }
+
+    // The local QoS fixture assigns separate loopback ports per player, all
+    // forwarding to the same isolated Master. Each user keeps a stable origin.
+    fn shares_master(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            || (env::var_os("RDI_DM_LIVE_QOS").is_some()
+                && self.origin.starts_with("https://127.0.0.2:")
+                && other.origin.starts_with("https://127.0.0.2:"))
     }
 
     fn account(&self) -> Result<Client> {
@@ -286,7 +295,7 @@ async fn visit(
     verify_player: bool,
 ) -> Result<()> {
     let guest = Instance::load(root, "guest")?;
-    ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
+    ensure!(guest.account_id != host.account_id && guest.shares_master(host));
     let owner = host.account()?;
     owner
         .dm_invite(host_id, guest.qq.as_deref().context("missing guest qq")?)
@@ -348,7 +357,7 @@ async fn managed_visitor(
     host_id: Uuid,
 ) -> Result<(Instance, String, Value)> {
     let mut guest = Instance::load(root, "guest")?;
-    ensure!(guest.account_id != host.account_id && guest.origin == host.origin);
+    ensure!(guest.account_id != host.account_id && guest.shares_master(host));
     if admin_takeover() {
         use crate::api::dm::{DirectoryEntry, Role};
         let client = guest.account()?;

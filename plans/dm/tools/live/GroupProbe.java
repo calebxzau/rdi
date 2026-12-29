@@ -114,8 +114,17 @@ final class GroupProbe {
         if (initial) {
             if (Files.exists(PAYLOAD)) {
                 var data = server.getWorldPath(LevelResource.ROOT).resolve("data");
-                Files.createDirectories(data);
-                Files.copy(Path.of("..", "p0.bin"), data.resolve("p0.bin"));
+                var source = Path.of("..", "p0.bin");
+                var installed = data.resolve("p0.bin");
+                // The original host opens the singleplayer world and then the installed DM copy.
+                if (Files.exists(Path.of("fixture"))) {
+                    if (Files.mismatch(source, installed) != -1) {
+                        throw new IllegalStateException("initial DM payload changed during installation");
+                    }
+                } else {
+                    Files.createDirectories(data);
+                    Files.copy(source, installed);
+                }
             }
             world.setBlockAndUpdate(SHAFT, shaft.defaultBlockState());
             world.setBlockAndUpdate(BASE, Blocks.EMERALD_BLOCK.defaultBlockState());
