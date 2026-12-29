@@ -59,16 +59,24 @@ data class DmConfig(
     val gateway: DmEndpoint? = null,
 ) {
     // baseUri identifies the world and cache even when a transport fails over.
-    @Volatile
-    internal var transport: URI = master ?: baseUri
+    internal var httpRoute = DmHttpRoute(baseUri, master)
         private set
-
-    internal fun useDirectMaster() {
-        transport = baseUri
-    }
+    internal val transport: URI get() = httpRoute.transport
 
     companion object {
         const val WORLD_SYNC_INTERVAL_PROPERTY = "rdi.dm.world-sync-interval-seconds"
+
+        // Joining, hosting and sync can each read the same launch configuration.
+        private var launchRoute: DmHttpRoute? = null
+
+        @Synchronized
+        private fun sharedRoute(config: DmConfig): DmHttpRoute {
+            val current = launchRoute
+            if (current != null && current.origin == config.baseUri && current.master == config.master) {
+                return current
+            }
+            return config.httpRoute.also { launchRoute = it }
+        }
 
         fun fromSystemProperty(
             value: String? = System.getProperty("rdi.dm.server"),
@@ -96,7 +104,9 @@ data class DmConfig(
                 }
                 url.resolve("/")
             }
-            DmConfig(uri.resolve(path), configuredInterval, accelerated, gateway?.let { DmEndpoint.parse(it).getOrThrow() })
+            val config = DmConfig(uri.resolve(path), configuredInterval, accelerated, gateway?.let { DmEndpoint.parse(it).getOrThrow() })
+            config.httpRoute = sharedRoute(config)
+            config
         }
 
         private fun parseWorldSyncInterval(value: String?): Long {

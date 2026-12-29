@@ -12,6 +12,7 @@ internal class DmDownloadStream(
     input: InputStream,
     private val cancelled: () -> Boolean = { false },
     private val idleNanos: Long = TimeUnit.SECONDS.toNanos(30),
+    private val onDisconnect: () -> Unit = {},
 ) : FilterInputStream(input) {
     private val reader = Thread.currentThread()
     private fun stopped() = cancelled() || reader.isInterrupted
@@ -40,11 +41,15 @@ internal class DmDownloadStream(
         try {
             return block()
         } catch (e: java.io.IOException) {
+            if (!stopped() && !timedOut && DmTransferRetry.isTransportFailure(e)) onDisconnect()
             throw DmTransferRetry.Temporary("存档下载中断", cause = e)
         } finally {
             readingSince = null
             if (stopped()) throw CancellationException("存档下载已取消")
-            if (timedOut) throw SocketTimeoutException("存档下载超时")
+            if (timedOut) {
+                onDisconnect()
+                throw SocketTimeoutException("存档下载超时")
+            }
         }
     }
 

@@ -14,13 +14,16 @@ internal object DmTransferRetry {
     internal class Temporary(message: String, val delayMs: Long? = null, cause: Throwable? = null) :
         IOException(message, cause)
 
+    fun isTransportFailure(error: IOException): Boolean =
+        generateSequence<Throwable>(error) { it.cause }.none {
+            it is CancellationException || it is InterruptedException || it is FileSystemException || it is SSLHandshakeException
+        }
+
     fun <T> send(request: () -> HttpResponse<T>): HttpResponse<T> {
         val response = try {
             request()
         } catch (e: IOException) {
-            if (generateSequence<Throwable>(e) { it.cause }.any {
-                    it is CancellationException || it is InterruptedException || it is FileSystemException || it is SSLHandshakeException
-                }) throw e
+            if (!isTransportFailure(e) || e is Temporary) throw e
             throw Temporary("存档传输中断", cause = e)
         }
         val status = response.statusCode()

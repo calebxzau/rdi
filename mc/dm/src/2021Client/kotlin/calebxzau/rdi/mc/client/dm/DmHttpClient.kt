@@ -3,6 +3,7 @@ package calebxzau.rdi.mc.client.dm
 import calebxzau.rdi.mc.client.dm.v3.*
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -19,13 +20,20 @@ import calebxzau.rdi.mc.client.syncchunk.DmSyncChunkSnapshot
 import calebxzau.rdi.mc.syncchunk.SyncChunkKey
 import calebxzau.rdi.mc.client.syncchunk.SyncChunkRequestError
 
-class DmHttpClient(
+class DmHttpClient internal constructor(
     private val config: DmConfig,
-    private val tickets: DmTicketSource = DmTickets,
-    private val cancelled: () -> Boolean = { false },
+    private val tickets: DmTicketSource,
+    private val cancelled: () -> Boolean,
+    private val network: DmNetwork,
 ) {
+    constructor(
+        config: DmConfig,
+        tickets: DmTicketSource = DmTickets,
+        cancelled: () -> Boolean = { false },
+    ) : this(config, tickets, cancelled, DmIpc.network)
+
     init {
-        DmIpc.network.validateTransport(config)
+        network.validateTransport(config)
     }
 
     private fun checkActive() {
@@ -44,7 +52,7 @@ class DmHttpClient(
     fun getHost(id: UUID): Result<DmHostInfo> = runCatching {
         val host = hostInfo(getJson(playerRequest("hosts/$id")).getOrThrow())
         require(host.id == id) { "房间编号不符" }
-        if (DmIpc.network == DmNetwork.Service || host.modpackSource != "v1" ||
+        if (network == DmNetwork.Service || host.modpackSource != "v1" ||
             host.modpackVersionId != null || host.modpackRevId != null
         ) {
             DmPackContext.fromSystemProperty().getOrThrow().validateHost(host)
@@ -86,32 +94,36 @@ class DmHttpClient(
 
     internal fun transfer(id: UUID, route: String, bytes: ByteArray, cancelled: () -> Boolean = { false }, receive: (java.io.DataInputStream) -> Unit): Long? {
         fun stopped() = cancelled() || this.cancelled() || Thread.currentThread().isInterrupted
-        if (stopped()) throw CancellationException("存档下载已取消")
+        fun checkDownload() {
+            if (stopped()) throw CancellationException("存档下载已取消")
+        }
+        checkDownload()
         val started = System.nanoTime()
         val request = playerRequest("hosts/$id/world-checkpoint/$route")
             .timeout(Duration.ofSeconds(30))
             .header("Content-Type", "application/octet-stream")
             .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
         val response = DmTransferRetry.send {
-            if (stopped()) throw CancellationException("存档下载已取消")
-            sendRequest(request, HttpResponse.BodyHandlers.ofInputStream())
+            config.httpRoute.send(request, readOnly = route == "sync" || route == "entries", checkActive = ::checkDownload) { routed, onDisconnect ->
+                client.send(routed, downloadHandler(::stopped, onDisconnect))
+            }
         }
         var total = 0L
-        DmDownloadStream(response.body(), ::stopped).use { input ->
-            if (stopped()) throw CancellationException("存档下载已取消")
+        response.body().use { input ->
+            checkDownload()
             if (response.statusCode() != 200) {
                 parseCheckpointResponse(input.readNBytes(8192).decodeToString(), response.statusCode())
                 error("存档服务器响应无效")
             }
             receive(java.io.DataInputStream(ProgressInputStream(input) { total = it }.buffered(65536)))
         }
-        if (stopped()) throw CancellationException("存档下载已取消")
+        checkDownload()
         return if (total >= 32768L) bytesPerSecond(total, System.nanoTime() - started) else null
     }
 
     internal fun memberName(hostId: UUID, playerId: UUID): Result<String> = runCatching {
         val request = playerRequest("hosts/$hostId/members").timeout(Duration.ofSeconds(5)).GET().build()
-        val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(request)
         checkAuthenticated(response.statusCode())
         val envelope = JsonParser.parseString(response.body()).asJsonObject
         require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) { "无法查询房间成员" }
@@ -123,7 +135,7 @@ class DmHttpClient(
         val query = request("hosts/$hostId/session/members/$playerId")
             .timeout(Duration.ofSeconds(5))
             .header("X-DM-Session", sessionId.toString()).GET().build()
-        val response = sendRequest(query, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(query)
         checkAuthenticated(response.statusCode())
         val envelope = JsonParser.parseString(response.body()).asJsonObject
         require(response.statusCode() == 200 && envelope.get("code")?.asInt == 0) {
@@ -186,7 +198,6 @@ class DmHttpClient(
         val response = sendRequest(
             request("hosts/$hostId/leaving").header("X-DM-Session", sessionId.toString())
                 .timeout(Duration.ofSeconds(3)).POST(HttpRequest.BodyPublishers.noBody()).build(),
-            HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
         )
         parseResponse(response.body(), response.statusCode())
     }
@@ -210,7 +221,7 @@ class DmHttpClient(
             .POST(HttpRequest.BodyPublishers.ofByteArray(payload)).build()
         checkActive()
         val started = System.nanoTime()
-        val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(request)
         checkActive()
         val elapsed = System.nanoTime() - started
         val received = parseResponse(response.body(), response.statusCode()).getAsJsonPrimitive("bytes")
@@ -225,13 +236,13 @@ class DmHttpClient(
     }
 
     private fun sendUploadJson(builder: HttpRequest.Builder): JsonObject {
-        val response = DmTransferRetry.send { sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)) }
+        val response = DmTransferRetry.send { sendRequest(builder.build()) }
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
 
     private fun sendCheckpointJson(builder: HttpRequest.Builder): JsonObject {
         checkActive()
-        val response = sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(builder.build())
         checkActive()
         return parseCheckpointResponse(response.body(), response.statusCode())
     }
@@ -272,7 +283,7 @@ class DmHttpClient(
                 .header("Content-Type", "application/json")
                 .method("DELETE", HttpRequest.BodyPublishers.ofString(body.toString(), Charsets.UTF_8))
                 .build()
-            val response = sendRequest(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+            val response = sendRequest(request)
             checkAuthenticated(response.statusCode())
             val mutation = parseSyncSnapshot(parseSyncResponse(response.body(), response.statusCode()), mutation = true)
             check(mutation.snapshot.chunks.none { it.key == chunk } &&
@@ -283,7 +294,7 @@ class DmHttpClient(
 
     private fun getJson(request: HttpRequest.Builder): Result<JsonObject> = runCatching {
         checkActive()
-        val response = sendRequest(request.GET().build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(request.GET().build())
         checkActive()
         parseResponse(response.body(), response.statusCode())
     }
@@ -309,7 +320,6 @@ class DmHttpClient(
                 .timeout(Duration.ofSeconds(10))
                 .method(method, HttpRequest.BodyPublishers.ofString(body, Charsets.UTF_8))
                 .build(),
-            HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
         )
         parseSyncSnapshot(parseSyncResponse(response.body(), response.statusCode()), mutation = true)
     }
@@ -327,7 +337,7 @@ class DmHttpClient(
         if (body == null) builder.method(method, HttpRequest.BodyPublishers.noBody())
         else builder.header("Content-Type", "application/json")
             .method(method, HttpRequest.BodyPublishers.ofString(body, Charsets.UTF_8))
-        val response = sendRequest(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = sendRequest(builder.build())
         parse(parseSyncResponse(response.body(), response.statusCode()))
     }
 
@@ -407,37 +417,23 @@ class DmHttpClient(
         addProperty("chunkZ", chunkZ)
     }
 
-    private fun <T> sendRequest(request: HttpRequest, handler: HttpResponse.BodyHandler<T>): HttpResponse<T> {
-        val accelerated = config.master ?: return client.send(request, handler)
-        val path = accelerated.relativize(request.uri())
-        if (path.isAbsolute || accelerated == config.baseUri) return client.send(request, handler)
-        val response = try {
-            client.send(request, handler)
-        } catch (error: java.io.IOException) {
-            checkActive()
-            if (error is java.nio.file.FileSystemException) throw error
-            config.useDirectMaster()
-            logger.warn("DM加速连接失败，切换直连", error)
-            // Only replay reads or failures before a connection was established.
-            // Checkpoint writes already have a receipt-aware retry path.
-            if (request.method() != "GET" && error !is java.net.ConnectException &&
-                error !is java.net.http.HttpConnectTimeoutException) throw error
-            null
+    private fun downloadHandler(
+        stopped: () -> Boolean,
+        onDisconnect: () -> Unit,
+    ): HttpResponse.BodyHandler<BufferedInputStream> =
+        HttpResponse.BodyHandler {
+            HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofInputStream()) { input ->
+                BufferedInputStream(DmDownloadStream(input, stopped, onDisconnect = onDisconnect), 65536)
+            }
         }
-        if (response != null) {
-            if (response.statusCode() != 502 && response.statusCode() != 504) return response
-            config.useDirectMaster()
-            (response.body() as? java.io.InputStream)?.close()
-            // Let DmTransferRetry check the last receipt before retrying an upload.
-            if (request.method() != "GET") throw java.io.IOException("DM加速线路返回HTTP${response.statusCode()}，切换直连")
+
+    private fun sendRequest(request: HttpRequest): HttpResponse<String> =
+        config.httpRoute.send(request, readOnly = request.method() == "GET", checkActive = ::checkActive) { routed, _ ->
+            client.send(routed, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         }
-        checkActive()
-        val direct = HttpRequest.newBuilder(request) { _, _ -> true }.uri(config.baseUri.resolve(path)).build()
-        return client.send(direct, handler)
-    }
 
     private fun request(path: String): HttpRequest.Builder = HttpRequest.newBuilder(
-        config.transport.resolve(path.trimStart('/')),
+        config.baseUri.resolve(path.trimStart('/')),
     ).timeout(Duration.ofSeconds(10))
 
     /** For routes any logged-in player may use; session routes prove themselves with their session id instead. */
@@ -459,7 +455,6 @@ class DmHttpClient(
         val response = DmTransferRetry.send {
             sendRequest(
                 request(path).header("X-DM-Session", sessionId.toString()).timeout(Duration.ofSeconds(10)).GET().build(),
-                HttpResponse.BodyHandlers.ofString(Charsets.UTF_8),
             )
         }
         return parseCheckpointResponse(response.body(), response.statusCode())
@@ -534,7 +529,6 @@ class DmHttpClient(
     private fun JsonObject.intOrNull(name: String): Int? = get(name)?.takeUnless { it.isJsonNull }?.asInt
 
     private companion object {
-        val logger = org.slf4j.LoggerFactory.getLogger(DmHttpClient::class.java)
         // Credentials and endpoints belong to each request, only the transport is shared.
         val client: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER).build()
