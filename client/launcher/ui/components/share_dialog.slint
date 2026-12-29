@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GlassButton } from "glass_button.slint";
-import { GlassSurface } from "surfaces.slint";
+import { DialogSurface } from "surfaces.slint";
 
 export struct ShareRow {
     path: string,
@@ -10,7 +10,7 @@ export struct ShareRow {
     selected: bool,
 }
 
-export component ShareDialog inherits GlassSurface {
+export component ShareDialog inherits DialogSurface {
     in property <bool> importing;
     in property <string> summary;
     in property <[ShareRow]> files;

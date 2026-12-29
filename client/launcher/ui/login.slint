@@ -1,3 +1,4 @@
+import { DialogSurface } from "components/surfaces.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { LoginAction, LoginCard, LoginField, LoginPrimaryButton } from "components/login_controls.slint";
 import { Theme } from "theme.slint";
@@ -97,7 +98,7 @@ component RegistrationChoice inherits LoginAction {
     background: self.pressed ? #e4eee5 : self.hovered ? #eef6ee : root.microsoft ? #f6f9f5 : white;
     border-width: self.focused || self.hovered || root.microsoft ? 1.5px : 1px;
     border-color: self.focused || self.hovered ? Theme.accent : root.microsoft ? #a6c8aa : #e5dfd3;
-    drop-shadow-offset-y: 4px; drop-shadow-blur: 10px; drop-shadow-color: #3a341612;
+    shadow-offset-y: 4px; shadow-blur: 10px; shadow-color: #3a341612;
 
     Rectangle {
         x: 20px; width: 46px; height: 46px; border-radius: 12px;
@@ -128,7 +129,8 @@ component RegistrationChoice inherits LoginAction {
     }
 }
 
-export component RegistrationDialog inherits Rectangle {
+export component RegistrationDialog inherits DialogSurface {
+    border-width: 0px;
     callback choose(string);
     callback dismiss();
     width: 480px; height: 304px; border-radius: 24px; background: #fffdf9;

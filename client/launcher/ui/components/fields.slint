@@ -21,9 +21,17 @@ export component TextField inherits Rectangle {
     callback edited(string);
     forward-focus: edit;
     height: root.top + outline.height + (root.reserve-error || root.error != "" ? 20px : 0px);
+    private property <float> focus-ring: edit.has-focus || root.preview-focus ? 1 : 0;
+    animate focus-ring { duration: 120ms; easing: ease-out; }
+    Rectangle {
+        x: -3px; y: outline.y - 3px; width: root.width + 6px; height: outline.height + 6px;
+        border-radius: self.height / 2; border-width: 3px;
+        border-color: (root.error != "" ? #ba3434 : Theme.accent).with-alpha(0.11 * root.focus-ring);
+    }
     outline := Rectangle { x: 0px; y: root.top; width: parent.width; height: 40px; border-radius: self.height / 2;
         background: root.enabled ? #ffffffb8 : #e2e4df80;
-        border-width: edit.has-focus || root.preview-focus ? 2px : 1px;
+        border-width: 1px + 1px * root.focus-ring;
+        animate border-color { duration: 120ms; easing: ease-out; }
         border-color: root.error != "" ? #ba3434 : edit.has-focus || root.preview-focus ? #446c49 : #777b77;
     }
     Text { x: 18px; y: 0px; text: root.label; color: root.error != "" ? #ba3434 : #446c49; font-size: 11px; }

@@ -1,11 +1,12 @@
 // A4: 导入单人存档 (Compose HostSaveImportScreen, SavePlayerMappingCard, QqPlayerSearchDialog).
 // Rust drives it through the `SaveImport` global (src/save_import_ui.rs); the logic is in
 // src/save_import/flow.rs.
+import { DialogCard } from "components/surfaces.slint";
 import { TextField } from "components/fields.slint";
 import { GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { PlayerHead } from "components/player_head.slint";
-import { PageCard, Busy, DialogCard, DialogTitle } from "room_pages.slint";
+import { PageCard, Busy, DialogTitle } from "room_pages.slint";
 import { Theme } from "theme.slint";
 
 // One role of the save that the copy can be opened as.

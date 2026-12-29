@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
-import { TaskRow, RScrollbar } from "shared.slint";
+import { ProgressFill, TaskRow, RScrollbar } from "shared.slint";
 import { Spinner } from "spinner.slint";
 
 export struct TaskItem { run: string, title: string, status: int, step: string, age: string }
@@ -113,7 +113,7 @@ export component TaskCenter inherits Rectangle {
                 text: "整体进度" + (root.fraction >= 0 ? "  " + round(clamp(root.fraction,0,1)*100) + "%" : "")
                     + (root.step != "" ? " · " + root.step : "") + (root.status != 3 && root.message != "" ? "    " + root.message : ""); }
             Rectangle { y: 28px; height: 9px; background: #e6e9df; border-radius: 5px; clip: true;
-                Rectangle { x: 0px; width: parent.width * clamp(root.fraction,0,1); border-radius: 5px;
+                ProgressFill { track-width: parent.width; fraction: root.fraction; border-radius: 5px;
                     background: root.status == 3 ? State.ink(3) : root.status == 4 ? State.ink(4) : Theme.accent; }
             }
             private property <bool> narrow: self.width < 600px;

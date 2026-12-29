@@ -1,7 +1,7 @@
 import { ListView, TextEdit } from "std-widgets.slint";
 import { Theme, TileData } from "../theme.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
-import { GlassSurface } from "surfaces.slint";
+import { DialogSurface } from "surfaces.slint";
 import { TextField } from "fields.slint";
 import { PlayerHead } from "player_head.slint";
 import { Spinner } from "spinner.slint";
@@ -156,11 +156,19 @@ export component ContentGrid inherits Rectangle {
 export component Toast inherits Rectangle {
     in property <string> message;
     callback dismissed();
+    // Keep the text until the fade ends, including when the Rust timeout clears message.
+    private property <string> last-message;
+    private property <float> reveal: root.message == "" ? 0 : 1;
+    changed message => { if root.message != "" { root.last-message = root.message; } }
+    animate reveal { duration: 180ms; easing: ease-out; }
+    visible: root.reveal > 0;
+    opacity: root.reveal;
+    out property <length> offset: 12px * (1 - root.reveal);
     height: 48px; background: #303b30; border-radius: 16px;
-    Text { x: 16px; y: 0px; width: parent.width - 64px; height: parent.height; text: root.message; overflow: elide; color: white; vertical-alignment: center; }
-    CircleIconButton { x: parent.width - 44px; y: 6px; glyph: "\u{f00d}"; filled: true; accessible-label: "关闭提示"; clicked => {root.dismissed();} }
+    Text { x: 16px; y: 0px; width: parent.width - 64px; height: parent.height; text: root.last-message; overflow: elide; color: white; vertical-alignment: center; }
+    CircleIconButton { enabled: root.message != ""; x: parent.width - 44px; y: 6px; glyph: "\u{f00d}"; filled: true; accessible-label: "关闭提示"; clicked => {root.dismissed();} }
 }
-export component SharedDialog inherits GlassSurface {
+export component SharedDialog inherits DialogSurface {
     in property <string> title;
     in property <string> message;
     in property <string> confirm-label: "确定";
@@ -190,4 +198,14 @@ export component SharedDialog inherits GlassSurface {
         }
     }
     }
+}
+
+// Interpolate the fraction, not the width: resizing the track should be immediate.
+export component ProgressFill inherits Rectangle {
+    in property <float> fraction;
+    private property <float> shown: clamp(root.fraction, 0, 1);
+    animate shown { duration: 200ms; easing: ease-out; }
+    in property <length> track-width;
+    x: 0px; y: 0px; width: root.shown * root.track-width;
+    background: Theme.accent;
 }

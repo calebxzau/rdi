@@ -10,3 +10,39 @@ export component GlassSurface inherits Rectangle {
     border-color: Theme.rim;
     @children
 }
+
+// Most dialogs are created on demand. The shell's shared dialog also reopens in place.
+export component DialogSurface inherits GlassSurface {
+    private property <float> reveal;
+    init => { if root.visible { root.reveal = 1; } }
+    changed visible => { root.reveal = root.visible ? 1 : 0; }
+    animate reveal { duration: 160ms; easing: ease-out; }
+    transform-scale: 96% + 4% * root.reveal;
+    opacity: root.reveal;
+    @children
+}
+
+export component DialogCard inherits DialogSurface {
+    background: #f7faf0; border-width: 0px;
+    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
+    TouchArea {}
+    @children
+}
+
+// Keep the outside-click area stationary while the menu unfolds below its anchor.
+export component MenuSurface inherits Rectangle {
+    in property <length> anchor;
+    in property <length> top;
+    y: root.top - 6px * (1 - root.reveal);
+    private property <float> reveal;
+    init => { root.reveal = 1; }
+    animate reveal { duration: 140ms; easing: ease-out; }
+    transform-origin: { x: clamp(root.anchor - root.x, 0px, root.width), y: 0px };
+    transform-scale-x: 98% + 2% * root.reveal;
+    transform-scale-y: 90% + 10% * root.reveal;
+    opacity: root.reveal;
+    border-radius: 12px; background: #eef1f5;
+    drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000026;
+    TouchArea {}
+    @children
+}

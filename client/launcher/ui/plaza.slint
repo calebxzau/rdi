@@ -1,3 +1,4 @@
+import { DialogCard } from "components/surfaces.slint";
 import { ScrollView, TextEdit } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
@@ -533,13 +534,6 @@ export component ModpackDetails inherits Rectangle {
     }
 }
 
-component EditDialogCard inherits Rectangle {
-    background: #f7faf0; border-radius: 24px;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
-    // Clicks on the card never reach the backdrop below.
-    TouchArea {}
-}
-
 // One raw field of 批量编辑 (Compose `OutlinedTextField(label = "platform")`).
 component EditField inherits TextField {
     reserve-error: false; horizontal-stretch: 1; enabled: !PlazaEdit.busy;
@@ -547,7 +541,7 @@ component EditField inherits TextField {
 
 // 添加版本Mod, 批量编辑 and the confirmations of the version page; the shell dims behind them.
 export component PlazaEditDialogs inherits Rectangle {
-    if PlazaEdit.dialog == 1: EditDialogCard { width: min(920px, root.width - 48px); height: min(root.height - 48px, 640px);
+    if PlazaEdit.dialog == 1: DialogCard { width: min(920px, root.width - 48px); height: min(root.height - 48px, 640px);
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         VerticalLayout { padding: 22px; spacing: 10px;
             Text { text: "添加版本Mod"; font-size: 22px; font-weight: 600; color: Theme.ink; }
@@ -575,7 +569,7 @@ export component PlazaEditDialogs inherits Rectangle {
             }
         }
     }
-    if PlazaEdit.dialog == 2: EditDialogCard { width: min(920px, root.width - 48px); height: root.height - 48px;
+    if PlazaEdit.dialog == 2: DialogCard { width: min(920px, root.width - 48px); height: root.height - 48px;
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         VerticalLayout { padding: 22px; spacing: 10px;
             Text { text: "批量编辑" + PlazaEdit.edits.length + "个Mod"; font-size: 22px; font-weight: 600; color: Theme.ink; }
@@ -614,7 +608,7 @@ export component PlazaEditDialogs inherits Rectangle {
             }
         }
     }
-    if PlazaEdit.dialog == 3: EditDialogCard { width: min(480px, root.width - 48px); height: confirm-body.preferred-height;
+    if PlazaEdit.dialog == 3: DialogCard { width: min(480px, root.width - 48px); height: confirm-body.preferred-height;
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         confirm-body := VerticalLayout { padding: 24px; spacing: 16px;
             Text { text: PlazaEdit.confirm-title; font-size: 22px; font-weight: 600; color: Theme.ink; }
@@ -626,7 +620,7 @@ export component PlazaEditDialogs inherits Rectangle {
             }
         }
     }
-    if PlazaEdit.dialog == 4: EditDialogCard { width: min(640px, root.width - 48px); height: min(root.height - 48px, info-body.preferred-height);
+    if PlazaEdit.dialog == 4: DialogCard { width: min(640px, root.width - 48px); height: min(root.height - 48px, info-body.preferred-height);
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         info-body := VerticalLayout { padding: 22px; spacing: 10px;
             Text { text: "修改整合包信息"; font-size: 22px; font-weight: 600; color: Theme.ink; }
@@ -659,7 +653,7 @@ export component PlazaEditDialogs inherits Rectangle {
             }
         }
     }
-    if PlazaEdit.dialog == 5: EditDialogCard { width: min(440px, root.width - 48px); height: add-body.preferred-height;
+    if PlazaEdit.dialog == 5: DialogCard { width: min(440px, root.width - 48px); height: add-body.preferred-height;
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         add-body := VerticalLayout { padding: 24px; spacing: 14px;
             Text { text: "添加指定玩家"; font-size: 22px; font-weight: 600; color: Theme.ink; }

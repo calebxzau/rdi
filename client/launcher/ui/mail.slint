@@ -1,5 +1,6 @@
 // U4 batch b2: 信箱 (Compose MailScreen, MailDetailScreen). Rust drives it through the
 // `Inbox` global (src/mail_ui.rs).
+import { DialogCard } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState } from "components/shared.slint";
@@ -74,12 +75,6 @@ export component MailPage inherits Rectangle {
             }
         }
     }
-}
-
-component DialogCard inherits Rectangle {
-    background: #f7faf0; border-radius: 24px;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
-    TouchArea {}
 }
 
 // The delete confirmation and the mail itself (MailDetailOverlay); the shell dims behind them.

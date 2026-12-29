@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { Spinner } from "spinner.slint";
+import { ButtonFace } from "glass_button.slint";
 
 export component LoginCard inherits Rectangle {
     border-radius: 24px; background: #fffdf9; border-width: 1px; border-color: #e5e0d5;
@@ -7,7 +8,7 @@ export component LoginCard inherits Rectangle {
     @children
 }
 
-export component LoginAction inherits Rectangle {
+export component LoginAction {
     in property <bool> enabled: true;
     in property <string> label;
     out property <bool> hovered: touch.has-hover;
@@ -19,10 +20,22 @@ export component LoginAction inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
-    border-color: Theme.accent;
-    border-width: root.focused ? 2px : 0px;
-    background: root.pressed ? #446c4920 : root.hovered ? #446c4910 : transparent;
-    @children
+    in property <brush> border-color: Theme.accent;
+    in property <length> border-width: root.focused ? 2px : 0px;
+    in property <brush> background: root.pressed ? #446c4920 : root.hovered ? #446c4910 : transparent;
+    in property <length> border-radius;
+    in property <length> shadow-offset-y;
+    in property <length> shadow-blur;
+    in property <color> shadow-color;
+    face := ButtonFace {
+        width: root.width * self.press-scale; height: root.height * self.press-scale;
+        pressed: root.pressed; radius: root.border-radius;
+        background: root.background; border-color: root.border-color;
+        border-width: root.border-width;
+        drop-shadow-offset-y: root.shadow-offset-y;
+        drop-shadow-blur: root.shadow-blur; drop-shadow-color: root.shadow-color;
+    }
+    Rectangle { transform-scale: face.press-scale * 100%; @children }
     focus := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
@@ -49,12 +62,14 @@ export component LoginField inherits Rectangle {
     callback history();
     forward-focus: edit;
     preferred-height: 46px; border-radius: 12px;
-    if edit.has-focus: Rectangle {
+    private property <float> focus-ring: edit.has-focus ? 1 : 0;
+    animate focus-ring, border-color, background { duration: 120ms; easing: ease-out; }
+    Rectangle {
         x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
-        border-radius: 15px; border-width: 3px; border-color: #446c491c;
+        border-radius: 15px; border-width: 3px; border-color: Theme.accent.with-alpha(0.11 * root.focus-ring);
     }
     background: edit.has-focus ? #fffefa : #f6f3eb;
-    border-width: edit.has-focus ? 1.5px : 1px; border-color: edit.has-focus || root.expanded ? Theme.accent : #ddd8cc;
+    border-width: 1px + 0.5px * root.focus-ring; border-color: edit.has-focus || root.expanded ? Theme.accent : #ddd8cc;
     changed saved => { root.reveal = false; }
     changed enabled => { if !root.enabled { root.reveal = false; } }
     changed text => { if root.text == "" { root.reveal = false; } }
@@ -117,7 +132,7 @@ export component LoginPrimaryButton inherits LoginAction {
     height: 46px; border-radius: 12px;
     background: self.pressed ? #36593b : self.hovered ? #507d55 : @linear-gradient(180deg, #48724e, Theme.accent);
     border-width: self.focused ? 2px : 1px; border-color: self.focused ? Theme.ink : #395e3f;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 5px; drop-shadow-color: #25452a28;
+    shadow-blur: 12px; shadow-offset-y: 5px; shadow-color: #25452a28;
     HorizontalLayout { alignment: center; spacing: 8px;
         if root.busy: Spinner { size: 16px; ink: white; cross-axis-self-alignment: center; }
         if !root.busy && root.login-icon: Path {

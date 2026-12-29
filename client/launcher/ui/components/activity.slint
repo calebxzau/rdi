@@ -1,7 +1,7 @@
 import { ListView, TextEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
-import { LogRow, TaskRow, EmptyState, RScrollbar } from "shared.slint";
+import { ProgressFill, LogRow, TaskRow, EmptyState, RScrollbar } from "shared.slint";
 export component Console inherits Rectangle {
     in property <[LogRow]> lines;
     in property <string> all-text;
@@ -59,7 +59,7 @@ export component TaskProgress inherits Rectangle {
     GlassButton { x: parent.width - 144px; y: 12px; width: 124px; label: "隐藏到后台"; glyph: "\u{f00d}"; clicked => {root.hidden();} }
     if root.can-cancel: CircleIconButton { x: parent.width - 188px; y: 12px; glyph: "\u{f04d}"; accessible-label: "取消任务"; clicked => {root.cancel();} }
     Rectangle { x: 20px; y: 60px; width: parent.width - 40px; height: 4px; background: #dce5d4;
-        Rectangle { x: 0px; y: 0px; height: parent.height; width: parent.width * clamp(root.fraction,0,1); background: #446c49; }
+        ProgressFill { track-width: parent.width; fraction: root.fraction; }
     }
     Text { x: 20px; y: 76px; width: parent.width - 40px; text: root.message + (root.fraction >= 0 ? " · " + round(root.fraction * 100) + "%" : ""); color: #446c49; font-size: 13px; }
     Text { x: 20px; y: 102px; width: parent.width - 40px; text: root.error; color: #ba3434; font-size: 12px; overflow: elide; }
@@ -69,7 +69,7 @@ export component TaskProgress inherits Rectangle {
             Text { x: parent.width - 68px; y: 4px; text: row.status == 0 ? "排队中" : row.status == 1 ? "执行中" : row.status == 2 ? "已完成" : row.status == 3 ? "失败" : "已取消"; color: row.status == 3 ? #ba3434 : #446c49; font-size: 12px; }
             Text { x: 4px + row.depth * 16px; y: 28px; width: parent.width - self.x - 8px; text: row.detail; overflow: elide; color: #667064; font-size: 12px; }
             if row.progress >= 0: Rectangle { x: 4px + row.depth * 16px; y: 52px; width: parent.width - self.x - 8px; height: 3px; background: #dce5d4;
-                Rectangle { x: 0px; y: 0px; width: parent.width * clamp(row.progress,0,1); height: 3px; background: #446c49; }
+                ProgressFill { track-width: parent.width; fraction: row.progress; }
             }
             if row.group: TouchArea { clicked => {root.toggle(i);} }
         }

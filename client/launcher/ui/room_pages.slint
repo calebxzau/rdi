@@ -1,6 +1,7 @@
 // U4 batch c2a: the room's 后台, 存档 and 回档 pages (Compose HostBackendScreen + HostConsolePane,
 // HostWorldScreen, HostRollbackScreen). Rust drives them through the `RoomPages` global
 // (src/room_pages_ui.rs).
+import { DialogCard } from "components/surfaces.slint";
 import { ListView } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
@@ -362,11 +363,6 @@ export component RoomModsPage inherits PageCard {
     }
 }
 
-export component DialogCard inherits Rectangle {
-    background: #f7faf0; border-radius: 24px;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
-    TouchArea {}
-}
 export component DialogTitle inherits Text { font-size: 22px; font-weight: 600; color: Theme.ink; wrap: word-wrap; }
 
 // The page dialogs; the shell dims the window behind them.

@@ -1,3 +1,4 @@
+import { MenuSurface } from "components/surfaces.slint";
 import { Theme } from "theme.slint";
 export component AccountMenuItem inherits Rectangle {
     in property <string> glyph;
@@ -22,12 +23,10 @@ export component AccountMenu inherits Rectangle {
     callback settings();
     callback logout();
     TouchArea { clicked => {root.dismiss();} }
-    Rectangle {
+    MenuSurface {
+        anchor: root.anchor-x;
         width: 124px; height: menu-items.preferred-height;
-        x: max(8px, min(root.anchor-x, root.width - self.width - 8px)); y: root.anchor-y;
-        border-radius: 12px; background: #eef1f5;
-        drop-shadow-blur: 10px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000026;
-        TouchArea {}
+        x: max(8px, min(root.anchor-x, root.width - self.width - 8px)); top: root.anchor-y;
         menu-items := VerticalLayout {
             padding-top: 6px; padding-bottom: 6px;
             AccountMenuItem { glyph: "\u{f449}"; label: "个人信息"; clicked => {root.player-info();} }

@@ -4,7 +4,7 @@
 import { LoginAction, LoginCard, LoginField, LoginPrimaryButton } from "components/login_controls.slint";
 import { TextField, PasswordField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
-import { GlassSurface } from "components/surfaces.slint";
+import { GlassSurface, DialogCard } from "components/surfaces.slint";
 import { PlayerHead } from "components/player_head.slint";
 import { FigureTouchArea } from "components/figure_touch_area.slint";
 import { Spinner } from "components/spinner.slint";
@@ -124,7 +124,7 @@ component RegistrationSteps inherits Rectangle {
 
 export component RegistrationForm inherits LoginCard {
     in property <bool> enabled;
-    private property <bool> qq: Account.page == 2;
+    in property <bool> qq;
     private property <bool> active: root.enabled && !Account.busy;
     function submit() { if root.active { Account.action("register-submit", ""); } }
 
@@ -307,12 +307,6 @@ export component PlayerInfoPage inherits Rectangle {
     }
 }
 
-component DialogCard inherits Rectangle {
-    background: #f7faf0; border-radius: 24px;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
-    // Clicks on the card never reach the backdrop below.
-    TouchArea {}
-}
 component DialogTitle inherits Text { font-size: 22px; font-weight: 600; color: Theme.ink; wrap: word-wrap; }
 
 component MailStep inherits HorizontalLayout {

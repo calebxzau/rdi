@@ -1,5 +1,6 @@
 // U4 batch b2: 设置 (Compose SettingScreen). Rust drives it through the `Settings` global
 // (src/settings_ui.rs).
+import { DialogCard } from "components/surfaces.slint";
 import { TextField, PasswordField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { LoadingState } from "components/shared.slint";
@@ -167,12 +168,6 @@ export component SettingsPage inherits Rectangle {
             }
         }
     }
-}
-
-component DialogCard inherits Rectangle {
-    background: #f7faf0; border-radius: 24px;
-    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: #00000030;
-    TouchArea {}
 }
 
 // ConfirmDialog, AlertOk and AlertErr of the settings page; the shell dims behind them.

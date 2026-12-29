@@ -17,6 +17,8 @@ export struct HostListRow {
 }
 
 export component HostList inherits Rectangle {
+    // The outgoing list stays visible during the slide, but stops fetching immediately.
+    in property <bool> active;
     in property <bool> enabled: true;
     in property <[HostListRow]> rooms;
     in property <bool> loading;
@@ -48,8 +50,8 @@ export component HostList inherits Rectangle {
             content-height: max(self.height, self.rows-height + (root.loading || root.error != "" ? 80px : 0px));
             AutoLoad {
                 near-end: root.near-end;
-                can-load: root.visible && !root.loading && root.error == "";
-                reset: !root.visible;
+                can-load: root.active && !root.loading && root.error == "";
+                reset: !root.active;
                 count: root.rooms.length;
                 load => { root.load(); }
             }

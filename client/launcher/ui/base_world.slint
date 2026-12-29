@@ -1,12 +1,13 @@
 // U4 batch e3: 地图模板 (Compose BaseWorldListScreen, BaseWorldUploadScreen and
 // ModpackVersionBaseWorldManageScreen). Rust drives the pages through the `Worlds` global
 // (src/base_world_ui.rs); the rules and the upload are in src/base_world/.
+import { DialogCard } from "components/surfaces.slint";
 import { ScrollView, TextEdit, Switch } from "std-widgets.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { EmptyState, ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { PlayerHead } from "components/player_head.slint";
-import { PageCard, DialogCard, DialogTitle } from "room_pages.slint";
+import { PageCard, DialogTitle } from "room_pages.slint";
 import { Rooms, OptionCard } from "rooms.slint";
 import { Theme } from "theme.slint";
 

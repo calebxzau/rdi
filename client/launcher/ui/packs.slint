@@ -2,8 +2,8 @@ import { ListView, ScrollView, TextEdit } from "std-widgets.slint";
 import { CheckBox, ControlledCheckBox } from "components/check_box.slint";
 import { GlassButton, CircleIconButton } from "components/glass_button.slint";
 import { TextField } from "components/fields.slint";
-import { ContentGrid, ContentRow, EmptyState, LoadingState } from "components/shared.slint";
-import { GlassSurface } from "components/surfaces.slint";
+import { ProgressFill, ContentGrid, ContentRow, EmptyState, LoadingState } from "components/shared.slint";
+import { DialogSurface, GlassSurface } from "components/surfaces.slint";
 import { Theme } from "theme.slint";
 
 export struct CandidateRow { name: string, detail: string, index: int, group: string, header: bool, collapsed: bool }
@@ -83,7 +83,7 @@ export component LocalModpackInstall inherits FocusScope {
 
         Text { x: 0px; y: 130px; width: parent.width; text: root.progress; color: #446c49; }
         if root.loading: Rectangle { x: 0px; y: 151px; width: parent.width; height: 3px; background: #dce5d4;
-            Rectangle { x: 0px; y: 0px; width: parent.width * (root.progress-fraction < 0 ? 0.35 : clamp(root.progress-fraction,0,1)); height: 3px; background: #446c49; }
+            ProgressFill { track-width: parent.width; fraction: root.progress-fraction < 0 ? 0.35 : root.progress-fraction; }
         }
         if root.missing-count > 0: Text { x: 0px; y: 128px; width: parent.width; text: "有" + root.missing-count + "个文件无法自动下载，导入时会列出"; color: #ba3434; }
         ContentGrid { x: 0px; y: root.missing-count > 0 ? 158px + 24px : 158px; width: parent.width; height: parent.height - self.y - 32px; visible: root.source == "archive" || root.source == "reading";
@@ -136,7 +136,8 @@ export component ModpackLocalAdvanceOption inherits FocusScope {
     }
 }
 
-export component LocalPlay inherits Rectangle {
+export component LocalPlay inherits DialogSurface {
+    border-width: 0px;
     in property <string> name;
     in property <bool> online-available;
     in property <bool> busy;

@@ -1,10 +1,12 @@
+import { DialogSurface } from "surfaces.slint";
 import { Theme, TileData } from "../theme.slint";
 import { NameInitialIcon } from "name_initial_icon.slint";
 import { GlassButton, CircleIconButton } from "glass_button.slint";
 
 // The right-click menu of a local modpack tile: play first, then its content, then less common actions.
 // Actions: "room", "play", "mods", "resourcepacks", "shaders", "options", "folder", "export", "detail", "delete".
-export component PackMenuDialog inherits Rectangle {
+export component PackMenuDialog inherits DialogSurface {
+    border-width: 0px;
     in property <TileData> pack;
     in property <bool> has-detail;
     callback action(string);

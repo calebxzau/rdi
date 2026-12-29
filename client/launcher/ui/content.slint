@@ -1,12 +1,13 @@
 // U4 batch e1: 模组库 and 材质/光影 (Compose ModCatalogScreen, ModCatalogInfoScreen with its
 // CatalogDownloadDialog, ResourceListScreen and ResourceInfoScreen). Rust drives them through the
 // `Content` global (src/content_ui.rs); the logic is in src/content/.
+import { DialogCard } from "components/surfaces.slint";
 import { TextField } from "components/fields.slint";
 import { CircleIconButton, GlassButton } from "components/glass_button.slint";
 import { ErrorState, LoadingState, RScrollbar } from "components/shared.slint";
 import { Spinner } from "components/spinner.slint";
 import { AutoLoad } from "components/auto_load.slint";
-import { PageCard, DialogCard, DialogTitle } from "room_pages.slint";
+import { PageCard, DialogTitle } from "room_pages.slint";
 import { Theme } from "theme.slint";
 
 // One catalog mod (`CatalogModCard`): icon, name, downloads and intro.

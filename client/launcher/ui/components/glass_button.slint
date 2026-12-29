@@ -1,7 +1,17 @@
 import { Theme } from "../theme.slint";
 import { Hint } from "hint.slint";
 import { Spinner } from "spinner.slint";
-export component GlassButton inherits Rectangle {
+
+// Keep the hit area and layout stable. Size the face explicitly for software rendering.
+export component ButtonFace inherits Rectangle {
+    in property <bool> pressed;
+    in property <length> radius;
+    out property <float> press-scale: root.pressed ? 0.97 : 1;
+    animate press-scale { duration: 100ms; easing: ease-out; }
+    border-radius: root.radius * root.press-scale;
+}
+
+export component GlassButton {
     in property <bool> enabled: true;
     in property <string> label;
     in property <string> glyph;
@@ -32,19 +42,26 @@ export component GlassButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     height: 36px; min-width: root.circle ? root.height : 64px;
-    border-radius: self.height / 2;
-    border-width: root.focused ? 2px : root.surface ? 1px : 0px;
-    border-color: root.focused ? #446c49 : Theme.rim;
-    background: !root.enabled ? #313b3115
+    in property <length> border-radius: self.height / 2;
+    in property <length> border-width: root.focused ? 2px : root.surface ? 1px : 0px;
+    in property <brush> border-color: root.focused ? #446c49 : Theme.rim;
+    in property <brush> background: !root.enabled ? #313b3115
         : root.pressed ? (root.tint != transparent && !root.filled && !root.checked ? root.tint.with-alpha(0.12) : #446c4960)
         : root.checked || root.filled ? Theme.accent
         : root.hovered ? (root.tint != transparent ? root.tint.with-alpha(0.09) : root.destructive ? #e8112380 : #ffffff70)
         : root.surface ? Theme.pill : transparent;
-    HorizontalLayout { alignment: center; padding-left: root.circle ? 0px : 12px; padding-right: root.circle ? 0px : 16px; spacing: 8px;
+    face := ButtonFace {
+        width: root.width * self.press-scale; height: root.height * self.press-scale;
+        pressed: root.pressed; radius: root.border-radius;
+        background: root.background; border-color: root.border-color;
+        border-width: root.border-width;
+    }
+    HorizontalLayout { transform-scale: face.press-scale * 100%; alignment: center; padding-left: root.circle ? 0px : 12px; padding-right: root.circle ? 0px : 16px; spacing: 8px;
         if root.busy: VerticalLayout { alignment: center; Spinner { ink: root.filled || root.checked ? white : Theme.accent; } }
         if root.glyph != "" && !root.busy: Text { text: root.glyph; font-family: Theme.symbols; color: root.content-color; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
         if root.label != "": Text { text: root.label; overflow: elide; color: root.content-color; font-size: 14px; vertical-alignment: center; }
     }
+    @children
     changed hovered => {
         if root.hint != "" && self.hovered { Hint.show(root.hint, self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
         else if root.hint != "" { Hint.hide(self.absolute-position.x, self.absolute-position.y); }
