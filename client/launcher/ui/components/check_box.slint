@@ -1,0 +1,79 @@
+import { Theme } from "../theme.slint";
+import { Hint } from "hint.slint";
+
+// A checkbox whose state always follows `checked`; clicking only reports.
+export component ControlledCheckBox inherits Rectangle {
+    in property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <string> hint;
+    callback toggled();
+    forward-focus: focus;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    min-height: 24px;
+    preferred-height: 24px;
+    min-width: root.text == "" ? 24px : 30px + label.preferred-width;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    Rectangle {
+        x: 2px; y: (parent.height - self.height) / 2;
+        width: 20px; height: 20px; border-radius: 4px;
+        border-width: 2px;
+        border-color: !root.enabled ? #a9aea7 : root.checked || touch.has-hover ? Theme.accent : #5b625b;
+        background: root.checked ? self.border-color : root.enabled && touch.has-hover ? Theme.accent.with-alpha(0.1) : transparent;
+        if root.checked: Text {
+            accessible-role: none;
+            text: "\u{f00c}"; font-family: Theme.symbols; color: white; font-size: 13px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    label := Text {
+        accessible-role: none;
+        x: 30px; width: max(0px, parent.width - 30px); height: parent.height;
+        text: root.text; vertical-alignment: center;
+        color: root.enabled ? Theme.ink : #777b77; font-size: 14px;
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if focus.has-focus && root.enabled: Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2; width: 24px; height: 24px;
+        border-width: 1px; border-radius: 6px; border-color: Theme.accent;
+    }
+    touch := TouchArea { enabled: root.enabled || root.hint != ""; mouse-cursor: root.enabled ? pointer : default;
+        clicked => { Hint.clear(); if root.enabled { focus.focus(); root.toggled(); } }
+        changed has-hover => {
+            if root.hint != "" && self.has-hover { Hint.show(root.hint, root.absolute-position.x, root.absolute-position.y, root.width, root.height); }
+            else if root.hint != "" { Hint.hide(root.absolute-position.x, root.absolute-position.y); }
+        }
+    }
+}
+
+// Two-way bindings must see the new value before the caller handles toggled.
+export component CheckBox {
+    in property <string> text <=> control.text;
+    in property <bool> enabled <=> control.enabled;
+    in-out property <bool> checked;
+    callback toggled();
+    forward-focus: control;
+
+    control := ControlledCheckBox {
+        checked: root.checked;
+        toggled => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}

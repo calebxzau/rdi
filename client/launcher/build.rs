@@ -15,7 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_icon_font(&out_dir)?;
     slint_build::compile_with_config(
         "ui/app.slint",
-        slint_build::CompilerConfiguration::new().with_include_paths(vec![out_dir]),
+        // Standard widgets share the launcher's light surfaces, even on a dark desktop.
+        slint_build::CompilerConfiguration::new()
+            .with_style("fluent-light".into())
+            .with_include_paths(vec![out_dir]),
     )?;
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         embed_windows_resources(&version)?;
