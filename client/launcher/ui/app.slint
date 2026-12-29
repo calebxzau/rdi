@@ -633,7 +633,7 @@ export component AppWindow inherits Window {
         if auth-form.visible && auth-form.shown-page == 3: ResetPasswordForm {
             enabled: auth-form.active && !root.modal-open;
             x: (root.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: min(560px, root.width - 32px); height: min(640px, root.height - 72px);
+            width: 452px; height: min(self.preferred-height, parent.height - 32px);
         }
     }
     install-view := LocalModpackInstall { visible: root.pack-screen == 1;
