@@ -137,9 +137,48 @@ class DmRoutingTest {
         val direct = DmEndpoint.parse("direct.test:15567").getOrThrow()
         val accelerated = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
             val route = DmEndpoint.parse("127.0.0.1:${server.localPort}").getOrThrow()
+            val gateway = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    val request = socket.getInputStream().readNBytes(13)
+                    assertEquals("DMG2", request.copyOfRange(0, 4).decodeToString())
+                    assertEquals(4, request[4].toInt())
+                    request[4] = 14
+                    socket.getOutputStream().write(request, 0, 5)
+                    socket.getOutputStream().write(request, 5, 8)
+                }
+            }
             assertEquals(route, route.reachableOr(direct))
+            gateway.get(3, TimeUnit.SECONDS)
             route
         }
         assertEquals(direct, accelerated.reachableOr(direct))
+    }
+
+    @Test
+    fun guestRequiresGatewayReplyEvenWhenTcpAccepts() {
+        val direct = DmEndpoint.parse("direct.test:15567").getOrThrow()
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val route = DmEndpoint.parse("127.0.0.1:${server.localPort}").getOrThrow()
+            val gateway = CompletableFuture.runAsync {
+                repeat(4) { case ->
+                    server.accept().use { socket ->
+                        socket.soTimeout = 4000
+                        val request = socket.getInputStream().readNBytes(13)
+                        when (case) {
+                            0 -> Unit // Legacy gateway closes on the unknown role.
+                            1 -> socket.getOutputStream().write(request)
+                            2 -> {
+                                request[4] = 14
+                                request[5] = (request[5].toInt() xor 1).toByte()
+                                socket.getOutputStream().write(request)
+                            }
+                            3 -> assertEquals(-1, socket.getInputStream().read()) // Silent frontend.
+                        }
+                    }
+                }
+            }
+            repeat(4) { assertEquals(direct, route.reachableOr(direct)) }
+            gateway.get(4, TimeUnit.SECONDS)
+        }
     }
 }

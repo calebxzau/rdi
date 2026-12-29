@@ -4,14 +4,22 @@ import calebxzau.rdi.mc.client.dm.v3.*
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
+import java.io.IOException
 import java.io.OutputStream
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 
 object DmProtocol {
     private val PREFACE = byteArrayOf('D'.code.toByte(), 'M'.code.toByte(), 'G'.code.toByte(), '2'.code.toByte())
     const val ROLE_CONTROL: Int = 1
     const val ROLE_ATTACH: Int = 2
     const val ROLE_CONTROL_CLAIM: Int = 3
+    const val ROLE_PROBE: Int = 4
+    const val PROBE_REPLY: Int = 14
     const val READY: Int = 1
     const val BUSY: Int = 2
     const val NO_PORT: Int = 3
@@ -25,6 +33,27 @@ object DmProtocol {
     const val TICKET_REFUSED: Int = 11
     const val VERSION_OUTDATED = 13
     const val NOT_OWNER: Int = 12
+
+    /** The reply must come from a DMG2 gateway, even when a TCP forwarder accepts connections by itself. */
+    internal fun probe(socket: Socket, timeoutMillis: Int) {
+        val request = ByteBuffer.allocate(13)
+            .put(PREFACE).put(ROLE_PROBE.toByte()).putLong(ThreadLocalRandom.current().nextLong()).array()
+        socket.getOutputStream().write(request)
+        val response = ByteArray(request.size)
+        val input = socket.getInputStream()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis.toLong())
+        var offset = 0
+        while (offset < response.size) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) throw SocketTimeoutException("DM网关探活超时")
+            socket.soTimeout = TimeUnit.NANOSECONDS.toMillis(remaining).toInt().coerceAtLeast(1)
+            val count = input.read(response, offset, response.size - offset)
+            if (count < 0) throw IOException("DM网关探活响应不完整")
+            offset += count
+        }
+        request[PREFACE.size] = PROBE_REPLY.toByte()
+        if (!response.contentEquals(request)) throw IOException("DM网关探活响应无效")
+    }
 
     /** [ticket] proves who is registering; [claimId] is the takeover claim this player was elected with, if any. */
     internal fun writeRegister(output: OutputStream, hostId: UUID, ticket: String, base: Version, claimId: UUID? = null) {

@@ -16,6 +16,7 @@ internal class DmJoinScreen(
     private val parent: Screen,
     val launch: DmLaunch? = null,
     val initialHostId: UUID? = launch?.id,
+    private val retry: DmJoinTarget? = null,
 ) : DmScreen(Component.literal(launch?.label ?: "加入房间")) {
     private var autoJoin = initialHostId != null
     private val generation = AtomicLong()
@@ -65,7 +66,7 @@ internal class DmJoinScreen(
             message = Component.literal("房间ID格式无效")
             return
         }
-        val config = DmConfig.fromSystemProperty().getOrElse {
+        val config = retry?.config ?: DmConfig.fromSystemProperty().getOrElse {
             message = Component.literal("房间服务配置无效")
             return
         } ?: run {
@@ -82,9 +83,10 @@ internal class DmJoinScreen(
         val token = generation.incrementAndGet()
         forgetOfflineRoom()
         setJoining(true)
-        message = Component.literal("正在查询房间…")
+        message = Component.literal(if (retry == null) "正在查询房间…" else "加速连接中断，正在直连房间…")
         executor.submit {
             runCatching {
+                if (retry != null) return@runCatching retry.retryDirect(DmTickets)
                 val client = DmHttpClient(config)
                 val host = if (launch != null) {
                     DmHostAvailability.waitForHost(
@@ -136,6 +138,7 @@ internal class DmJoinScreen(
                 DmJoinTarget(
                     id, config, endpoint.host, endpoint.port, gamePort, host.name,
                     endpoint.gameAddress(gamePort), joinTicket, null,
+                    direct.takeIf { endpoint != direct },
                 )
             }.onSuccess { target ->
                 Minecraft.getInstance().execute {
@@ -259,4 +262,16 @@ internal data class DmJoinTarget(
     val address: String,
     val joinTicket: String,
     val downloadBps: Long?,
-)
+    val direct: DmEndpoint? = null,
+) {
+    fun retryDirect(tickets: DmTicketSource): DmJoinTarget {
+        val endpoint = requireNotNull(direct)
+        return copy(
+            host = endpoint.host,
+            port = endpoint.port,
+            address = endpoint.gameAddress(routePort),
+            joinTicket = tickets.joinTicket(hostId).getOrThrow(),
+            direct = null,
+        )
+    }
+}

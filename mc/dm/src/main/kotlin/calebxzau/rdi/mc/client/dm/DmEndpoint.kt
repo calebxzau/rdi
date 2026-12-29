@@ -34,10 +34,13 @@ data class DmEndpoint private constructor(
     internal fun reachableOr(direct: DmEndpoint): DmEndpoint {
         if (this == direct) return direct
         return try {
-            Socket().use { it.connect(InetSocketAddress(host, port), 2000) }
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), 2000)
+                DmProtocol.probe(socket, 2000)
+            }
             this
         } catch (error: IOException) {
-            LoggerFactory.getLogger(DmEndpoint::class.java).warn("DM加速网关不可达，切换直连", error)
+            LoggerFactory.getLogger(DmEndpoint::class.java).warn("DM加速网关探活失败，切换直连。{}", error.message)
             direct
         }
     }

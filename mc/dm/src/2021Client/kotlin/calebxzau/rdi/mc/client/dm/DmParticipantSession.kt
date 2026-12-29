@@ -12,7 +12,9 @@ import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import net.minecraft.client.Minecraft
 import net.minecraft.client.multiplayer.ServerData
+import net.minecraft.client.gui.screens.ConnectScreen
 import net.minecraft.client.gui.screens.DisconnectedScreen
+import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.Connection
 import net.minecraft.network.chat.Component
 import org.slf4j.LoggerFactory
@@ -42,7 +44,10 @@ object DmParticipantSession {
         val address: String,
         val downloadBps: Long?,
         val serverData: ServerData,
+        val retry: Retry?,
     )
+
+    private data class Retry(val screen: ConnectScreen, val parent: Screen, val target: DmJoinTarget)
 
     private var expected: Expected? = null
     private var active: Session? = null
@@ -51,9 +56,26 @@ object DmParticipantSession {
 
     /** Each connection attempt owns a different server data instance and ticket. */
     @Synchronized
-    internal fun expect(target: DmJoinTarget, serverData: ServerData) {
+    internal fun expect(target: DmJoinTarget, serverData: ServerData, parent: Screen, screen: ConnectScreen) {
         discardPending()
-        expected = Expected(target.hostId, target.config, target.address, target.downloadBps, serverData)
+        val retry = target.direct?.let { Retry(screen, parent, target) }
+        expected = Expected(target.hostId, target.config, target.address, target.downloadBps, serverData, retry)
+    }
+
+    /** Only the original connection screen can authorize a retry, and only before a server response. */
+    @JvmStatic
+    @Synchronized
+    fun onJoinFailed(minecraft: Minecraft, failed: DisconnectedScreen) {
+        val joining = expected ?: return
+        val retry = joining.retry ?: return
+        if (minecraft.screen !== retry.screen || !(retry.screen as DmConnectAttempt).networkFailure()) return
+        minecraft.tell {
+            synchronized(this) {
+                if (expected !== joining || minecraft.screen !== failed || minecraft.connection != null) return@tell
+                expected = null
+                minecraft.setScreen(DmJoinScreen(retry.parent, initialHostId = joining.hostId, retry = retry.target))
+            }
+        }
     }
 
     /** A cancelled login can return to the title before the hello packet was written. */

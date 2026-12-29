@@ -73,15 +73,18 @@ internal object DmGame {
     }
 
     fun connect(parent: Screen, target: DmJoinTarget) {
+        val minecraft = Minecraft.getInstance()
+        if (minecraft.screen is ConnectScreen) return
         val server = DmServerData(target.name, target.address, target.routePort, target.hostId, target.joinTicket)
-        DmParticipantSession.expect(target, server)
         ConnectScreen.startConnecting(
             parent,
-            Minecraft.getInstance(),
+            minecraft,
             ServerAddress(target.host, target.port),
             server,
             false,
         )
+        val screen = minecraft.screen as? ConnectScreen ?: return
+        DmParticipantSession.expect(target, server, parent, screen)
     }
 
     fun signedIn(minecraft: Minecraft, data: ServerData): Boolean =

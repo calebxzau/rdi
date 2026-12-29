@@ -16,7 +16,7 @@ final class RecoveryProbe {
         if (mc.screen instanceof TitleScreen && mc.getOverlay() == null && Files.exists(Path.of("manual-rejoin"))) {
             var host = UUID.fromString(Files.readString(Path.of("manual-rejoin")));
             Files.delete(Path.of("manual-rejoin"));
-            mc.setScreen(new DmJoinScreen(mc.screen, null, host));
+            mc.setScreen(new DmJoinScreen(mc.screen, null, host, null));
             return;
         }
         if (mc.screen instanceof DmJoinScreen && Files.exists(Path.of("left")) && !done) {
