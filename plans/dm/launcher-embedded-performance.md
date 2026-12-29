@@ -1,6 +1,6 @@
 # DM存档传输及换主性能
 
-2026-12-26，源码基线`621f8331`，十轮测试包含至`9abd6e81`的修复。本轮在Windows使用启动器6.10.1、JDK25、NeoForge 21.1.250、Create 6.0.10和隔离回环服务。[构建与能力记录](launcher-embedded-validation.md#本轮构建输入)列出每次更换的Core和测试程序。测试目录位于`client/launcher/target/`，由[实机工具](tools/live/README.md)创建。HTTP字节包含请求头、响应头和分帧，网关流量使用转发计数。两者用于估计客户端传输，实际公网、TLS、TCP/IP开销、重传和加速线路未测。
+2026-12-26，源码基线`621f8331`，十轮测试包含至`9abd6e81`的修复。本轮在Windows使用启动器6.10.1、JDK25、NeoForge 21.1.250、Create 6.0.10和隔离回环服务。[构建与能力记录](launcher-embedded-validation.md#本轮构建输入)列出每次更换的Core和测试程序。[实机工具](tools/live/README.md)生成的记录已按用例名整理到[本机归档](tools/live/README.md#本机归档)的`evidence/`。复算时把`compare.py`的输入指向该目录下的`cg10`、`cg11`、`cg12`、`dm55`或`dm56`。HTTP字节包含请求头、响应头和分帧，网关流量使用转发计数。两者用于估计客户端传输，实际公网、TLS、TCP/IP开销、重传和加速线路未测。
 
 ## 33MiB补丁上限
 

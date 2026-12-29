@@ -2,6 +2,17 @@
 
 从仓库根目录用Windows PowerShell 7运行。需要JDK 25、Python 3.13、Windows Cargo、目标客户端的Gradle依赖和本机Docker镜像`postgres:18`。默认客户端为NeoForge 21.1.265，使用Create 6.0.10。每次测试新建工作目录。测试使用临时账号和签票程序、独立PG18、本机dm-master与dm-gateway。启动器用Windows debug测试程序运行真实的进程守卫、会话、IPC和退出流程，未启动Slint界面。
 
+## 本机归档
+
+Windows归档根目录为`$HOME/Documents/rdi-archives/dm`。WSL下可从仓库根执行`export RDI_DM_ARCHIVE="$(realpath ../../rdi-archives/dm)"`，或将变量设为实际归档位置。归档内的`sources.tsv`记录原工作目录与新路径，`README.md`说明五份最终存档的版本和复核方法。已有样本按原用例名查找，复跑使用新的临时工作目录。
+
+| 目录 | 内容 |
+| --- | --- |
+| `saves/<MC版本>-<加载器>-<用例>/` | 最终持有者的世界及会话、服务端房间文件和最终确认回执 |
+| `replay/<用例>/` | [离线重放和中断恢复](../../launcher-embedded-recovery.md)所用原始文件 |
+| `evidence/<用例>/` | 回执、轮次与性能记录，详见[性能对照](../../launcher-embedded-performance.md) |
+| `binaries/` | 历史Core和`probejars/`两份探针 |
+
 ## 构建和导出运行时依赖
 
 ```powershell
@@ -72,6 +83,21 @@ foreach ($loader in @('forge', 'fabric')) {
 1.20.1要求启动器同时管理写入和隧道。测试名`managed_neoforge_dm`沿用旧名，实际MC版本和加载器读取自`prepared.json`。Forge通过`MOD_CLASSES`加载探针和Core，开发映射提供给Forge的访问转换器。Fabric通过Loom的启动配置运行KnotClient。检查正式重映射产物时另行运行`:packCore`，开发命名类路径无法直接加载正式JAR。
 
 两个加载器都可运行`rust-takeover`、`rust-title`、`rust-rotation`及下方的网关故障用例。双人接管可加`RDI_DM_LIVE_CHUNKS=1`检查标记归属和配额。三人测试用`RDI_DM_LIVE_ROUNDS=1`跑一轮换主，使用青金石块验证近处方块，另检查未标记的远处方块。NeoForge专属的采集探针、Kotlin回退和Modpack V2用例仍用原客户端运行。
+
+### 使用已安装的1.20.1加载器
+
+[包装脚本](runtime.py)复现[1.20.1实机记录](../../1.20.1-validation.md)里带`r`的用例。需要Windows启动器`client/launcher/run/mc`下已安装的1.20.1、对应加载器和本机Gradle依赖。先在对应客户端模块运行`.\gradlew.bat :packCore`生成未加入测试探针的Core。沿用上节的环境和`live.py prepare`，在新工作目录用下面的命令替换`live.py run`。
+
+```powershell
+$probeDir = Join-Path $HOME 'Documents/rdi-archives/dm/binaries/probejars'
+python.exe -B plans/dm/tools/live/runtime.py run --workspace $work --probe-dir $probeDir -- $test @caseArgs
+```
+
+要重新生成探针，在独立测试工作树的`client/mc/1.20.1-forge`或`client/mc/1.20.1-fabric`执行以下命令。初始化脚本会把探针加入该次客户端编译，生成的测试JAR只用于实机验证。省略`--probe-dir`时，包装脚本从对应模块的`build/dm-live-probejars/`读取探针。
+
+```powershell
+.\gradlew.bat --offline --no-configuration-cache -I ../../../plans/dm/tools/live/probes.gradle :packProbeClasses
+```
 
 ## P7和P8默认路径
 

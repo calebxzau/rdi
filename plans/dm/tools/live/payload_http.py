@@ -70,7 +70,8 @@ def respond(stream, stop, errors):
 
 def codec(*args):
     classpath = Path("classpath.txt").read_text().splitlines()[1]
-    subprocess.run(["java.exe", "-Xmx700m", "--enable-native-access=ALL-UNNAMED", "-classpath",
+    subprocess.run(["java.exe", "-Xmx700m", "--enable-native-access=ALL-UNNAMED",
+                    "-Drdi.zstd.path=" + Path("zstd.txt").read_text(encoding="utf-8"), "-classpath",
                     "classes;core/META-INF/jarjar/*;" + classpath,
                     "ipcprobe.PayloadCodec", *args], check=True)
 

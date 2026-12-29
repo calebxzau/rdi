@@ -2,6 +2,8 @@
 
 2026-12-26，基线`621f8331`，包含`082ceccb`的接管核验和`cf2e0062`的目录恢复。测试使用本机临时数据库、回环服务与已关闭实例的副本。启动器6.10.1仅在明确选中的debug实例启用写入。本页记录归档Core中Kotlin存档类的离线验证。1.21.1 NeoForge各轮Core摘要、写入方、隧道及[旧Core实机重开和上传](launcher-embedded-validation.md#故障与恢复)见[实机记录](launcher-embedded-validation.md#本轮构建输入)。
 
+本页样本路径以[本机归档](tools/live/README.md#本机归档)为准。用例目录位于`replay/`，历史Core位于`binaries/`。
+
 ## 共享库与故障测试
 
 | 范围 | 结果 |
@@ -40,7 +42,7 @@ Windows Cargo在仓库模块目录执行。使用一次性PostgreSQL 18.4容器�
 
 ## 旧Core回退与真实挂起包
 
-归档Core取自`client/launcher/target/old4`，输入JAR的SHA-256为`558fd99ca8e9fdce04f7442d5c8fa3c458cc5936b4dd0b92297a73ac68fa1148`。通过JDK25直接调用旧版`DmWorldCache`和`DmWorldSession`。每次复制闭服实例的`rdi/dm`到独立目录，核对源目录、复制结果与测试后的源目录。比较时按相对路径排序，逐文件计入路径及文件内容SHA-256。
+`old4`所用的旧Core已归档至`binaries/previous.jar`，输入JAR的SHA-256为`558fd99ca8e9fdce04f7442d5c8fa3c458cc5936b4dd0b92297a73ac68fa1148`。通过JDK25直接调用旧版`DmWorldCache`和`DmWorldSession`。每次复制闭服实例的`rdi/dm`到独立目录，核对源目录、复制结果与测试后的源目录。比较时按相对路径排序，逐文件计入路径及文件内容SHA-256。
 
 | 输入 | 读取端 | 结果 |
 | --- | --- | --- |
@@ -65,7 +67,7 @@ cg10在第三次接管时遇到Windows错误5。15:50:20.040已有`install.json`
 在Windows的`common/dm-rs`目录使用下面的命令复测。输入必须是已关闭的测试实例，本例路径和origin只对应cg10。
 
 ```powershell
-$fixture = (Resolve-Path "../../client/launcher/target/cg10").Path
+$fixture = (Resolve-Path "$HOME/Documents/rdi-archives/dm/replay/cg10").Path
 $env:RDI_DM_GAME_CACHE = (Get-Item "$fixture/host/rdi/dm/cache/*/*/01a2b14e-ed23-703c-bd8a-a6ac750f1182").FullName
 $env:RDI_DM_SERVER_MANIFEST = (Get-Item "$fixture/data/hosts/*/manifests/10_*.bin").FullName
 $env:RDI_DM_TEST_ORIGIN = "http://127.0.0.1:8306/"
@@ -89,7 +91,7 @@ bash plans/dm/tools/p1-legacy.sh
 bash plans/dm/tools/p34-interop.sh
 ```
 
-在`common/dm-rs`执行以下命令。P0样本与Java双向文件锁需有效本机JDK，隧道用例需要回环监听权限。
+在WSL中先按[本机归档](tools/live/README.md#本机归档)设置`RDI_DM_ARCHIVE`，再进入`common/dm-rs`执行以下命令。P0样本与Java双向文件锁需有效本机JDK，隧道用例需要回环监听权限。
 
 ```bash
 cargo test --locked --offline --lib
@@ -97,15 +99,15 @@ DM_P0_REPLAY_DIR=/tmp/dm-recovery-p0 RDI_DM_REPLAY_DIR=/tmp/dm-recovery-p0/run-1
     DM_V3_EXPORT=/tmp/dm-recovery-rust.txt \
     cargo test --locked --offline --features client --lib -- --include-ignored
 cargo test --locked --offline --features client --test checkpoint
-RDI_DM_LIVE_CAPTURE_DIR=../../client/launcher/target/dm14/host/captures RDI_DM_COMPARE_BYTES=1 \
+RDI_DM_LIVE_CAPTURE_DIR="${RDI_DM_ARCHIVE:?}/replay/dm14/host/captures" RDI_DM_COMPARE_BYTES=1 \
     cargo test --locked --offline --features client --test live_capture -- --ignored --nocapture
 ```
 
 使用[缓存还原入口](../../common/dm-rs/tests/game_cache.rs)复测`old4`。在`common/dm-rs`执行，测试只向独立临时目录写入。
 
 ```bash
-RDI_DM_GAME_CACHE=../../client/launcher/target/old4/host/rdi/dm/cache/73519e6c9fbcf00c4b106b663b6dbb8a5e67e28c/6bc17808-4906-630b-1772-175700000000/01a2b0e4-d715-705d-88cf-a3160f5fe3e7 \
-RDI_DM_SERVER_MANIFEST=../../client/launcher/target/old4/data/hosts/01a2b0e4-d715-705d-88cf-a3160f5fe3e7/manifests/3_01a2b0e4-eb4e-70b9-93b7-a86d4e26fd68.bin \
+RDI_DM_GAME_CACHE=${RDI_DM_ARCHIVE:?}/replay/old4/host/rdi/dm/cache/73519e6c9fbcf00c4b106b663b6dbb8a5e67e28c/6bc17808-4906-630b-1772-175700000000/01a2b0e4-d715-705d-88cf-a3160f5fe3e7 \
+RDI_DM_SERVER_MANIFEST=${RDI_DM_ARCHIVE:?}/replay/old4/data/hosts/01a2b0e4-d715-705d-88cf-a3160f5fe3e7/manifests/3_01a2b0e4-eb4e-70b9-93b7-a86d4e26fd68.bin \
 RDI_DM_TEST_ORIGIN=http://127.0.0.1:8647/ \
 cargo test --locked --offline --features client --test game_cache -- --ignored --nocapture
 ```

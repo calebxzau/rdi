@@ -6,6 +6,8 @@ gradle.projectsEvaluated {
         doLast {
             def output = root.file(root.providers.gradleProperty('dmClasspath').get())
             if (output.exists()) throw new GradleException("Use a new output file: " + output)
+            def zstd = new File(output.path + '.zstd')
+            if (zstd.exists()) throw new GradleException("Use a new output file: " + zstd)
             boolean fabric = root.plugins.hasPlugin('fabric-loom')
             boolean forge = root.plugins.hasPlugin('net.neoforged.moddev.legacyforge')
             def runtime = fabric ? root.tasks.named('runClient').get().classpath.files : root.sourceSets.main.runtimeClasspath.files
@@ -27,6 +29,7 @@ gradle.projectsEvaluated {
             def missing = jars.values().findAll { !it.isFile() }
             if (jars.empty || !missing.empty) throw new GradleException("Missing runtime JARs: " + missing)
             output.parentFile.mkdirs()
+            zstd.setText(root.rdiZstdPath.get().replace('\\', '/'), 'UTF-8')
             output.setText('-classpath\n' + jars.values().collect { it.absolutePath.replace('\\', '/') }.join(';') + '\n', 'UTF-8')
             println "Exported ${jars.size()} runtime jars to ${output}"
         }

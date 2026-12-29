@@ -2,6 +2,8 @@
 
 2026-12-26，对应[实施计划](launcher-embedded-rust.md)。各轮使用独立本机服务、临时数据库、测试身份和新建世界。未部署，未推送，未更改生产配置。
 
+文中`client/launcher/target/`为测试时的工作目录。[本机归档](tools/live/README.md#本机归档)保留各轮摘要`evidence/<用例>/`、恢复样本`replay/<用例>/`以及`dm78f`和`dm78g`的最终世界`saves/1.21.1-neoforge-<用例>/`。
+
 ## P7和P8默认路径
 
 客户端从`7de7b66b`继续。Core支持正式网络的提交为`fd78a7bf`，启动器默认选择与HTTP实现为`1ef69022`。启动器6.10.1只在启动前决定执行方。新版启动器遇到无标记Core时使用Kotlin。显式回退用`RDI_DM_BACKEND=kotlin`。使用前先退出游戏并处理未知回执，详见[实施计划](launcher-embedded-rust.md)的P7回退操作。
@@ -167,7 +169,7 @@ dm55和dm56使用同一组测试账号，按Kotlin、Rust的顺序各完成1次�
 
 两次换主均在游戏中核对种子53531、主世界、下界、末地、离线房主的37颗钻石、访客槽4的11枚金锭和原位置金块。耗时取访客日志中`Lost the connection`至`Took over DM host`的时间差，未测新访客重进耗时。
 
-实机证据保存在各目录的`prepared.json`、`receipts.txt`、`final.txt`、游戏日志及`rdi/dm/hosting/<hostId>/session-meta.json`。探针加入私有Core副本，输入Core SHA-256为`4756db35ca449a55557c832e6afe47a8328f10919a9e04981461edf92feecbbd`。回环服务复用本轮`dm13/target/debug`，每例新建数据库、账号和世界。
+实机证据原始来源包括各目录的`prepared.json`、`receipts.txt`、`final.txt`、游戏日志及`rdi/dm/hosting/<hostId>/session-meta.json`。探针加入私有Core副本，输入Core SHA-256为`4756db35ca449a55557c832e6afe47a8328f10919a9e04981461edf92feecbbd`。回环服务复用本轮`dm13/target/debug`，每例新建数据库、账号和世界。
 
 | Windows测试程序 | SHA-256 | 使用范围 |
 | --- | --- | --- |

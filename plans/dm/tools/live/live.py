@@ -154,6 +154,10 @@ def prepare(options):
         "injectors": {"defaultRequire": 1},
     }))
     cp = [core.as_posix(), *read_classpath(options.classpath, embedded, loader)]
+    # Keep the private JNI library separate even when testing installed loaders.
+    zstd = Path(str(options.classpath) + ".zstd").read_text(encoding="utf-8")
+    require(Path(zstd).is_absolute() and Path(zstd).is_file() and zstd not in cp, "re-export the private Zstd path")
+    (root / "zstd.txt").write_text(zstd, encoding="utf-8")
     if loader == "forge":
         # Forge reads fields.csv and methods.csv as resources to remap access transformers and coremods.
         cp.append((module / "build/moddev/artifacts/intermediateToNamed.zip").resolve(strict=True).as_posix())
@@ -205,7 +209,7 @@ def prepare(options):
     else:
         run = module / "build/moddev" / ("client" if legacy_mc else "client2")
         vm = Path(str(run) + "RunVmArgs.txt").read_text().splitlines()
-        ignored = IPC_PREFIXES + ("-DlegacyClassPath.file=", "-Dforge.logging.markers=", "-Dmixin.hotSwap=", "-Drdi.debug=")
+        ignored = IPC_PREFIXES + ("-DlegacyClassPath.file=", "-Dforge.logging.markers=", "-Dmixin.hotSwap=", "-Drdi.debug=", "-Drdi.zstd.path=")
         vm = [item for item in vm if not item.startswith(ignored)]
         legacy = Path(str(run) + "LegacyClasspath.txt").read_text().splitlines()
         excluded = ("\\build\\classes\\", "\\build\\shared\\", "\\build\\resources\\")
@@ -284,6 +288,7 @@ def game_config(root, role, account, legacy_oid, origin, ticket_port, public_key
         "-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=1",
         "-Dhttps.proxyHost=127.0.0.1", "-Dhttps.proxyPort=1", "-Dhttp.nonProxyHosts=127.0.0.1|localhost",
         "@" + str(root / "classpath.txt"), "@" + str(root / "vm.txt"),
+        "-Drdi.zstd.path=" + (root / "zstd.txt").read_text(encoding="utf-8"),
         "-Dfml.modFolders=rdi%%" + str(root / "core") + ";rdi%%" + str(root / "classes"),
         "-Drdi.play=" + play, "-Drdi.debug=true", "-Drdi.dev.window=background",
         "-Dprobe.role=" + role, "-Drdi.dm.server=" + origin,

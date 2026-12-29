@@ -6,20 +6,21 @@
 
 先按[实机测试准备步骤](tools/live/README.md)生成带标记的Core、开发编译类路径和仅监听回环的DM服务工作区。桌面测试从启动器的本地MC缓存复制1.21.1运行库、资源对象和指定SHA1的Kotlin for Forge。真实客户端和Java探针使用NeoForge 21.1.265。
 
-从仓库根目录用Windows PowerShell 7执行。下列路径对应本次测试的准备目录。
+从仓库根目录用Windows PowerShell 7执行。先将`$env:RDI_DM_SERVICES`设为本轮通过`live.py prepare --build-services`创建的NeoForge工作目录。旧版dm13缺少当前需要的`live-accounts`。
 
 ~~~powershell
 $env:PYTHONUTF8 = '1'
 Push-Location client/launcher
 try {
+    $services = (Resolve-Path $env:RDI_DM_SERVICES).Path
     $test = '../../plans/dm/tools/desktop/check.py'
     foreach ($case in @('confirmed', 'stall')) {
         python.exe -B $test $case
         if ($LASTEXITCODE) { throw "Desktop case failed ($case)" }
     }
-    python.exe -B $test game --services target/dm13 --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
+    python.exe -B $test game --services $services --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
     if ($LASTEXITCODE) { throw 'NeoForge desktop case failed' }
-    python.exe -B $test game --close-game --services target/dm13 --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
+    python.exe -B $test game --close-game --services $services --classpath ../mc/1.21.1-neoforge/build/p78-classpath-265.txt
     if ($LASTEXITCODE) { throw 'NeoForge game window close failed' }
 } finally {
     Pop-Location

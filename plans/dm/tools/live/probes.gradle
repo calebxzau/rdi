@@ -1,0 +1,27 @@
+// Use a dedicated test build after packaging the unmodified Core.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def tools = root.file("../../../plans/dm/tools/live")
+    def sources = root.layout.buildDirectory.dir("dm-live-probe-src")
+    def hints = root.tasks.register("copyProbeSources", Sync) {
+        from(tools) {
+            include("LocalBind.java", "WorldProbe.java", "GroupProbe.java", "RecoveryProbe.java",
+                    "NoLanBroadcast.java", "IdleProbe.java", "BlockAutoStart.java")
+            filter { line -> line.replace("@Mixin(DmHostService.class)",
+                    "@Mixin(value = DmHostService.class, remap = false)") }
+        }
+        from(new File(tools, "v20")) { include "*.java" }
+        into(sources)
+    }
+    root.tasks.named("compileJava") {
+        dependsOn(hints)
+        source(sources)
+    }
+    root.tasks.register("packProbeClasses", Copy) {
+        dependsOn(root.plugins.hasPlugin("fabric-loom") ? ":remapJar" : ":reobfJar")
+        from(root.layout.buildDirectory.dir("libs")) {
+            include "*-1.20.1-forge.jar", "*-1.20.1-fabric.jar"
+        }
+        into(root.layout.buildDirectory.dir("dm-live-probejars"))
+    }
+}
