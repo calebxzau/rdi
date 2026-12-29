@@ -1,7 +1,7 @@
 mod owner_chunks;
 
 use super::Client;
-use super::dm_route::{self, DmResponse};
+use super::dm_route::{self, Attempt, DmResponse};
 use super::server::ServerApi;
 pub(super) use crate::dm::identity::Tickets;
 use anyhow::{Context, Result, bail};
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -179,7 +180,7 @@ impl Client {
         if let Some(base) = &self.test_dm_base {
             return Ok((base.clone(), None));
         }
-        Ok((self.server().dm_base()?, self.server().dm_route().await?.master))
+        Ok((self.server().dm_base()?, self.server().dm_entry().await?.master))
     }
 
     async fn dm_request<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<T>> {
@@ -212,7 +213,7 @@ impl Client {
 
     /// All pack URLs are relative to the selected DM master. Only replay on an
     /// explicit authentication or rate rejection, never on a write with unknown status.
-    pub(crate) async fn pack_transfer(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<Transfer<'_>> {
+    pub(crate) async fn pack_transfer(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<Transfer> {
         anyhow::ensure!(path.starts_with("/modpacks/") || path == "/modpacks" || path.starts_with("/modpacks?"), "整合包接口无效");
         let (direct, selected) = self.dm_endpoints().await?;
         let mut base = selected.as_deref().unwrap_or(&direct);
@@ -327,13 +328,12 @@ impl Client {
     }
 }
 
-pub(crate) struct Transfer<'a> {
-    server: &'a ServerApi,
-    accelerated: Option<String>,
+pub(crate) struct Transfer {
+    attempt: Option<Attempt>,
     body: DmResponse,
 }
 
-impl std::ops::Deref for Transfer<'_> {
+impl std::ops::Deref for Transfer {
     type Target = Response;
 
     fn deref(&self) -> &Response {
@@ -341,11 +341,15 @@ impl std::ops::Deref for Transfer<'_> {
     }
 }
 
-impl Transfer<'_> {
+impl Transfer {
     pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>> {
         let result = self.body.chunk().await;
-        if result.is_err() && let Some(base) = self.accelerated.as_deref() {
-            self.server.dm_master_failed(base).await;
+        if let Some(attempt) = &self.attempt {
+            match &result {
+                Ok(None) => attempt.received(),
+                Err(_) => attempt.failed(Instant::now()),
+                Ok(Some(_)) => {}
+            }
         }
         Ok(result?)
     }
@@ -360,38 +364,58 @@ impl Transfer<'_> {
     }
 }
 
-async fn send<'a, 's>(
-    server: &'s ServerApi,
+async fn send<'a>(
+    server: &ServerApi,
     method: &Method,
     base: &'a str,
     direct: &'a str,
     build: impl Fn(&str) -> RequestBuilder,
-) -> Result<(&'a str, Transfer<'s>)> {
-    let request = |base: &str| {
-        let builder = build(base);
-        async move {
-            let response = builder.send().await?;
-            let binary = response.status().is_success()
-                && response.url().path().contains("/blobs/")
-                && response.headers().get(reqwest::header::CONTENT_TYPE)
-                    .is_some_and(|v| v == "application/octet-stream");
-            dm_route::inspect(response, binary).await
-        }
-    };
-    let mut used = base;
-    let mut result = request(base).await;
-    if base != direct && result.is_err() {
-        server.dm_master_failed(base).await;
-        if *method == Method::GET {
-            used = direct;
-            result = request(direct).await;
+) -> Result<(&'a str, Transfer)> {
+    let read = *method == Method::GET;
+    let mut attempt = (base != direct)
+        .then(|| server.dm_routes.attempt(base, read, Instant::now()))
+        .flatten();
+    loop {
+        let used = if attempt.is_some() { base } else { direct };
+        let (http, request) = build(used).build_split();
+        let response = match http.execute(request?).await {
+            Ok(response) => response,
+            Err(error) => {
+                if error.is_builder() {
+                    return Err(error.into());
+                }
+                if let Some(failed) = attempt.take() {
+                    failed.failed(Instant::now());
+                    // A connection failure precedes transmission of the request.
+                    if read || error.is_connect() {
+                        continue;
+                    }
+                }
+                return Err(error.into());
+            }
+        };
+        let binary = response.status().is_success()
+            && response.url().path().contains("/blobs/")
+            && response.headers().get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|v| v == "application/octet-stream");
+        match dm_route::inspect(response, binary).await {
+            Ok(body) => {
+                if !body.response.status().is_success() && let Some(attempt) = &attempt {
+                    attempt.received();
+                }
+                return Ok((used, Transfer { attempt, body }));
+            }
+            Err(error) => {
+                if let Some(failed) = attempt.take() {
+                    failed.failed(Instant::now());
+                    if read {
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
         }
     }
-    Ok((used, Transfer {
-        server,
-        accelerated: (used != direct).then(|| used.to_owned()),
-        body: result?,
-    }))
 }
 
 #[cfg(test)]
@@ -494,6 +518,120 @@ mod tests {
             assert!(request.ends_with(r#"{"isPublic":false}"#));
         }
         ticket.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dm_ui_write_falls_back_once_on_connection_refusal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let master = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let (direct, request) = mock("200 OK", None, "{}", None).await;
+        let origin = direct.base();
+        let (used, mut response) = send(&direct, &Method::PATCH, &master, &origin, |base| {
+            direct.http.patch(format!("{base}/hosts/1")).body("payload")
+        }).await.unwrap();
+        assert_eq!(used, origin);
+        assert_eq!(response.chunk().await.unwrap().unwrap(), &b"{}"[..]);
+        let raw = request.await.unwrap();
+        assert!(raw.starts_with("PATCH /hosts/1 HTTP/"));
+        assert!(raw.ends_with("payload"));
+        assert!(direct.dm_routes.attempt(&master, false, Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn dm_ui_write_does_not_retry_after_disconnect_or_business_rejection() {
+        use crate::api::server::tests::read_request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        for reply in [
+            "",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let master = format!("http://{}", listener.local_addr().unwrap());
+            let (direct, second) = mock("200 OK", None, "{}", None).await;
+            let origin = direct.base();
+            let first = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut socket).await.ends_with("payload"));
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let result = send(&direct, &Method::POST, &master, &origin, |base| {
+                direct.http.post(format!("{base}/hosts")).body("payload")
+            }).await;
+            first.await.unwrap();
+            if reply.is_empty() {
+                assert!(result.is_err());
+            } else {
+                let (used, response) = result.unwrap();
+                assert_eq!(used, master);
+                assert_eq!(response.status().as_str(), &reply[9..12]);
+            }
+            assert_eq!(direct.dm_routes.attempt(&master, false, Instant::now()).is_some(), !reply.is_empty());
+            assert!(!second.is_finished());
+            second.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dm_ui_local_builder_error_releases_an_overdue_probe() {
+        let (direct, request) = mock("200 OK", None, "{}", None).await;
+        let origin = direct.base();
+        let master = "http://127.0.0.1:1";
+        let routes = &direct.dm_routes;
+        let now = Instant::now();
+        routes.attempt(master, false, now).unwrap().failed(now - Duration::from_secs(5 * 60));
+        let result = send(&direct, &Method::GET, master, &origin, |base| {
+            direct.http.get(format!("{base}/hosts")).header("invalid header", "value")
+        }).await;
+        assert!(result.is_err());
+        assert!(routes.attempt(master, true, now).is_some());
+        assert!(routes.attempt(master, false, now).is_none());
+        assert!(!request.is_finished());
+        request.abort();
+    }
+
+    #[tokio::test]
+    async fn dm_ui_stream_holds_probe_until_eof_and_ignores_late_disconnects() {
+        use crate::api::server::tests::read_request;
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let master = format!("http://{}", listener.local_addr().unwrap());
+        let direct = ServerApi::with_token("http://127.0.0.1:1", "test");
+        let origin = direct.base();
+        let service = tokio::spawn(async move {
+            for size in [8, 1, 1] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut socket).await.starts_with("GET /modpacks/pack/blobs/hash "));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\nx"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let method = Method::GET;
+        let read = || send(&direct, &method, &master, &origin, |base| {
+            direct.http.get(format!("{base}/modpacks/pack/blobs/hash"))
+        });
+        let (_, mut stale) = read().await.unwrap();
+        let routes = &direct.dm_routes;
+        let now = Instant::now();
+        routes.attempt(&master, false, now).unwrap().failed(now - Duration::from_secs(5 * 60));
+        let (_, cancelled) = read().await.unwrap();
+        assert!(routes.attempt(&master, true, now).is_none());
+        drop(cancelled);
+        let (_, mut recovered) = read().await.unwrap();
+        assert_eq!(recovered.chunk().await.unwrap().unwrap(), &b"x"[..]);
+        assert!(routes.attempt(&master, false, now).is_none());
+        assert!(recovered.chunk().await.unwrap().is_none());
+        assert!(stale.chunk().await.unwrap().is_some());
+        assert!(stale.chunk().await.is_err());
+        assert!(routes.attempt(&master, false, now).is_some());
+        service.await.unwrap();
     }
 
     #[tokio::test]

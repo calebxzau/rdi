@@ -1,13 +1,16 @@
 //! DM discovery always starts at the canonical origin, independently of the ordinary API route.
+mod health;
+
 use super::server::ServerApi;
 use anyhow::{Context, Result, ensure};
+pub(crate) use health::{Attempt, MasterHealth};
 use hyper::body::Bytes;
 use reqwest::{Client, Response, StatusCode, Url, header};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex as StateMutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -71,7 +74,26 @@ pub(crate) struct Route {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Routes(Arc<Mutex<Option<(Instant, Route)>>>);
+pub(super) struct Routes {
+    cache: Arc<Mutex<Option<(Instant, Route)>>>,
+    masters: Arc<StateMutex<HashMap<String, Arc<MasterHealth>>>>,
+}
+
+impl Routes {
+    fn health(&self, master: &str) -> Arc<MasterHealth> {
+        let mut masters = self.masters.lock().unwrap();
+        if let Some(health) = masters.get(master) {
+            return health.clone();
+        }
+        // Keep outstanding transfers and cooldowns across discovery refreshes.
+        masters.retain(|_, health| Arc::strong_count(health) > 1 || health.using_direct());
+        masters.entry(master.to_owned()).or_default().clone()
+    }
+
+    pub(super) fn attempt(&self, master: &str, read: bool, now: tokio::time::Instant) -> Option<Attempt> {
+        self.health(master).attempt(read, now)
+    }
+}
 
 #[derive(Deserialize)]
 struct Entry {
@@ -188,9 +210,9 @@ async fn discover(http: &Client, origin: &str) -> Result<Route> {
 }
 
 impl ServerApi {
-    pub(crate) async fn dm_route(&self) -> Result<Route> {
+    pub(super) async fn dm_entry(&self) -> Result<Route> {
         let origin = self.dm_base()?;
-        let mut cache = self.dm_routes.0.lock().await;
+        let mut cache = self.dm_routes.cache.lock().await;
         if let Some((at, route)) = cache.as_ref()
             && at.elapsed() < Duration::from_secs(60)
         {
@@ -208,12 +230,15 @@ impl ServerApi {
         Ok(route)
     }
 
-    pub(super) async fn dm_master_failed(&self, failed: &str) {
-        if let Some((_, route)) = self.dm_routes.0.lock().await.as_mut()
-            && route.master.as_deref() == Some(failed)
+    /// Game launch can use a healthy node. Only a read may claim an overdue probe.
+    pub(crate) async fn dm_route(&self) -> Result<Route> {
+        let mut route = self.dm_entry().await?;
+        if let Some(master) = route.master.as_deref()
+            && self.dm_routes.health(master).using_direct()
         {
             route.master = None;
         }
+        Ok(route)
     }
 }
 
@@ -243,11 +268,39 @@ mod tests {
                 "-Drdi.dm.gateway=frp-leg.com:32847"
             ]
         );
-        *api.dm_routes.0.lock().await = Some((Instant::now(), route));
-        api.clone().dm_master_failed(BOOTSTRAP).await;
+        *api.dm_routes.cache.lock().await = Some((Instant::now(), route));
+        let now = tokio::time::Instant::now();
+        api.clone().dm_routes.attempt(BOOTSTRAP, false, now).unwrap().failed(now);
         let cached = api.dm_route().await.unwrap();
         assert!(cached.master.is_none());
         assert_eq!(cached.gateway.as_deref(), Some("frp-leg.com:32847"));
+        assert_eq!(api.dm_entry().await.unwrap().master.as_deref(), Some(BOOTSTRAP));
+    }
+
+    #[test]
+    fn dm_master_cooldown_is_scoped_to_each_node_across_refreshes() {
+        let routes = Routes::default();
+        let now = tokio::time::Instant::now();
+        let second = "https://other.example";
+        let stale = routes.attempt(BOOTSTRAP, true, now).unwrap();
+        routes.attempt(BOOTSTRAP, false, now).unwrap().failed(now);
+        let refreshed = now + Duration::from_secs(60);
+        assert!(routes.attempt(second, false, refreshed).is_some());
+        assert!(routes.attempt(BOOTSTRAP, true, refreshed).is_none());
+        let due = now + Duration::from_secs(5 * 60);
+        let probe = routes.attempt(BOOTSTRAP, true, due).unwrap();
+        assert!(routes.clone().attempt(BOOTSTRAP, true, due).is_none());
+        assert!(routes.attempt(BOOTSTRAP, false, due).is_none());
+        assert!(routes.attempt(second, true, due).is_some());
+        probe.failed(due);
+        let next = due + Duration::from_secs(15 * 60);
+        assert!(routes.attempt(BOOTSTRAP, true, next - Duration::from_secs(1)).is_none());
+        let retry = routes.attempt(BOOTSTRAP, true, next).unwrap();
+        drop(probe);
+        assert!(routes.attempt(BOOTSTRAP, true, next).is_none());
+        retry.received();
+        stale.failed(next);
+        assert!(routes.attempt(BOOTSTRAP, false, next).is_some());
     }
 
     #[test]

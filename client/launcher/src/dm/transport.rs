@@ -1,14 +1,15 @@
 //! DM Master requests share a route across the game's workers. The canonical
 //! origin remains the world identity even after a transport failure.
 use super::identity::Identity;
-use crate::api::dm_route::{self, DmResponse};
+pub(super) use crate::api::dm_route::MasterHealth;
+use crate::api::dm_route::{self, Attempt, DmResponse};
 use anyhow::{Context, Result, ensure};
 use hyper::body::Bytes;
 use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, UdpSocket},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -23,7 +24,10 @@ impl std::fmt::Display for TemporaryFailure {
 impl std::error::Error for TemporaryFailure {}
 
 pub(super) fn transient(error: &anyhow::Error) -> bool {
-    error.is::<TemporaryFailure>() || error.is::<reqwest::Error>()
+    error.is::<TemporaryFailure>()
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| !e.is_builder())
 }
 
 fn endpoint(value: &str, production: bool) -> Result<Url> {
@@ -83,80 +87,7 @@ pub(super) fn configure(identity: &mut Identity) -> Result<()> {
     Ok(())
 }
 
-const COOLDOWN: Duration = Duration::from_secs(5 * 60);
-const PROBE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Default)]
-pub(super) struct MasterHealth(Mutex<State>);
-
-#[derive(Default)]
-struct State {
-    generation: u64,
-    retry_at: Option<Instant>,
-    probing: bool,
-}
-
-impl MasterHealth {
-    pub(super) fn using_direct(&self) -> bool {
-        self.0.lock().unwrap().retry_at.is_some()
-    }
-
-    fn attempt(self: &Arc<Self>, read: bool, now: Instant) -> Option<Attempt> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(retry_at) = state.retry_at {
-            if !read || state.probing || now < retry_at {
-                return None;
-            }
-            state.probing = true;
-        }
-        Some(Attempt {
-            health: self.clone(),
-            generation: state.generation,
-            probe: state.probing,
-        })
-    }
-}
-
-/// A delayed response from an earlier route cannot alter a newer decision.
-struct Attempt {
-    health: Arc<MasterHealth>,
-    generation: u64,
-    probe: bool,
-}
-
-impl Attempt {
-    fn failed(&self, now: Instant) {
-        let mut state = self.health.0.lock().unwrap();
-        if state.generation == self.generation {
-            state.generation += 1;
-            state.retry_at = Some(now + if self.probe { PROBE_COOLDOWN } else { COOLDOWN });
-            state.probing = false;
-            tracing::warn!("DM加速线路不可用，切换直连");
-        }
-    }
-
-    fn received(&self) {
-        if self.probe {
-            let mut state = self.health.0.lock().unwrap();
-            if state.generation == self.generation {
-                state.retry_at = None;
-                state.probing = false;
-                tracing::info!("DM加速线路已恢复");
-            }
-        }
-    }
-}
-
-impl Drop for Attempt {
-    fn drop(&mut self) {
-        // Cancellation must release the exclusive probe, even during send.
-        let pending = self.probe && self.health.0.lock().unwrap().probing;
-        if pending {
-            self.failed(Instant::now());
-        }
-    }
-}
 
 pub(super) struct Route {
     direct: Url,
@@ -272,7 +203,7 @@ impl Route {
         let accelerated = target.attempt.is_some();
         let result = build(target.url.clone()).send().await.map_err(Into::into);
         let result = Self::finish(target, result).await;
-        if !accelerated || result.is_ok() {
+        if !accelerated || !result.as_ref().is_err_and(transient) {
             return result;
         }
         check()?;

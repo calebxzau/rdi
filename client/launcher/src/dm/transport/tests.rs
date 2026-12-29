@@ -201,49 +201,96 @@ async fn lost_body_switches_the_receipt_route_without_replaying_the_write() -> R
     Ok(())
 }
 
-#[test]
-fn shared_health_limits_probes_and_ignores_stale_failures() {
-    let health = Arc::new(MasterHealth::default());
+#[tokio::test]
+async fn invalid_path_and_builder_leave_an_overdue_probe_available() -> Result<()> {
+    let (route, _, _) = routes().await?;
+    let http = client(false).build()?;
     let now = Instant::now();
-    let first = health.attempt(false, now).unwrap();
-    let stale = health.attempt(true, now).unwrap();
-    first.failed(now);
-    let due = now + COOLDOWN;
-    assert!(health.attempt(true, due - Duration::from_secs(1)).is_none());
-    assert!(health.attempt(false, due).is_none());
-    let probe = health.attempt(true, due).unwrap();
-    assert!(probe.probe);
-    assert!(health.attempt(true, due).is_none());
-    assert!(health.attempt(false, due).is_none());
-    stale.failed(due);
-    probe.failed(due);
-    let next = due + PROBE_COOLDOWN;
-    assert!(
-        health
-            .attempt(true, next - Duration::from_secs(1))
-            .is_none()
-    );
-    let recovered = health.attempt(true, next).unwrap();
-    probe.received();
-    assert!(health.using_direct());
-    recovered.received();
-    assert!(!health.using_direct());
-    stale.failed(next);
-    probe.failed(next);
-    assert!(!health.attempt(false, next).unwrap().probe);
+    route
+        .health
+        .attempt(false, now)
+        .unwrap()
+        .failed(now - Duration::from_secs(5 * 60));
+    assert!(route.target("/../info", true).is_err());
+    let result = route
+        .read("/info", &|| Ok(()), |url| {
+            http.get(url).header("invalid header", "value")
+        })
+        .await;
+    assert!(result.is_err_and(|e| {
+        e.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_builder)
+    }));
+    assert!(route.target("/info", true)?.attempt.is_some());
+    assert!(route.write("/info")?.attempt.is_none());
+    Ok(())
 }
 
-#[test]
-fn cancelled_probe_releases_its_slot_and_backs_off() {
-    let health = Arc::new(MasterHealth::default());
+#[tokio::test]
+async fn recovered_accelerator_accepts_writes_only_after_a_complete_read() -> Result<()> {
+    let (route, accelerated, direct) = routes().await?;
+    let http = client(false).build()?;
     let now = Instant::now();
-    health.attempt(false, now).unwrap().failed(now - COOLDOWN);
-    let probe = health.attempt(true, now).unwrap();
-    drop(probe);
-    assert!(health.attempt(true, now + COOLDOWN).is_none());
-    let state = health.0.lock().unwrap();
-    assert!(!state.probing);
-    assert!(state.retry_at.unwrap() >= now + PROBE_COOLDOWN);
+    route
+        .health
+        .attempt(false, now)
+        .unwrap()
+        .failed(now - Duration::from_secs(5 * 60));
+    let (mut probe, ()) = tokio::try_join!(
+        route.read("/info", &|| Ok(()), |url| http.get(url)),
+        reply(
+            &accelerated,
+            "GET /info ",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        )
+    )?;
+    assert_eq!(route.chunk(&mut probe).await?.unwrap(), &b"{}"[..]);
+    assert!(route.target("/info", true)?.attempt.is_none());
+    assert_eq!(
+        route.write("/hosts")?.url.port(),
+        Some(direct.local_addr()?.port())
+    );
+    assert!(route.chunk(&mut probe).await?.is_none());
+    let target = route.write("/hosts")?;
+    let (service, response) = tokio::join!(
+        reply(
+            &accelerated,
+            "POST /hosts ",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        ),
+        http.post(target.url.clone()).send(),
+    );
+    service?;
+    assert!(
+        route
+            .finish_write(target, response.map_err(Into::into))
+            .await?
+            .status()
+            .is_success()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_probe_releases_the_slot_without_a_new_deadline() -> Result<()> {
+    let (route, accelerated, _) = routes().await?;
+    let http = client(false).build()?;
+    let now = Instant::now();
+    route
+        .health
+        .attempt(false, now)
+        .unwrap()
+        .failed(now - Duration::from_secs(5 * 60));
+    let pending = route.read("/info", &|| Ok(()), |url| http.get(url));
+    tokio::select! {
+        _ = pending => panic!("unexpected response"),
+        socket = accelerated.accept() => {
+            let (_socket, _) = socket?;
+        }
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("missing probe"),
+    }
+    assert!(route.target("/info", true)?.attempt.is_some());
+    Ok(())
 }
 
 #[tokio::test]
