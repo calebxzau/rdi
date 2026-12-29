@@ -39,7 +39,7 @@ impl McpUi {
             launcher_version: env!("RDI_APP_VERSION").into(),
             versions: crate::local_packs::versions_dir(),
             java: crate::java_runtime::state,
-            drafts: crate::upload::drafts::Drafts::launcher(),
+            drafts: crate::upload::drafts::Drafts::launcher(&runtime),
             agent: Default::default(),
         };
         let retry = context.clone();

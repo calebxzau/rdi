@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const DIR_PREFIX: &str = "upload-draft-";
 pub const GONE: &str = "上传草稿不存在或已过期，请重新调用modpack_upload_draft_manage action=create";
 /// `MODPACK_UPLOAD_MCA_WARNING`.
@@ -151,8 +152,9 @@ pub struct Draft {
     /// The client and server test runs (stage A6).
     #[serde(skip)]
     pub tests: Tests,
-    #[serde(skip, default = "Instant::now")]
-    touched: Instant,
+    /// Older checkpoints use the modification time of draft.json.
+    #[serde(default)]
+    last_activity_ms: u64,
     #[serde(skip)]
     pub analysis: Option<Value>,
     #[serde(skip)]
@@ -169,6 +171,10 @@ pub struct Draft {
     pub attempted_join: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v2: Option<super::v2::State>,
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 /// Side names of the tools.
@@ -191,6 +197,11 @@ pub fn parse_side(text: &str) -> Result<Side> {
 }
 
 impl Draft {
+    fn touch(&mut self) {
+        self.last_activity_ms = unix_ms(SystemTime::now());
+        self.dirty = true;
+    }
+
     fn source(&self) -> rdi_modpack::Source {
         if self.v2.is_some() { rdi_modpack::Source::V2 } else { rdi_modpack::Source::V1 }
     }
@@ -559,10 +570,34 @@ impl Drafts {
         Self { slot: Arc::new(Mutex::new(BTreeMap::new())), root }
     }
 
-    pub fn launcher() -> Self {
+    pub fn launcher(runtime: &tokio::runtime::Handle) -> Self {
         let drafts = Self::new(crate::paths::data_dir().join("pack-proc"));
         drafts.restore(&crate::paths::data_dir().join("dlc"));
+        drafts.start_cleanup(runtime, CLEANUP_INTERVAL);
         drafts
+    }
+
+    pub(super) fn start_cleanup(&self, runtime: &tokio::runtime::Handle, period: Duration) {
+        let drafts = Arc::downgrade(&self.slot);
+        runtime.spawn(async move {
+            // The first tick runs immediately after restore. Never scan disk for
+            // missing IDs here: a submission owns its folder outside the map.
+            let mut timer = tokio::time::interval(period);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                let Some(slot) = drafts.upgrade() else { break };
+                let result = tokio::task::spawn_blocking(move || {
+                    let expired = Self::take_expired(&mut slot.lock().unwrap_or_else(PoisonError::into_inner));
+                    for draft in expired {
+                        retire(draft.work_dir, draft.tests);
+                    }
+                }).await;
+                if let Err(error) = result {
+                    tracing::warn!(%error, "清理过期上传草稿失败");
+                }
+            }
+        });
     }
 
     pub(super) fn restore(&self, cache: &Path) {
@@ -579,6 +614,9 @@ impl Drafts {
                 let meta = file.metadata()?;
                 ensure!(meta.len() < 16 << 20, "草稿文件过大");
                 let mut d: Draft = serde_json::from_slice(&std::fs::read(&file)?)?;
+                if d.last_activity_ms == 0 {
+                    d.last_activity_ms = unix_ms(meta.modified()?);
+                }
                 ensure!(d.id == id && d.work_dir == folder && d.cache == cache && d.phase == Phase::Ready, "草稿路径不符");
                 let p = d.pack.as_ref().context("缺少整合包")?;
                 let check = |path: &Path| -> Result<()> {
@@ -644,7 +682,7 @@ impl Drafts {
             };
             match read() {
                 Ok(d) => {
-                    self.lock().insert(id.to_owned(), d);
+                    self.slot.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), d);
                 }
                 Err(e) => tracing::warn!(%id,%e,"无法恢复上传草稿，保留目录"),
             }
@@ -673,7 +711,8 @@ impl Drafts {
     }
 
     fn expired(d: &Draft) -> bool {
-        d.touched.elapsed() > IDLE && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy()
+        unix_ms(SystemTime::now()).saturating_sub(d.last_activity_ms) > IDLE.as_millis() as u64
+            && !matches!(d.phase, Phase::Reading { .. }) && !d.tests.busy()
     }
 
     /// A search must not renew, checkpoint or retire any draft.
@@ -683,19 +722,21 @@ impl Drafts {
         Some((d.summary.mc_version.clone(), d.summary.loader.clone()))
     }
 
+    fn take_expired(slot: &mut BTreeMap<String, Draft>) -> Vec<Draft> {
+        slot.extract_if(.., |_, d| Self::expired(d)).map(|(_, d)| d).collect()
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Draft>> {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let expired = slot
-            .iter()
-            .filter(|(_, d)| Self::expired(d))
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in expired {
-            if let Some(d) = slot.remove(&id) {
-                retire(d.work_dir, d.tests);
-            }
+        let expired = Self::take_expired(&mut slot);
+        if expired.is_empty() {
+            return slot;
         }
-        slot
+        drop(slot);
+        for draft in expired {
+            retire(draft.work_dir, draft.tests);
+        }
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn list(&self) -> Value {
@@ -708,8 +749,7 @@ impl Drafts {
 
     pub(super) fn return_draft(&self, mut draft: Draft) {
         draft.tests.reopen();
-        draft.touched = Instant::now();
-        draft.dirty = true;
+        draft.touch();
         Self::checkpoint(&mut draft);
         self.lock().insert(draft.id.clone(), draft);
     }
@@ -751,7 +791,7 @@ impl Drafts {
             published: None,
             publication: None,
             attempted_join: false,
-            touched: Instant::now(),
+            last_activity_ms: unix_ms(SystemTime::now()),
         };
         self.lock().insert(id.clone(), draft);
         (id, Dropped(None))
@@ -769,7 +809,7 @@ impl Drafts {
         let mut slot = self.lock();
         match slot.get_mut(id) {
             Some(draft) if draft.id == id => {
-                draft.touched = Instant::now();
+                draft.touch();
                 let result = f(draft);
                 Self::checkpoint(draft);
                 result
@@ -880,8 +920,7 @@ impl Drafts {
         match slot.get_mut(id) {
             Some(draft) if draft.id == id && matches!(&draft.phase, Phase::Reading { server: s, .. } if *s == server) => {
                 apply(draft);
-                draft.dirty = true;
-                draft.touched = Instant::now();
+                draft.touch();
                 Self::checkpoint(draft);
             }
             Some(draft) if draft.id == id => {}
@@ -1019,6 +1058,8 @@ impl Drafts {
                 }
             }
         });
+        draft.touch();
+        Self::checkpoint(draft);
         draft.phase = Phase::Reading { task: task.clone(), server: true };
         Ok(task)
     }
@@ -1054,6 +1095,7 @@ impl Drafts {
                 ctx.finish("预检完成");
                 Ok(())
             });
+            Self::checkpoint(draft);
             draft.analysis = None;
             draft.phase = Phase::Reading { task: task.clone(), server: false };
             Ok(task)
@@ -1068,7 +1110,7 @@ impl Drafts {
         let state = draft.v2.as_mut().context("仅V2草稿支持单人测试")?;
         ensure!(state.publication.is_none(), "发布结果待确认");
         state.test = None;
-        draft.dirty = true;
+        draft.touch();
         Self::checkpoint(draft);
         let input = super::v2::stage::Input::from_draft(draft)?;
         super::v2::singleplayer::start(self.clone(), input, needs, draft.tests.clone(), api)
@@ -1092,7 +1134,7 @@ impl Drafts {
         let (input, tests) = Self::input(draft, target)?;
         let task = tester::start(&tests, input, needs, self.clone())?;
         draft.attempted_join |= target == Target::Join;
-        draft.dirty = true;
+        draft.touch();
         Self::checkpoint(draft);
         Ok(task)
     }
@@ -1199,8 +1241,8 @@ impl Drafts {
         f(self.slot.lock().unwrap().get_mut(id).unwrap())
     }
 
-    pub(super) fn touched(&self, id: &str) -> Instant {
-        self.inspect(id, |d| d.touched)
+    pub(super) fn touched(&self, id: &str) -> u64 {
+        self.inspect(id, |d| d.last_activity_ms)
     }
 
     /// A draft whose client pack is read, as the read task leaves it.
@@ -1219,7 +1261,7 @@ impl Drafts {
 
     pub(super) fn age(&self, by: Duration) {
         if let Some(draft) = self.slot.lock().unwrap().values_mut().next_back() {
-            draft.touched -= by;
+            draft.last_activity_ms -= by.as_millis() as u64;
         }
     }
 

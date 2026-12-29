@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn summary(loader: &str) -> Summary {
     Summary { kind: Kind::Modrinth, name: "测试包".into(), version: "1.0".into(), mc_version: "V201".into(), loader: loader.into() }
@@ -163,6 +163,96 @@ fn an_idle_draft_expires_unless_its_pack_is_being_read() {
     drafts.age(IDLE + Duration::from_secs(1));
     assert_eq!(drafts.with(&id, |_| Ok(())).unwrap_err().to_string(), GONE);
     assert!(!drafts.work_dir_of(&id).exists());
+}
+
+async fn wait_for_cleanup(folder: &Path) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while folder.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::io::Result::Ok(())
+    }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_cleanup_uses_saved_activity_or_legacy_checkpoint_time() -> anyhow::Result<()> {
+    let dir = TestDir::new("upload-cleanup");
+    let root = dir.join("root");
+    let cache = dir.join("cache");
+    let drafts = Drafts::new(root.clone());
+    let make = || -> anyhow::Result<_> {
+        let id = drafts.insert_read(loaded("forge", vec![], false), &cache);
+        let folder = drafts.work_dir_of(&id);
+        let source = folder.join("pack-local");
+        std::fs::create_dir(&source)?;
+        drafts.with(&id, |d| {
+            d.pack_mut()?.loaded.source_dir = source;
+            Ok(())
+        })?;
+        Ok((id, folder))
+    };
+    let (active, active_dir) = make()?;
+    let saved = drafts.touched(&active);
+    let old = SystemTime::now() - IDLE - Duration::from_secs(60);
+    let backdate = |path| std::fs::File::options().write(true).open(path)?.set_modified(old);
+    backdate(active_dir.join("draft.json"))?;
+    let (_, expired) = make()?;
+    let (_, legacy) = make()?;
+    for folder in [&expired, &legacy] {
+        let path = folder.join("draft.json");
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if folder == &legacy {
+            data.as_object_mut().unwrap().remove("last_activity_ms");
+            data["published"] = json!(UPLOAD_A);
+            std::fs::write(folder.join("publication.json"), br#""pending""#)?;
+        } else {
+            data["last_activity_ms"] = json!(1);
+        }
+        std::fs::write(&path, serde_json::to_vec(&data)?)?;
+        if folder == &legacy {
+            backdate(path)?;
+        }
+    }
+    let (_, invalid) = make()?;
+    std::fs::write(invalid.join("draft.json"), "{")?;
+    backdate(invalid.join("draft.json"))?;
+    drop(drafts);
+
+    let restored = Drafts::new(root);
+    restored.restore(&cache);
+    assert_eq!(restored.list()["drafts"].as_array().unwrap().len(), 1);
+    restored.peek(&active, |_| Ok(()))?;
+    assert_eq!(restored.touched(&active), saved);
+    restored.start_cleanup(&tokio::runtime::Handle::current(), Duration::from_secs(3600));
+    wait_for_cleanup(&expired).await?;
+    wait_for_cleanup(&legacy).await?;
+    assert!(active_dir.is_dir() && invalid.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn periodic_cleanup_waits_for_tests_and_leaves_uploads_alone() -> anyhow::Result<()> {
+    use super::testrun::Target;
+    let dir = TestDir::new("upload-periodic-cleanup");
+    let drafts = Drafts::new(dir.join("root"));
+    let make = || drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
+    let uploading = make();
+    let form = drafts.inspect(&uploading, |d| d.form_state());
+    let checkout = drafts.take(&uploading, &form, None, true)?;
+    let busy = make();
+    let tests = drafts.inspect(&busy, |d| d.tests.clone());
+    let run = tests.begin(Target::Join, "sig".into())?;
+    drafts.age(IDLE + Duration::from_secs(1));
+    let expired = make();
+    drafts.age(IDLE + Duration::from_secs(1));
+    drafts.start_cleanup(&tokio::runtime::Handle::current(), Duration::from_millis(25));
+    wait_for_cleanup(&drafts.work_dir_of(&expired)).await?;
+    assert!(drafts.work_dir_of(&busy).is_dir());
+    tests.end(Target::Join, run, None, None);
+    wait_for_cleanup(&drafts.work_dir_of(&busy)).await?;
+    assert!(checkout.work_dir.is_dir());
+    Ok(())
 }
 
 #[test]
@@ -361,6 +451,7 @@ fn a_failed_checkpoint_blocks_upload_handoff_until_it_can_be_saved() -> anyhow::
     let drafts = Drafts::new(dir.join("root"));
     let id = drafts.insert_read(loaded("forge", vec![], false), &dir.join("cache"));
     let checkpoint = drafts.work_dir_of(&id).join("draft.json");
+    std::fs::remove_file(&checkpoint)?;
     std::fs::create_dir(&checkpoint)?;
     let form = drafts.inspect(&id, |d| {
         d.form.version = "1.1".into();
