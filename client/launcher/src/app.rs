@@ -178,6 +178,7 @@ enum ArtJob {
     People(ArtSource),
 }
 enum Event {
+    TabSelected,
     DmPlayers(u64, u64, Result<HashMap<uuid::Uuid, String>>),
     DmHosts(u64, u64, Result<DmHosts>),
     Started(Result<serde_json::Value>),
@@ -495,7 +496,6 @@ pub struct App {
     games: Rc<VecModel<GameRow>>,
     games_rendered: Instant,
     interactions: [Interaction; 2],
-    selected: usize,
     last_scale: f32,
 }
 impl App {
@@ -608,7 +608,6 @@ impl App {
             games,
             games_rendered: Instant::now(),
             interactions: [Interaction::new(), Interaction::new()],
-            selected: 0,
             last_scale: 0.0,
         }));
         Self::wire(&app, ui);
@@ -619,7 +618,20 @@ impl App {
         }
         Ok(app)
     }
+    fn wire_tabs(ui: &AppWindow, tx: mpsc::Sender<Event>) {
+        // Returning from a deleted pack invokes this synchronously inside App::tick.
+        // Keep selection in Slint and let the tick refresh tiles once for the final tab.
+        let window = ui.as_weak();
+        ui.on_select_tab(move |tab| {
+            if let Some(ui) = window.upgrade() {
+                ui.set_selected(tab);
+                let _ = tx.send(Event::TabSelected);
+            }
+        });
+    }
+
     fn wire(app: &Rc<RefCell<Self>>, ui: &AppWindow) {
+        Self::wire_tabs(ui, app.borrow().tx.clone());
         let weak = Rc::downgrade(app);
         ui.on_retry(move || {
             if let Some(a) = weak.upgrade() {
@@ -633,17 +645,6 @@ impl App {
                 a.page_failed = false;
                 a.directory_failed = false;
                 a.load_page();
-            }
-        });
-        let weak = Rc::downgrade(app);
-        ui.on_select_tab(move |tab| {
-            if let Some(a) = weak.upgrade() {
-                let mut a = a.borrow_mut();
-                a.selected = tab as usize;
-                if let Some(ui) = a.ui.upgrade() {
-                    ui.set_selected(tab);
-                }
-                a.refresh();
             }
         });
         let weak = Rc::downgrade(app);
@@ -1399,6 +1400,7 @@ impl App {
         }
         // The viewport can fit these rows even before the new entries reach the Slint model.
         let columns = ui.get_menu_grid_columns().max(1) as usize;
+        let selected = ui.get_selected() as usize;
         for tab in 0..self.tiles.len() {
             let entries = self.entries(tab);
             let (scroll, viewport_height, pitch) = if tab == 0 {
@@ -1418,7 +1420,7 @@ impl App {
                 .enumerate()
                 .map(|(index, e)| {
                     let visible = rows.contains(&(index / columns))
-                        && (self.selected == tab
+                        && (selected == tab
                             || (ui.get_tab_position() > 0.0 && ui.get_tab_position() < 1.0));
                     let mut tile = e.tile(&self.fallback);
                     if visible {
@@ -1666,6 +1668,7 @@ impl App {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::TabSelected => dirty = true,
                 Event::NeedPack(epoch, seq, host_id, allow_duplicate, need) => {
                     if epoch != self.epoch || seq != self.enter_seq.get() {
                         continue;
@@ -2017,6 +2020,39 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_from_pack_detail_selects_packs_without_borrowing_app() {
+        use slint::platform::{self, WindowAdapter, software_renderer::{MinimalSoftwareWindow, RepaintBufferType}};
+
+        struct Headless;
+        impl platform::Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+            }
+        }
+        platform::set_platform(Box::new(Headless)).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let _shell = crate::shell::Shell::new(&ui, false, runtime.handle().clone());
+        let (tx, rx) = mpsc::channel();
+        App::wire_tabs(&ui, tx);
+
+        // PackDeleted navigates back while the app is still processing plaza replies.
+        ui.invoke_navigate("plaza-detail".into());
+        assert_eq!(ui.get_pack_screen(), 4);
+        ui.invoke_navigate("back".into());
+        assert_eq!(ui.get_pack_screen(), 0);
+        assert_eq!(ui.get_selected(), 1);
+        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected)));
+
+        // A pending refresh must not overwrite a newer selection.
+        ui.invoke_navigate("packs".into());
+        ui.invoke_select_tab(0);
+        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected)));
+        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected)));
+        assert_eq!(ui.get_selected(), 0);
+    }
 
     #[test]
     fn directory_pages_deduplicate_memberships_and_keep_locked_rows_separate() {
