@@ -4,6 +4,11 @@
 
 ## 复测
 
+传输时，非空Raw仅在独立Zstd帧更小时使用codec 1。Raw对象入池仍写原始字节。
+DMUP仅在当前会话的`GET /world-checkpoint/status`明确返回`data.uploadDictionary=true`时才允许使用codec 3。
+字典来自基准清单中同位置、同类型的非Raw对象。字典帧必须有校验和，且发送端只在帧更小时采用。
+旧协议互读、重试和历史样本的复测见[传输压缩离线复核](../../plans/dm/codec-validation.md)。
+
 在 `common/dm-rs` 下执行共享协议测试
 
 ```sh

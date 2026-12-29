@@ -573,6 +573,7 @@ pub(super) async fn world_checkpoint_status(
         Ok(version) => json(Response::ok(json!({
             "version": VersionData::from(version),
             "uploadSha1": receipt.upload_sha1,
+            "uploadDictionary": true,
         }))),
         Err(e) => recovering(e),
     }

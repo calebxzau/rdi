@@ -167,6 +167,9 @@ pub trait Transport {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Response, Failure>;
 
+    /// Capabilities from the latest successfully validated checkpoint status.
+    fn report_capabilities(&mut self, _upload_dictionary: bool) {}
+
     /// Optional telemetry for a fully acknowledged upload. A status lookup
     /// cannot recover a transfer duration and never invokes this hook.
     fn upload_confirmed(
@@ -358,6 +361,14 @@ pub fn status(
     session: Session,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Receipt, Failure> {
+    status_with_capabilities(transport, session, check).map(|(receipt, _)| receipt)
+}
+
+pub fn status_with_capabilities(
+    transport: &mut impl Transport,
+    session: Session,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(Receipt, bool), Failure> {
     session.validate().map_err(Failure::invalid)?;
     let data = send(
         transport,
@@ -376,10 +387,15 @@ pub fn status(
         hex::decode_to_slice(text, &mut hash).map_err(|error| Failure::Unknown(error.into()))?;
         Some(hash)
     };
-    Ok(Receipt {
-        version,
-        upload_sha1,
-    })
+    let upload_dictionary = data["uploadDictionary"].as_bool() == Some(true);
+    transport.report_capabilities(upload_dictionary);
+    Ok((
+        Receipt {
+            version,
+            upload_sha1,
+        },
+        upload_dictionary,
+    ))
 }
 
 pub fn leaving(

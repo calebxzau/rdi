@@ -127,7 +127,10 @@ impl ObjectStore {
         out.byte(1)?;
         for (i, k) in request.indices.iter().zip(keys) {
             let (mut codec, mut bytes) = self.payload(k)?;
-            if bytes.len() > MAX_ENTRY {
+            if k.0 == Kind::Raw {
+                k.1.verify(&bytes, None)?;
+                (codec, bytes) = full(k, &bytes)?;
+            } else if bytes.len() > MAX_ENTRY {
                 (codec, bytes) = full(k, &self.get(k)?)?;
             }
             out.var(*i)?;

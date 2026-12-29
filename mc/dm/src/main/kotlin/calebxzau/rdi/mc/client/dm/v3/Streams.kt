@@ -32,9 +32,9 @@ internal fun checked(key: Key, bytes: ByteArray): ByteArray {
 }
 
 internal fun full(key: Key, raw: ByteArray): Pair<Int, ByteArray> {
-    if (key.kind == Kind.Raw) return 0 to raw
+    if (raw.isEmpty()) return 0 to raw
     val b = pack(raw, 7, max = MAX_ENTRY + (1 shl 20))
-    return if (b.size > MAX_ENTRY) 0 to raw else 1 to b
+    return if (b.size > MAX_ENTRY || (key.kind == Kind.Raw && b.size >= raw.size)) 0 to raw else 1 to b
 }
 
 private fun json(bytes: ByteArray, initial: Boolean) {
@@ -83,6 +83,8 @@ internal sealed class Envelope {
         }
     }
     class Upload(val info: UploadInfo, val delta: Delta) : Envelope() {
+        var usesDictionary = false
+
         init {
             require(delta.target.sequence - delta.base.sequence == 1u)
             json(info.mods, false)
@@ -129,27 +131,37 @@ internal sealed class Envelope {
         w.write(d.digest())
     }
 
-    private fun payload(key: Key, old: Key?, available: Set<Key>, source: Lookup): Pair<Int, ByteArray> {
+    private fun payload(
+        key: Key, old: Key?, available: Set<Key>, dictionary: Lookup?, source: Lookup,
+    ): Pair<Int, ByteArray> {
         if (key.obj.size == 0) return 0 to byteArrayOf()
         if (key in available) return 2 to byteArrayOf()
         val raw = checked(key, source(key))
         val full = full(key, raw)
-        if (this is Patch && key.kind != Kind.Raw && old?.kind == key.kind) {
-            val delta = pack(raw, 3, checked(old, source(old)), MAX_ENTRY + (1 shl 20))
+        if (dictionary != null && key.kind != Kind.Raw && old?.kind == key.kind) {
+            val delta = pack(raw, 3, checked(old, dictionary(old)), MAX_ENTRY + (1 shl 20))
             if (delta.size < full.second.size) return 3 to delta
         }
         return full
     }
 
-    fun encode(out: OutputStream, base: Manifest?, source: Lookup) = runCatching {
+    fun encode(out: OutputStream, base: Manifest?, source: Lookup) =
+        encode(out, base, null, source)
+
+    fun encode(out: OutputStream, base: Manifest?, uploadDictionary: Lookup?, source: Lookup) = runCatching {
         val records = records(base)
+        val dictionary = when (this) {
+            is Initial -> null
+            is Patch -> source
+            is Upload -> uploadDictionary
+        }
         val digest = MessageDigest.getInstance("SHA-1")
         val limited = LimitedOutput(out, if (this is Patch) MAX_HISTORY.toLong() else MAX_UPLOAD)
         val w = DataOutputStream(DigestOutputStream(limited, digest))
         writeHeader(w)
         val available = base?.records?.entries()?.map { it.first }?.toHashSet().orEmpty()
         records.entries(base?.records).forEachIndexed { index, (key, old) ->
-            val (codec, data) = payload(key, old, available, source)
+            val (codec, data) = payload(key, old, available, dictionary, source)
             w.number(index)
             w.writeByte(codec)
             w.blob(data, MAX_ENTRY)
@@ -216,14 +228,21 @@ internal sealed class Envelope {
                         require(n == size)
                         r.bytes(n)
                     }
-                    1 -> unpackFull(r.bytes(n).also { independent = it }, size)
+                    1 -> {
+                        val frame = r.bytes(n)
+                        if (key.kind != Kind.Raw) independent = frame
+                        unpackFull(frame, size)
+                    }
                     2 -> {
                         require(n == 0 && key in available)
                         lookup(key)
                     }
                     3 -> {
-                        require(type == StreamType.Patch && key.kind != Kind.Raw && old != null && old.kind == key.kind)
-                        unpack(r.bytes(n), size, checked(old, lookup(old)))
+                        require(type != StreamType.Initial && key.kind != Kind.Raw && old != null && old.kind == key.kind)
+                        if (header is Upload) header.usesDictionary = true
+                        val frame = r.bytes(n)
+                        require(frame.size >= 5 && frame[4].toInt() and 4 != 0) { "Dictionary checksum required" }
+                        unpack(frame, size, checked(old, lookup(old)))
                     }
                     else -> error("Invalid codec")
                 }

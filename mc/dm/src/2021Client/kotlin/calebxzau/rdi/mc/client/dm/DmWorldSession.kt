@@ -136,7 +136,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
         var file = body
         var sha = upload.sha
         if (retry) {
-            val (latest, receipt) = client.worldStatus(cache.hostId, session).getOrThrow()
+            val (latest, receipt, dictionary) = client.worldStatus(cache.hostId, session).getOrThrow()
             pool.active()
             if (latest == upload.target) {
                 require(receipt == sha || meta.upload.final)
@@ -147,6 +147,7 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
             try {
                 val previous = decode(pool, base, upload, FileObjects(tmp, pool.active))
                 if (discardPreviousPeriodic(meta, session, previous.info.session)) return
+                check(!previous.usesDictionary || dictionary) { "服务端不支持已保存的字典差量，已保留上传包" }
                 if (previous.info.session != session) {
                     file = pending.resolve("retry.dmup")
                     sha = reseal(body, file, session)

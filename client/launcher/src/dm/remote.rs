@@ -28,6 +28,7 @@ pub(crate) struct Http {
     route: Route,
     session: Option<Session>,
     upload: Option<(u64, Duration, String)>,
+    pub(super) upload_dictionary: bool,
 }
 
 impl Http {
@@ -55,6 +56,7 @@ impl Http {
             route,
             session,
             upload: None,
+            upload_dictionary: false,
         })
     }
 
@@ -210,6 +212,10 @@ fn network_error(error: anyhow::Error) -> Failure {
 }
 
 impl Transport for Http {
+    fn report_capabilities(&mut self, upload_dictionary: bool) {
+        self.upload_dictionary = upload_dictionary;
+    }
+
     fn send(
         &mut self,
         request: Request<'_>,

@@ -278,3 +278,35 @@ fn leaving_distinguishes_busy_permanent_and_unknown_outcomes() -> Result<()> {
     assert!(script.calls.is_empty());
     Ok(())
 }
+
+#[test]
+fn only_boolean_true_enables_upload_dictionary() -> Result<()> {
+    let session = session();
+    let version = manifest(session, 1, b"old")?.version()?;
+    let mut script = Script {
+        calls: VecDeque::new(),
+    };
+    for (capability, expected) in [
+        (None, false),
+        (Some(json!(false)), false),
+        (Some(json!("true")), false),
+        (Some(json!(true)), true),
+    ] {
+        let mut data = json!({"version": version});
+        if let Some(value) = capability {
+            data["uploadDictionary"] = value;
+        }
+        script.calls.push_back((
+            Method::Get,
+            format!("/hosts/{}/world-checkpoint/status", session.host),
+            Auth::Session(session.session),
+            None,
+            vec![],
+            response(data),
+        ));
+        let (receipt, dictionary) = status_with_capabilities(&mut script, session, &|| Ok(()))?;
+        assert_eq!(receipt.version, version);
+        assert_eq!(dictionary, expected);
+    }
+    Ok(())
+}

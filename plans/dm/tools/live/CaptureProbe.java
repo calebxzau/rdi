@@ -8,6 +8,7 @@ import calebxzau.rdi.mc.client.dm.DmWorldBuilder;
 import calebxzau.rdi.mc.client.dm.DmWorldBuilderKt;
 import calebxzau.rdi.mc.client.dm.DmWorldDataCapture;
 import calebxzau.rdi.mc.client.dm.v3.Envelope;
+import calebxzau.rdi.mc.client.dm.v3.Key;
 import calebxzau.rdi.mc.client.dm.v3.Manifest;
 import calebxzau.rdi.mc.client.dm.v3.Records;
 import java.io.IOException;
@@ -19,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 import kotlin.Unit;
 import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function1;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -94,11 +96,13 @@ public abstract class CaptureProbe {
 
     // Both initial and upload delegate to write. Its return point follows the close of the original stream.
     @Inject(method = "write", at = @At("RETURN"), require = 1, allow = 1)
-    private void probe$archive(Path path, Envelope envelope, CallbackInfoReturnable<String> callback) {
+    private void probe$archive(Path path, Envelope envelope, Function1<Key, byte[]> dictionary,
+                               CallbackInfoReturnable<String> callback) {
         var directory = probe$operation;
         if (directory == null || !Boolean.getBoolean("probe.capture")) return;
         probe$operation = null;
         try {
+            if (dictionary != null) Files.createFile(directory.resolve("upload-dictionary"));
             var copy = Files.copy(path, directory.resolve("archive.tmp"), NOFOLLOW_LINKS);
             Files.move(copy, directory.resolve("archive.bin"), ATOMIC_MOVE);
             System.out.println("IPC_PROBE capture " + directory.getFileName());

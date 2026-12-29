@@ -377,6 +377,15 @@ impl<'a> Ready<'a> {
 
     /// Reconcile the latest status from this exact session before replaying a packet.
     pub fn reconcile(self, receipt: Receipt, clean: bool) -> Result<Reconciled<'a>> {
+        self.reconcile_with_capabilities(receipt, clean, false)
+    }
+
+    pub fn reconcile_with_capabilities(
+        self,
+        receipt: Receipt,
+        clean: bool,
+        upload_dictionary: bool,
+    ) -> Result<Reconciled<'a>> {
         let _registered = self.check()?;
         let latest = receipt.version;
         let pool = self.pool;
@@ -428,6 +437,10 @@ impl<'a> Ready<'a> {
             settlement::commit(pool, &next, &pending)?;
             return Ok(Reconciled::Recapture);
         }
+        ensure!(
+            !overlay.uses_dictionary || upload_dictionary,
+            "server does not support the frozen DMUP dictionary, preserving pending upload"
+        );
         let (path, sha1) = if overlay.session == self.session.session {
             (body(pool), pending.sha1)
         } else {

@@ -166,4 +166,60 @@ class DmWorldPoolTest {
         assertEquals(session, verified.info.session)
         assertEquals(target, verified.delta.applyTo(base).getOrThrow())
     }
+
+    @Test
+    fun rawCompressionIsWireOnly() = sandbox { root ->
+        val raw = ByteArray(8192) { 42 }
+        val key = Key(Kind.Raw, ObjectRef(raw))
+        val m = manifest().copy(records = Records(files = mapOf("level.dat" to FileOp.Raw(key.obj))))
+        val entries = Entries(m.version(), listOf(0))
+        val response = java.io.ByteArrayOutputStream()
+        entries.respond(response, m) { raw }.getOrThrow()
+        val bytes = response.toByteArray()
+        assertEquals(1, bytes[2].toInt())
+        assertTrue(bytes.size < raw.size)
+        val store = FileObjects(root) {}
+        entries.receiveFrames(bytes.inputStream(), m) { k, data, frame ->
+            assertNull(frame)
+            store.put(k, data, frame)
+        }.getOrThrow()
+        assertContentEquals(raw, store.payload(key))
+        for (small in listOf(byteArrayOf(), byteArrayOf(1, 2, 3))) {
+            val (codec, data) = full(Key(Kind.Raw, ObjectRef(small)), small)
+            assertEquals(0, codec)
+            assertContentEquals(small, data)
+        }
+    }
+
+    @Test
+    fun dictionaryUploadRequiresMatchingVerifiedBaseAndSmallerFrame() = sandbox { root ->
+        val old = ByteArray(4096) { (it * it / 13 + it * 3).toByte() }
+        val changed = old.copyOf().apply { this[200] = (this[200].toInt() xor 1).toByte() }
+        val pool = WorldPool(root, host) {}
+        val prior = Key(Kind.Nbt, ObjectRef(old))
+        pool.store.put(prior, old)
+        val base = Manifest(host, 1u, newCycle(), Records(files = mapOf("level.dat" to FileOp.Nbt(prior.obj))))
+        val info = UploadInfo(newCycle(), newCycle(), 10u, byteArrayOf())
+        fun upload(raw: ByteArray, dictionary: Lookup?): Pair<Int, Boolean> {
+            val target = Manifest(host, 2u, newCycle(), Records(files = mapOf("level.dat" to FileOp.Nbt(ObjectRef(raw)))))
+            val delta = Delta(host, base.version(), target.version(), target.records)
+            val out = java.io.ByteArrayOutputStream()
+            val sha = Envelope.Upload(info, delta).encode(out, base, dictionary) { raw }.getOrThrow()
+            val decoded = Envelope.decodeFrames(out.toByteArray().inputStream(), StreamType.Upload, base, sha, pool.store::get) { k, data, frame ->
+                assertContentEquals(raw, data)
+                if (raw === changed && dictionary != null) assertNull(frame)
+                pool.store.put(k, data, frame)
+                assertContentEquals(raw, unpackFull(pool.store.payload(k), raw.size))
+            }.getOrThrow() as Envelope.Upload
+            assertEquals(target, decoded.delta.applyTo(base).getOrThrow())
+            return out.size() to decoded.usesDictionary
+        }
+        val (legacy, disabled) = upload(changed, null)
+        val (compressed, enabled) = upload(changed, pool.store::get)
+        assertFalse(disabled)
+        assertTrue(enabled)
+        assertTrue(compressed < legacy)
+        assertFalse(upload(byteArrayOf(1), pool.store::get).second)
+        assertFails { upload(changed) { byteArrayOf(1) } }
+    }
 }

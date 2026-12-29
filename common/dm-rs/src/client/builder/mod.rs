@@ -144,12 +144,18 @@ impl Builder {
         self.objects.insert(kind, bytes)
     }
 
-    pub fn seal(self, input: Input<'_>, active: &mut impl FnMut() -> Result<()>) -> Result<Sealed> {
+    pub fn seal(
+        self,
+        input: Input<'_>,
+        upload_dictionary: bool,
+        active: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Sealed> {
         active()?;
-        let (base, captured_at) = match &input {
+        let (base, source, captured_at) = match &input {
             Input::Initial { meta } => {
                 let value: serde_json::Value = serde_json::from_slice(meta)?;
                 (
+                    None,
                     None,
                     value["capturedAtMs"]
                         .as_u64()
@@ -158,7 +164,7 @@ impl Builder {
             }
             Input::Upload { base, source, info } => {
                 self.objects.verify_reuse(base, *source, active)?;
-                (Some(*base), info.captured_at)
+                (Some(*base), Some(*source), info.captured_at)
             }
         };
         let timestamp = u32::try_from(captured_at / 1000)?;
@@ -235,10 +241,15 @@ impl Builder {
         };
         let mut packet = NamedTempFile::new_in(self.objects.directory.path())?;
         let mut writer = BufWriter::new(packet.as_file_mut());
-        let digest = envelope.encode(&mut writer, base, |key| {
+        let frozen = |key| {
             active()?;
             self.objects.read(key)
-        })?;
+        };
+        let digest = match (base, source) {
+            (Some(base), Some(source)) if upload_dictionary => envelope
+                .encode_upload_with_dictionary(&mut writer, base, frozen, |key| source.get(key))?,
+            _ => envelope.encode(&mut writer, base, frozen)?,
+        };
         writer.flush()?;
         drop(writer);
         packet.as_file().sync_all()?;

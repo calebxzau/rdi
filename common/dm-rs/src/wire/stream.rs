@@ -186,8 +186,32 @@ impl Envelope {
         &self,
         out: impl Write,
         base: Option<&Manifest>,
+        source: impl FnMut(Key) -> Result<Vec<u8>>,
+        existing: impl FnMut(Key) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Digest20> {
+        self.encode_payloads(out, base, source, existing, None)
+    }
+
+    /// Use only after the current server advertised uploadDictionary.
+    /// The dictionary lookup must resolve the confirmed base, never the capture.
+    pub fn encode_upload_with_dictionary(
+        &self,
+        out: impl Write,
+        base: &Manifest,
+        source: impl FnMut(Key) -> Result<Vec<u8>>,
+        mut dictionary: impl FnMut(Key) -> Result<Vec<u8>>,
+    ) -> Result<Digest20> {
+        ensure!(matches!(self, Self::Upload(..)), "expected DMUP");
+        self.encode_payloads(out, Some(base), source, |_| Ok(None), Some(&mut dictionary))
+    }
+
+    fn encode_payloads(
+        &self,
+        out: impl Write,
+        base: Option<&Manifest>,
         mut source: impl FnMut(Key) -> Result<Vec<u8>>,
         mut existing: impl FnMut(Key) -> Result<Option<Vec<u8>>>,
+        mut upload_dictionary: Option<&mut dyn FnMut(Key) -> Result<Vec<u8>>>,
     ) -> Result<Digest20> {
         let records = self.records(base)?;
         let patch = matches!(self, Self::Patch(_));
@@ -216,11 +240,15 @@ impl Envelope {
                     }
                     _ => full(k, &raw)?,
                 };
-                if patch
+                if (patch || upload_dictionary.is_some())
                     && k.0 != Kind::Raw
                     && let Some(dict) = old.filter(|o| o.0 == k.0)
                 {
-                    let dictionary = checked(dict, source(dict)?)?;
+                    let prior = match upload_dictionary.as_mut() {
+                        Some(lookup) => lookup(dict)?,
+                        None => source(dict)?,
+                    };
+                    let dictionary = checked(dict, prior)?;
                     let compressed = pack(&raw, 3, &dictionary, MAX_ENTRY + 1024 * 1024)?;
                     if compressed.len() < bytes.len() {
                         codec = 3;
@@ -268,10 +296,24 @@ impl Envelope {
         input: impl Read,
         ty: StreamType,
         base: Option<&Manifest>,
+        lookup: impl FnMut(Key) -> Result<Vec<u8>>,
+        prepare: impl FnOnce(&Self) -> Result<()>,
+        stage: impl FnMut(Key, &[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<Self> {
+        Self::decode_with_dictionary_flag(input, ty, base, lookup, prepare, stage)
+            .map(|(header, _)| header)
+    }
+
+    /// Detect dictionary use during the existing verification pass for frozen retries.
+    pub(crate) fn decode_with_dictionary_flag(
+        input: impl Read,
+        ty: StreamType,
+        base: Option<&Manifest>,
         mut lookup: impl FnMut(Key) -> Result<Vec<u8>>,
         prepare: impl FnOnce(&Self) -> Result<()>,
         mut stage: impl FnMut(Key, &[u8], Option<&[u8]>) -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, bool)> {
+        let mut uses_dictionary = false;
         let limit = if ty == StreamType::Patch {
             MAX_HISTORY as u64
         } else {
@@ -294,14 +336,22 @@ impl Envelope {
                 1 => {
                     let frame = ReadWire::bytes(&mut r, n)?;
                     let bytes = unpack_full(&frame, size)?;
-                    independent = Some(frame);
+                    if k.0 != Kind::Raw {
+                        independent = Some(frame);
+                    }
                     bytes
                 }
                 2 if n == 0 && available.contains(&k) => lookup(k)?,
-                3 if ty == StreamType::Patch && k.0 != Kind::Raw => {
+                3 if ty != StreamType::Initial && k.0 != Kind::Raw => {
+                    uses_dictionary = true;
                     let dict = old.filter(|o| o.0 == k.0).context("missing dictionary")?;
                     let bytes = checked(dict, lookup(dict)?)?;
-                    unpack(&ReadWire::bytes(&mut r, n)?, &bytes, size)?
+                    let frame = ReadWire::bytes(&mut r, n)?;
+                    ensure!(
+                        frame.get(4).is_some_and(|b| b & 4 != 0),
+                        "dictionary frame checksum required"
+                    );
+                    unpack(&frame, &bytes, size)?
                 }
                 _ => bail!("invalid payload codec or length"),
             };
@@ -318,7 +368,7 @@ impl Envelope {
         }
         ensure!(r.0.limit() > 0, "stream too large");
         r.0.end()?;
-        Ok(header)
+        Ok((header, uses_dictionary))
     }
 }
 fn base_keys(base: Option<&Manifest>) -> HashSet<Key> {
@@ -338,11 +388,11 @@ pub fn unpack_full(frame: &[u8], size: usize) -> Result<Vec<u8>> {
     unpack(frame, &[], size)
 }
 pub fn full(k: Key, raw: &[u8]) -> Result<(u8, Vec<u8>)> {
-    if k.0 == Kind::Raw {
-        return Ok((0, raw.to_vec()));
+    if raw.is_empty() {
+        return Ok((0, Vec::new()));
     }
     let b = pack(raw, 7, &[], MAX_ENTRY + 1024 * 1024)?;
-    if b.len() > MAX_ENTRY {
+    if b.len() > MAX_ENTRY || (k.0 == Kind::Raw && b.len() >= raw.len()) {
         Ok((0, raw.to_vec()))
     } else {
         Ok((1, b))

@@ -157,7 +157,10 @@ impl Entries {
                 0 => (r.blob(size)?, None),
                 1 => {
                     let frame = r.blob(MAX_ENTRY)?;
-                    (unpack_full(&frame, size)?, Some(frame))
+                    (
+                        unpack_full(&frame, size)?,
+                        (k.0 != Kind::Raw).then_some(frame),
+                    )
                 }
                 _ => bail!("entry codec"),
             };

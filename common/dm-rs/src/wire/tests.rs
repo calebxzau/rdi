@@ -590,3 +590,86 @@ fn streamed_world_blocks_and_empty_world() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn raw_network_payload_only_compresses_when_smaller() -> Result<()> {
+    for (raw, expected) in [(vec![], 0), (vec![1, 2, 3], 0), (vec![9; 4096], 1)] {
+        let key = Key(Kind::Raw, Object::of(&raw)?);
+        let (codec, data) = full(key, &raw)?;
+        assert_eq!(codec, expected);
+        if codec == 1 {
+            assert!(data.len() < raw.len());
+            assert_eq!(unpack_full(&data, raw.len())?, raw);
+        } else {
+            assert_eq!(data, raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_dictionary_is_opt_in_and_verified_against_the_same_slot() -> Result<()> {
+    let (base, delta, _) = manifests();
+    let upload = Envelope::Upload(
+        Upload {
+            session: id(7),
+            player: id(3),
+            captured_at: 1,
+            mods: vec![],
+        },
+        delta,
+    );
+    let mut legacy = Vec::new();
+    let legacy_sha = upload.encode(&mut legacy, Some(&base), source)?;
+    let mut bytes = Vec::new();
+    let sha = upload.encode_upload_with_dictionary(&mut bytes, &base, source, source)?;
+    assert!(bytes.len() < legacy.len());
+    let mut body = bytes.as_slice();
+    let ty = StreamType::Upload(sha);
+    assert_eq!(Envelope::read_header(&mut body, ty)?, upload);
+    assert_eq!(body.var()?, 0);
+    assert_eq!(body.byte()?, 3);
+    let mut independent = Vec::new();
+    assert_eq!(
+        Envelope::decode_frames(
+            bytes.as_slice(),
+            ty,
+            Some(&base),
+            source,
+            |k, raw, frame| {
+                stage(k, raw)?;
+                independent.push(frame.is_some());
+                Ok(())
+            }
+        )?,
+        upload
+    );
+    assert_eq!(independent, [false, false, true]);
+    assert_eq!(
+        Envelope::decode(
+            legacy.as_slice(),
+            StreamType::Upload(legacy_sha),
+            Some(&base),
+            source,
+            stage
+        )?,
+        upload
+    );
+    assert!(Envelope::decode(bytes.as_slice(), ty, Some(&base), |_| Ok(data(2)), stage).is_err());
+    assert!(
+        upload
+            .encode_upload_with_dictionary(Vec::new(), &base, source, |_| Ok(data(2)))
+            .is_err()
+    );
+    assert!(
+        Envelope::decode(
+            bytes.as_slice(),
+            StreamType::Upload(legacy_sha),
+            Some(&base),
+            source,
+            stage
+        )
+        .is_err()
+    );
+    Ok(())
+}

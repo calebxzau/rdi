@@ -174,11 +174,14 @@ Each guest login verifies current join access through
 Takeover candidates may report `downloadBps` in bytes per second from a
 successful checkpoint or initial world download during this join. A cache hit
 omits the field and the master estimates 1,000,000 bytes per second. There is
-no dedicated download probe. The client measures latency via `GET /info`.
+no dedicated download probe. Automatic candidates reuse a recent successful
+request on the same route for latency, or use one `GET /info` when needed.
 It reuses the most recent upload speed for up to 24 hours on the same account,
 DM endpoint and network. Successful checkpoint uploads of at least 512KiB
-lasting at least 100ms refresh the estimate. Without a usable estimate the client
-sends a 512KiB probe to the authenticated `POST /speedtest/upload`. The master
+lasting at least 100ms refresh the estimate. Without a usable estimate an
+automatic candidate can send a 512KiB probe to the authenticated
+`POST /speedtest/upload`. A manual offline open skips both active probes.
+The launcher still registers the candidate and omits unavailable metrics. The master
 counts bytes as they arrive and accepts up to 4MiB for compatibility.
 
 The active DM session uses `X-DM-Session: UUID` for roster and checkpoint requests.
@@ -227,9 +230,16 @@ All paths in this table are under `/hosts/{hostId}/world-checkpoint`.
 | Request | Credential | Purpose |
 | --- | --- | --- |
 | `POST /upload` | `X-DM-Session` and `X-DM-Upload-Sha1` | Submit one DMUP against the last confirmed version. Repeating the same successful upload returns its receipt. |
-| `GET /status` | `X-DM-Session` | Resolve an uncertain upload before retrying. |
+| `GET /status` | `X-DM-Session` | Resolve an uncertain upload and advertise support for dictionary uploads. |
 | `POST /sync` | API ticket | PREFETCH follows a distribution anchor. TAKEOVER requires offline hosting rights or the winning lease and follows the latest version. |
 | `POST /entries` | API ticket | Fetch up to 256 missing entries totaling at most 64MiB uncompressed. HTTP 410 requires fresh negotiation. |
+
+The status response advertises `data.uploadDictionary: true` when the service
+can accept DMUP codec 3. Without this explicit flag, send full frames or base
+references. Only non-Raw entries can use a dictionary from the same key and
+kind in the confirmed base. A frozen upload keeps its encoding across retries.
+After a downgrade, settle an existing receipt first and keep any unconfirmed
+dictionary upload locally if the service no longer supports it.
 
 `GET /hosts/{hostId}` includes the latest sequence, cycle UUID and manifest
 SHA-1. The gateway must submit all three during registration. A stale base is

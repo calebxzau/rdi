@@ -160,7 +160,17 @@ fn replay(
         }
         ensure!(same_cycle == expected, "fixed-cycle metadata differs");
         let mut original = Compare(BufReader::new(fs::File::open(&archive)?));
-        same_cycle.encode(&mut original, base, |key| sealed.get(key))?;
+        // Recreate the encoder choice recorded by the game for this individual upload.
+        if op.path.join("upload-dictionary").try_exists()? {
+            same_cycle.encode_upload_with_dictionary(
+                &mut original,
+                base.context("missing dictionary base")?,
+                |key| sealed.get(key),
+                |key| rust.get(key),
+            )?;
+        } else {
+            same_cycle.encode(&mut original, base, |key| sealed.get(key))?;
+        }
         ensure!(original.0.read(&mut [0])? == 0, "trailing archive bytes");
         println!("sequence={} fixed-cycle archive identical", op.sequence);
     }

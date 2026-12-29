@@ -56,6 +56,7 @@ fn stale_callbacks_and_cross_account_ready_do_not_change_the_active_binding() ->
         paths: paths(&identity, &root, host)?,
         base,
         session: None,
+        upload_dictionary: false,
     });
     let mut other = identity.clone();
     other.account_id = Uuid::now_v7();
@@ -95,9 +96,15 @@ fn stale_callbacks_and_cross_account_ready_do_not_change_the_active_binding() ->
         ..session
     };
     writer.registration.as_mut().unwrap().session = Some(session);
+    assert!(!writer.upload_dictionary(session));
+    writer.registration.as_mut().unwrap().upload_dictionary = true;
+    assert!(writer.upload_dictionary(session));
+    assert!(!writer.upload_dictionary(old));
     writer.disconnected(old);
+    assert!(writer.upload_dictionary(session));
     assert_eq!(writer.registration.as_ref().unwrap().session, Some(session));
     writer.disconnected(session);
+    assert!(!writer.upload_dictionary(session));
     assert!(writer.registration.is_none());
     assert!(!root.join("rdi").exists());
     Ok(())

@@ -80,7 +80,7 @@ internal class DmWorldBuilder(private val dir: Path, private val base: Manifest?
 
     fun initial(meta: ByteArray, path: Path) = write(path, Envelope.Initial(meta, target))
 
-    fun upload(info: UploadInfo, path: Path, pool: WorldPool): String {
+    fun upload(info: UploadInfo, path: Path, pool: WorldPool, uploadDictionary: Boolean = false): String {
         val before = requireNotNull(base)
         // REUSE_BASE is valid only after comparing new raw bytes to the actual base object.
         val known = before.records.entries().map { it.first }.toHashSet()
@@ -89,12 +89,13 @@ internal class DmWorldBuilder(private val dir: Path, private val base: Manifest?
             if (key in known) key.obj.verify(Files.readAllBytes(source), pool.store.get(key))
         }
         val delta = Delta(before.host, before.version(), target.version(), changes)
-        return write(path, Envelope.Upload(info, delta))
+        val dictionary: Lookup? = if (uploadDictionary) pool.store::get else null
+        return write(path, Envelope.Upload(info, delta), dictionary)
     }
 
-    private fun write(path: Path, stream: Envelope): String {
+    private fun write(path: Path, stream: Envelope, dictionary: Lookup? = null): String {
         val sha = Files.newOutputStream(path).buffered().use { out ->
-            stream.encode(out, base) { k -> active(); Files.readAllBytes(sources.getValue(k)) }.getOrThrow()
+            stream.encode(out, base, dictionary) { k -> active(); Files.readAllBytes(sources.getValue(k)) }.getOrThrow()
         }
         return java.util.HexFormat.of().formatHex(sha)
     }

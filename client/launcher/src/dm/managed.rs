@@ -378,7 +378,9 @@ impl Managed {
                             mods: meta,
                         },
                     };
-                    capture.seal(&seal, input, || stop.check())?
+                    capture.seal_with_dictionary(&seal, input, self.writer.upload_dictionary(session), || {
+                        stop.check()
+                    })?
                 };
                 let confirmed = self.writer.checkpoint(
                     identity,

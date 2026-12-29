@@ -55,3 +55,41 @@ fn initial_upload_owns_only_one_scratch_directory() -> anyhow::Result<()> {
     assert_eq!(std::fs::read_dir(stage)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn entries_compress_raw_only_on_the_wire() -> anyhow::Result<()> {
+    use super::{Entries, ReadWire};
+    let temp = tempfile::tempdir()?;
+    let store = ObjectStore::open(temp.path())?;
+    let raw = vec![42; 8192];
+    let key = Key(Kind::Raw, Object::of(&raw)?);
+    store.put(key, &raw, None)?;
+    let manifest = Manifest {
+        host: Uuid::now_v7(),
+        sequence: 1,
+        cycle: Uuid::now_v7(),
+        records: Records {
+            files: [("level.dat".to_owned(), File::Raw(key.1))].into(),
+            ..Records::default()
+        },
+    };
+    let request = Entries {
+        target: manifest.version()?,
+        indices: vec![0],
+    };
+    let mut response = Vec::new();
+    store.respond(&request, request.keys(&manifest)?, &mut response)?;
+    let mut body = response.as_slice();
+    assert_eq!(body.byte()?, 1);
+    assert_eq!(body.var()?, 0);
+    assert_eq!(body.byte()?, 1);
+    assert!(response.len() < raw.len());
+    request.receive_frames(&mut response.as_slice(), &manifest, |k, bytes, frame| {
+        assert_eq!(k, key);
+        assert_eq!(bytes, raw);
+        assert!(frame.is_none());
+        Ok(())
+    })?;
+    assert_eq!(store.payload(key)?, (0, raw));
+    Ok(())
+}

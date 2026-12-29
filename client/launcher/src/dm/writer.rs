@@ -24,6 +24,7 @@ struct Registration {
     paths: CachePaths,
     base: Version,
     session: Option<Session>,
+    upload_dictionary: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +55,13 @@ fn http(identity: &Identity, session: Option<Session>) -> Result<Http> {
 }
 
 impl Writer {
+    // A replacement session must confirm support before its first upload.
+    pub(super) fn upload_dictionary(&self, session: Session) -> bool {
+        self.registration.as_ref().is_some_and(|registration| {
+            registration.session == Some(session) && registration.upload_dictionary
+        })
+    }
+
     pub(crate) fn awaiting_creation(&self, id: Uuid) -> bool {
         self.creation == Some(id)
     }
@@ -275,6 +283,7 @@ impl Writer {
             paths,
             base,
             session: None,
+            upload_dictionary: false,
         });
         Ok(base)
     }
@@ -319,6 +328,7 @@ impl Writer {
         );
         registration.base = version;
         registration.session = Some(session);
+        registration.upload_dictionary = transport.upload_dictionary;
         self.takeover = None;
         self.unsettled = meta.state == SessionState::FinalSaveFailed;
         Ok(version)
@@ -370,6 +380,7 @@ impl Writer {
             "房间存档回执与采集目标不符"
         );
         registration.base = version;
+        registration.upload_dictionary = transport.upload_dictionary;
         self.unsettled = false;
         Ok(version)
     }
@@ -416,6 +427,7 @@ impl Writer {
             version
         };
         registration.base = version;
+        registration.upload_dictionary = transport.upload_dictionary;
         self.unsettled = false;
         Ok(version)
     }

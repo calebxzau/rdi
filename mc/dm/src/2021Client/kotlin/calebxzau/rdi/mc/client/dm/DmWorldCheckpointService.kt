@@ -51,6 +51,7 @@ object DmWorldCheckpointService {
         @Volatile var confirmed = DmConfirmedColumns()
         val cache = DmWorldCache(Minecraft.getInstance().gameDirectory.toPath(), hostId, config, playerId)
         @Volatile var recovering = false
+        var uploadDictionary: Boolean? = null
         @Volatile var paused = false
         @Volatile var worker: Thread? = null
         @Volatile var selected: List<SyncChunkKey>? = null
@@ -447,10 +448,20 @@ object DmWorldCheckpointService {
                     val archive = workspace.resolve("upload.dmup")
                     val info = UploadInfo(current.sessionId, current.playerId, builder.time.toULong(),
                         current.mods?.toJson()?.toString()?.encodeToByteArray() ?: byteArrayOf())
-                    val sha = builder.upload(info, archive, pool)
+                    val final = job.tick == null
+                    // A first save during shutdown must not spend its deadline on capability discovery.
+                    if (!final && current.uploadDictionary == null) {
+                        current.uploadDictionary = client.worldStatus(current.hostId, current.sessionId)
+                            .map { it.uploadDictionary }
+                            .getOrElse { error ->
+                                logger.warn("DM checkpoint capability lookup failed", error)
+                                null
+                            }
+                    }
+                    checkActive(job)
+                    val sha = builder.upload(info, archive, pool, current.uploadDictionary == true)
                     val bytes = Files.size(archive)
                     checkActive(job)
-                    val final = job.tick == null
                     session.stage(archive, builder.target.version(), sha, final)
                     check(!current.paused) { "连接中断，已保留完整退出存档，重新开房时可恢复" }
                     DmTransferRetry.run({ job.cancelled.get() || binding !== current }) { retry ->

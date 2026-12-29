@@ -2158,6 +2158,7 @@ async fn replaced_session_cannot_read_the_new_hosts_receipt(pool: sqlx::PgPool) 
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(payload["data"]["uploadSha1"], checksum);
+    assert_eq!(payload["data"]["uploadDictionary"], true);
     assert!(payload["data"]["version"].is_object());
     assert!(payload["data"].get("sessionId").is_none());
 }

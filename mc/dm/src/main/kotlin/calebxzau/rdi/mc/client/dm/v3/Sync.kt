@@ -81,7 +81,11 @@ internal data class Entries(val target: Version, val indices: List<Int>) {
             var independent: ByteArray? = null
             val raw = when (r.readUnsignedByte()) {
                 0 -> r.blob(k.obj.size)
-                1 -> unpackFull(r.blob(MAX_ENTRY).also { independent = it }, k.obj.size)
+                1 -> {
+                    val frame = r.blob(MAX_ENTRY)
+                    if (k.kind != Kind.Raw) independent = frame
+                    unpackFull(frame, k.obj.size)
+                }
                 else -> error("Invalid entry codec")
             }
             stage(k, checked(k, raw), independent)

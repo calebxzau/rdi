@@ -45,6 +45,10 @@ impl<T: Transport> Transport for Limited<'_, T> {
         self.0.send(request, check)
     }
 
+    fn report_capabilities(&mut self, upload_dictionary: bool) {
+        self.0.report_capabilities(upload_dictionary);
+    }
+
     fn upload_confirmed(
         &mut self,
         session: remote::Session,
@@ -98,12 +102,14 @@ impl Ready<'_> {
             "missing periodic DM upload"
         );
         for attempt in 0..=2 {
-            let receipt = remote::status(transport, self.session, &check)?;
-            let request = match (Ready { ..self }).reconcile(receipt, false)? {
-                Reconciled::Confirmed(version) => return Ok(version),
-                Reconciled::Recapture => bail!("DM session changed before periodic upload"),
-                Reconciled::Upload(request) => request,
-            };
+            let (receipt, dictionary) =
+                remote::status_with_capabilities(transport, self.session, &check)?;
+            let request =
+                match (Ready { ..self }).reconcile_with_capabilities(receipt, false, dictionary)? {
+                    Reconciled::Confirmed(version) => return Ok(version),
+                    Reconciled::Recapture => bail!("DM session changed before periodic upload"),
+                    Reconciled::Upload(request) => request,
+                };
             ensure!(attempt < 2, "periodic DM upload remains unconfirmed");
             let mut body = request.open_body()?;
             let len = body.metadata()?.len();
@@ -169,16 +175,17 @@ impl Ready<'_> {
         let mut http = Limited(transport, budget);
         for attempt in 0.. {
             check()?;
-            let receipt = match remote::status(&mut http, self.session, &check) {
-                Ok(value) => value,
-                Err(error) => {
-                    wait(error, attempt, budget, &check)?;
-                    continue;
-                }
-            };
+            let (receipt, dictionary) =
+                match remote::status_with_capabilities(&mut http, self.session, &check) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        wait(error, attempt, budget, &check)?;
+                        continue;
+                    }
+                };
             check()?;
             let ready = Ready { ..self };
-            let request = match ready.reconcile(receipt, clean)? {
+            let request = match ready.reconcile_with_capabilities(receipt, clean, dictionary)? {
                 Reconciled::Confirmed(version) => return Ok(version),
                 Reconciled::Upload(request) => request,
                 Reconciled::Recapture => {

@@ -11,6 +11,7 @@ pub(in crate::client) struct Overlay {
     objects: FileObjects,
     pub(in crate::client) keys: HashSet<Key>,
     pub(in crate::client) session: uuid::Uuid,
+    pub(in crate::client) uses_dictionary: bool,
     _temporary: tempfile::TempDir,
 }
 
@@ -56,7 +57,7 @@ pub(in crate::client) fn verify(
         .collect::<HashSet<_>>();
     let mut keys = HashSet::new();
     let mut storage_failure = None;
-    let decoded = Envelope::decode_frames_checked(
+    let decoded = Envelope::decode_with_dictionary_flag(
         BufReader::new(file),
         StreamType::Upload(pending.sha1),
         Some(base),
@@ -93,13 +94,14 @@ pub(in crate::client) fn verify(
         return Err(error);
     }
     pool.active()?;
-    let Ok(Envelope::Upload(info, delta)) = decoded else {
+    let Ok((Envelope::Upload(info, delta), uses_dictionary)) = decoded else {
         return Ok(None);
     };
     let target = delta.apply(base)?;
     Ok(Some(Overlay {
         target,
         session: info.session,
+        uses_dictionary,
         objects,
         keys,
         _temporary: temporary,

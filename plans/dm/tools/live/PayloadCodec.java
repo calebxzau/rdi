@@ -43,7 +43,8 @@ public class PayloadCodec {
     }
 
     private static Object invoke(Object target, String name, Object... args) throws Exception {
-        var method = Arrays.stream(target.getClass().getMethods()).filter(m -> m.getName().startsWith(name + "-"))
+        var method = Arrays.stream(target.getClass().getMethods())
+                .filter(m -> m.getName().startsWith(name + "-") && m.getParameterCount() == args.length)
                 .findFirst().orElseThrow();
         return method.invoke(target, args);
     }

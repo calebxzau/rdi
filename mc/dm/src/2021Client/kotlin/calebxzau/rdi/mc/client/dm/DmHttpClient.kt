@@ -90,9 +90,16 @@ class DmHttpClient internal constructor(
             .POST(HttpRequest.BodyPublishers.ofFile(archive))).asVersion()
     }
 
-    internal fun worldStatus(id: UUID, session: UUID): Result<Pair<Version, String?>> = runCatching {
+    internal data class WorldStatus(val version: Version, val uploadSha1: String?, val uploadDictionary: Boolean)
+
+    internal fun worldStatus(id: UUID, session: UUID): Result<WorldStatus> = runCatching {
         val data = checkpointJson("hosts/$id/world-checkpoint/status", session)
-        data.getAsJsonObject("version").asVersion() to data.stringOrNull("uploadSha1")
+        val capability = data["uploadDictionary"]
+        WorldStatus(
+            data.getAsJsonObject("version").asVersion(),
+            data.stringOrNull("uploadSha1"),
+            capability?.isJsonPrimitive == true && capability.asJsonPrimitive.isBoolean && capability.asBoolean,
+        )
     }
 
     internal fun transfer(id: UUID, route: String, bytes: ByteArray, cancelled: () -> Boolean = { false }, receive: (java.io.DataInputStream) -> Unit): Long? {

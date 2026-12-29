@@ -500,3 +500,77 @@ fn final_budget_never_waits_past_retry_after_or_marks_periodic_as_clean() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn frozen_dictionary_upload_requires_the_current_server_capability() -> Result<()> {
+    let temp = tempdir()?;
+    let game = temp.path();
+    let paths = CachePaths::new(game, "https://rdi.calebxzhou.cn:15566/", id(1), id(2))?;
+    let pool = WorldPool::open(paths, || false)?;
+    let old: Vec<_> = (0..4096u32).map(|i| (i * i / 13 + i * 3) as u8).collect();
+    let mut new = old.clone();
+    new[200] ^= 1;
+    let nbt = |sequence, bytes: &[u8]| -> Result<Manifest> {
+        let mut m = manifest(sequence, bytes)?;
+        m.records
+            .files
+            .insert("level.dat".into(), Record::Nbt(Object::of(bytes)?));
+        Ok(m)
+    };
+    let base = nbt(1, &old)?;
+    let target = nbt(2, &new)?;
+    pool.put(Key(Kind::Nbt, Object::of(&old)?), &old, None)?;
+    pool.publish(&base)?;
+    std::fs::create_dir_all(pool.paths().hosting().join("world"))?;
+    open(&pool, base.version()?)?;
+    let upload = Envelope::Upload(
+        Upload {
+            session: id(7),
+            player: id(1),
+            captured_at: 1,
+            mods: vec![],
+        },
+        Delta {
+            host: id(2),
+            base: base.version()?,
+            target: target.version()?,
+            records: target.records.clone(),
+        },
+    );
+    let mut bytes = Vec::new();
+    let sha = upload.encode_upload_with_dictionary(
+        &mut bytes,
+        &base,
+        |_| Ok(new.clone()),
+        |k| pool.get(k),
+    )?;
+    let path = game.join("candidate.dmup");
+    std::fs::write(&path, &bytes)?;
+    stage_file(&pool, &path, target.version()?, sha, true)?;
+    let confirmed = registration_base(&pool, base.version()?)?;
+    let next = session(8);
+    let ready = ready(&pool, next, confirmed)?;
+    assert!(
+        (Ready { ..ready })
+            .reconcile(status(confirmed, None), false)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(body(&pool))?, bytes);
+    let Reconciled::Upload(request) =
+        ready.reconcile_with_capabilities(status(confirmed, None), false, true)?
+    else {
+        bail!("expected a retry request");
+    };
+    let mut retry = Vec::new();
+    request.open_body()?.read_to_end(&mut retry)?;
+    assert_eq!(&retry[21..37], next.session.as_bytes());
+    assert_eq!(&retry[37..], &bytes[37..]);
+    assert_eq!(std::fs::read(body(&pool))?, bytes);
+    request.accept(target.version()?, true)?;
+    let key = Key(Kind::Nbt, Object::of(&new)?);
+    assert_eq!(
+        crate::wire::unpack_full(&pool.payload(key)?, new.len())?,
+        new
+    );
+    Ok(())
+}

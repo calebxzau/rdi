@@ -192,9 +192,16 @@ async fn dm_remote_streams_frozen_upload_and_reads_receipt_without_auth_leak() -
         reply(
             socket,
             "200 OK",
-            json!({"code":0,"data":{"version":version,"uploadSha1":format!("{:x}", sha1::Sha1::digest(&frozen))}}),
+            json!({"code":0,"data":{"version":version,"uploadSha1":format!("{:x}", sha1::Sha1::digest(&frozen)), "uploadDictionary":true}}),
         )
         .await?;
+        let (socket, _) = receive(
+            &listener,
+            &format!("GET {path}/world-checkpoint/status"),
+            &headers[..1],
+        )
+        .await?;
+        reply(socket, "200 OK", json!({"code":0,"data":{"version":version}})).await?;
         let (socket, _) =
             receive(&listener, &format!("POST {path}/leaving"), &headers[..1]).await?;
         reply(socket, "200 OK", json!({"code":0})).await
@@ -218,6 +225,9 @@ async fn dm_remote_streams_frozen_upload_and_reads_receipt_without_auth_leak() -
                 upload_sha1: Some(sha1)
             }
         );
+        assert!(http.upload_dictionary);
+        remote::status(&mut http, session, &|| Ok(()))?;
+        assert!(!http.upload_dictionary);
         remote::leaving(&mut http, session, &|| Ok(()))?;
         Ok(())
     });
@@ -241,7 +251,16 @@ async fn dm_remote_records_only_a_confirmed_upload_in_the_candidate_cache() -> R
     let cache = paths
         .dm()
         .join(format!("upload-speed-{}.json", session.account));
-    let raw = vec![0x42; 512 * 1024];
+    // The sample threshold applies to bytes on the wire, after Raw compression.
+    let mut random = 0x49f2_ac31_u32;
+    let raw: Vec<u8> = (0..128 * 1024)
+        .flat_map(|_| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random.to_le_bytes()
+        })
+        .collect();
     let base = Manifest {
         host: session.host,
         sequence: 1,
@@ -274,6 +293,7 @@ async fn dm_remote_records_only_a_confirmed_upload_in_the_candidate_cache() -> R
     let sha1 =
         Envelope::Upload(upload, delta).encode(&mut bytes, Some(&base), |_| Ok(raw.clone()))?;
     let frozen = bytes.clone();
+    assert!(frozen.len() >= 512 * 1024);
     let server = tokio::spawn(async move {
         let path = format!("POST /hosts/{}/world-checkpoint/upload", session.host);
         let headers = [

@@ -368,6 +368,16 @@ impl Capture {
         self,
         seal_json: &[u8],
         input: Input<'_>,
+        active: impl FnMut() -> Result<()>,
+    ) -> Result<Sealed> {
+        self.seal_with_dictionary(seal_json, input, false, active)
+    }
+
+    pub fn seal_with_dictionary(
+        self,
+        seal_json: &[u8],
+        input: Input<'_>,
+        upload_dictionary: bool,
         mut active: impl FnMut() -> Result<()>,
     ) -> Result<Sealed> {
         active()?;
@@ -432,7 +442,7 @@ impl Capture {
                 }
             }
         }
-        self.builder.seal(input, &mut active)
+        self.builder.seal(input, upload_dictionary, &mut active)
     }
 }
 
