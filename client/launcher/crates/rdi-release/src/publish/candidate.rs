@@ -220,7 +220,10 @@ fn prepare_candidate(
     } else {
         fs::create_dir_all(parent)?;
         let temp = tempfile::tempdir_in(parent)?;
-        let m = build(package, installed, &mirror, temp.path(), &previous)?.manifest;
+        let mut m = build(package, installed, &mirror, temp.path(), &previous)?.manifest;
+        // server/deploy/launcher-release counts payload bytes and needs one final blank header.
+        let fixed = fs::metadata(package)?.len() + base.len() as u64 + 42; // baseline + two LF + SHA-1
+        fit_transfer(&mut m, temp.path(), fixed, 512 * 1024 * 1024, 1023)?;
         verify_files(&m, &mirror, temp.path())?;
         let bytes = serde_json::to_vec_pretty(&m)?;
         ensure!(baseline(&mirror, platform.id())? == base, "准备期间本地版本发生变化");
@@ -231,6 +234,43 @@ fn prepare_candidate(
     };
     let summary = summary(&manifest, old, (previous.len() + 1).saturating_sub(KEEP_VERSIONS), &out);
     Ok((manifest, summary))
+}
+
+// Only new files are transferred. Multiple slots can share a patch, and each
+// slot lists its distinct bases newest first. Keep the best rank of any user.
+fn fit_transfer(m: &mut Manifest, out: &Path, fixed: u64, limit: u64, max_files: usize) -> Result<()> {
+    let mut bytes = fixed;
+    let mut count = 3; // package, baseline, manifest
+    let mut seen = HashSet::new();
+    let mut optional = vec![];
+    for file in &m.files {
+        if seen.insert(file.sha1.clone()) && out.join(BLOBS_DIR).join(format!("{}.zst", file.sha1)).try_exists()? {
+            bytes += file.zst_size;
+            count += 1;
+        }
+    }
+    for rank in 0..m.files.iter().map(|f| f.patches.len()).max().unwrap_or(0) {
+        for file in &m.files {
+            let Some(patch) = file.patches.get(rank) else { continue };
+            let name = format!("{}-{}.zst", patch.from, file.sha1);
+            let path = out.join(PATCHES_DIR).join(&name);
+            if seen.insert(name) && path.try_exists()? {
+                bytes += patch.size;
+                count += 1;
+                optional.push((path, patch.from.clone(), file.sha1.clone(), patch.size));
+            }
+        }
+    }
+    while count > max_files || bytes + serde_json::to_vec_pretty(m)?.len() as u64 > limit {
+        let (path, from, to, size) = optional.pop().context("标准包和完整文件已超过发布传输上限")?;
+        fs::remove_file(path)?;
+        for file in m.files.iter_mut().filter(|f| f.sha1 == to) {
+            file.patches.retain(|p| p.from != from);
+        }
+        bytes -= size;
+        count -= 1;
+    }
+    Ok(())
 }
 
 fn summary(manifest: &Manifest, old: Option<&Manifest>, archive_count: usize, out: &Path) -> String {
@@ -304,5 +344,31 @@ fn promote(report: &mut Report, mirror: &Path, out: &Path, keep: usize, base: &s
     write_atomic(&dir.join(format!("{}.json", m.version)), |dest| dest.write_all(&json))?;
     write_atomic(&dir.join(LATEST_FILE), |dest| writeln!(dest, "{}", m.version))?;
     report.archived = retain(&mirror, &m.version, keep).context("本地版本已发布，但归档失败")?;
+    Ok(())
+}
+
+#[test]
+fn transfer_limit_keeps_recent_and_reused_patches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let patches = dir.path().join(PATCHES_DIR);
+    fs::create_dir(&patches)?;
+    for name in ["recent", "old"] {
+        fs::write(patches.join(format!("{name}-target.zst")), [1; 16])?;
+    }
+    let file = ManifestFile {
+        path: "start.exe".into(), slot: "launcher".into(), sha1: "target".into(), size: 100, zst_size: 80,
+        patches: ["recent", "old", "reused"].map(|from| Patch { from: from.into(), size: 16 }).into(),
+    };
+    let mut m = Manifest {
+        schema: MANIFEST_SCHEMA, version: "1".into(), platform: "windows-x64".into(), files: vec![file.clone(), file],
+    };
+    let limit = 100 + serde_json::to_vec_pretty(&m)?.len() as u64 + 31;
+    fit_transfer(&mut m, dir.path(), 100, limit, 5)?;
+    assert!(!patches.join("old-target.zst").exists());
+    assert!(patches.join("recent-target.zst").exists());
+    assert!(m.files.iter().all(|f| f.patches.iter().map(|p| p.from.as_str()).eq(["recent", "reused"])));
+    fit_transfer(&mut m, dir.path(), 100, limit, 3)?;
+    assert!(!patches.join("recent-target.zst").exists());
+    assert!(fit_transfer(&mut m, dir.path(), 100, 99, 3).is_err());
     Ok(())
 }

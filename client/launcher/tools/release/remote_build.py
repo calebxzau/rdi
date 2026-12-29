@@ -46,7 +46,7 @@ def _snapshot(identity, stream):
     return digest
 
 
-def _files(platform, release):
+def required_files(platform, release):
     names = {PACKAGE, "prepared/manifest.json", "prepared/baseline.txt"}
     if platform == WIN:
         return names | {INSTALLER}
@@ -135,7 +135,7 @@ class Remote:
         require(platform in self.platforms, f"未请求构建 {platform}")
         require(folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()),
                 f"产物目标必须是空目录 {folder}")
-        required = _files(platform, self.identity.version)
+        required = required_files(platform, self.identity.version)
         script = shlex.join(["python3", "-B", "-c", _SEND, platform, _PREPARED, *sorted(required)])
         with tempfile.TemporaryFile(dir=folder.parent) as stream:
             self._invoke(script, stdout=stream)

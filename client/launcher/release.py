@@ -8,7 +8,7 @@ from functools import partial
 
 sys.dont_write_bytecode = True
 
-from tools.release import build, github, remote_build, ssh
+from tools.release import build, github, remote_build, retention, ssh
 from tools.release.artifact import Candidate
 from tools.release.config import Build, Paths, PLATFORMS, TOOL, WIN, require, run, version, win
 
@@ -19,9 +19,9 @@ def parse(argv):
     parser = argparse.ArgumentParser(prog="./release.sh", allow_abbrev=False,
                                      epilog="示例 ./release.sh prepare windows-x64")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "test", "publish", "rollback", "cleanup"):
+    for name in ("prepare", "test", "publish", "rollback", "cleanup", "cleanup-local"):
         sub = commands.add_parser(name, allow_abbrev=False)
-        if name in ("prepare", "test", "publish"):
+        if name in ("prepare", "test", "publish", "cleanup-local"):
             sub.add_argument("platforms", nargs="*", metavar="PLATFORM",
                              help="、".join(PLATFORMS))
         if name == "prepare":
@@ -118,6 +118,22 @@ def build_local(paths, identity, candidates, pending, results, cache):
 
 def execute(args):
     paths = Paths.load(args.command, args.platforms)
+    if args.command == "cleanup-local":
+        return {p: attempt(p, retention.clean, paths, p, args.confirm) for p in args.platforms}
+
+    def publish_or_rollback(operation):
+        results = {}
+        for platform in args.platforms:
+            ok = attempt(platform, operation, platform)
+            results[platform] = ok
+            if ok and args.command == "publish" and args.confirm:
+                try:
+                    retention.clean(paths, platform, True)
+                except FAILURES as error:
+                    print(f"[{platform}] 已发布，本地清理失败 {explain(error)}。"
+                          f"重试 ./release.sh cleanup-local {platform} --confirm", file=sys.stderr)
+        return results
+
     if args.command == "prepare":
         return prepare(paths, Build.current(), args)
     if args.command == "test":
@@ -132,7 +148,7 @@ def execute(args):
             return {"cleanup": True}
         identity = Build.current() if args.command == "publish" else None
         target = identity.version if identity else args.version
-        return {p: attempt(p, ssh.switch, paths, identity, p, target, mode) for p in args.platforms}
+        return publish_or_rollback(lambda p: ssh.switch(paths, identity, p, target, mode))
     require(TOOL.is_file(), f"缺少{TOOL}，请先构建rdi-release")
     print(f"目标服务器 {paths.server} {mode}", flush=True)
     server = ["--server", win(paths.server)]
@@ -151,7 +167,7 @@ def execute(args):
         else:
             run(TOOL, "rollback", *common)
 
-    return {p: attempt(p, switch, p) for p in args.platforms}
+    return publish_or_rollback(switch)
 
 
 def main(argv):

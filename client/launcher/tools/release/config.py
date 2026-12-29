@@ -93,7 +93,7 @@ class Paths:
         needed = set()
         if command != "cleanup":
             needed.add("ROOT")
-        if command not in ("prepare", "test"):
+        if command not in ("prepare", "test", "cleanup-local"):
             needed.add("SERVER")
             if WIN in platforms:
                 needed.add("UPDATER")

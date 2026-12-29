@@ -24,8 +24,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Decision D10: the newest 20 versions of each platform stay in the mirror.
-pub const KEEP_VERSIONS: usize = 20;
+/// Keep one platform history window for the next round of direct patches.
+pub const KEEP_VERSIONS: usize = PATCH_BASES;
 pub const BLOBS_DIR: &str = "blobs";
 pub const PATCHES_DIR: &str = "patches";
 pub const LATEST_FILE: &str = "latest.txt";

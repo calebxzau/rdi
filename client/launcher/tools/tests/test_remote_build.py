@@ -99,7 +99,7 @@ sys.exit(2)
                 job = Path(remote.job_dir)
                 self.assertEqual(remote.run("pwd", capture=True), str(job))
                 for platform in (WIN, PLATFORMS[-1]):
-                    names = remote_build._files(platform, identity.version)
+                    names = remote_build.required_files(platform, identity.version)
                     names.add("prepared/blobs/" + "a" * 40 + ".zst")
                     names.add("prepared/patches/" + "a" * 40 + "-" + "b" * 40 + ".zst")
                     for name in names:

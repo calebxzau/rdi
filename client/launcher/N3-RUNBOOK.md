@@ -30,7 +30,7 @@ cd client/launcher
 - 准备前会读取`client/launcher/Cargo.toml`的`[package].version`与当前`HEAD`完整SHA，检查构建输入（启动器、安装器、`client/launcher/assets/`、发布编排代码、共享Rust依赖、Rust运行库导出、许可证、工作流与本地打包脚本）无未提交改动。构建结束会再次核对`HEAD`与相关输入，防止产物归入旧提交。
 - 选择本机编译时，Windows在发布根目录的`build-cache/windows-x64/`下跨工作树共享缓存。首次需要冷构建。发布工具、启动器、媒体库和安装器分别保留Cargo依赖中间产物，每次调用Cargo构建前清理本地路径包，最终可执行文件仍在当前工作树的`target/ship/`。隔离测试使用隔离根下的本地缓存。
 - Windows媒体库在发布根目录的`build-cache/windows-x64/media/`下跨工作树共享，按源码、锁文件、原生构建脚本、平台和工具链信息匹配JAR。SHA-256校验通过后直接交给`rdi-release runtime`，缓存缺失或校验失败时重新构建。三平台的Zstd平台JAR都由发布工具从Maven Central获取，校验固定的SHA-256并缓存到各自的`build-cache/<平台>/zstd/`。
-- 每个文件按槽位去重，最多为20个历史基准生成直达补丁。清单仍按基准版本从新到旧排列。
+- 本地差分镜像按平台保留最近50版，另保护回滚后的当前版本，更早的文件按引用关系移入`launcher-archive/`。每个文件按槽位去重，最多为50个历史基准生成直达补丁。单平台传输限512MiB、1023个文件，超限时优先舍弃各槽位排名靠后的新增补丁，缺少直达补丁的文件走完整下载。
 - 跨平台Mod slug对照表`assets/mod_slug_map.tsv.zst`内嵌于启动器，随启动器一同更新。新包无需`runtime/mod_catalog.db`。`rdi-release verify`和`extract`也可校验和解包带旧库的历史发行包。
 - 单平台失败不会取消其他平台。重试优先复用同版本、同SHA且通过SHA-256和Rust校验的候选。旧的Actions来源记录仍可校验和发布。新候选记录rdi6或本机构建来源，`prepare`不再接受`--run-id`。
 - 若仅被要求“准备”，输出准备报告后即停止，不要继续执行测试上传或发布。
@@ -40,7 +40,7 @@ cd client/launcher
 1. 在WSL配置`~/.ssh/rdi-build`并核实主机密钥。通过`RDI_BUILD_HOST`和`RDI_BUILD_KEY`可指定构建主机与密钥，账号固定为`rdi-build`。构建失败时显式报告，不自动切换本机。
 2. `remote_build.py`通过`git archive`提取指定提交的构建输入，校验SHA-256，在`~/work/launcher-<任务ID>`解包。无需推送提交。除了源码，还从本机镜像按需同步所选平台的历史清单、仍在使用的文件槽位对应的完整文件和可复用的非启动器补丁。构建缓存位于`~/cache/update`，每次任务只链接本次选中的文件。构建账号不访问生产目录。
 3. `worker.py`通过`~/cache/launcher-build.lock`串行处理不同请求。每个目标使用`nproc`个Cargo任务，共享`~/cache/launcher`内的第三方依赖，跨快照重新编译本地路径包。编译下一平台时可同时打包上一平台。每个平台在`~/cache/<平台>/last-package`保留一份安装包。重试时匹配提交、平台、编译工具版本和SDK标识并校验摘要，始终基于当前历史重新准备差分。
-4. Linux原生`rdi-release prepare-batch`在共享的Rayon线程池并行压缩文件、生成补丁和解码校验。每个平台有独立的`prepared/`。单个补丁达到完整压缩文件的80%时丢弃。每个平台最多20个不同启动器基准，实际CPU占用取决于任务数。
+4. Linux原生`rdi-release prepare-batch`在共享的Rayon线程池并行压缩文件、生成补丁和解码校验。每个平台有独立的`prepared/`。单个补丁达到完整压缩文件的80%时丢弃。每个平台最多50个不同启动器基准，实际CPU占用取决于任务数。
 5. SSH按文件名白名单传回标准包、安装器或便携包和差分，逐文件检查长度与SHA-256。本机原生`rdi-release.exe prepare`读取已有候选，复核基准、安装器资源、完整文件及补丁还原结果。成功后才将候选移入本地暂存目录。正常退出时删除本次远端任务目录，保留缓存。断线后核对任务是否仍在运行，再处理遗留目录。
 
 构建机使用Debian x64，需Python 3.11+、Rust/Cargo、Zig、cargo-zigbuild和cargo-xwin。Rust目标包括`x86_64-unknown-linux-gnu`、`aarch64-apple-darwin`和`x86_64-pc-windows-msvc`。工具入口位于`~/.cargo/bin`和`~/.local/bin`。Windows使用`~/.local/opt/win-cross/usr`下的LLVM 19、LLD、Ninja、NASM和Python pefile，SDK及CRT缓存位于`~/cache/windows-x64/xwin`。macOS使用`~/cache/macos-arm64/MacOSX.sdk`。构建账号无需GitHub令牌和部署密钥。
@@ -92,6 +92,12 @@ cd client/launcher
 - 预演和正式部署均由Rust校验标准包与候选清单的版本、平台、文件槽位、路径、大小和SHA-1。Windows还会逐字节比对安装器内嵌资源和标准包。
 - Windows正式发布成功后，脚本会将已校验的`rdi-installer.exe`与`client.tar.zst`归档到本地`installers/<版本>/`（同名不同内容报错且不覆盖，不会上传安装器到下载站）。
 - **断线或中断后重试**：保留原候选目录，直接重试同一条`./release.sh publish <平台> --confirm`命令。Rust会依据服务器`.rdi-release.json`校验同版内容、补齐迁移文件和本地镜像。**禁止再次运行`prepare`覆盖基准，也不要先手动执行本地`publish --prepared`**。若Rust报基准变化、版本已撤回或同版本不同内容，按原始错误排查，不要强制覆盖。
+
+### 本机产物清理
+
+每个平台执行`publish --confirm`成功后，自动清理该平台较旧的已发布暂存产物及对应Windows安装器。保留当前版和上一版，回滚时还保留更新版本。Linux与macOS的6.8.5迁移包长期保留。未发布、清单不一致、归属不明或含未知文件的目录会保留。删除前将版本、提交和SHA-256写入`release-history/`。本机清理失败会给出警告，不改变已完成的发布结果。
+
+可运行`./release.sh cleanup-local --dry-run`预演，再运行`./release.sh cleanup-local --confirm`执行。两个命令都可在选项前指定平台，只处理本机文件，不连接服务器。服务器清理仍使用独立的`cleanup`命令。
 
 ### 2.1 退出码约定
 

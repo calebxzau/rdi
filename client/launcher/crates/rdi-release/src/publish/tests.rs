@@ -483,14 +483,14 @@ fn prepared_publish_checks_the_base_and_every_file_before_copying() -> Result<()
 }
 
 #[test]
-fn twenty_bases_survive_the_twenty_first_release_as_direct_patches() -> Result<()> {
-    let dir = TempDir::new("twenty");
+fn fifty_bases_survive_the_fifty_first_release_as_direct_patches() -> Result<()> {
+    let dir = TempDir::new("fifty");
     let mirror = dir.0.join("launcher");
     let out = dir.0.join("prepared");
     let win = Platform::WindowsX64;
     // Seed independent historical releases without generating every intermediate patch.
     let mut bases = vec![];
-    for n in 0..20 {
+    for n in 0..50 {
         let version = format!("6.8.{n}");
         let bytes = launcher(n);
         bases.push(sha1_hex(&bytes));
@@ -498,20 +498,20 @@ fn twenty_bases_survive_the_twenty_first_release_as_direct_patches() -> Result<(
         let m = build(&pkg, &pack::verify(&pkg)?, &mirror, &mirror, &[])?.manifest;
         write_atomic(&mirror.join(format!("{win}/{version}.json")), |w| w.write_all(&serde_json::to_vec(&m)?))?;
     }
-    std::fs::write(mirror.join("windows-x64/latest.txt"), "6.8.19\n")?;
-    let pkg = package(&dir.0, "6.8.20", launcher(20), b"catalog");
-    let m = prepare(&pkg, &pack::verify(&pkg)?, &mirror, &out, win, "6.8.20")?;
+    std::fs::write(mirror.join("windows-x64/latest.txt"), "6.8.49\n")?;
+    let pkg = package(&dir.0, "6.8.50", launcher(50), b"catalog");
+    let m = prepare(&pkg, &pack::verify(&pkg)?, &mirror, &out, win, "6.8.50")?;
     let exe = file(&m, "start.exe");
-    assert_eq!(exe.patches.len(), 20);
+    assert_eq!(exe.patches.len(), 50);
     assert!(exe.patches.iter().map(|p| &p.from).eq(bases.iter().rev()));
     assert!(!dir.0.join(ARCHIVE_DIR).exists());
-    let report = publish_prepared(&out, &mirror, win, "6.8.20")?;
-    assert_eq!(read_manifests(&mirror.join(win.id()), win.id())?.len(), 20);
-    assert!(report.archived.contains(&dir.0.join("launcher-archive/6.8.20/windows-x64/6.8.0.json")));
-    assert!(publish_prepared(&out, &mirror, win, "6.8.20")?.archived.is_empty());
+    let report = publish_prepared(&out, &mirror, win, "6.8.50")?;
+    assert_eq!(read_manifests(&mirror.join(win.id()), win.id())?.len(), 50);
+    assert!(report.archived.contains(&dir.0.join("launcher-archive/6.8.50/windows-x64/6.8.0.json")));
+    assert!(publish_prepared(&out, &mirror, win, "6.8.50")?.archived.is_empty());
     let patch = mirror.join(format!("patches/{}-{}.zst", bases[0], exe.sha1));
     let mut restored = Vec::new();
     decode_patch(&launcher(0), File::open(patch)?, &mut restored)?;
-    assert_eq!(restored, launcher(20));
+    assert_eq!(restored, launcher(50));
     Ok(())
 }
