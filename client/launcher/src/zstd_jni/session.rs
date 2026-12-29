@@ -1,13 +1,10 @@
-//! Forge and NeoForge open mods/*.jar by name. Keep the original until the last game using
-//! the instance exits. The journal also covers a launcher crash during replacement.
 use crate::{
     content_store::no_symlink_under,
     digests::{Algorithm, hash},
-    pack_install::tx::atomic,
     tasks::Cancellation,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     fs::{self, File, TryLockError},
     io::ErrorKind,
@@ -18,14 +15,14 @@ use uuid::Uuid;
 // Keep the original journal and lock names for recovery across launcher updates.
 const RECORD: &str = ".rdi/v2-zstd.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Backup {
     name: String,
     original: String,
     runtime: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Journal {
     id: Uuid,
     files: Vec<Backup>,
@@ -50,45 +47,6 @@ impl Journal {
             "无效的Mod恢复记录"
         );
         checked(game, &format!(".rdi/v2-backups/{}/mods/{name}", self.id))
-    }
-
-    fn save(&mut self, game: &Path, path: &Path, temp: &Path, cancel: &Cancellation) -> Result<()> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("Mod文件名无效")?;
-        let backup = self.backup(game, name)?;
-        let runtime = hash(temp, Algorithm::Sha256, cancel)?;
-        fs::create_dir_all(backup.parent().unwrap())?;
-        // A separate directory entry preserves the original even when mods/ links to dlc.
-        let mut copy = if fs::hard_link(path, &backup).is_ok() {
-            None
-        } else {
-            Some(File::create_new(&backup)?)
-        };
-        let result = (|| -> Result<()> {
-            if let Some(mut out) = copy.take() {
-                std::io::copy(&mut File::open(path)?, &mut out)?;
-                out.sync_all()?;
-            }
-            let original = hash(&backup, Algorithm::Sha256, cancel)?;
-            ensure!(
-                hash(path, Algorithm::Sha256, cancel)? == original,
-                "准备期间Mod已改变 {name}"
-            );
-            self.files.push(Backup {
-                name: name.into(),
-                original,
-                runtime,
-            });
-            atomic(&checked(game, RECORD)?, self)
-        })();
-        if result.is_err()
-            && let Err(error) = fs::remove_file(&backup)
-        {
-            tracing::warn!(%error, path = %backup.display(), "清理未启用的Mod备份失败");
-        }
-        result
     }
 }
 
@@ -147,7 +105,6 @@ fn restore(game: &Path) -> Result<()> {
 
 fn lock_file(game: &Path, name: &str) -> Result<File> {
     let path = checked(game, name)?;
-    fs::create_dir_all(path.parent().unwrap())?;
     Ok(File::options()
         .read(true)
         .write(true)
@@ -156,165 +113,116 @@ fn lock_file(game: &Path, name: &str) -> Result<File> {
         .open(path)?)
 }
 
-// Serialize first-user preparation and last-user restoration, including the
-// transition from an exclusive to a shared lock on Windows.
-fn gate(game: &Path) -> Result<File> {
+/// Use the legacy gate and user locks only when an interrupted run left a journal.
+pub(crate) fn recover(game: &Path) -> Result<()> {
+    if !pending(game)? {
+        return Ok(());
+    }
     let gate = lock_file(game, ".rdi/v2-zstd.lock")?;
     gate.lock()?;
-    Ok(gate)
-}
-
-fn users(game: &Path) -> Result<File> {
-    lock_file(game, ".rdi/v2-zstd-users.lock")
-}
-
-fn exclusive(file: &File) -> Result<bool> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
+    let users = lock_file(game, ".rdi/v2-zstd-users.lock")?;
+    match users.try_lock() {
+        Ok(()) => restore(game),
+        Err(TryLockError::WouldBlock) => anyhow::bail!("请先退出正在使用整合包的游戏"),
         Err(TryLockError::Error(error)) => Err(error.into()),
-    }
-}
-
-/// Call under the instance mutation lease, before consuming installed bytes.
-pub(crate) fn recover(game: &Path) -> Result<()> {
-    if pending(game)? {
-        let _gate = gate(game)?;
-        let users = users(game)?;
-        ensure!(exclusive(&users)?, "请先退出正在使用整合包的游戏");
-        restore(game)?;
-    }
-    Ok(())
-}
-
-#[must_use]
-pub(crate) struct Run {
-    game: PathBuf,
-    users: File,
-}
-
-impl Run {
-    pub(crate) fn start(
-        game: &Path,
-        cancel: &Cancellation,
-        report: &dyn Fn(String),
-    ) -> Result<Self> {
-        let _gate = gate(game)?;
-        cancel.check()?;
-        let users = users(game)?;
-        if exclusive(&users)? {
-            restore(game)?;
-            let mut log = Journal {
-                id: Uuid::now_v7(),
-                files: Vec::new(),
-            };
-            let result = super::prepare(game, cancel, report, |path, temp| {
-                log.save(game, path, temp, cancel)
-            })
-            .and_then(|count| {
-                if count > 0 {
-                    report(format!(
-                        "已移除{count}个Mod中重复的zstd-jni，退出游戏后恢复原件"
-                    ));
-                }
-                cancel.check()?;
-                users.unlock()?;
-                users.lock_shared()?;
-                Ok(())
-            });
-            if let Err(error) = result {
-                restore(game)
-                    .with_context(|| format!("启动准备失败且未能恢复Mod原件：{error:#}"))?;
-                return Err(error);
-            }
-        } else {
-            users.lock_shared()?;
-        }
-        Ok(Self {
-            game: game.to_owned(),
-            users,
-        })
-    }
-
-    fn finish(&self) -> Result<()> {
-        let _gate = gate(&self.game)?;
-        self.users.unlock()?;
-        let last = users(&self.game)?;
-        if exclusive(&last)? {
-            restore(&self.game)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        if let Err(error) = self.finish() {
-            tracing::error!(error = %format!("{error:#}"), game = %self.game.display(), "恢复Mod原件失败，下次使用实例时重试");
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{zstd_jni, test_dir::TestDir};
+    use crate::{test_dir::TestDir, zstd_jni};
+    use sha2::{Digest, Sha256};
+
+    fn interrupted(game: &Path, names: &[&str]) -> Result<(PathBuf, Vec<u8>)> {
+        let id = Uuid::now_v7();
+        let originals = game.join(format!(".rdi/v2-backups/{id}/mods"));
+        fs::create_dir_all(&originals)?;
+        fs::create_dir_all(game.join("mods"))?;
+        let original = zstd_jni::test_jar()?;
+        let runtime = b"stripped";
+        let mut files = Vec::new();
+        for name in names {
+            fs::write(originals.join(name), &original)?;
+            fs::write(game.join("mods").join(name), runtime)?;
+            files.push(serde_json::json!({
+                "name": name,
+                "original": format!("{:x}", Sha256::digest(&original)),
+                "runtime": format!("{:x}", Sha256::digest(runtime)),
+            }));
+        }
+        let record = serde_json::json!({"id": id, "files": files});
+        fs::write(game.join(RECORD), serde_json::to_vec(&record)?)?;
+        Ok((originals, original))
+    }
+
+    #[test]
+    fn clean_instance_keeps_originals_and_creates_no_files() -> Result<()> {
+        let game = TestDir::new("jni-clean");
+        fs::create_dir(game.join("mods"))?;
+        let jar = zstd_jni::test_jar()?;
+        let path = game.join("mods/mod.jar");
+        fs::write(&path, &jar)?;
+        recover(&game)?;
+        assert_eq!(fs::read(path)?, jar);
+        assert!(!game.join(".rdi").exists());
+        assert_eq!(fs::read_dir(game.join("mods"))?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_run_preserves_manual_changes_and_recovers_other_jars() -> Result<()> {
         let game = TestDir::new("jni-interrupted");
-        fs::create_dir_all(game.join("mods"))?;
-        let jar = zstd_jni::test_jar()?;
+        let (originals, jar) = interrupted(&game, &["edited.jar", "deleted.jar", "normal.jar"])?;
         let edited = game.join("mods/edited.jar");
         let deleted = game.join("mods/deleted.jar");
         let normal = game.join("mods/normal.jar");
-        for path in [&edited, &deleted, &normal] {
-            fs::write(path, &jar)?;
-        }
-        let mut log = Journal {
-            id: Uuid::now_v7(),
-            files: Vec::new(),
-        };
-        let cancel = Cancellation::default();
-        zstd_jni::prepare(&game, &cancel, &|_| {}, |path, temp| {
-            log.save(&game, path, temp, &cancel)
-        })?;
-        assert_ne!(fs::read(&normal)?, jar);
         fs::write(&edited, b"changed")?;
         fs::remove_file(&deleted)?;
         recover(&game)?;
+        assert!(!pending(&game)?);
         recover(&game)?;
         assert_eq!(fs::read(&normal)?, jar);
         assert_eq!(fs::read(edited)?, b"changed");
         assert!(!deleted.exists());
-        assert_eq!(fs::read(log.backup(&game, "edited.jar")?)?, jar);
-        assert_eq!(fs::read(log.backup(&game, "deleted.jar")?)?, jar);
+        assert_eq!(fs::read(originals.join("edited.jar"))?, jar);
+        assert_eq!(fs::read(originals.join("deleted.jar"))?, jar);
+        assert!(!originals.join("normal.jar").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn active_legacy_session_blocks_recovery_until_exit() -> Result<()> {
+        let game = TestDir::new("jni-active");
+        let (_, jar) = interrupted(&game, &["mod.jar"])?;
+        let users = lock_file(&game, ".rdi/v2-zstd-users.lock")?;
+        users.lock_shared()?;
+        assert!(recover(&game).is_err());
+        assert!(pending(&game)?);
+        assert_eq!(fs::read(game.join("mods/mod.jar"))?, b"stripped");
+        drop(users);
+        recover(&game)?;
+        assert_eq!(fs::read(game.join("mods/mod.jar"))?, jar);
         assert!(!pending(&game)?);
         Ok(())
     }
 
     #[test]
-    fn cancellation_after_strip_restores_the_original_and_skips_core() -> Result<()> {
-        let game = TestDir::new("jni-cancel");
-        fs::create_dir_all(game.join("mods"))?;
-        let jar = zstd_jni::test_jar()?;
-        let path = game.join("mods/mod.jar");
-        let core = game.join("mods").join(rdi_update_format::core::FILE);
-        fs::write(&path, &jar)?;
-        fs::write(&core, b"core")?;
-        let cancel = Cancellation::default();
-        assert!(
-            Run::start(&game, &cancel, &|_| {
-                if pending(&game).unwrap() {
-                    cancel.cancel();
-                }
-            })
-            .is_err()
-        );
-        assert!(cancel.cancelled());
+    fn corrupt_or_missing_backup_blocks_recovery_and_allows_retry() -> Result<()> {
+        let game = TestDir::new("jni-retry");
+        let (originals, jar) = interrupted(&game, &["first.jar", "second.jar"])?;
+        let backup = originals.join("second.jar");
+        fs::write(&backup, b"corrupt")?;
+        assert!(recover(&game).is_err());
+        assert_eq!(fs::read(game.join("mods/second.jar"))?, b"stripped");
+        fs::remove_file(&backup)?;
+        assert!(recover(&game).is_err());
+        assert!(pending(&game)?);
+        fs::write(backup, &jar)?;
+        recover(&game)?;
+        assert_eq!(fs::read(game.join("mods/first.jar"))?, jar);
+        assert_eq!(fs::read(game.join("mods/second.jar"))?, jar);
         assert!(!pending(&game)?);
-        assert_eq!(fs::read(path)?, jar);
-        assert_eq!(fs::read(core)?, b"core");
         Ok(())
     }
 }

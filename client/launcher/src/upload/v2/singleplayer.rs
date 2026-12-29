@@ -187,7 +187,7 @@ fn run_test(
         "1.21.1",
         "neoforge",
         &args,
-        Some(ctx),
+        tester::TestGame::SingleplayerWithCore(ctx),
     )?;
     tests.check(SLOT, run, cancel)?;
     tests.set_phase(SLOT, run, "singleplayer_loading");

@@ -206,8 +206,44 @@ fn spawned_output_reaches_the_callback() {
 
 const J5B_FIXTURE: &str = include_str!("../../protocol/fixtures/j5b-launch.json");
 
-/// Room games (`rdiRuntime = true`): runtime jars first on the class path, NeoForge logging and
-/// media arguments after the UTF-8 ones, then the room's own arguments.
+/// The Kotlin fixtures predate Core's private loader. Preserve their game and loader classpaths.
+fn expected_core_command(case: &Value, mut expected: Vec<String>) -> Vec<String> {
+    let runtime = case["runtimeClasspath"].as_array().unwrap();
+    if runtime.is_empty() {
+        return expected;
+    }
+    let jars = runtime.iter().map(|jar| jar.as_str().unwrap()).collect::<Vec<_>>();
+    let prefix = format!("{};", jars.join(";"));
+    let classpath = expected.iter_mut().find(|arg| arg.starts_with(&prefix)).unwrap();
+    *classpath = classpath.strip_prefix(&prefix).unwrap().to_owned();
+    let zstd = jars.iter().find(|name| name.contains("/zstd-jni-")).unwrap();
+    let index = expected.iter().position(|a| a == JAVA4SHELL_MITIGATION).unwrap();
+    expected.insert(index, "--enable-native-access=ALL-UNNAMED".into());
+    expected.insert(index + 1, format!("-Drdi.zstd.path={zstd}"));
+    expected
+}
+
+fn fixture_zstd(case: &Value, root: &Path) -> PathBuf {
+    let jar = case["runtimeClasspath"].as_array().unwrap().iter()
+        .filter_map(Value::as_str)
+        .find_map(|s| s.strip_prefix("${RUNTIME}/").filter(|name| name.starts_with("zstd-jni-")))
+        .unwrap();
+    root.join(jar)
+}
+
+#[test]
+fn native_access_preserves_named_modules_and_deduplicates_all_unnamed() {
+    let mut args = vec![
+        "--enable-native-access=first,second".into(),
+        "--enable-native-access".into(),
+        "second,ALL-UNNAMED".into(),
+        "-Xmx8G".into(),
+    ];
+    enable_native_access(&mut args).unwrap();
+    assert_eq!(args, ["-Xmx8G", "--enable-native-access=first,second,ALL-UNNAMED"]);
+    assert!(enable_native_access(&mut vec!["--enable-native-access".into(), "-Xmx8G".into()]).is_err());
+}
+
 #[test]
 fn room_launch_commands_match_the_kotlin_fixture() {
     let j5a: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -226,7 +262,7 @@ fn room_launch_commands_match_the_kotlin_fixture() {
     for case in cases {
         let root = temp();
         let root_text = root.to_string_lossy().into_owned();
-        let runtime_root = root.join("runtime");
+        let runtime_root = root.join("运行 库");
         let dirs = Directories { versions: root.join("versions"), libraries: root.join("libraries"), assets: root.join("assets") };
         let mc = case["mcVersion"].as_str().unwrap();
         let loader_name = case["loader"].as_str().unwrap();
@@ -252,9 +288,9 @@ fn room_launch_commands_match_the_kotlin_fixture() {
             access_token: "jwt-secret".into(),
             user_type: "msa".into(),
         };
-        let extra: Vec<String> = strings(&case["extraJvmArgs"]).into_iter().map(|a| a.replace("${ROOT}", &root_text)).collect();
-        let classpath: Vec<PathBuf> =
-            strings(&case["runtimeClasspath"]).iter().map(|e| runtime_root.join(e.strip_prefix("${RUNTIME}/").unwrap())).collect();
+        let mut extra: Vec<String> = strings(&case["extraJvmArgs"]).into_iter().map(|a| a.replace("${ROOT}", &root_text)).collect();
+        extra.extend(["-Drdi.zstd.path=wrong.jar".into(), "-Drdi.zstd.path".into()]);
+        let zstd = fixture_zstd(case, &runtime_root);
         let natives = PathBuf::from(case["mediaNatives"].as_str().unwrap().replace("${ROOT}", &root_text));
         let window = strings(&case["window"]);
         let request = Request {
@@ -269,7 +305,7 @@ fn room_launch_commands_match_the_kotlin_fixture() {
             max_memory_override: case["maxMemoryMb"].as_i64().map(|m| m as i32),
             extra_jvm_args: &extra,
             extra_game_args: &[],
-            rdi: Some(RdiRuntime { loader: loader_name, classpath: &classpath, media_natives: Some(&natives) }),
+            rdi: Some(RdiRuntime { loader: loader_name, zstd_path: Some(&zstd), media_natives: Some(&natives) }),
             gtnh_root: None,
         };
         let env = Environment {
@@ -282,11 +318,18 @@ fn room_launch_commands_match_the_kotlin_fixture() {
             free_memory_mb: &|| panic!("a maximum is configured"),
         };
         let runtime_text = runtime_root.to_string_lossy().into_owned();
+        let mut request = request;
+        let join = request.rdi.as_mut().unwrap();
+        join.zstd_path = None;
+        let v1 = command(&request, &env).unwrap();
+        assert!(v1.iter().all(|arg| !arg.contains("zstd-jni") && !arg.starts_with("-Drdi.zstd.path")));
+        assert!(v1.iter().any(|arg| arg.starts_with("-Drdi.media.path=")));
+        request.rdi.as_mut().unwrap().zstd_path = Some(&zstd);
         let built: Vec<String> = mask_secrets(&command(&request, &env).unwrap())
             .into_iter()
             .map(|a| a.replace(&format!("{runtime_text}{}", std::path::MAIN_SEPARATOR), "${RUNTIME}/").replace(&root_text, "${ROOT}").replace('\\', "/"))
             .collect();
-        let expected = strings(&case["command"]);
+        let expected = expected_core_command(case, strings(&case["command"]));
         for (i, (b, e)) in built.iter().zip(&expected).enumerate() {
             assert_eq!(b, e, "{} argument {i}", case["name"]);
         }
@@ -380,11 +423,10 @@ fn gtnh_and_fabric_commands_match_the_kotlin_fixture() {
             user_type: case["userType"].as_str().unwrap().into(),
         };
         let extra: Vec<String> = strings(&case["extraJvmArgs"]).into_iter().map(|a| a.replace("${ROOT}", &root_text)).collect();
-        let classpath: Vec<PathBuf> =
-            strings(&case["runtimeClasspath"]).iter().map(|e| runtime_root.join(e.strip_prefix("${RUNTIME}/").unwrap())).collect();
         let natives = case["mediaNatives"].as_str().map(|n| PathBuf::from(n.replace("${ROOT}", &root_text)));
         let window = strings(&case["window"]);
         let rdi = case["rdiRuntime"].as_bool().unwrap();
+        let zstd = rdi.then(|| fixture_zstd(case, &runtime_root));
         let request = Request {
             mc_version: mc,
             version_id,
@@ -397,7 +439,7 @@ fn gtnh_and_fabric_commands_match_the_kotlin_fixture() {
             max_memory_override: case["maxMemoryMb"].as_i64().map(|m| m as i32),
             extra_jvm_args: &extra,
             extra_game_args: &[],
-            rdi: rdi.then(|| RdiRuntime { loader: loader_name, classpath: &classpath, media_natives: natives.as_deref() }),
+            rdi: rdi.then(|| RdiRuntime { loader: loader_name, zstd_path: zstd.as_deref(), media_natives: natives.as_deref() }),
             gtnh_root: gtnh_root.as_deref(),
         };
         let env = Environment {
@@ -414,7 +456,7 @@ fn gtnh_and_fabric_commands_match_the_kotlin_fixture() {
             .into_iter()
             .map(|a| a.replace(&format!("{runtime_text}{}", std::path::MAIN_SEPARATOR), "${RUNTIME}/").replace(&root_text, "${ROOT}").replace('\\', "/"))
             .collect();
-        let expected = strings(&case["command"]);
+        let expected = expected_core_command(case, strings(&case["command"]));
         for (i, (b, e)) in built.iter().zip(&expected).enumerate() {
             assert_eq!(b, e, "{name} argument {i}");
         }

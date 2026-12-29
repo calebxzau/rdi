@@ -4,7 +4,7 @@ use super::{
     stage::Prepared,
     *,
 };
-use crate::{zstd_jni, tasks::Cancellation, test_dir::TestDir};
+use crate::{tasks::Cancellation, test_dir::TestDir};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -98,68 +98,20 @@ fn v2_mod_list_includes_every_side_and_respects_both_kinds_of_override() -> Resu
 }
 
 #[test]
-fn zstd_jni_only_changes_declared_dependencies_in_the_test_copy() -> Result<()> {
-    use std::io::{Cursor, Read};
-    const META: &str = "META-INF/jarjar/metadata.json";
-    const TARGET: &str = "META-INF/jarjar/renamed.jar";
-    const OTHER: &str = "META-INF/jarjar/zstd-jni-other.jar";
-    let nested = "META-INF/jarjar/lib.jar";
-    let dependency = |group, artifact, path| json!({"identifier":{"group":group,"artifact":artifact},"path":path});
-    let original = json!({"jars":[
-        dependency("com.github.luben", "zstd-jni", TARGET),
-        dependency("other", "zstd-jni", OTHER),
-    ], "custom":42});
-    let keep = zip_bytes(&[("kotlin/Unit.class", b"kotlin")]);
-    let inner = zip_bytes(&[
-        (META, &serde_json::to_vec(&original)?),
-        (TARGET, b"remove"),
-        (OTHER, &keep),
-    ]);
-    let outer = json!({"jars":[dependency("other", "lib", nested)]});
-    let bytes = zip_bytes(&[
-        (META, &serde_json::to_vec(&outer)?),
-        (nested, &inner),
-        ("marker", b"mod"),
-    ]);
+fn v2_test_overlay_preserves_embedded_zstd_jni() -> Result<()> {
     let root = TestDir::new("mpv2-test-runtime");
-    let cache = root.join("dlc/original");
-    write(&root, "dlc/original", &bytes);
-    let game = root.join("game");
-    write(&game, "mods/plain.jar", &keep);
-    let file = game.join("mods/test.jar");
-    fs::hard_link(&cache, &file)?;
-    let cancel = Cancellation::default();
-    assert_eq!(zstd_jni::prepare_test(&game, &cancel, &|_| {})?, 1);
-    assert_eq!(fs::read(&cache)?, bytes);
-    assert_eq!(fs::read(game.join("mods/plain.jar"))?, keep);
-    let after = fs::read(&file)?;
-    let mut jar = zip::ZipArchive::new(Cursor::new(&after))?;
-    assert_eq!(
-        serde_json::from_reader::<_, Value>(jar.by_name(META)?)?,
-        outer
-    );
-    let mut inner = Vec::new();
-    jar.by_name(nested)?.read_to_end(&mut inner)?;
-    let mut lib = zip::ZipArchive::new(Cursor::new(inner))?;
-    assert!(lib.index_for_name(TARGET).is_none());
-    let meta: Value = serde_json::from_reader(lib.by_name(META)?)?;
-    assert_eq!(meta, json!({"jars":[original["jars"][1]],"custom":42}));
-    let mut preserved = Vec::new();
-    lib.by_name(OTHER)?.read_to_end(&mut preserved)?;
-    assert_eq!(preserved, keep);
-    assert_eq!(zstd_jni::prepare_test(&game, &cancel, &|_| {})?, 0);
-    assert_eq!(fs::read(&file)?, after);
-    Ok(())
-}
-
-#[test]
-fn zstd_jni_invalid_metadata_keeps_the_original() -> Result<()> {
-    let game = TestDir::new("mpv2-invalid-runtime");
-    let original = zip_bytes(&[("META-INF/jarjar/metadata.json", b"broken")]);
-    write(&game, "mods/broken.jar", &original);
-    assert!(zstd_jni::prepare_test(&game, &Cancellation::default(), &|_| {}).is_err());
-    assert_eq!(fs::read(game.join("mods/broken.jar"))?, original);
-    assert_eq!(game.join("mods").read_dir()?.count(), 1);
+    let bytes = crate::zstd_jni::test_jar()?;
+    write(&root, "original.jar", &bytes);
+    let stage = Prepared::new(&root)?;
+    let name = "mods/test.jar";
+    let entry = stage.overlay(name, &root.join("original.jar"), &Cancellation::default())?;
+    assert_eq!(fs::read(root.join("original.jar"))?, bytes);
+    let copy = stage.game.join(name);
+    assert_eq!(crate::mc_install::sha1_file(&copy)?, entry.sha1);
+    let mut jar = zip::ZipArchive::new(fs::File::open(copy)?)?;
+    let metadata: Value = serde_json::from_reader(jar.by_name("META-INF/jarjar/metadata.json")?)?;
+    assert_eq!(metadata["jars"][0]["identifier"]["artifact"], "zstd-jni");
+    assert!(jar.index_for_name("META-INF/jarjar/z.jar").is_some());
     Ok(())
 }
 
@@ -383,6 +335,7 @@ fn v2_mods_from_existing_draft_include_server_gameplay() -> Result<()> {
 #[ignore = "set RDI_SKYEXPLORER_MRPACK to the original SkyExplorer v0.2.4fix client export"]
 fn skyexplorer_original_export_preserves_all_embedded_archives() -> Result<()> {
     use super::super::reader;
+    use std::io::Read;
     let input = std::path::PathBuf::from(
         std::env::var_os("RDI_SKYEXPLORER_MRPACK").context("missing sample")?,
     );
@@ -442,39 +395,25 @@ fn skyexplorer_original_export_preserves_all_embedded_archives() -> Result<()> {
     }
     let count = |suffix: &str| paths.iter().filter(|p| p.ends_with(suffix)).count();
     assert_eq!((count(".jar"), count(".zip")), (78, 15));
-    let game = work.join("runtime-check");
-    fs::create_dir_all(game.join("mods"))?;
-    for (name, source) in &files {
-        if name.starts_with("mods/") && name.ends_with(".jar") {
-            let target = game.join(name);
-            fs::create_dir_all(target.parent().unwrap())?;
-            fs::copy(source, target)?;
-        }
-    }
     let voxy = "mods/voxy-server-side-neoforge.jar";
     let dependency = "META-INF/jarjar/zstd-jni-1.5.7-3.jar";
     let original = files.iter().find(|(name, _)| *name == voxy).unwrap().1;
-    assert!(zstd_jni::prepare_test(&game, &cancel, &|_| {})? > 0);
-    assert!(
-        zip::ZipArchive::new(fs::File::open(original)?)?
-            .index_for_name(dependency)
-            .is_some()
-    );
-    let mut stripped = zip::ZipArchive::new(fs::File::open(game.join(voxy))?)?;
-    assert!(stripped.index_for_name(dependency).is_none());
-    let meta: Value = serde_json::from_reader(stripped.by_name("META-INF/jarjar/metadata.json")?)?;
-    assert_eq!(meta["jars"], json!([]));
-    drop(stripped);
-    let installed = work.join("installed");
-    fs::create_dir_all(installed.join("mods"))?;
-    let installed_jar = installed.join(voxy);
-    fs::copy(original, &installed_jar)?;
-    let run = zstd_jni::Run::start(&installed, &cancel, &|line| println!("{line}"))?;
-    assert_eq!(fs::read(&installed_jar)?, fs::read(game.join(voxy))?);
-    drop(run);
-    assert_eq!(fs::read(&installed_jar)?, fs::read(original)?);
-    assert!(!zstd_jni::pending(&installed)?);
-    assert_eq!(zstd_jni::prepare_test(&game, &cancel, &|_| {})?, 0);
+    let prepared = Prepared::new(&work)?;
+    let entry = prepared.overlay(voxy, original, &cancel)?;
+    let installed = prepared.game.join(voxy);
+    assert_eq!(crate::mc_install::sha1_file(&installed)?, entry.sha1);
+    // V2 can recompress the outer ZIP. Both the nested JAR and its declaration must survive intact.
+    let mut source = zip::ZipArchive::new(fs::File::open(original)?)?;
+    let mut jar = zip::ZipArchive::new(fs::File::open(&installed)?)?;
+    for name in [dependency, "META-INF/jarjar/metadata.json"] {
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        source.by_name(name)?.read_to_end(&mut expected)?;
+        jar.by_name(name)?.read_to_end(&mut actual)?;
+        assert!(actual == expected, "changed Voxy dependency {name}");
+    }
+    let meta: Value = serde_json::from_reader(jar.by_name("META-INF/jarjar/metadata.json")?)?;
+    assert!(meta["jars"].as_array().unwrap().iter().any(|entry| entry["path"] == dependency));
     assert_eq!(before, maps::source_hash(&input, &cancel)?);
     println!(
         "SkyExplorer original sha256={before}, {} files, 78 JAR, 15 ZIP, zero map candidates",

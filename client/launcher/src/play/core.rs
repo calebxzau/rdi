@@ -170,7 +170,8 @@ pub async fn prepare(
     ensure!(SLUGS.contains(&slug), "未知的游戏核心版本");
     let receipt = store
         .root
-        .join("core-receipts")
+        // A pre-isolation receipt cannot authorize offline play with the new launch arguments.
+        .join("core-receipts-v2")
         .join(format!("{slug}.json"));
     let manifest: Manifest = match response {
         Ok(response) => {

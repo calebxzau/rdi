@@ -1212,32 +1212,23 @@ fn materialize_extras(deps: &RoomDeps, dir: &Path, extras: &[Content], cancel: &
 /// command of a room game without the RDI core, joining the test server on `port` by itself.
 fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Deps, dir: &Path, port: u16, cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String]) -> Result<Vec<String>> {
     let args = ["--quickPlayMultiplayer".to_owned(), format!("127.0.0.1:{port}")];
-    game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args, None)
+    game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args, TestGame::Join)
 }
 
-/// Only test clients have the RDI runtime. The server keeps its own dependencies.
-pub(super) fn prepare_test_mods(
-    runtime: &crate::play::runtime::GameRuntime,
-    selection: crate::play::runtime::Selection,
-    dir: &Path,
-    cancel: &Cancellation,
-    say: &dyn Fn(String),
-) -> Result<usize> {
-    if !runtime.deduplicate_zstd(selection) {
-        return Ok(0);
-    }
-    crate::zstd_jni::prepare_test(dir, cancel, say)
+pub(super) enum TestGame<'a> {
+    Join,
+    SingleplayerWithCore(&'a Context),
 }
 
 pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir: &Path,
     cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String], mc_version: &str,
-    loader: &str, args: &[String], task: Option<&Context>) -> Result<Vec<String>> {
+    loader: &str, args: &[String], game: TestGame<'_>) -> Result<Vec<String>> {
     use crate::mc_launch;
     let deps = &needs.room;
     let handle = &deps.install.runtime;
     let version_id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let target = crate::mc_install::Target { mc_version: mc_version, loader: loader, version_id: &version_id, version_dir: dir };
-    let launch = if let Some(ctx) = task {
+    let launch = if let TestGame::SingleplayerWithCore(ctx) = game {
         let batch = crate::tasks::mods::Batch::new(0);
         batch.phase("准备Minecraft和加载器");
         handle.block_on(batch.watch_files(ctx, crate::mc_install::prepare_for_launch(
@@ -1250,18 +1241,12 @@ pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir
         tracing::warn!(error = %format!("{error:#}"), "旧版加载界面清理失败");
     }
     let runtime = crate::play::runtime::GameRuntime::load(&deps.runtime_dir)?;
-    let selection = crate::play::runtime::Selection::for_room(mc_version, loader);
-    let stripped = prepare_test_mods(&runtime, selection, dir, cancel, say)?;
-    if stripped > 0 {
-        let line = format!("已移除{stripped}个测试Mod中重复的zstd-jni，使用RDI运行库");
-        if let Some(ctx) = task {
-            ctx.event(line);
-        } else {
-            say(line);
-        }
-    }
+    let zstd_path = match game {
+        TestGame::Join => None,
+        TestGame::SingleplayerWithCore(_) => Some(runtime.zstd_for_core()?),
+    };
     say("准备游戏媒体运行库".into());
-    let natives = if selection.media {
+    let natives = if crate::play::runtime::uses_media(mc_version) {
         Some(runtime.prepare_media_natives(&deps.tools).map_err(|e| {
             tracing::error!(error = %format!("{e:#}"), "Minecraft媒体模块不可用");
             anyhow!("媒体模块缺失或损坏，请先修复")
@@ -1273,7 +1258,6 @@ pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir
     handle.block_on(crate::play::check_launch(&launch, dir, &dirs, &install.host))?;
     let account = crate::play::offline_account(join::PLAYER)?;
     let java = install.java.to_string_lossy().into_owned();
-    let classpath = runtime.classpath_for(selection);
     let free = || crate::play::free_memory_mb();
     mc_launch::command(
         &mc_launch::Request {
@@ -1288,7 +1272,7 @@ pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir
             max_memory_override: (deps.play.max_memory_mb <= 0).then_some(CLIENT_MEMORY_MB),
             extra_jvm_args: jvm_args,
             extra_game_args: args,
-            rdi: Some(mc_launch::RdiRuntime { loader: loader, classpath: &classpath, media_natives: natives.as_deref() }),
+            rdi: Some(mc_launch::RdiRuntime { loader, zstd_path, media_natives: natives.as_deref() }),
             gtnh_root: None,
         },
         &mc_launch::Environment {

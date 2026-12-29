@@ -1,4 +1,4 @@
-//! Game class path and the shared media library exported by `rdi-release runtime`.
+//! Game libraries exported by `rdi-release runtime`.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::io::Read;
@@ -22,26 +22,14 @@ struct Manifest {
 
 #[derive(Clone, Debug)]
 pub struct GameRuntime {
-    pub zstd: Vec<PathBuf>,
+    zstd: PathBuf,
+    zstd_prefix: Option<String>,
     pub media_native: PathBuf,
     pub media_platform: String,
 }
 
-/// Extra libraries selected for each Minecraft version.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Selection {
-    pub zstd: bool,
-    pub media: bool,
-    /// Forge and NeoForge discover nested JarJar modules alongside the runtime.
-    pub jarjar: bool,
-}
-
-impl Selection {
-    pub fn for_room(mc_version: &str, loader: &str) -> Self {
-        let modern = mc_version == "1.20.1" || mc_version == "1.21.1";
-        let jarjar = matches!(crate::mc_install::meta::runtime(mc_version, loader), Ok(crate::mc_install::meta::Runtime::Installer(_)));
-        Self { zstd: modern || mc_version == "1.7.10", media: modern, jarjar }
-    }
+pub fn uses_media(mc_version: &str) -> bool {
+    matches!(mc_version, "1.20.1" | "1.21.1")
 }
 
 /// `RDI_GAME_RUNTIME_DIR`, else `<install>/runtime/game-runtime` in the release layout, else the
@@ -73,21 +61,27 @@ impl GameRuntime {
             ensure!(path.is_file(), "游戏运行库缺少文件: {name}");
             Ok(path)
         };
-        let all = |names: &[String]| names.iter().map(file).collect::<Result<Vec<_>>>();
+        let [zstd] = manifest.zstd.as_slice() else {
+            bail!("游戏运行库清单必须指定一个zstd-jni文件");
+        };
         Ok(Self {
-            zstd: all(&manifest.zstd)?,
+            zstd: std::path::absolute(file(zstd)?)?,
+            zstd_prefix: zstd.split_once('/').map(|(folder, _)| folder.to_owned()),
             media_native: file(&manifest.media_native)?,
             media_platform: manifest.media_platform,
         })
     }
 
-    pub fn deduplicate_zstd(&self, selection: Selection) -> bool {
-        selection.jarjar && selection.zstd && !self.zstd.is_empty()
-    }
-
-    /// The selected runtimes in `buildLaunchClasspath` order.
-    pub fn classpath_for(&self, selection: Selection) -> Vec<PathBuf> {
-        if selection.zstd { self.zstd.clone() } else { Vec::new() }
+    /// Core opens this JAR in its own class loader. Release directories carry a SHA-1 prefix.
+    pub fn zstd_for_core(&self) -> Result<&Path> {
+        let platform = rdi_update_format::Platform::current().context("不支持的游戏运行库平台")?;
+        let name = self.zstd.file_name().and_then(|s| s.to_str()).context("zstd-jni文件名无效")?;
+        ensure!(name.ends_with(&format!("-{}.jar", platform.zstd_classifier())), "zstd-jni平台不匹配: {name}");
+        ensure!(self.zstd.metadata()?.len() > 0, "zstd-jni文件为空: {name}");
+        if let Some(prefix) = self.zstd_prefix.as_deref() {
+            ensure!(crate::mc_install::sha1_file(&self.zstd)?.starts_with(prefix), "zstd-jni文件校验失败: {name}");
+        }
+        Ok(&self.zstd)
     }
 
     /// The DLL is loaded by absolute path in both processes, never on the class path.
@@ -104,10 +98,11 @@ fn is_jar_name(name: &str) -> bool {
         Some((folder, file)) => (Some(folder), file),
         None => (None, name),
     };
-    let hex_folder = |folder: &str| {
-        folder.len() == rdi_update_format::JAR_DIR_HEX && folder.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    folder.is_none_or(hex_folder) && !file.contains(['/', '\\']) && file.len() > ".jar".len() && file.ends_with(".jar")
+    folder.is_none_or(is_hash_folder) && !file.contains(['/', '\\']) && file.len() > ".jar".len() && file.ends_with(".jar")
+}
+
+fn is_hash_folder(folder: &str) -> bool {
+    folder.len() == rdi_update_format::JAR_DIR_HEX && folder.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -153,20 +148,6 @@ fn prepare_natives(native_jar: &Path, root: &Path, platform: &str) -> Result<Pat
 }
 
 #[cfg(test)]
-mod selection_tests {
-    use super::Selection;
-
-    #[test]
-    fn runtimes_follow_mc_version() {
-        let all = Selection { zstd: true, media: true, jarjar: true };
-        assert_eq!(Selection::for_room("1.20.1", "forge"), all);
-        assert_eq!(Selection::for_room("1.21.1", "neoforge"), all);
-        assert_eq!(Selection::for_room("1.20.1", "Fabric"), Selection { jarjar: false, ..all });
-        assert_eq!(Selection::for_room("1.7.10", "forge"), Selection { zstd: true, media: false, jarjar: false });
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -197,11 +178,52 @@ mod tests {
     const NAMES: [&str; 2] = ["zstd.jar", "rdi-media-windows-x64.jar"];
 
     #[test]
-    fn manifest_gives_the_class_path_in_order() {
-        let dir = folder(&NAMES);
+    fn media_follows_mc_version() {
+        assert!(uses_media("1.20.1"));
+        assert!(uses_media("1.21.1"));
+        assert!(!uses_media("1.7.10"));
+    }
+
+    #[test]
+    fn core_requires_one_absolute_zstd_path_for_this_platform() {
+        let platform = rdi_update_format::Platform::current().unwrap();
+        let name = format!("zstd-jni-1.5.7-23-{}.jar", platform.zstd_classifier());
+        let dir = folder(&[&name, NAMES[1]]);
         let runtime = GameRuntime::load(dir.path()).unwrap();
-        let names: Vec<String> = runtime.classpath_for(Selection::for_room("1.20.1", "forge")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, NAMES[..1]);
+        let path = runtime.zstd_for_core().unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path, dir.path().join(&name));
+        std::fs::write(path, b"").unwrap();
+        assert!(runtime.zstd_for_core().is_err());
+        let wrong = folder(&NAMES);
+        assert!(GameRuntime::load(wrong.path()).unwrap().zstd_for_core().is_err());
+        let manifest = dir.path().join("manifest.json");
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        for entries in [serde_json::json!([]), serde_json::json!([name, name])] {
+            data["zstd"] = entries;
+            std::fs::write(&manifest, data.to_string()).unwrap();
+            assert!(GameRuntime::load(dir.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn core_rejects_a_modified_release_jar() {
+        let platform = rdi_update_format::Platform::current().unwrap();
+        let name = format!("zstd-jni-1.5.7-23-{}.jar", platform.zstd_classifier());
+        let dir = folder(&[&name, NAMES[1]]);
+        let original = dir.path().join(&name);
+        let digest = crate::mc_install::sha1_file(&original).unwrap();
+        let release = rdi_update_format::game_runtime_jar_path(&digest, &name).unwrap();
+        let path = dir.path().join(&release);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::rename(original, &path).unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let text = std::fs::read_to_string(&manifest).unwrap().replace(&name, &release);
+        std::fs::write(manifest, text).unwrap();
+        let runtime = GameRuntime::load(dir.path()).unwrap();
+        assert_eq!(runtime.zstd_for_core().unwrap(), path);
+        std::fs::write(path, b"tampered").unwrap();
+        assert!(runtime.zstd_for_core().is_err());
     }
 
     #[test]
@@ -211,7 +233,7 @@ mod tests {
         let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         manifest["forgeguard"] = "forgeguard.jar".into();
         std::fs::write(path, manifest.to_string()).unwrap();
-        assert_eq!(GameRuntime::load(dir.path()).unwrap().zstd, [dir.path().join(NAMES[0])]);
+        assert_eq!(GameRuntime::load(dir.path()).unwrap().zstd, dir.path().join(NAMES[0]));
     }
 
     #[test]
@@ -229,7 +251,7 @@ mod tests {
         });
         std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
         let runtime = GameRuntime::load(dir.path()).unwrap();
-        assert_eq!(runtime.zstd[0], dir.path().join("0000000000/zstd.jar"));
+        assert_eq!(runtime.zstd, dir.path().join("0000000000/zstd.jar"));
         assert_eq!(runtime.media_native, dir.path().join("0000000001/rdi-media-windows-x64.jar"));
     }
 

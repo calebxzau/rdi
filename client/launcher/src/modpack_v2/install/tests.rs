@@ -53,11 +53,8 @@ fn v2_zstd_jni_keeps_pinned_dm_and_export_originals() -> Result<()> {
     put(&stage, file, &bytes)?;
     let main = install(&root, &first, &stage, false, &[])?;
     let cancel = Cancellation::default();
-    {
-        let _active = zstd_jni::Run::start(&main, &cancel, &|_| {})?;
-        assert_ne!(fs::read(main.join(file))?, bytes);
-        assert!(install(&root, &first, &stage, false, &[]).is_err());
-    }
+    assert_eq!(fs::read(main.join(file))?, bytes);
+    assert!(!zstd_jni::pending(&main)?);
     let next = manifest(
         Revision { rev_id: 2, ..rev },
         &[(file, b"new", Policy::Managed)],
@@ -66,11 +63,8 @@ fn v2_zstd_jni_keeps_pinned_dm_and_export_originals() -> Result<()> {
     install(&root, &next, &stage, false, &[rev])?;
     let dm = select(&root, rev, true)?;
     assert_ne!(dm, main);
-    {
-        let _active = zstd_jni::Run::start(&dm, &cancel, &|_| {})?;
-        assert_ne!(fs::read(dm.join(file))?, bytes);
-        assert_eq!(fs::read(main.join(file))?, b"new");
-    }
+    assert_eq!(fs::read(main.join(file))?, b"new");
+    assert!(!zstd_jni::pending(&dm)?);
     assert_eq!(fs::read(dm.join(file))?, bytes);
     crate::rdipack3::preview_export(&first, &dm, None, &cancel)?;
     Ok(())

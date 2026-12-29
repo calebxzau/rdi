@@ -1,7 +1,11 @@
 # Zstd library jar plan
 
-Drafted 2026-11-23. Status: **deferred by the owner on 2026-11-23. Not approved for
-implementation, nothing started.**
+**Superseded on 2026-12-29.** The [shared codec](../../mc/common/codec/README.md)
+loads the launcher's per-platform runtime JAR in a private class loader. All client
+Core versions share that file via `-Drdi.zstd.path`. The launcher preserves bundled
+Mod dependencies. It only restores originals left by interrupted legacy sessions.
+
+## Historical proposal from 2026-11-23
 
 Owner decisions, 2026-11-23:
 

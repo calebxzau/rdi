@@ -68,8 +68,7 @@ fn mr(slug: &str, n: u8, side: Side) -> Mod {
 }
 
 fn check_v1_zstd_jni(original: &[u8]) -> anyhow::Result<()> {
-    use super::{tester, testrun};
-    use crate::play::runtime::{GameRuntime, Selection};
+    use super::testrun;
     use std::fs;
 
     let root = TestDir::new("v1-join-jarjar");
@@ -89,17 +88,7 @@ fn check_v1_zstd_jni(original: &[u8]) -> anyhow::Result<()> {
     testrun::prepare_server_content(&server, &source, &mods)?;
     testrun::prepare_client_content(&client, &source, &mods, "V201")?;
     let jar = client.join("mods").join(&name);
-    let cancel = crate::tasks::Cancellation::default();
-    let mut runtime = GameRuntime { zstd: vec![], media_native: Default::default(), media_platform: String::new() };
-    let forge = Selection::for_room("1.20.1", "forge");
-    let prepare = |runtime: &GameRuntime, selection| tester::prepare_test_mods(runtime, selection, &client, &cancel, &|_| {});
-    assert_eq!(prepare(&runtime, forge)?, 0);
-    runtime.zstd.push("zstd-jni.jar".into());
-    assert_eq!(prepare(&runtime, Selection::for_room("1.20.1", "Fabric"))?, 0);
     assert_eq!(fs::read(&jar)?, original);
-    assert_eq!(prepare(&runtime, forge)?, 1);
-    assert_ne!(fs::read(&jar)?, original);
-    assert_eq!(prepare(&runtime, forge)?, 0);
     assert_eq!(fs::read(client.join(testrun::MOD_SOURCES).join(&name))?, original);
     assert_eq!(fs::read(server.join("mods").join(&name))?, original);
     assert_eq!(fs::read(&cache)?, original);
@@ -107,7 +96,7 @@ fn check_v1_zstd_jni(original: &[u8]) -> anyhow::Result<()> {
 }
 
 #[test]
-fn v1_zstd_jni_only_changes_the_forge_test_client() -> anyhow::Result<()> {
+fn v1_zstd_jni_is_preserved_in_client_and_server_test_copies() -> anyhow::Result<()> {
     check_v1_zstd_jni(&crate::zstd_jni::test_jar()?)
 }
 

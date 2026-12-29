@@ -32,7 +32,7 @@ pub struct Account {
     pub user_type: String,
 }
 
-/// Inputs of `launchInternal` for a pack started without the RDI core.
+/// Inputs of `launchInternal`.
 pub struct Request<'a> {
     pub mc_version: &'a str,
     pub version_id: &'a str,
@@ -60,8 +60,8 @@ pub struct Request<'a> {
 pub struct RdiRuntime<'a> {
     /// `forge`, `neoforge` or `Fabric`, as `ModLoader.name`.
     pub loader: &'a str,
-    /// Extra JVM libraries such as zstd-jni.
-    pub classpath: &'a [PathBuf],
+    /// Only launches with Core use the private zstd-jni loader.
+    pub zstd_path: Option<&'a Path>,
     /// Absolute path of the shared native library, absent for GTNH.
     pub media_natives: Option<&'a Path>,
 }
@@ -168,6 +168,34 @@ pub(crate) fn shenandoah_probe_args() -> Vec<String> {
     args
 }
 
+fn enable_native_access(jvm: &mut Vec<String>) -> Result<()> {
+    const FLAG: &str = "--enable-native-access";
+    let mut modules = Vec::new();
+    let mut args = std::mem::take(jvm).into_iter();
+    while let Some(arg) = args.next() {
+        let value = if arg == FLAG {
+            Some(args.next().context("缺少--enable-native-access模块列表")?)
+        } else {
+            arg.strip_prefix("--enable-native-access=").map(str::to_owned)
+        };
+        if let Some(value) = value {
+            for name in value.split(',') {
+                ensure!(!name.is_empty() && !name.starts_with('-'), "无效的--enable-native-access模块: {name}");
+                if !modules.iter().any(|m| m == name) {
+                    modules.push(name.to_owned());
+                }
+            }
+        } else {
+            jvm.push(arg);
+        }
+    }
+    if !modules.iter().any(|m| m == "ALL-UNNAMED") {
+        modules.push("ALL-UNNAMED".into());
+    }
+    jvm.push(format!("{FLAG}={}", modules.join(",")));
+    Ok(())
+}
+
 /// Builds the full command, `java` first. Pure apart from reading which files exist.
 pub fn command(request: &Request, env: &Environment) -> Result<Vec<String>> {
     let host = env.host;
@@ -211,12 +239,6 @@ pub fn command(request: &Request, env: &Environment) -> Result<Vec<String>> {
     resolved_jvm.extend(loader.jvm_arguments(host));
 
     let mut classpath_entries: Vec<String> = vec![];
-    for entry in request.rdi.iter().flat_map(|r| r.classpath) {
-        let entry = text(entry);
-        if !classpath_entries.contains(&entry) {
-            classpath_entries.push(entry);
-        }
-    }
     if let Some(root) = request.gtnh_root {
         for entry in gtnh::classpath(root, &dirs.libraries, &dirs.versions, host)? {
             if !classpath_entries.contains(&entry) {
@@ -318,6 +340,17 @@ pub fn command(request: &Request, env: &Environment) -> Result<Vec<String>> {
         jvm.extend(gtnh::jvm_args(root)?.iter().map(|raw| tokens(raw, request.version_id)));
     }
     jvm.extend(request.extra_jvm_args.iter().cloned());
+    if let Some(rdi) = &request.rdi {
+        jvm.retain(|a| a != "-Drdi.zstd.path" && !a.starts_with("-Drdi.zstd.path="));
+        if let Some(path) = rdi.zstd_path {
+            ensure!(path.is_absolute(), "zstd-jni需要绝对路径");
+            let path = path.to_str().context("zstd-jni路径无法传给Java")?;
+            if major.is_some_and(|version| version >= 17) {
+                enable_native_access(&mut jvm)?;
+            }
+            jvm.push(format!("-Drdi.zstd.path={path}"));
+        }
+    }
     jvm.push(JAVA4SHELL_MITIGATION.into());
     let main_class = loader.main_class.clone().context("缺少启动主类")?;
     let mut command = vec![java];

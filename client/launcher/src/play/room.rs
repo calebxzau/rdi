@@ -238,6 +238,19 @@ pub(crate) fn marking_play_identity(uid: uuid::Uuid, account_name: &str, overrid
     }
 }
 
+/// A legacy launcher may have exited while a temporary Mod copy was in use.
+/// Restore before admission so the mutation lease also protects offline verification and sync.
+async fn recover_legacy_mods(deps: &RoomDeps, version_id: &str, game: &Path) -> Result<()> {
+    let (sessions, version_id, game) = (deps.play.sessions.clone(), version_id.to_owned(), game.to_owned());
+    tokio::task::spawn_blocking(move || {
+        if crate::zstd_jni::pending(&game)? {
+            let _lease = sessions.reserve_pack_mutation(&[&version_id], super::MutationKind::Repair)?;
+            crate::zstd_jni::recover(&game)?;
+        }
+        Ok(())
+    }).await?
+}
+
 /// Kotlin `markingLaunch` after its checks: `startPlay(startHost = false)` and `startSession`
 /// with the overrides. The host is not started and no play is counted. The pack must be installed.
 pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Admitted> {
@@ -247,6 +260,7 @@ pub async fn start_marking(deps: &RoomDeps, request: MarkingStart) -> Result<Adm
     let server = deps.install.server.base();
     let play_arg = play_arg(&server, "127.0.0.1:55667", &pack.detail.name, pack.detail.port, &uuid, &name);
     let title = format!("标记要保留的区块 {}", pack.detail.name);
+    recover_legacy_mods(deps, &pack.version_id, &pack.version_dir).await?;
     let Some(session) = deps.play.sessions.admit_room(&title, &pack.version_id, request.allow_duplicate)? else {
         return Ok(Admitted::Duplicate);
     };
@@ -336,6 +350,7 @@ pub(crate) async fn start_checked(deps: &RoomDeps, request: RoomStart, pack: Hos
         expected.check(&deps.install.tasks, &pack_id, &version_name)?;
     }
     let title = format!("游玩 {}", detail.name);
+    recover_legacy_mods(deps, &version_id, &version_dir).await?;
     let Some(session) = deps.play.sessions.admit_room(&title, &version_id, request.allow_duplicate)? else {
         return Ok(RoomOutcome::Admitted(Admitted::Duplicate));
     };
@@ -673,13 +688,15 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     };
     let uuid = deps.install.server.account_uuid()?.to_string();
     let play_arg = play_arg(&server.base(), "127.0.0.1:55667", "test", 55555, &uuid, &deps.account_name);
+    let version_dir = deps.install.versions.join(&request.version_id);
+    recover_legacy_mods(deps, &request.version_id, &version_dir).await?;
     let active = if manifest.is_none() && kotlin_migration::supported(mc_version, loader) {
         let path = format!("/modpack/{pack_id}/version/{}", crate::pack_install::encode_segment(&version_name));
         match server.get::<Version>(&path).await {
             Ok(version) => {
                 ensure!(version.name == version_name, "整合包版本与请求不匹配");
                 if capabilities::for_pack(&pack).join {
-                    let root = deps.install.versions.join(&request.version_id);
+                    let root = version_dir.clone();
                     let source = crate::pack_install::dm_cache::source(&server)?;
                     let (p, v) = (pack.clone(), version_name.clone());
                     let mods = version.mods.clone();
@@ -693,17 +710,11 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
             Err(error) if capabilities::for_pack(&pack).join && crate::pack_install::dm_cache::unavailable(&error) => {
                 use crate::pack_install::dm_cache;
                 let versions = deps.install.versions.clone();
-                let root = versions.join(&request.version_id);
+                let root = version_dir.clone();
                 let source = dm_cache::source(&server)?;
                 let (id, version) = (pack_id.clone(), version_name.clone());
-                let sessions = deps.play.sessions.clone();
-                let version_id = request.version_id.clone();
                 let cached = tokio::task::spawn_blocking(move || -> Result<_> {
                     let (_, installed) = dm_cache::lookup(&versions, &source, &id, &version)?;
-                    if crate::zstd_jni::pending(&root)? {
-                        let _lease = sessions.reserve_pack_mutation(&[&version_id], super::MutationKind::Repair)?;
-                        crate::zstd_jni::recover(&root)?;
-                    }
                     dm_cache::verify_mods(&root, &installed)?;
                     Ok(installed.launch_mods)
                 }).await?;
@@ -732,7 +743,7 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     };
     let pending = PendingStart::new(&deps.play.sessions, &session);
     if let Some(m) = manifest {
-        let current = install::installed(&deps.install.versions.join(&request.version_id))?.context("请先安装整合包")?;
+        let current = install::installed(&version_dir)?.context("请先安装整合包")?;
         ensure!(current.revision == m.revision && current.content == m.content, "整合包修订已变化，请重新启动");
     }
     let relaunch = match dm_host.as_ref() {
@@ -742,7 +753,7 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
     deps.play.sessions.set_relaunch(&session, relaunch);
     let prepared = Prepared {
         pinned: manifest.map(|m| m.revision),
-        version_dir: deps.install.versions.join(&request.version_id),
+        version_dir,
         pack,
         room: None,
         dm_host,
@@ -1009,8 +1020,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         return Ok(());
     }
 
-    let selection = crate::play::runtime::Selection::for_room(p.mc_version, p.loader);
-    let natives = if selection.media {
+    let natives = if crate::play::runtime::uses_media(p.mc_version) {
         let (rt, tools) = (runtime.clone(), deps.tools.clone());
         Some(tokio::task::spawn_blocking(move || rt.prepare_media_natives(&tools)).await?.map_err(|e| {
             tracing::error!(error = %format!("{e:#}"), "Minecraft媒体模块不可用");
@@ -1031,7 +1041,6 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
         },
     };
     let java = jdk.java().to_string_lossy().into_owned();
-    let classpath = runtime.classpath_for(selection);
     let free = super::free_memory_mb;
     let command = mc_launch::command(
         &mc_launch::Request {
@@ -1046,7 +1055,7 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
             max_memory_override: snapshot.max_memory_mb,
             extra_jvm_args: &jvm,
             extra_game_args: &p.overrides.extra_game_args,
-            rdi: Some(mc_launch::RdiRuntime { loader: p.loader, classpath: &classpath, media_natives: natives.as_deref() }),
+            rdi: Some(mc_launch::RdiRuntime { loader: p.loader, zstd_path: Some(runtime.zstd_for_core()?), media_natives: natives.as_deref() }),
             gtnh_root: launch.gtnh_root.as_deref(),
         },
         &mc_launch::Environment {
@@ -1066,59 +1075,13 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(identity) = dm_identity {
         sessions.bind_dm(session, identity)?;
     }
-    let deduplicate = runtime.deduplicate_zstd(selection);
-    ensure!(p.pinned.is_none() || deduplicate, "V2缺少zstd-jni游戏运行库");
-    if deduplicate {
-        prepare_zstd_mods(sessions, session, &p.version_dir, &cancel).await?;
-    }
     let room_port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
     super::spawn_and_watch(sessions, session, &command, &p.version_dir, &p.version_id, room_port, ipc)
-}
-
-async fn prepare_zstd_mods(sessions: &super::Sessions, session: &str, game: &Path, cancel: &crate::tasks::Cancellation) -> Result<()> {
-    let (dir, lines, id, check) = (game.to_owned(), sessions.clone(), session.to_owned(), cancel.clone());
-    let run = tokio::task::spawn_blocking(move || {
-        crate::zstd_jni::Run::start(&dir, &check, &|line| lines.append(&id, format!("[RDI] {line}")))
-    }).await??;
-    let mut inner = sessions.0.lock().unwrap();
-    let state = inner.list.iter_mut().find(|s| s.id == session && s.preparing && !s.stop_requested).context("启动已取消")?;
-    state.zstd_run = Some(run);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn zstd_jni_is_restored_only_after_the_last_session_exits() -> Result<()> {
-        use crate::{tasks::Cancellation, test_dir::TestDir, zstd_jni};
-        use std::fs;
-        let game = TestDir::new("v2-jni-multi");
-        fs::create_dir_all(game.join("mods"))?;
-        let cache = game.join("cached");
-        let path = game.join("mods/world.jar");
-        let original = zstd_jni::test_jar()?;
-        fs::write(&cache, &original)?;
-        fs::hard_link(&cache, &path)?;
-        let sessions = super::super::Sessions::default();
-        let solo = sessions.admit_room("singleplayer", "v2-test", false)?.unwrap();
-        let dm = sessions.admit_room("dm", "v2-test", true)?.unwrap();
-        let cancel = Cancellation::default();
-        prepare_zstd_mods(&sessions, &solo, &game, &cancel).await?;
-        let stripped = fs::read(&path)?;
-        assert_ne!(stripped, original);
-        assert_eq!(fs::read(&cache)?, original);
-        prepare_zstd_mods(&sessions, &dm, &game, &cancel).await?;
-        sessions.mark_exited(&solo, None);
-        assert!(zstd_jni::recover(&game).is_err());
-        assert_eq!(fs::read(&path)?, stripped);
-        sessions.mark_exited(&dm, Some("启动失败".into()));
-        assert_eq!(fs::read(&path)?, original);
-        assert_eq!(fs::read(cache)?, original);
-        assert!(!zstd_jni::pending(&game)?);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn dropped_room_start_releases_preparation_before_spawn() {
