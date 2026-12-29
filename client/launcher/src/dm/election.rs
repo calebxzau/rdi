@@ -188,7 +188,7 @@ impl Election {
                 let builder = self
                     .identity
                     .server
-                    .http
+                    .clients.api()
                     .request(method.clone(), url)
                     .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
                     .header(header::ACCEPT_ENCODING, "identity");
@@ -217,7 +217,7 @@ impl Election {
                 };
                 check()?;
                 self.route
-                    .finish_write(target, builder.send().await.map_err(Into::into))
+                    .finish_write(target, crate::http::send_dm(builder).await.map_err(Into::into))
                     .await?
             };
             if response.status() == StatusCode::UNAUTHORIZED {

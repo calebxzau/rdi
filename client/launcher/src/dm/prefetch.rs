@@ -51,7 +51,7 @@ impl Identity {
             "访客预下载与启动器托管不能同时启用"
         );
         ensure!(!self.production, "DM本机实例不能使用正式线路");
-        transport::configure(self)?;
+        Route::new(self)?;
         self.managed_root = Some(game.canonicalize()?);
         self.managed = true;
         Ok(())
@@ -73,7 +73,7 @@ impl Identity {
         }
         ensure!(!self.managed, "启动器托管与访客预下载不能同时启用");
         ensure!(!self.production, "DM本机实例不能使用正式线路");
-        transport::configure(self)?;
+        Route::new(self)?;
         self.prefetch_host = Some(host);
         Ok(())
     }
@@ -85,12 +85,8 @@ impl Identity {
                 && (self.managed || (cfg!(test) && !self.production)),
             "当前实例未启用启动器接管"
         );
-        if self.production {
-            transport::origin(self)?;
-            Ok(())
-        } else {
-            transport::configure(self)
-        }
+        Route::new(self)?;
+        Ok(())
     }
 }
 
@@ -223,7 +219,7 @@ impl Transport for Download {
                     .read(&path, &current, |url| {
                         self.identity
                             .server
-                            .http
+                            .clients.api()
                             .post(url)
                             .bearer_auth(&ticket)
                             .header(header::CONTENT_TYPE, "application/octet-stream")

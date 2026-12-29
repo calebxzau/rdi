@@ -239,22 +239,13 @@ impl Release {
     }
     pub(super) async fn download(&self, url: reqwest::Url) -> Result<Vec<u8>, Error> {
         let platform = self.platform;
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 || !approved(platform, attempt.url()) {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        });
-        let http =
-            crate::api::server::http_client_with_redirects(&crate::paths::data_dir(), policy)
-                .map_err(|_| network())?;
-        let mut response = http
-            .get(url)
-            .header("Accept-Encoding", "identity")
-            .send()
-            .await
-            .map_err(http_error)?;
+        let http = crate::http::launcher().map_err(|_| network())?.public();
+        let mut response = crate::http::send_filtered(
+            http.get(url).header("Accept-Encoding", "identity"),
+            move |next, hops| hops < 5 && approved(platform, next),
+        )
+        .await
+        .map_err(http_error)?;
         match response.status().as_u16() {
             200 => {}
             429 => {

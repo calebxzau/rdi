@@ -323,7 +323,7 @@ impl HttpPublishApi {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow::Error::new(Transport("无法连接服务器 请检查网络连接".into()))
         };
-        let response = self.server.http.execute(request).await.map_err(unreachable)?;
+        let response = self.server.clients.api().execute(request).await.map_err(unreachable)?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             self.server.renew_after_401(&jwt).await?;

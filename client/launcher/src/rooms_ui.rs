@@ -154,7 +154,7 @@ fn message(error: &anyhow::Error) -> String {
 pub(crate) async fn player(api: &Client, uid: &str) -> Result<(String, image::RgbaImage)> {
     let info: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
     let head = match info.cloth.and_then(|c| c.skin).filter(|s| !s.trim().is_empty()) {
-        Some(url) => images::head(&images::download_image(&api.http, &url).await?.to_rgba8())?,
+        Some(url) => images::head(&images::download_image(&api.public_http(), &url).await?.to_rgba8())?,
         None => images::steve()?,
     };
     Ok((info.name, head))
@@ -163,7 +163,7 @@ pub(crate) async fn player(api: &Client, uid: &str) -> Result<(String, image::Rg
 /// A room member for the 3D card: name, head and the whole player; Steve without a skin.
 async fn member(api: &Client, uid: &str) -> Result<(String, image::RgbaImage, Appearance)> {
     let info: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
-    let appearance = images::background_appearance(&api.http, info.cloth).await?;
+    let appearance = images::background_appearance(&api.public_http(), info.cloth).await?;
     let head = images::head(&appearance.skin.pixels)?;
     Ok((info.name, head, appearance))
 }
@@ -693,7 +693,7 @@ impl RoomsUi {
             let (epoch, tx) = (self.detail_epoch, self.tx.clone());
             let size = (36.0 * ui.window().scale_factor()).ceil().max(1.0) as u32;
             self.runtime.spawn(async move {
-                match images::icon(&api.http, &icon, size).await {
+                match images::icon(&api.public_http(), &icon, size).await {
                     Ok(icon) => { let _ = tx.send(Reply::PackIcon(epoch, icon)); }
                     Err(error) => tracing::warn!(%error, "DM房间整合包图标加载失败"),
                 }
@@ -743,7 +743,7 @@ impl RoomsUi {
                 is_slim: Some(member.is_slim),
             };
             let result = async {
-                let appearance = images::background_appearance(&api.http, Some(cloth)).await?;
+                let appearance = images::background_appearance(&api.public_http(), Some(cloth)).await?;
                 let head = images::head(&appearance.skin.pixels)?;
                 let _ = tx.send(Reply::Figure(key.clone(), appearance));
                 Ok((member.name, head))
@@ -823,7 +823,7 @@ impl RoomsUi {
             let (epoch, tx) = (self.detail_epoch, self.tx.clone());
             let size = (36.0 * ui.window().scale_factor()).ceil().max(1.0) as u32;
             self.runtime.spawn(async move {
-                match images::icon(&api.http, url.trim(), size).await {
+                match images::icon(&api.public_http(), url.trim(), size).await {
                     Ok(icon) => {
                         let _ = tx.send(Reply::PackIcon(epoch, icon));
                     }

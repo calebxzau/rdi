@@ -188,7 +188,7 @@ impl Client {
         let (direct, selected) = self.dm_endpoints().await?;
         let base = selected.as_deref().unwrap_or(&direct);
         let build = |base: &str, ticket: &str| {
-            let request = self.http.request(method.clone(), format!("{base}{path}")).timeout(Duration::from_secs(10));
+            let request = server.clients.api().request(method.clone(), format!("{base}{path}")).timeout(Duration::from_secs(10));
             let request = if let Some(body) = &body { request.json(body) } else { request };
             request.bearer_auth(ticket)
         };
@@ -222,7 +222,7 @@ impl Client {
         loop {
             let ticket = self.dm_tickets.api(self.server()).await?;
             let (used, response) = send(self.server(), &method, base, &direct, |base| {
-                let request = self.http.request(method.clone(), format!("{base}{path}"))
+                let request = self.server().clients.api().request(method.clone(), format!("{base}{path}"))
                     .timeout(Duration::from_secs(180)).bearer_auth(&ticket);
                 match data {
                     None => request,
@@ -377,8 +377,7 @@ async fn send<'a>(
         .flatten();
     loop {
         let used = if attempt.is_some() { base } else { direct };
-        let (http, request) = build(used).build_split();
-        let response = match http.execute(request?).await {
+        let response = match crate::http::send_dm(build(used)).await {
             Ok(response) => response,
             Err(error) => {
                 if error.is_builder() {
@@ -528,7 +527,7 @@ mod tests {
         let (direct, request) = mock("200 OK", None, "{}", None).await;
         let origin = direct.base();
         let (used, mut response) = send(&direct, &Method::PATCH, &master, &origin, |base| {
-            direct.http.patch(format!("{base}/hosts/1")).body("payload")
+            direct.clients.api().patch(format!("{base}/hosts/1")).body("payload")
         }).await.unwrap();
         assert_eq!(used, origin);
         assert_eq!(response.chunk().await.unwrap().unwrap(), &b"{}"[..]);
@@ -560,7 +559,7 @@ mod tests {
                 socket.write_all(reply.as_bytes()).await.unwrap();
             });
             let result = send(&direct, &Method::POST, &master, &origin, |base| {
-                direct.http.post(format!("{base}/hosts")).body("payload")
+                direct.clients.api().post(format!("{base}/hosts")).body("payload")
             }).await;
             first.await.unwrap();
             if reply.is_empty() {
@@ -585,7 +584,7 @@ mod tests {
         let now = Instant::now();
         routes.attempt(master, false, now).unwrap().failed(now - Duration::from_secs(5 * 60));
         let result = send(&direct, &Method::GET, master, &origin, |base| {
-            direct.http.get(format!("{base}/hosts")).header("invalid header", "value")
+            direct.clients.api().get(format!("{base}/hosts")).header("invalid header", "value")
         }).await;
         assert!(result.is_err());
         assert!(routes.attempt(master, true, now).is_some());
@@ -615,7 +614,7 @@ mod tests {
         });
         let method = Method::GET;
         let read = || send(&direct, &method, &master, &origin, |base| {
-            direct.http.get(format!("{base}/modpacks/pack/blobs/hash"))
+            direct.clients.api().get(format!("{base}/modpacks/pack/blobs/hash"))
         });
         let (_, mut stale) = read().await.unwrap();
         let routes = &direct.dm_routes;
@@ -640,7 +639,7 @@ mod tests {
         let (direct, second) = mock("200 OK", Some("application/octet-stream"), "<html>legitimate file", None).await;
         let (master, origin) = (accelerated.base(), direct.base());
         let (used, mut response) = send(&accelerated, &Method::GET, &master, &origin, |base| {
-            accelerated.http.get(format!("{base}/modpacks/pack/blobs/hash"))
+            accelerated.clients.api().get(format!("{base}/modpacks/pack/blobs/hash"))
         }).await.unwrap();
         assert_eq!(used, origin);
         assert!(first.await.unwrap().starts_with("GET /modpacks/pack/blobs/hash "));
@@ -658,7 +657,7 @@ mod tests {
         let (direct, second) = mock("200 OK", None, "", None).await;
         let (master, origin) = (accelerated.base(), direct.base());
         let result = send(&accelerated, &Method::PUT, &master, &origin, |base| {
-            accelerated.http.put(format!("{base}/modpacks/pack"))
+            accelerated.clients.api().put(format!("{base}/modpacks/pack"))
         }).await;
         assert!(result.is_err());
         assert!(first.await.unwrap().starts_with("PUT /modpacks/pack "));
@@ -673,7 +672,7 @@ mod tests {
             let (direct, second) = mock("200 OK", None, "", None).await;
             let (accelerated_base, direct_base) = (accelerated.base(), direct.base());
             let result = send(&accelerated, &method, &accelerated_base, &direct_base, |base| {
-                accelerated.http.request(method.clone(), format!("{base}/hosts"))
+                accelerated.clients.api().request(method.clone(), format!("{base}/hosts"))
             }).await;
             assert!(first.await.unwrap().starts_with(&format!("{method} /hosts HTTP/")));
             if method == Method::GET {

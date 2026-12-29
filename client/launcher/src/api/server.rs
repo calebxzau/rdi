@@ -2,14 +2,14 @@
 mod auth;
 pub(crate) use auth::INVALID_PASSWORD;
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Response};
-use serde::{Deserialize, de::DeserializeOwned};
+use reqwest::Response;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct ServerApi {
-    pub http: Client,
+    pub(crate) clients: crate::http::Clients,
     primary: String,
     base: Base,
     auth: std::sync::Arc<auth::Auth>,
@@ -49,100 +49,6 @@ impl Session {
         self.account["_id"].as_str().context("服务器数据格式不兼容")
     }
 }
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ProxyConfig {
-    enabled: bool,
-    system_proxy: bool,
-    host: String,
-    port: i64,
-    usr: String,
-    pwd: String,
-}
-#[derive(Default, Deserialize)]
-struct Config {
-    #[serde(rename = "proxyConfig")]
-    proxy: Option<ProxyConfig>,
-}
-#[derive(PartialEq, Eq)]
-pub enum ProxyPolicy {
-    None,
-    System,
-    Custom,
-}
-pub fn proxy_policy(config: Option<&ProxyConfig>) -> ProxyPolicy {
-    match config {
-        // A missing section (including legacy proxyConfig = null) follows the OS.
-        None => ProxyPolicy::System,
-        Some(c) if c.enabled && c.system_proxy => ProxyPolicy::System,
-        Some(c) if c.enabled && !c.host.trim().is_empty() && c.port > 0 => ProxyPolicy::Custom,
-        _ => ProxyPolicy::None,
-    }
-}
-/// Kotlin's TOML encoder writes absent optional values as a bare `null`, which is not valid TOML.
-/// A missing key means the same thing here, so those lines are dropped before parsing.
-fn parse_config(text: &str) -> std::result::Result<Config, toml::de::Error> {
-    let text = text
-        .lines()
-        .filter(|line| {
-            !line
-                .split_once('=')
-                .is_some_and(|(_, value)| value.trim() == "null")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    toml::from_str(&text)
-}
-fn client(config: Option<&ProxyConfig>, redirect: reqwest::redirect::Policy) -> Result<Client> {
-    let mut builder = Client::builder()
-        .redirect(redirect)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .user_agent(concat!("rdi-launcher/", env!("RDI_APP_VERSION")));
-    match proxy_policy(config) {
-        ProxyPolicy::None => builder = builder.no_proxy(),
-        ProxyPolicy::System => {}
-        ProxyPolicy::Custom => {
-            let c = config.context("代理设置缺失")?;
-            let host = c.host.trim();
-            let host = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host.into()
-            };
-            let mut proxy = reqwest::Proxy::all(format!("http://{host}:{}", c.port))
-                .map_err(|_| anyhow::anyhow!("代理设置无效"))?;
-            if !c.usr.trim().is_empty() {
-                proxy = proxy.basic_auth(&c.usr, &c.pwd);
-            }
-            builder = builder.no_proxy().proxy(proxy);
-        }
-    }
-    builder
-        .build()
-        .map_err(|_| anyhow::anyhow!("创建服务器连接失败"))
-}
-/// Shares the launcher's proxy policy without constructing an account or a Master client.
-pub(crate) fn http_client(directory: &Path) -> Result<Client> {
-    http_client_with_redirects(directory, reqwest::redirect::Policy::default())
-}
-pub(crate) fn http_client_with_redirects(directory: &Path, redirect: reqwest::redirect::Policy) -> Result<Client> {
-    let config = match std::fs::read_to_string(directory.join("config.toml")) {
-        Ok(text) => match parse_config(&text) {
-            Ok(config) => config,
-            Err(_) => {
-                tracing::warn!("config.toml格式无效，禁用代理");
-                Config { proxy: Some(ProxyConfig::default()) }
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(error) => {
-            tracing::warn!(%error, "读取config.toml失败，禁用代理");
-            Config { proxy: Some(ProxyConfig::default()) }
-        }
-    };
-    client(config.proxy.as_ref(), redirect)
-}
 const PRIMARY: &str = "https://rdi.calebxzhou.cn:65331";
 const DM_PRIMARY: &str = "https://rdi.calebxzhou.cn:15566";
 
@@ -162,9 +68,14 @@ fn direct_origin(value: &str) -> Result<String> {
 
 impl ServerApi {
     pub fn new(base: String) -> Result<Self> {
-        Self::from_dir(base, &crate::paths::data_dir())
+        Self::with_clients(base, crate::http::launcher()?)
     }
-    pub fn from_dir(base: String, directory: &Path) -> Result<Self> {
+    #[cfg(test)]
+    pub fn from_dir(base: String, directory: &std::path::Path) -> Result<Self> {
+        Self::with_clients(base, crate::http::Clients::from_dir(directory)?)
+    }
+
+    fn with_clients(base: String, clients: crate::http::Clients) -> Result<Self> {
         let primary = direct_origin(&base)?;
         let dm_origin = match std::env::var("RDI_DM_SERVER") {
             Ok(value) => direct_origin(&value)?,
@@ -177,7 +88,7 @@ impl ServerApi {
             Err(_) => bail!("RDI_DM_SERVER格式错误"),
         };
         Ok(Self {
-            http: http_client_with_redirects(directory, reqwest::redirect::Policy::none())?,
+            clients,
             primary: primary.clone(),
             base: primary.into(),
             auth: Default::default(),
@@ -207,9 +118,9 @@ impl ServerApi {
     pub fn with_token(base: &str, jwt: &str) -> Self {
         let mut url = reqwest::Url::parse(base).unwrap();
         url.set_port(Some(15566)).unwrap();
+        // Local test servers must be independent of the machine's proxy settings.
         let mut server = Self {
-            // Local test servers must be independent of the machine's proxy settings.
-            http: client(Some(&ProxyConfig::default()), reqwest::redirect::Policy::none()).unwrap(),
+            clients: crate::http::Clients::direct(),
             primary: base.trim_end_matches('/').to_owned(),
             base: base.to_owned().into(),
             auth: Default::default(),
@@ -278,7 +189,7 @@ impl ServerApi {
     }
 
     pub fn api_request(&self, method: reqwest::Method, path: &str, json: Option<String>) -> reqwest::RequestBuilder {
-        let request = self.http.request(method, self.api_url(path));
+        let request = self.clients.api().request(method, self.api_url(path));
         match json {
             Some(body) => request.header(reqwest::header::CONTENT_TYPE, "application/json").body(body),
             None => request,
@@ -286,7 +197,7 @@ impl ServerApi {
     }
 
     pub fn file_part(&self, path: &str, bytes: Vec<u8>, sha1: String) -> reqwest::RequestBuilder {
-        self.http.put(self.file_url(path))
+        self.clients.api().put(self.file_url(path))
             .header("X-Part-SHA1", sha1)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(bytes)
@@ -336,7 +247,7 @@ impl ServerApi {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let request = self.http.get(self.api_url(path)).query(query);
+        let request = self.clients.api().get(self.api_url(path)).query(query);
         let envelope = self.send(request, path, true, true).await?;
         let data = match envelope.get("data").filter(|v| !v.is_null()) {
             Some(data) => data.clone(),
@@ -384,7 +295,7 @@ impl ServerApi {
         body: Option<&Value>,
         authenticated: bool,
     ) -> Result<T> {
-        let mut request = self.http.request(method, self.api_url(path));
+        let mut request = self.clients.api().request(method, self.api_url(path));
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -554,6 +465,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn mod_download_follows_cross_origin_cdn_redirect_without_login_token() -> Result<()> {
+        use crate::{download::{Downloader, Source}, test_dir::TestDir};
+
+        let (cdn, received) = mock("200 OK", Some("application/java-archive"), "jar", None).await;
+        let location = format!("Location: {}/files/mod.jar\r\n", cdn.base());
+        let (server, initial) = mock_with_headers("302 Found", None, "", None, &location).await;
+        let source = Source { url: server.file_url("/edge/mod.jar"), ..Default::default() };
+        let session = Session { account: json!({"_id": "test", "uuid": server.account_uuid()?}) };
+        let api = crate::api::Client::connect(server, session).await?;
+        let downloader = Downloader { http: api.public_http() };
+        let dir = TestDir::new("mod-redirect");
+        let path = dir.join("mod.jar");
+        downloader.download(&[source], &path, Some(3), &Default::default(), &|_| Ok(()), &|_| {}).await?;
+        assert_eq!(std::fs::read(path)?, b"jar");
+        for (request, path) in [(initial.await?, "/edge/mod.jar"), (received.await?, "/files/mod.jar")] {
+            assert!(request.starts_with(&format!("GET {path} ")));
+            assert!(!request.to_lowercase().contains("authorization:"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn core_manifest_and_anonymous_download_use_primary() -> Result<()> {
         use crate::{content_store::Store, download::Downloader, play::core, test_dir::TestDir};
         let root = TestDir::new("core-routes");
@@ -584,7 +517,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let store = Store { root: root.join("cache"), downloader: Downloader { http: api.http.clone() } };
+        let store = Store { root: root.join("cache"), downloader: Downloader { http: api.clients.public() } };
         let mods = root.join("mods");
         core::prepare(&api, &store, &mods, slug, &Default::default(), &|| false, &|_| {}, &|_| {}).await?;
         files.await?;
@@ -837,7 +770,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
         let mut api = ServerApi::with_token(&base, "fake");
-        api.http = Client::builder().no_proxy().timeout(Duration::from_millis(30)).build().unwrap();
+        api.clients = api.clients.with_api(reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(30)).build().unwrap());
         assert_eq!(
             api.get::<Value>("/x").await.unwrap_err().to_string(),
             "无法连接服务器 请检查网络连接"
@@ -852,19 +785,6 @@ pub(crate) mod tests {
         std::fs::write(&path, "invalid = [").unwrap();
         assert!(ServerApi::from_dir("http://localhost".into(), &dir).is_ok());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid = [");
-    }
-    #[test]
-    fn kotlin_null_values_do_not_invalidate_config() {
-        assert!(
-            parse_config("preferModMirror = true\nproxyConfig = null\nsolidWindow = false")
-                .unwrap()
-                .proxy
-                .is_none()
-        );
-        let quoted = parse_config("[proxyConfig]\nusr = \"null\"\npwd = null").unwrap();
-        let proxy = quoted.proxy.unwrap();
-        assert_eq!(proxy.usr, "null");
-        assert_eq!(proxy.pwd, "");
     }
     #[tokio::test]
     async fn kotlin_written_proxy_config_routes_requests_through_proxy() {
@@ -893,35 +813,10 @@ pub(crate) mod tests {
         });
         // The address never resolves, so only a proxied request can reach the listener.
         let api = ServerApi::from_dir("https://rdi.invalid".into(), &dir).unwrap();
-        let response = api.http.get("http://rdi.invalid/x").send().await.unwrap();
+        let response = api.clients.api().get("http://rdi.invalid/x").send().await.unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert!(task.await.unwrap().starts_with("GET http://rdi.invalid/x "));
     }
-    #[test]
-    fn proxy_policy_all_branches() {
-        assert!(proxy_policy(None) == ProxyPolicy::System);
-        let legacy = parse_config("proxyConfig = null").unwrap();
-        assert!(proxy_policy(legacy.proxy.as_ref()) == ProxyPolicy::System);
-        for (text, expected) in [
-            ("", ProxyPolicy::None),
-            ("enabled = false\nsystemProxy = true", ProxyPolicy::None),
-            ("enabled = true\nsystemProxy = true", ProxyPolicy::System),
-            (
-                "enabled = true\nhost = 'localhost'\nport = 8080\nusr = 'fake'\npwd = 'fake'",
-                ProxyPolicy::Custom,
-            ),
-            ("enabled = true\nhost = ' '\nport = 8080", ProxyPolicy::None),
-            (
-                "enabled = true\nhost = 'localhost'\nport = 0",
-                ProxyPolicy::None,
-            ),
-        ] {
-            let c = toml::from_str::<ProxyConfig>(text).unwrap();
-            assert!(proxy_policy(Some(&c)) == expected);
-            assert!(client(Some(&c), Default::default()).is_ok());
-        }
-    }
-
     // Only the child inherits the fake system proxy. Changing this process's
     // environment could reroute requests made by unrelated parallel tests.
     #[tokio::test]
@@ -935,7 +830,7 @@ pub(crate) mod tests {
                     std::fs::write(&path, text)?;
                 }
                 let api = ServerApi::from_dir(origin.clone(), &dir)?;
-                api.http.get(format!("{origin}/pack.jar")).timeout(Duration::from_secs(5))
+                api.clients.public().get(format!("{origin}/pack.jar")).timeout(Duration::from_secs(5))
                     .send().await?.error_for_status()?;
             }
             return Ok(());

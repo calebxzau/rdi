@@ -167,7 +167,7 @@ impl ClosetUi {
         let (tx, epoch) = (self.tx.clone(), self.epoch);
         self.runtime.spawn(async move {
             let result = async {
-                let http = api.http.clone();
+                let http = api.public_http();
                 let (texture, current) = tokio::try_join!(closet::resolve(&http, closet::LITTLE_SKIN, id), current_clothes(&api))?;
                 let wearing = closet::wearing(&current, &texture);
                 let still = async {
@@ -222,7 +222,8 @@ impl ClosetUi {
         let (tx, epoch) = (self.tx.clone(), self.epoch);
         self.runtime.spawn(async move {
             let result = async {
-                let (current, textures) = tokio::try_join!(current_clothes(&api), closet::mojang_textures(&api.http, None, None, &name))?;
+                let http = api.public_http();
+                let (current, textures) = tokio::try_join!(current_clothes(&api), closet::mojang_textures(&http, None, None, &name))?;
                 let clothes = closet::imported(&current, &name, &textures, skin, cape)?;
                 closet::set_clothes(&api, &clothes).await?;
                 anyhow::Ok(clothes)

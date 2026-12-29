@@ -305,9 +305,9 @@ mod tests {
             tasks: context.tasks.clone(),
             store: crate::content_store::Store {
                 root: dir.join("dlc"),
-                downloader: crate::download::Downloader { http: api.http.clone() },
+                downloader: crate::download::Downloader { http: api.public_http() },
             },
-            catalog: std::sync::Arc::new(crate::catalog::Catalog::new(api.http.clone(), &dir)),
+            catalog: std::sync::Arc::new(crate::catalog::Catalog::new(api.public_http(), &dir)),
             runtime: rt.handle().clone(),
             versions: context.versions.clone(),
             prefer_mirror: false,

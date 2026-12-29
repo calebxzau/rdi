@@ -135,7 +135,7 @@ pub async fn validate(api: &crate::api::Client, draft: &draft::Draft, summary: &
     }
     let checked = async {
         if update.is_none() {
-            draft::icon_is_image(&api.http, &draft.icon_url).await.map_err(|error| format!("验证图标链接失败：{error}"))?;
+            draft::icon_is_image(&api.public_http(), &draft.icon_url).await.map_err(|error| format!("验证图标链接失败：{error}"))?;
         }
         api::preflight(api, draft, &summary.mc_version, &summary.loader, update.map(|t| t.id.as_str()))
             .await

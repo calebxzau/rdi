@@ -38,10 +38,39 @@ fn curseforge_header() -> Result<reqwest::header::HeaderValue> {
     Ok(key)
 }
 
+pub(crate) fn curseforge_api(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.port_or_known_default() == Some(443)
+        && match url.host_str() {
+            Some("api.curseforge.com") => url.path().starts_with("/v1/"),
+            Some("mod.mcimirror.top") => url.path().starts_with("/curseforge/v1/"),
+            _ => false,
+        }
+}
+
+/// UI catalogs outlive settings changes. A single install can keep its original pool.
+#[derive(Clone)]
+pub enum PublicHttp {
+    Shared(crate::http::Clients),
+    Fixed(Client),
+}
+impl From<Client> for PublicHttp {
+    fn from(client: Client) -> Self {
+        Self::Fixed(client)
+    }
+}
+impl PublicHttp {
+    fn client(&self) -> Client {
+        match self {
+            Self::Shared(clients) => clients.public(),
+            Self::Fixed(client) => client.clone(),
+        }
+    }
+}
+
 pub struct HttpTransport {
     /// Only read-only search may parse imperfect file lists from the official API.
     pub(crate) read_only_search: bool,
-    pub http: Client,
+    pub http: PublicHttp,
     pub official: [String; 2],
     pub mirror: String,
     pub prefer_mirror: bool,
@@ -53,10 +82,10 @@ pub struct HttpTransport {
     pub mirror_timeout: Duration,
 }
 impl HttpTransport {
-    pub fn new(http: Client, prefer_mirror: bool) -> Self {
+    pub fn new(http: impl Into<PublicHttp>, prefer_mirror: bool) -> Self {
         Self {
             read_only_search: false,
-            http,
+            http: http.into(),
             official: [
                 "https://api.curseforge.com/v1".into(),
                 "https://api.modrinth.com/v2".into(),
@@ -80,7 +109,7 @@ impl HttpTransport {
         timeout: Option<Duration>,
     ) -> Result<(u16, Option<u64>, Value)> {
         let mut r = self
-            .http
+            .http.client()
             .request(
                 method,
                 format!(
@@ -138,13 +167,9 @@ impl HttpTransport {
     }
     pub fn download_headers(&self, p: Platform, url: &str) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
-        if p == Platform::CurseForge {
-            let url = reqwest::Url::parse(url)?;
-            let host = url.host_str().unwrap_or_default();
-            let mirror = reqwest::Url::parse(&self.mirror)?;
-            if host.ends_with(".forgecdn.net") || Some(host) == mirror.host_str() {
-                headers.insert("x-api-key", curseforge_header()?);
-            }
+        // Public files can redirect to a CDN. reqwest forwards custom headers across origins.
+        if p == Platform::CurseForge && curseforge_api(&reqwest::Url::parse(url)?) {
+            headers.insert("x-api-key", curseforge_header()?);
         }
         Ok(headers)
     }
@@ -405,6 +430,19 @@ mod tests {
     fn curseforge_key_is_valid_and_redacted() -> Result<()> {
         let header = super::curseforge_header()?;
         assert!(!header.is_empty() && header.is_sensitive());
+        Ok(())
+    }
+
+    #[test]
+    fn public_download_redirects_start_without_a_curseforge_key() -> Result<()> {
+        let http = HttpTransport::new(reqwest::Client::new(), false);
+        for host in ["edge.forgecdn.net", "mediafilez.forgecdn.net", "mod.mcimirror.top"] {
+            let url = format!("https://{host}/files/5773/96/mod.jar");
+            assert!(http.download_headers(Platform::CurseForge, &url)?.is_empty());
+        }
+        for url in ["https://api.curseforge.com/v1/mods", "https://mod.mcimirror.top/curseforge/v1/mods"] {
+            assert!(http.download_headers(Platform::CurseForge, url)?["x-api-key"].is_sensitive());
+        }
         Ok(())
     }
 

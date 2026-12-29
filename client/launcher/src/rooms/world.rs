@@ -300,7 +300,7 @@ pub fn run_download(
             let fraction = p.total.filter(|t| *t > 0).map(|t| p.bytes as f32 / t as f32).unwrap_or(0.);
             context.progress("正在下载存档", Some(PACK_SHARE + DOWNLOAD_SHARE * fraction.clamp(0., 1.)));
         };
-        runtime.block_on(Downloader { http: api.http.clone() }.download(&[source], &archive, known, cancel, &validate, &progress))?;
+        runtime.block_on(Downloader { http: api.clients.public() }.download(&[source], &archive, known, cancel, &validate, &progress))?;
         cancel.check()?;
         let start = PACK_SHARE + DOWNLOAD_SHARE;
         context.progress("正在解压存档", Some(start));

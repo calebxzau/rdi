@@ -191,7 +191,7 @@ impl Downloader {
     ) -> Result<LimitedResponse> {
         let _global = TRANSFERS.acquire().await?;
         let _permit = host_limit(&source.url).acquire_owned().await?;
-        let http = source.server.as_ref().map_or(&self.http, |server| &server.http);
+        let http = source.server.as_ref().map_or_else(|| self.http.clone(), |server| server.clients.api());
         let mut request = http
             .request(method, &source.url)
             .headers(source.headers.clone())

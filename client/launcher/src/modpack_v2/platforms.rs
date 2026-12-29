@@ -161,7 +161,7 @@ async fn materialize(
     if items.is_empty() {
         return Ok(());
     }
-    let platforms = Platforms::new(Arc::new(HttpTransport::new(api.http.clone(), false)));
+    let platforms = Platforms::new(Arc::new(HttpTransport::new(api.public_http(), false)));
     let requests = platform_requests(&platforms, &store, items, cancel, batch).await?;
     batch.phase("下载并校验平台文件");
     store
@@ -179,7 +179,7 @@ pub(crate) async fn platform_files(
     let store = Store {
         root: crate::paths::data_dir().join("dlc"),
         downloader: Downloader {
-            http: api.http.clone(),
+            http: api.public_http(),
         },
     };
     materialize(api, store, items, dest, cancel, batch).await
@@ -333,7 +333,7 @@ mod tests {
             serde_json::from_slice(&fs::read(std::env::var("RDI_TEST_V2_ITEMS")?)?)?;
         ensure!(!items.is_empty(), "缺少平台文件");
         let local = TestDir::new("mpv2-live-catalog");
-        let http = crate::api::server::http_client(&local)?;
+        let http = crate::http::Clients::from_dir(&local)?.public();
         let platforms = Platforms::new(Arc::new(HttpTransport::new(http.clone(), false)));
         let store = Store {
             root: local.join("dlc"),
@@ -369,7 +369,7 @@ mod tests {
         let store = Store {
             root: local.join("dlc"),
             downloader: Downloader {
-                http: api.http.clone(),
+                http: api.public_http(),
             },
         };
         let tasks = crate::tasks::Manager::default();

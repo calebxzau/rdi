@@ -70,7 +70,7 @@ pub(super) fn fetch(deps: &Deps, base: &str, batch: &[&FileEntry], tmp: &Path, c
     let data = deps.runtime.block_on(cancellable(cancel, async {
         let mut response = deps
             .server
-            .http
+            .clients.api()
             .post(&url)
             .timeout(std::time::Duration::from_secs(600))
             .headers(deps.server.current_auth_headers(&url).await?)

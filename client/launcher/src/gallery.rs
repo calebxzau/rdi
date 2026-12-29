@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinHandle;
 
@@ -117,7 +117,7 @@ impl Gallery {
             let tx = s.tx.clone();
             s.image_job = Some(s.runtime.spawn(async move {
                 let result = async {
-                    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+                    let http = crate::http::launcher()?.public();
                     let bytes = images::download(&http,"https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.21.1/assets/minecraft/textures/entity/player/wide/steve.png").await?;
                     images::head(&images::decode(&bytes)?.to_rgba8())
                 }.await;

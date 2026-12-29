@@ -185,7 +185,7 @@ pub async fn online_crowd(
             }
         }
     }
-    load_crowd_skins(&api.http, skins, |id, skin| publish(id, Some(skin))).await;
+    load_crowd_skins(&api.public_http(), skins, |id, skin| publish(id, Some(skin))).await;
 }
 
 async fn load_crowd_skins(
@@ -302,7 +302,7 @@ impl HeadCache {
             .clone();
         let head = cell
             .get_or_try_init(|| async {
-                head(&download_image(&api.http, &url).await?.to_rgba8())
+                head(&download_image(&api.public_http(), &url).await?.to_rgba8())
             })
             .await?;
         Ok(head.clone())

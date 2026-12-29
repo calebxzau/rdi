@@ -86,7 +86,7 @@ impl Proof {
             let tx = self.tx.clone();
             self.jobs.push(self.runtime.spawn(async move {
                 let result = async {
-                    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(20)).build()?;
+                    let http = crate::http::launcher()?.public();
                     let url = format!("https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.21.1/assets/minecraft/textures/entity/player/{}/{}.png", if index % 2 == 0 { "wide" } else { "slim" }, if index % 2 == 0 { "steve" } else { "alex" });
                     let bytes = images::download(&http, &url).await?;
                     Ok(image::imageops::resize(&images::head(&images::decode(&bytes)?.to_rgba8())?,60,60,image::imageops::FilterType::Nearest))

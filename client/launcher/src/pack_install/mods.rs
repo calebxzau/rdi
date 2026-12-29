@@ -265,8 +265,7 @@ fn distinct(urls: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// Header rules for the source list: the RDI copy gets the login token, every other URL the
-/// CurseForge key rule (`CurseForgeService.downloadHeadersFor`).
+/// Only RDI gets the login token. Public file URLs may redirect to another CDN.
 pub trait SourceHeaders {
     fn rdi_mod_url(&self, file_name: &str) -> String;
     fn rdi_headers(&self, url: &str) -> Result<HeaderMap>;
@@ -344,10 +343,7 @@ mod tests {
         }
         fn curse_forge_headers(&self, url: &str) -> Result<HeaderMap> {
             let mut h = HeaderMap::new();
-            let host = reqwest::Url::parse(url)?.host_str().unwrap_or("").to_owned();
-            if url.starts_with("https://")
-                && (host == "mod.mcimirror.top" || host.ends_with(".forgecdn.net"))
-            {
+            if crate::catalog::transport::curseforge_api(&reqwest::Url::parse(url)?) {
                 h.insert("x-api-key", "k".parse()?);
             }
             Ok(h)
@@ -431,17 +427,17 @@ mod tests {
             urls(true),
             [
                 (rdi.clone(), vec!["authorization".to_string()]),
-                (mirror, vec!["x-api-key".into()]),
-                ("https://edge.forgecdn.net/files/4567/890/a.jar".into(), vec!["x-api-key".into()]),
-                (real.into(), vec!["x-api-key".into()]),
+                (mirror, vec![]),
+                ("https://edge.forgecdn.net/files/4567/890/a.jar".into(), vec![]),
+                (real.into(), vec![]),
             ]
         );
         assert_eq!(
             urls(false),
             [
-                ("https://edge.forgecdn.net/files/4567/890/a.jar".into(), vec!["x-api-key".to_string()]),
-                (real.into(), vec!["x-api-key".into()]),
-                (rdi, vec!["authorization".into()]),
+                ("https://edge.forgecdn.net/files/4567/890/a.jar".into(), vec![]),
+                (real.into(), vec![]),
+                (rdi, vec!["authorization".to_string()]),
             ]
         );
         let mr = Mod {
@@ -452,7 +448,7 @@ mod tests {
         };
         let s = sources(&mr, None, true, &Fake).unwrap();
         assert_eq!(s[1].url, "https://mod.mcimirror.top/data/x/a.jar");
-        assert!(s[1].headers.contains_key("x-api-key"), "Kotlin applies the key rule to every host");
+        assert!(s[1].headers.is_empty());
         assert!(s[2].headers.is_empty());
         assert_eq!(mr.digest().unwrap().algorithm, Algorithm::Sha1);
         assert!(m.trusted_curse_forge());

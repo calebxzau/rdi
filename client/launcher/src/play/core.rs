@@ -162,7 +162,7 @@ pub async fn prepare(
     status("检查RDI核心版本...".into());
     let url = server.file_url(&format!("/update/mc/{slug}/manifest"));
     let response = server
-        .http
+        .clients.public()
         .get(&url)
         .timeout(std::time::Duration::from_secs(30))
         .send()

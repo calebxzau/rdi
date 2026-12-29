@@ -173,7 +173,7 @@ impl ServerApi {
     }
 
     async fn authenticate(&self, body: &Value) -> Result<(Session, Token, bool)> {
-        let send = || self.http.post(self.api_url("/player/login")).json(body).send();
+        let send = || self.clients.api().post(self.api_url("/player/login")).json(body).send();
         let mut started = Instant::now();
         let response = match send().await {
             Err(error) if error.is_connect() || error.is_timeout() => {
@@ -463,9 +463,9 @@ mod tests {
     async fn alternate_master_normalizes_the_default_https_port() -> Result<()> {
         let api = ServerApi::with_token(super::super::PRIMARY, "fixture");
         api.switch_base("https://bkrdi.calebxzhou.cn:443");
-        let request = api.authorize(api.http.get(api.api_url("/host/my"))).await?.build()?;
+        let request = api.authorize(api.clients.api().get(api.api_url("/host/my"))).await?.build()?;
         assert!(request.headers().contains_key("Authorization"));
-        assert!(api.authorize(api.http.get("https://bkrdi.calebxzhou.cn:444/host/my")).await.is_err());
+        assert!(api.authorize(api.clients.api().get("https://bkrdi.calebxzhou.cn:444/host/my")).await.is_err());
         Ok(())
     }
 
@@ -506,7 +506,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_and_authenticated_requests_never_follow_redirects() -> Result<()> {
+    async fn login_follows_same_origin_redirect() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let initial = super::super::tests::read_request(&mut socket).await;
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            let (mut socket, _) = listener.accept().await?;
+            let redirected = super::super::tests::read_request(&mut socket).await;
+            let body = json!({"code":0,"data":session().account}).to_string();
+            let jwt = login_jwt(ISSUED, ISSUED + 3600);
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\njwt: {jwt}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await?;
+            Ok::<_, std::io::Error>((initial, redirected))
+        });
+        let (_dir, mut api) = api(&origin)?;
+        assert_eq!(api.login("New_1", "testonly", None).await?.uid()?, ID);
+        let (initial, redirected) = task.await??;
+        assert!(redirected.starts_with("POST /login "));
+        assert_eq!(initial.split_once("\r\n\r\n").unwrap().1, redirected.split_once("\r\n\r\n").unwrap().1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn login_and_authenticated_requests_reject_cross_origin_redirects() -> Result<()> {
         for status in [301,302,307,308] {
             for login in [true,false] {
                 let target = TcpListener::bind("127.0.0.1:0").await?;

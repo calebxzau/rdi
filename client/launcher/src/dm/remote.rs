@@ -2,7 +2,7 @@
 //! Call only from a supervised blocking worker on the launcher's Tokio runtime.
 use super::{
     identity::Identity,
-    transport::{self, Route},
+    transport::Route,
 };
 use anyhow::{Context, Result, ensure};
 use hyper::body::{Body as HttpBody, Bytes, Frame};
@@ -33,7 +33,7 @@ pub(crate) struct Http {
 
 impl Http {
     pub fn new(
-        mut identity: Identity,
+        identity: Identity,
         selected_origin: &str,
         session: Option<Session>,
     ) -> Result<Self> {
@@ -47,9 +47,6 @@ impl Http {
         if let Some(session) = session {
             session.validate()?;
             ensure!(session.account == identity.account_id, "DM会话账号不符");
-        }
-        if !identity.production {
-            transport::configure(&mut identity)?;
         }
         Ok(Self {
             identity,
@@ -129,7 +126,7 @@ impl Http {
             let mut builder = self
                 .identity
                 .server
-                .http
+                .clients.api()
                 .request(method.clone(), url)
                 .header(header::ACCEPT_ENCODING, "identity")
                 .timeout(request.timeout);
@@ -149,8 +146,8 @@ impl Http {
             check().map_err(invalid)?;
             let mut early = false;
             let result = match request.body {
-                Body::Empty => builder.send().await.map_err(Into::into),
-                Body::Json(value) => builder.json(value).send().await.map_err(Into::into),
+                Body::Empty => crate::http::send_dm(builder).await.map_err(Into::into),
+                Body::Json(value) => crate::http::send_dm(builder.json(value)).await.map_err(Into::into),
                 Body::Binary { stream, len } => {
                     send_stream(builder, stream, len, check, &mut early).await
                 }
@@ -316,7 +313,7 @@ async fn send_stream(
     early: &mut bool,
 ) -> Result<reqwest::Response> {
     let (tx, rx) = mpsc::channel(2);
-    let response = builder.body(reqwest::Body::wrap(Frames(rx))).send();
+    let response = crate::http::send_dm(builder.body(reqwest::Body::wrap(Frames(rx))));
     tokio::pin!(response);
     while remaining > 0 {
         let slot = tokio::select! {

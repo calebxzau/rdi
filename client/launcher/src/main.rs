@@ -54,6 +54,7 @@ use rdi_renderer::background;
 mod gpu_setup;
 mod render_mode;
 mod hosts;
+mod http;
 mod images;
 mod image_cache;
 mod avif;
@@ -182,9 +183,14 @@ fn run() -> anyhow::Result<()> {
     );
     config.renderer = render.renderer.clone();
     let mut guarded = render.guarded;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()?;
     let update_status = match &install {
-        Some(install) => match api::server::ServerApi::from_dir(config.server.clone(), &data) {
-            Ok(api) => update::start(install.clone(), api, render.software()),
+        Some(install) => match api::server::ServerApi::new(config.server.clone()) {
+            Ok(api) => update::start(install.clone(), api, render.software(), runtime.handle().clone()),
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "Launcher update not started");
                 update::Status::disabled()
@@ -248,11 +254,6 @@ fn run() -> anyhow::Result<()> {
     if config.solid || settings::solid_window(&settings::config_path()) {
         ui.window().with_winit_window(|w| w.set_transparent(false));
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()?;
     let paused = Arc::new(AtomicBool::new(false));
     window::wire(
         &ui,

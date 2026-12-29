@@ -162,7 +162,7 @@ export component SettingsPage inherits Rectangle {
                         TextField { width: 160px; label: "用户名（可选）"; reserve-error: false; text <=> Settings.proxy-usr; }
                         PasswordField { width: 160px; label: "密码（可选）"; reserve-error: false; text <=> Settings.proxy-pwd; }
                     }
-                    if Settings.category == 2: Text { text: "代理设置在重新登录后生效"; color: #5b625b; font-size: 12px; }
+                    if Settings.category == 2: Text { text: "保存后对新请求生效，正在传输的文件不受影响"; color: #5b625b; font-size: 12px; }
                     if Settings.error != "": Text { text: Settings.error; color: #ba3434; wrap: word-wrap; }
                 }
             }

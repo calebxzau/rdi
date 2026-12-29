@@ -802,7 +802,7 @@ impl App {
             self.plaza.borrow_mut().forget_player(&uid);
             self.rooms.borrow_mut().forget_player(&uid);
         }
-        let (tx, epoch, http) = (self.tx.clone(), self.epoch, api.http.clone());
+        let (tx, epoch, http) = (self.tx.clone(), self.epoch, api.public_http());
         self.runtime.spawn(async move {
             let result = images::background_appearance(&http, Some(clothes.to_cloth())).await;
             let _ = tx.send(Event::Clothes(epoch, result));
@@ -1015,7 +1015,7 @@ impl App {
         });
         let (tx, epoch) = (self.tx.clone(), self.epoch);
         self.appearance_job = Some(self.runtime.spawn(async move {
-            let result = images::background_appearance(&api.http, api.server().profile().cloth).await;
+            let result = images::background_appearance(&api.public_http(), api.server().profile().cloth).await;
             let _ = tx.send(Event::Appearance(epoch, result));
         }));
         self.refresh();
@@ -1488,7 +1488,7 @@ impl App {
             let jobkey = key.clone();
             let handle = match job {
                 ArtJob::Icon(url) => {
-                    let http = api.http.clone();
+                    let http = api.public_http();
                     self.runtime.spawn(async move {
                         let icon = match images::icon(&http, &url, size).await {
                             Ok(icon) => Some(icon),

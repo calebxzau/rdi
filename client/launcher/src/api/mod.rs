@@ -12,7 +12,6 @@ pub(crate) mod java_discovery;
 
 #[derive(Clone)]
 pub struct Client {
-    pub http: reqwest::Client,
     uid: String,
     dm_tickets: std::sync::Arc<dm::Tickets>,
     #[cfg(test)]
@@ -26,7 +25,6 @@ impl Client {
         Ok(Self {
             #[cfg(test)]
             test_dm_base: None,
-            http: server.http.clone(),
             server,
             uid,
             dm_tickets: Default::default(),
@@ -39,7 +37,6 @@ impl Client {
         server.set_test_name(name);
         Self {
             test_dm_base: None,
-            http: server.http.clone(),
             server,
             uid: uid.into(),
             dm_tickets: Default::default(),
@@ -60,6 +57,11 @@ impl Client {
 
     pub fn has_msid(&self) -> bool {
         self.msid().is_some()
+    }
+
+    /// Public downloads may redirect to a different CDN origin.
+    pub fn public_http(&self) -> reqwest::Client {
+        self.server.clients.public()
     }
 
     pub fn server(&self) -> &ServerApi {

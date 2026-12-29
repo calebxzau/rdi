@@ -139,7 +139,8 @@ entries with their sources and votes. Reuse never grants a passed test to a new 
   options, account-choice dialog, tasks and console.
 - `src/gallery.rs`, `ui/gallery.slint` — deterministic component fixtures and
   interactive review; gallery console/tasks intentionally keep their samples.
-- `src/api` — direct Rust login/server requests, proxy policy, envelope handling and typed DTOs. `src/hosts.rs` — paging/merge/filter and grid constants.
+- `src/http.rs` owns the two shared HTTP clients. Use `api()` for login, authenticated requests and DM, and `public()` for downloads, images and updates. Both follow the launcher proxy settings. Saving a proxy change replaces both pools together. In-flight requests retain their connections.
+- `src/api` — direct Rust login/server requests, envelope handling and typed DTOs. `src/hosts.rs` — paging/merge/filter and grid constants.
 - `src/images.rs` — icon download/decode/resize, player heads. `src/app.rs` — state, jobs, Slint wiring.
 - Panels, tiles, the tab bar and the home shortcuts are plain Slint (`GlassSurface`, `HostTile`,
   `GlassButton { surface: true }`): translucent fills, a faint rim (`Theme.rim`) and drop shadows on

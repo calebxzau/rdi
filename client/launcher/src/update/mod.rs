@@ -257,20 +257,12 @@ fn verify_game_runtime_manifest(
 
 /// Checks and installs on its own thread; the returned status is for the UI. `software`: this
 /// launcher runs in 兼容模式显示, and so will the staged one.
-pub fn start(install: Install, api: crate::api::server::ServerApi, software: bool) -> Status {
+pub fn start(install: Install, api: crate::api::server::ServerApi, software: bool, runtime: tokio::runtime::Handle) -> Status {
     let Some(platform) = PLATFORM else { return Status::disabled() };
     let (frame, shown) = std::sync::mpsc::channel();
     let status = Status(Default::default(), Some(frame));
     let shared = status.clone();
     let spawned = std::thread::Builder::new().name("launcher-update".into()).spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                tracing::error!(error = %error, "启动器更新无法开始");
-                shared.set(State::Failed("启动器更新无法开始".into()));
-                return;
-            }
-        };
         let started = std::time::Instant::now();
         if let Err(error) = runtime.block_on(check(&install, platform.id(), api, &shared, software)) {
             tracing::error!(error = %format!("{error:#}"), "启动器更新失败");

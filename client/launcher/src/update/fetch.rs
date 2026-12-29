@@ -24,7 +24,7 @@ pub enum Latest {
 impl Server {
     pub async fn latest(&self, platform: &str) -> Result<Latest> {
         let path = format!("/update2/{platform}/latest");
-        let response = self.api.http.get(self.api.file_url(&path)).send().await.map_err(|error| {
+        let response = self.api.clients.public().get(self.api.file_url(&path)).send().await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "更新检查连接失败");
             anyhow::anyhow!("无法连接服务器")
         })?;
@@ -42,7 +42,7 @@ impl Server {
 
     /// The byte count must match so a cut connection never passes.
     pub async fn download(&self, path: &str, dest: &Path, size: u64, progress: &mut dyn FnMut(u64)) -> Result<()> {
-        let mut response = self.api.http
+        let mut response = self.api.clients.public()
             .get(self.api.file_url(path))
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
@@ -52,7 +52,7 @@ impl Server {
         if !status.is_success() {
             bail!("HTTP {}", status.as_u16());
         }
-        // The update thread has its own runtime, so plain file writes block nothing else.
+        // The dedicated update thread polls this future and performs the file writes.
         let mut file = std::io::BufWriter::new(std::fs::File::create(dest).with_context(|| format!("创建{}失败", dest.display()))?);
         let mut written = 0u64;
         progress(0);

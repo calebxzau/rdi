@@ -296,7 +296,7 @@ impl PackUi {
     /// Deps for `pack_install`. The catalog opens its identity database, so build it off the UI thread.
     pub(crate) fn install_deps(&self) -> Option<impl FnOnce() -> crate::pack_install::Deps + Send + 'static> {
         let api = self.api.as_ref()?;
-        let (server, http) = (api.server().clone(), api.http.clone());
+        let (server, http) = (api.server().clone(), api.public_http());
         let (tasks, runtime, sessions) = (self.native_tasks.clone(), self.runtime.clone(), self.play.clone());
         Some(move || {
             let data = crate::paths::data_dir();
@@ -535,7 +535,7 @@ impl PackUi {
             let Some(api) = &self.api else {
                 return;
             };
-            let http = api.http.clone();
+            let http = api.public_http();
             let generation = self.import_generation;
             let cancel = self.archive_cancel.clone();
             let tx = self.tx.clone();
@@ -875,7 +875,7 @@ impl PackUi {
                                     store: crate::content_store::Store {
                                         root: crate::paths::data_dir().join("dlc"),
                                         downloader: crate::download::Downloader {
-                                            http: api.http.clone(),
+                                            http: api.public_http(),
                                         },
                                     },
                                     runtime: self.runtime.clone(),
@@ -1532,7 +1532,7 @@ impl PackUi {
                 .take(5_usize.saturating_sub(self.pending_images.len()))
             {
                 self.pending_images.insert(key.clone());
-                let http = api.http.clone();
+                let http = api.public_http();
                 let tx = self.tx.clone();
                 let generation = self.generation;
                 self.runtime.spawn(async move {

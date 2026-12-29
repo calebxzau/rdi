@@ -36,7 +36,6 @@ fn speed_cache_tracks_transport_and_network_without_changing_storage_identity() 
 #[test]
 fn canonical_origin_and_ticket_issuer_are_independent_of_acceleration() -> Result<()> {
     let mut identity = production();
-    configure(&mut identity)?;
     let route = Route::new(&identity)?;
     assert_eq!(
         origin(&identity)?.as_str(),
@@ -91,10 +90,10 @@ fn canonical_origin_and_ticket_issuer_are_independent_of_acceleration() -> Resul
     }
     let mut identity = production();
     identity.production = false;
-    assert!(configure(&mut identity).is_err());
-    let mut identity = production();
+    assert!(Route::new(&identity).is_err());
+    let identity = production();
     identity.server.switch_base("http://backup.example");
-    assert!(configure(&mut identity).is_err());
+    assert!(Route::new(&identity).is_err());
     Ok(())
 }
 
@@ -125,7 +124,7 @@ async fn routes() -> Result<(Route, TcpListener, TcpListener)> {
 
 #[tokio::test]
 async fn read_retries_once_and_ambiguous_write_only_switches_the_next_request() -> Result<()> {
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     for write in [false, true] {
         let (route, accelerated, direct) = routes().await?;
         let path = "/hosts";
@@ -177,7 +176,7 @@ async fn read_retries_once_and_ambiguous_write_only_switches_the_next_request() 
 #[tokio::test]
 async fn lost_body_switches_the_receipt_route_without_replaying_the_write() -> Result<()> {
     let (route, accelerated, direct) = routes().await?;
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     let target = route.write("/hosts")?;
     let (service, result) = tokio::join!(
         reply(
@@ -204,7 +203,7 @@ async fn lost_body_switches_the_receipt_route_without_replaying_the_write() -> R
 #[tokio::test]
 async fn invalid_path_and_builder_leave_an_overdue_probe_available() -> Result<()> {
     let (route, _, _) = routes().await?;
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     let now = Instant::now();
     route
         .health
@@ -229,7 +228,7 @@ async fn invalid_path_and_builder_leave_an_overdue_probe_available() -> Result<(
 #[tokio::test]
 async fn recovered_accelerator_accepts_writes_only_after_a_complete_read() -> Result<()> {
     let (route, accelerated, direct) = routes().await?;
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     let now = Instant::now();
     route
         .health
@@ -274,7 +273,7 @@ async fn recovered_accelerator_accepts_writes_only_after_a_complete_read() -> Re
 #[tokio::test]
 async fn cancelling_a_pending_probe_releases_the_slot_without_a_new_deadline() -> Result<()> {
     let (route, accelerated, _) = routes().await?;
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     let now = Instant::now();
     route
         .health
@@ -296,7 +295,7 @@ async fn cancelling_a_pending_probe_releases_the_slot_without_a_new_deadline() -
 #[tokio::test]
 async fn stalled_chunk_changes_only_the_next_request_route() -> Result<()> {
     let (route, accelerated, direct) = routes().await?;
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     let service = async {
         let (mut socket, _) = accelerated.accept().await?;
         assert!(read_request(&mut socket).await.starts_with("GET /info "));
@@ -331,7 +330,7 @@ async fn stalled_chunk_changes_only_the_next_request_route() -> Result<()> {
 
 #[tokio::test]
 async fn html_redirect_and_gateway_errors_fail_over_before_delivering_a_body() -> Result<()> {
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     for (status, headers, body) in [
         ("302 Found", "Location: /other\r\n", ""),
         ("502 Bad Gateway", "", ""),
@@ -375,7 +374,7 @@ async fn html_redirect_and_gateway_errors_fail_over_before_delivering_a_body() -
 
 #[tokio::test]
 async fn dm_rejections_keep_their_status_and_body_on_the_selected_route() -> Result<()> {
-    let http = client(false).build()?;
+    let http = crate::http::Clients::direct().api();
     for (status, reason) in [
         ("401 Unauthorized", "Unauthorized"),
         ("409 Conflict", "Conflict"),
@@ -414,7 +413,6 @@ async fn info_rejects_redirects_and_oversized_replies_without_credentials() -> R
         let url = format!("http://{}/", listener.local_addr()?);
         let mut identity = account(&ServerApi::with_token(&url, "test"));
         identity.origin = url;
-        configure(&mut identity)?;
         let (result, request) = tokio::join!(
             timeout(Duration::from_secs(3), info(&identity)),
             reply(&listener, "GET /info ", response)

@@ -865,7 +865,7 @@ impl Plaza {
         let Some(http) = self
             .api
             .as_ref()
-            .map(|api| api.http.clone())
+            .map(|api| api.public_http())
             .filter(|_| !icons.is_empty())
         else {
             return;

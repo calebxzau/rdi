@@ -75,7 +75,7 @@ impl Instance {
             .with_dm_origin(base)
             .with_identity(&self.legacy_oid, self.account_id);
         server.test_game_origin = Some(self.origin.trim_end_matches('/').to_owned());
-        server.http = if self.origin.starts_with("https://") {
+        server.clients = server.clients.with_api(if self.origin.starts_with("https://") {
             let ca = self
                 .cwd
                 .parent()
@@ -87,7 +87,7 @@ impl Instance {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
-        };
+        });
         let mut client = Client::for_test(server, &self.legacy_oid, "LocalProbe");
         client.test_dm_base = Some(self.origin.trim_end_matches('/').to_owned());
         Ok(client)

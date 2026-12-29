@@ -160,7 +160,7 @@ impl PackUi {
         ui.set_play_busy(true);
         ui.set_play_error("".into());
         ui.set_play_device_uri("".into());
-        let resolver = crate::msa_play::Resolver::new(api.http.clone());
+        let resolver = crate::msa_play::Resolver::new(api.server().clients.api());
         let (tx, generation, version_id) = (self.tx.clone(), self.generation, native.version_id.clone());
         if let Some(job) = self.online_login.take() {
             job.abort();
@@ -298,7 +298,7 @@ impl PackUi {
             sessions: self.play.clone(),
             runtime: self.runtime.clone(),
             install: crate::mc_install::Deps {
-                downloader: crate::download::Downloader { http: api.http.clone() },
+                downloader: crate::download::Downloader { http: api.public_http() },
                 server_base: Some(server.file_url("")),
                 auth_server: Some(server.clone()),
                 prefer_mirror: crate::mc_install::config_bool(&config, "preferMcMirror", true),

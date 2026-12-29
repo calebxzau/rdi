@@ -1,7 +1,7 @@
-use crate::{AppWindow, WardrobeItem, api::server::ServerApi, images};
+use crate::{AppWindow, WardrobeItem, http::Clients, images};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::Deserialize;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::mpsc, time::Duration};
@@ -54,14 +54,14 @@ struct Page {
 
 #[derive(Clone)]
 struct LittleSkin {
-    http: Client,
+    clients: Clients,
     base: Url,
 }
 
 impl LittleSkin {
     fn new() -> Result<Self> {
         Ok(Self {
-            http: ServerApi::new(LITTLE_SKIN.into())?.http,
+            clients: crate::http::launcher()?,
             base: Url::parse(LITTLE_SKIN)?,
         })
     }
@@ -69,7 +69,7 @@ impl LittleSkin {
     async fn fetch(&self, search: &Search, page: u32) -> Result<ProviderPage> {
         let url = self.base.join("/skinlib/list")?;
         let response = self
-            .http
+            .clients.public()
             .get(url)
             .query(&[
                 ("filter", if search.cape { "cape" } else { "skin" }),
@@ -109,7 +109,7 @@ impl LittleSkin {
         url.query_pairs_mut()
             .append_pair("height", "150")
             .append_pair("png", "");
-        let image = images::download_image(&self.http, url.as_str()).await?;
+        let image = images::download_image(&self.clients.public(), url.as_str()).await?;
         tokio::task::spawn_blocking(move || {
             Ok(image.thumbnail(300, 150).to_rgba8())
         })
@@ -362,7 +362,7 @@ mod tests {
         });
         (
             LittleSkin {
-                http: Client::builder().no_proxy().build().unwrap(),
+                clients: Clients::direct(),
                 base,
             },
             job,

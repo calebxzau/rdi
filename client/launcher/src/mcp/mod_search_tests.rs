@@ -86,7 +86,7 @@ fn sample_pack(dir: &TestDir) -> Loaded {
 
 pub(super) fn deps(dir: &TestDir, runtime: &tokio::runtime::Runtime) -> Deps {
     let server = crate::api::server::ServerApi::from_dir("http://127.0.0.1:1".into(), dir).unwrap();
-    let http = server.http.clone();
+    let http = server.clients.public();
     Deps {
         server,
         tasks: Default::default(),
@@ -909,7 +909,7 @@ fn upgrade_requires_the_platform_digest() {
     });
     deps.catalog = Arc::new(Catalog::with_transport(
         Arc::new(transport),
-        HttpTransport::new(deps.server.http.clone(), false),
+        HttpTransport::new(deps.server.clients.public(), false),
     ));
     let e = draft_mods::apply(
         &ctx.drafts,

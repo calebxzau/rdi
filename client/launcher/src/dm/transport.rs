@@ -5,7 +5,7 @@ pub(super) use crate::api::dm_route::MasterHealth;
 use crate::api::dm_route::{self, Attempt, DmResponse};
 use anyhow::{Context, Result, ensure};
 use hyper::body::Bytes;
-use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, UdpSocket},
@@ -66,25 +66,6 @@ pub(super) fn origin(identity: &Identity) -> Result<Url> {
         );
     }
     Ok(direct)
-}
-
-pub(super) fn client(production: bool) -> ClientBuilder {
-    Client::builder()
-        .https_only(production)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_gzip()
-        .no_deflate()
-        // All requests have total deadlines. A read timer can fire during a healthy upload.
-        .connect_timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(if production { 2 } else { 0 })
-}
-
-pub(super) fn configure(identity: &mut Identity) -> Result<()> {
-    Route::new(identity)?;
-    identity.server.http = client(identity.production).build()?;
-    Ok(())
 }
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -201,7 +182,7 @@ impl Route {
         check()?;
         let target = self.target(path, true)?;
         let accelerated = target.attempt.is_some();
-        let result = build(target.url.clone()).send().await.map_err(Into::into);
+        let result = crate::http::send_dm(build(target.url.clone())).await.map_err(Into::into);
         let result = Self::finish(target, result).await;
         if !accelerated || !result.as_ref().is_err_and(transient) {
             return result;
@@ -211,7 +192,7 @@ impl Route {
             url: self.direct.join(path)?,
             attempt: None,
         };
-        let result = build(target.url.clone()).send().await.map_err(Into::into);
+        let result = crate::http::send_dm(build(target.url.clone())).await.map_err(Into::into);
         Self::finish(target, result).await
     }
 
@@ -297,7 +278,7 @@ pub(super) async fn info(identity: &Identity) -> Result<Vec<u8>> {
         .read("/info", &|| Ok(()), |url| {
             identity
                 .server
-                .http
+                .clients.api()
                 .get(url)
                 .timeout(Duration::from_secs(10))
         })

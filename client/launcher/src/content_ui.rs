@@ -128,9 +128,9 @@ impl SourceHeaders for Headers<'_> {
     }
 }
 
-async fn catalog(cell: CatalogCell, http: reqwest::Client) -> Result<Arc<Catalog>> {
+async fn catalog(cell: CatalogCell, http: crate::http::Clients) -> Result<Arc<Catalog>> {
     Ok(cell
-        .get_or_try_init(|| async { anyhow::Ok(Arc::new(tokio::task::spawn_blocking(move || Catalog::new(http, &crate::paths::data_dir())).await?)) })
+        .get_or_try_init(|| async { anyhow::Ok(Arc::new(tokio::task::spawn_blocking(move || Catalog::new(crate::catalog::transport::PublicHttp::Shared(http), &crate::paths::data_dir())).await?)) })
         .await?
         .clone())
 }
@@ -564,7 +564,7 @@ impl ContentUi {
         }
         self.list_error.clear();
         let (seq, tx, query) = (self.seq, self.tx.clone(), self.query.clone());
-        let (cell, http) = (self.catalog.clone(), api.http.clone());
+        let (cell, http) = (self.catalog.clone(), api.server().clients.clone());
         match self.kind {
             Kind::Mods => {
                 let cursor = if reset { None } else { self.cursor.clone() };
@@ -663,7 +663,7 @@ impl ContentUi {
         if !self.requested.insert(key.clone()) {
             return None;
         }
-        let http = self.api.as_ref()?.http.clone();
+        let http = self.api.as_ref()?.public_http();
         let (tx, slots, url) = (self.tx.clone(), self.image_slots.clone(), url.to_owned());
         self.runtime.spawn(async move {
             let _slot = slots.acquire_owned().await;
@@ -760,7 +760,7 @@ impl ContentUi {
         g.set_detail_depth(self.history.len() as i32);
         g.set_install_open(false);
         g.set_title("".into());
-        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
+        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
         self.runtime.spawn(async move {
             let result = async {
                 let found = catalog(cell, http).await?.get_mods(&selection.sources).await?;
@@ -824,7 +824,7 @@ impl ContentUi {
             page_size: 30,
             cursor,
         };
-        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
+        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
         self.runtime.spawn(async move {
             let result = async { catalog(cell, http).await?.list_files(&request).await }.await;
             let _ = tx.send(Reply::Files(seq, reset, result));
@@ -837,7 +837,7 @@ impl ContentUi {
         let Some(d) = &mut self.detail else { return };
         let Some(file) = content::latest(&d.files).cloned() else { return };
         d.latest_loading = true;
-        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
+        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
         self.runtime.spawn(async move {
             let details = match catalog(cell, http).await {
                 Ok(catalog) => file_details(&catalog, &file, &target).await,
@@ -962,7 +962,7 @@ impl ContentUi {
         }
         let Some(file) = d.files.iter().find(|f| f.reference.id == key).cloned() else { return };
         d.resolving = true;
-        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
+        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
         self.runtime.spawn(async move {
             let result = async { catalog(cell, http).await?.resolve_download(&file) }.await;
             let _ = tx.send(Reply::Resolved(seq, file, result));
@@ -1051,11 +1051,11 @@ impl ContentUi {
     /// (Compose paused the automatic dependency install).
     fn submit_mod(&self, m: legacy::Mod, version_id: String, name: String, dir: std::path::PathBuf) -> Option<String> {
         let api = self.api.clone()?;
-        let (server, http) = (api.server().clone(), api.http.clone());
+        let (server, http) = (api.server().clone(), api.public_http());
         let (cell, runtime, sessions) = (self.catalog.clone(), self.runtime.clone(), self.sessions.clone());
         let key = status::mod_task_key(&version_id, &m.platform, &m.project_id);
         Some(self.tasks.submit(&self.runtime, format!("安装1个Mod到{name}"), key, move |ctx| {
-            let catalog = runtime.block_on(catalog(cell, http.clone()))?;
+            let catalog = runtime.block_on(catalog(cell, server.clients.clone()))?;
             let data = crate::paths::data_dir();
             let store = content_store::Store { root: data.join("dlc"), downloader: Downloader { http } };
             let prefer = crate::catalog::transport::prefer_mirror(&data.join("config.toml"));
@@ -1104,7 +1104,7 @@ impl ContentUi {
         self.records.clear();
         let id = self.project_id.clone();
         let kind = self.kind;
-        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.http.clone());
+        let (seq, tx, cell, http) = (self.dseq, self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
         self.runtime.spawn(async move {
             let result = async {
                 let catalog = catalog(cell, http).await?;
@@ -1205,7 +1205,7 @@ impl ContentUi {
             return;
         }
         let (kind, project_id, sessions) = (self.kind, project.id.clone(), self.sessions.clone());
-        let Some(http) = self.api.as_ref().map(|a| a.http.clone()) else { return };
+        let Some(http) = self.api.as_ref().map(|a| a.public_http()) else { return };
         let runtime = self.runtime.clone();
         let key = status::resource_task_key(kind.dir(), &pack_version, &project_id);
         if self.tasks.active(&key).is_none() {
@@ -1389,7 +1389,7 @@ impl ContentUi {
                     Ok(source) => {
                         d.dialog = Some(Dialog { file: file.clone(), source, details: None, submitting: false, error: String::new() });
                         if let (Some(api), Some(target)) = (self.api.clone(), self.target.as_ref().map(Target::catalog)) {
-                            let (tx, cell, http) = (self.tx.clone(), self.catalog.clone(), api.http.clone());
+                            let (tx, cell, http) = (self.tx.clone(), self.catalog.clone(), api.server().clients.clone());
                             self.runtime.spawn(async move {
                                 let details = match catalog(cell, http).await {
                                     Ok(catalog) => file_details(&catalog, &file, &target).await,

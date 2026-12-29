@@ -228,13 +228,11 @@ async fn issue(server: &ServerApi, audience: Audience) -> Result<String> {
     let url = Url::parse(&server.api_url("/player/dm-ticket"))?;
     let payload = audience.body();
     let send = |token: String| {
-        server
-            .http
+        crate::http::send_dm(server.clients.api()
             .post(url.clone())
             .bearer_auth(token)
             .json(&payload)
-            .timeout(Duration::from_secs(10))
-            .send()
+            .timeout(Duration::from_secs(10)))
     };
     let login_error = |error: anyhow::Error| -> anyhow::Error {
         if server.renewal_backoff_active() || super::transport::transient(&error) {

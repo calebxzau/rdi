@@ -36,7 +36,7 @@ impl Handle {
     pub fn launcher() -> Self {
         Self::new(|| {
             let dir = crate::paths::data_dir();
-            let mut http = HttpTransport::new(crate::api::server::http_client(&dir)?, true);
+            let mut http = HttpTransport::new(crate::http::launcher()?.public(), true);
             http.preference_file = Some(dir.join("config.toml"));
             http.read_only_search = true;
             Ok(Search::new(Arc::new(http)))

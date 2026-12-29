@@ -126,7 +126,7 @@ async fn start_again(
     let online = match &relaunch {
         Relaunch::Local { online: true, .. } => {
             let msid = api.msid().context("请先在玩家信息里绑定微软账号")?;
-            let resolver = crate::msa_play::Resolver::new(api.http.clone());
+            let resolver = crate::msa_play::Resolver::new(api.server().clients.api());
             Some(resolver.resolve(&api.uid()?, &msid, on_link).await.context("正版登录失败")?)
         }
         _ => None,

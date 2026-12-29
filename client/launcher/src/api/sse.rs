@@ -78,7 +78,7 @@ impl ServerApi {
     }
 
     async fn read_sse(&self, path: &str, jwt: Option<&str>, idle: Duration, mut on_event: impl FnMut(Event) -> bool) -> Result<bool> {
-        let request = self.http.get(self.api_url(path));
+        let request = self.clients.api().get(self.api_url(path));
         let request = if let Some(jwt) = jwt { request.bearer_auth(jwt) } else { request };
         let path = if jwt.is_some() { path } else { "/receipt/{id}/events" };
         let response = tokio::time::timeout(idle, request

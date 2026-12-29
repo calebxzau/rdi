@@ -154,14 +154,14 @@ impl HttpImportApi {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow!("无法连接服务器 请检查网络连接")
         };
-        let mut response = self.server.http.execute(request).await.map_err(unreachable)?;
+        let mut response = self.server.clients.api().execute(request).await.map_err(unreachable)?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.server.renew_after_401(&jwt).await?;
             let mut request = retry.context("登录已恢复，请重新执行操作")?;
             let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.server.current_jwt().await?))?;
             header.set_sensitive(true);
             request.headers_mut().insert(reqwest::header::AUTHORIZATION, header);
-            response = self.server.http.execute(request).await.map_err(unreachable)?;
+            response = self.server.clients.api().execute(request).await.map_err(unreachable)?;
         }
         let status = response.status();
         anyhow::ensure!(!status.is_redirection(), "服务器拒绝重定向");
@@ -264,7 +264,7 @@ impl ImportApi for HttpImportApi {
             name: String,
         }
         let url = format!("{}{}", self.mojang_base, uuid.simple());
-        let response = self.server.http.get(url).send().await.map_err(|e| anyhow!("查询正版玩家名失败: {}", e.without_url()))?;
+        let response = self.server.clients.public().get(url).send().await.map_err(|e| anyhow!("查询正版玩家名失败: {}", e.without_url()))?;
         anyhow::ensure!(response.status().is_success(), "查询正版玩家名失败: HTTP{}", response.status().as_u16());
         Ok(response.json::<Profile>().await.map_err(|_| anyhow!("正版玩家信息格式无效"))?.name)
     }

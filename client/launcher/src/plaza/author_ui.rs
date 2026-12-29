@@ -116,7 +116,7 @@ impl Plaza {
         let (epoch, tx) = (self.detail_epoch, self.tx.clone());
         self.runtime.spawn(async move {
             let result = async {
-                crate::upload::draft::icon_is_image(&api.http, &draft.icon_url).await?;
+                crate::upload::draft::icon_is_image(&api.public_http(), &draft.icon_url).await?;
                 api.server().put::<Value>(&path, Some(&draft.body())).await?;
                 Ok(())
             }

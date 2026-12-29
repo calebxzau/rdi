@@ -705,7 +705,7 @@ async fn https_core_selection_and_failover() -> Result<()> {
     let client = launch::loopback_tls_client(&ca)?;
     let mut server = ServerApi::with_token("https://127.0.0.2", "test-login");
     server.switch_base(&format!("https://127.0.0.2:{api_port}/api"));
-    server.http = client.clone();
+    server.clients = server.clients.with_api(client.clone());
     let mut identity = account(&server);
     let dir = TestDir::new("dm-https");
     let mut args = vec![];
@@ -720,7 +720,7 @@ async fn https_core_selection_and_failover() -> Result<()> {
     }
     assert!(identity.production && identity.managed && identity.launcher_tunnel);
     assert!(args.contains(&"-Drdi.dm.managedNetwork=service".to_owned()));
-    identity.server.http = client;
+    identity.server.clients = identity.server.clients.with_api(client);
     let host = Uuid::now_v7();
     let mut election = Election::new(identity.clone(), host)?;
     election.tunnel_ticket().await?;

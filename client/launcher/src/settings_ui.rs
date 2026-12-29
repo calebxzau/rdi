@@ -200,7 +200,7 @@ impl SettingsUi {
                 self.compat_from_fallback &= !clear_fallback;
                 self.runtime.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        settings::save(&settings::config_path(), &draft)?;
+                        settings::save(&settings::config_path(), &draft, proxy_changed)?;
                         if proxy_changed {
                             search.invalidate();
                         }
@@ -335,7 +335,7 @@ impl SettingsUi {
                 Reply::Saved(epoch, result, proxy_changed) if epoch == self.epoch => {
                     g.set_saving(false);
                     match result {
-                        Ok(()) => ui.invoke_notify(if proxy_changed { "设置已保存，代理设置重新登录后生效" } else { "设置已保存" }.into()),
+                        Ok(()) => ui.invoke_notify(if proxy_changed { "设置已保存，新请求将使用新的代理设置" } else { "设置已保存" }.into()),
                         Err(error) => {
                             self.loaded = None;
                             tracing::warn!(error = %format!("{error:#}"), "保存设置失败");

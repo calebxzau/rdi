@@ -232,7 +232,7 @@ pub(super) async fn add(context: &Context, arguments: &Value) -> Result<Value> {
     let worker = runtime.clone();
     let task = context.tasks.submit_steps(&runtime, title, dedupe, &["识别Mod", "添加到版本"], move |ctx| {
         ctx.step(0);
-        let catalog = std::sync::Arc::new(crate::catalog::Catalog::new(api.http.clone(), &crate::paths::data_dir()));
+        let catalog = std::sync::Arc::new(crate::catalog::Catalog::new(api.public_http(), &crate::paths::data_dir()));
         let phase = |text: String| ctx.progress(text, None);
         let (found, mut rejected) = edit::match_jars(&worker, &catalog, &paths, &mc_version, &phase)?;
         let filtered = edit::filter_for_adding(found, &existing);
@@ -286,7 +286,7 @@ pub(super) async fn edit_info(context: &Context, a: &Value) -> Result<Value> {
     ensure!(form != original, "没有修改整合包信息");
     form.check().map_err(anyhow::Error::msg)?;
     if form.icon_url != original.icon_url {
-        crate::upload::draft::icon_is_image(&api.http, &form.icon_url).await?;
+        crate::upload::draft::icon_is_image(&api.public_http(), &form.icon_url).await?;
     }
     api.server().put::<Value>(&format!("/modpack/{id}/options"), Some(&form.body())).await?;
     Ok(json!({"modpack_id":id,"updated":form.body()}))

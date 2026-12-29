@@ -154,7 +154,7 @@ access_token_minutes = 60
 
 优先保留已有路径和[响应信封](../common/model/src/main/kotlin/calebxzhou/rdi/common/model/Response.kt)的`code/msg/data`字段。除特别注明的遗留入口外，下表均由dm-master提供。Yggdrasil保留游戏要求的原始响应格式。
 
-**地址和凭据**　[ServerApi](../client/launcher/src/api/server.rs)目前从旧Master地址拼出端口15566。新增独立的dm-master直连地址配置，保留现有生产默认值，开发和测试允许指定回环地址及端口。生产只走HTTPS。登录密码和微软凭据只发往指定认证端，JWT只发往受信任的dm-master及旧Master。携带上述凭据的请求显式使用[`reqwest::redirect::Policy::none()`](https://docs.rs/reqwest/latest/reqwest/redirect/struct.Policy.html#method.none)，拒绝3xx。不得在请求发出后才比对最终URL。禁止经[DM选路](../client/launcher/src/api/dm_route.rs)、任意第三方下载地址或房间地址转发账号凭据。
+**地址和凭据**　[ServerApi](../client/launcher/src/api/server.rs)目前从旧Master地址拼出端口15566。新增独立的dm-master直连地址配置，保留现有生产默认值，开发和测试允许指定回环地址及端口。生产只走HTTPS。登录密码和微软凭据只发往指定认证端，JWT只发往受信任的dm-master及旧Master。账号和RDI接口允许同源重定向，跳转前校验协议、主机和端口。公开文件下载使用独立的HTTP客户端，允许跨站跳转到CDN。禁止经[DM选路](../client/launcher/src/api/dm_route.rs)、任意第三方下载地址或房间地址转发账号凭据。
 
 | 入口 | 目标行为与验证重点 |
 |---|---|

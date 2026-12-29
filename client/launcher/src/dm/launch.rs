@@ -169,7 +169,7 @@ fn enable(identity: &mut Identity, game: &Path, route: Route) -> Result<()> {
     identity.production = identity.origin.starts_with("https://");
     identity.master_route = route.master;
     identity.tunnel_gateway = route.gateway;
-    transport::configure(identity)?;
+    transport::Route::new(identity)?;
     identity.managed_root = Some(game.canonicalize()?);
     identity.managed = true;
     identity.select_tunnel()
@@ -189,7 +189,11 @@ fn arguments(identity: &Identity, jvm: &mut Vec<String>) -> &'static str {
 
 #[cfg(test)]
 pub(crate) fn loopback_tls_client(ca: &[u8]) -> Result<reqwest::Client> {
-    Ok(transport::client(true)
+    Ok(reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .tls_certs_only([reqwest::Certificate::from_pem(ca)?])
         .build()?)
 }
@@ -207,9 +211,9 @@ pub(crate) fn bind_loopback_tls(identity: &mut Identity, game: &Path) -> Result<
         enable(identity, game, Route::default())?;
     }
     ensure!(identity.production && identity.launcher_tunnel);
-    identity.server.http = loopback_tls_client(&std::fs::read(
+    identity.server.clients = identity.server.clients.with_api(loopback_tls_client(&std::fs::read(
         game.parent().context("missing workspace")?.join("ca.pem"),
-    )?)?;
+    )?)?);
     Ok(())
 }
 

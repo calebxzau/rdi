@@ -39,7 +39,7 @@ pub struct Catalog {
     http: transport::HttpTransport,
 }
 impl Catalog {
-    pub fn new(http: reqwest::Client, data: &Path) -> Self {
+    pub fn new(http: impl Into<transport::PublicHttp>, data: &Path) -> Self {
         let mut http = transport::HttpTransport::new(
             http,
             transport::prefer_mirror(&data.join("config.toml")),
@@ -389,7 +389,6 @@ impl Catalog {
             issues: Vec::new(),
         })
     }
-    /// `CurseForgeService.downloadHeadersFor`: the API key for HTTPS forgecdn and mirror hosts.
     /// U4e1: one Modrinth v2 GET through the catalog transport (mirror race, retries), for the
     /// 材质/光影 pages: `search`, `project/{id}` and `project/{id}/version`.
     pub async fn modrinth_get(&self, path: &str, query: Vec<(String, String)>) -> Result<serde_json::Value> {

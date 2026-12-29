@@ -127,7 +127,7 @@ pub(super) async fn install(runtime: &Path, task: &Task) -> Result<Jdk> {
 }
 
 async fn install_from(runtime: &Path, task: &Task, mirrors: [(&str, &str, Distribution); 2]) -> Result<Jdk> {
-    let http = crate::api::server::http_client(&crate::paths::data_dir())?;
+    let http = crate::http::launcher()?.public();
     fs::create_dir_all(runtime)?;
     let stage = tempfile::Builder::new().prefix(".jdk25-").tempdir_in(runtime)?;
     let archive = stage.path().join("download");

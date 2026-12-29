@@ -172,7 +172,7 @@ impl AccountUi {
         self.runtime.spawn(async move {
             let result = async {
                 let info: PlayerInfo = api.get(&format!("/player/{uid}/info")).await?;
-                images::background_appearance(&api.http, info.cloth).await
+                images::background_appearance(&api.public_http(), info.cloth).await
             }
             .await;
             let _ = tx.send(Reply::Appearance(epoch, uid, result));
@@ -384,7 +384,7 @@ impl AccountUi {
         g.set_msa_link("".into());
         // Only 重置密码 waits behind its button; 注册 and 绑定 show the link and stay usable.
         g.set_busy(purpose == Purpose::Reset);
-        let Ok(http) = ServerApi::new(self.base.clone()).map(|s| s.http) else {
+        let Ok(http) = crate::http::launcher().map(|clients| clients.api()) else {
             g.set_msa_state(0);
             g.set_busy(false);
             g.set_error("创建网络连接失败".into());

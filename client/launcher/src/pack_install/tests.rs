@@ -297,7 +297,7 @@ fn env(version: &str) -> Env {
         HttpTransport::new(http.clone(), false),
     );
     let mut server_api = ServerApi::with_token(url, "jwt");
-    server_api.http = http.clone();
+    server_api.clients = server_api.clients.with_api(http.clone());
     let deps = Deps {
         server: server_api,
         tasks: Default::default(),
@@ -1613,7 +1613,7 @@ fn loopback_master_updates() {
     assert!(server.starts_with("http://127.0.0.1:"));
     let pack = std::env::var("RDI_MASTER_TEST_PACK").unwrap();
     e.deps.server = ServerApi::with_token(&server, &std::env::var("RDI_MASTER_TEST_TOKEN").unwrap());
-    e.deps.server.http = e.deps.store.downloader.http.clone();
+    e.deps.server.clients = e.deps.server.clients.with_api(e.deps.store.downloader.http.clone());
     let sync = |publication: &str| {
         let snap = snapshot(&e.deps, &pack, "same").unwrap();
         assert_eq!(snap.publication_id.as_deref(), Some(publication));

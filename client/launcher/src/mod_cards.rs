@@ -63,11 +63,11 @@ pub fn initial(name: &str) -> String {
 impl ModCards {
     /// The shared catalog, opened on first use.
     pub fn catalog(&self, api: &Client) -> impl Future<Output = anyhow::Result<Arc<Catalog>>> + Send + 'static {
-        let (cell, http) = (self.catalog.clone(), api.http.clone());
+        let (cell, http) = (self.catalog.clone(), api.server().clients.clone());
         async move {
             Ok(cell
                 .get_or_try_init(|| async {
-                    anyhow::Ok(Arc::new(tokio::task::spawn_blocking(move || Catalog::new(http, &crate::paths::data_dir())).await?))
+                    anyhow::Ok(Arc::new(tokio::task::spawn_blocking(move || Catalog::new(crate::catalog::transport::PublicHttp::Shared(http), &crate::paths::data_dir())).await?))
                 })
                 .await?
                 .clone())
@@ -122,7 +122,7 @@ impl ModCards {
             if !self.requested.insert(url.clone()) {
                 continue;
             }
-            let (http, slots) = (api.http.clone(), self.icon_slots.clone());
+            let (http, slots) = (api.public_http(), self.icon_slots.clone());
             jobs.push(async move {
                 let _slot = slots.acquire_owned().await;
                 let icon = match images::icon(&http, url.trim(), size).await {

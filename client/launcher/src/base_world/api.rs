@@ -82,7 +82,7 @@ impl HttpWorldApi {
         let jwt = self.server.current_jwt().await?;
         let request = request.bearer_auth(&jwt).build()?;
         let path = request.url().path().to_owned();
-        let response = self.server.http.execute(request).await.map_err(|error| {
+        let response = self.server.clients.api().execute(request).await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "服务器连接失败");
             anyhow!("无法连接服务器 请检查网络连接")
         })?;

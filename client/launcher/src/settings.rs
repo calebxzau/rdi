@@ -174,15 +174,21 @@ fn render(draft: &Draft, pinyin_name: bool) -> String {
 }
 
 /// Blocking: keeps `pinyinName`, which the settings screen does not show.
-pub fn save(path: &Path, draft: &Draft) -> Result<()> {
+pub fn save(path: &Path, draft: &Draft, proxy_changed: bool) -> Result<()> {
     let pinyin_name = read(path).map(|c| c.pinyin_name).unwrap_or(false);
     let parent = path.parent().context("设置目录无效")?;
     std::fs::create_dir_all(parent).context("创建设置目录失败")?;
     let temp = parent.join(format!(".config.toml.{}.tmp", std::process::id()));
-    std::fs::write(&temp, render(draft, pinyin_name)).context("保存设置失败")?;
+    let text = render(draft, pinyin_name);
+    let next = proxy_changed.then(|| crate::http::Pair::prepare(&text)).transpose()?;
+    std::fs::write(&temp, text).context("保存设置失败")?;
     std::fs::rename(&temp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);
-    }).context("保存设置失败")
+    }).context("保存设置失败")?;
+    if let Some(pair) = next {
+        pair.install();
+    }
+    Ok(())
 }
 
 /// Kotlin `DownloadQuota.Vo`.
@@ -394,7 +400,7 @@ mod tests {
             let d = load(&path);
             assert_eq!((d.proxy_enabled, d.proxy_system), (enabled, system), "{text}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-            save(&path, &d).unwrap();
+            save(&path, &d, false).unwrap();
             assert_eq!(load(&path), d);
         }
     }

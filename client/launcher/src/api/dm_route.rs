@@ -199,7 +199,7 @@ async fn discover(http: &Client, origin: &str) -> Result<Route> {
         data: Option<Entry>,
     }
     let url = format!("{origin}/server-entry");
-    let response = http.get(&url).timeout(Duration::from_secs(3)).send().await?;
+    let response = crate::http::send_dm(http.get(&url).timeout(Duration::from_secs(3))).await?;
     ensure!(response.url().as_str() == url && !response.status().is_redirection(), "DM选路地址被重定向");
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(Route::default());
@@ -218,7 +218,7 @@ impl ServerApi {
         {
             return Ok(route.clone());
         }
-        let route = match discover(&self.http, &origin).await {
+        let route = match discover(&self.clients.api(), &origin).await {
             Ok(route) => route,
             Err(error) => {
                 tracing::warn!(%error, "DM节点查询失败");
@@ -253,13 +253,13 @@ mod tests {
     async fn dm_discovery_without_credentials_supports_legacy_servers() {
         use crate::api::server::tests::mock;
         let (api, request) = mock("404 Not Found", None, "", None).await;
-        assert_eq!(discover(&api.http, &api.base()).await.unwrap(), Route::default());
+        assert_eq!(discover(&api.clients.api(), &api.base()).await.unwrap(), Route::default());
         let raw = request.await.unwrap();
         assert!(raw.starts_with("GET /server-entry HTTP/"));
         assert!(!raw.to_lowercase().contains("authorization:"));
         let body = r#"{"code":0,"data":{"master":{"accelerated":true,"url":"https://rdidmbk.calebxzhou.cn"},"gateway":{"id":1,"name":"test","addr":"frp-leg.com:32847"}}}"#;
         let (api, request) = mock("200 OK", Some("application/json"), body, None).await;
-        let route = discover(&api.http, &api.base()).await.unwrap();
+        let route = discover(&api.clients.api(), &api.base()).await.unwrap();
         request.await.unwrap();
         assert_eq!(
             route.jvm_args().collect::<Vec<_>>(),

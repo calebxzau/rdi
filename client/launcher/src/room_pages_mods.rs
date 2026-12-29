@@ -415,7 +415,7 @@ impl RoomPagesUi {
                 g.set_gh_status("准备GitHub Mod...".into());
                 self.runtime.spawn(async move {
                     let work = crate::paths::data_dir().join("tmp").join(format!("github-extra-mod-{}", uuid::Uuid::now_v7().simple()));
-                    let result = github::build_mod(&api.http, &repo, &asset, side, &work, &Cancellation::default()).await;
+                    let result = github::build_mod(&api.public_http(), &repo, &asset, side, &work, &Cancellation::default()).await;
                     if let Err(error) = std::fs::remove_dir_all(&work)
                         && error.kind() != std::io::ErrorKind::NotFound
                     {
@@ -436,7 +436,7 @@ impl RoomPagesUi {
                 g.set_gh_error("".into());
                 g.set_gh_status("读取GitHub Release...".into());
                 self.runtime.spawn(async move {
-                    let result = github::fetch_releases(&api.http, &repo).await.map(|list| (repo, list));
+                    let result = github::fetch_releases(&api.public_http(), &repo).await.map(|list| (repo, list));
                     let _ = tx.send(Reply::Github(epoch, GithubReply::Releases(result)));
                 });
             }
