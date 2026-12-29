@@ -19,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -62,6 +63,38 @@ class DmHttpRouteTest {
     private fun routedClient(config: DmConfig) = DmHttpClient(
         config, DmTicketClient({ _, _ -> Result.success("ticket") }), { false }, DmNetwork.Kotlin,
     )
+
+    @Test
+    fun candidateRttReusesTheJoinRequestAndDiscardsFailedOverSamples() = endpoints { direct, accelerated ->
+        val config = DmConfig(direct.uri, master = accelerated.uri)
+        routedClient(config).info().getOrThrow()
+        val client = routedClient(config)
+        client.measureRttMillis().getOrThrow()
+        assertEquals(1, accelerated.requests.size)
+        client.measureRttMillis().getOrThrow()
+        assertEquals(2, accelerated.requests.size)
+
+        accelerated.status = 502
+        client.info().getOrThrow()
+        assertEquals(1, direct.requests.size)
+        client.measureRttMillis().getOrThrow()
+        assertEquals(2, direct.requests.size)
+    }
+
+    @Test
+    fun candidateRttExpiresAndIgnoresSlowOrFailedRequests() {
+        var now = 0L
+        val route = DmHttpRoute(URI("http://127.0.0.1/"), null) { now }
+        route.timed(50) { now += TimeUnit.MILLISECONDS.toNanos(30) }
+        assertEquals(30, route.takeRttMillis())
+        route.timed(50) { now += TimeUnit.MILLISECONDS.toNanos(51) }
+        assertNull(route.takeRttMillis())
+        assertFailsWith<IOException> { route.timed(50) { throw IOException() } }
+        assertNull(route.takeRttMillis())
+        route.timed(50) { now += TimeUnit.MILLISECONDS.toNanos(20) }
+        now += TimeUnit.MINUTES.toNanos(6)
+        assertNull(route.takeRttMillis())
+    }
 
     @Test
     fun launchConfigurationSharesHealthOnlyAcrossMatchingAddresses() {

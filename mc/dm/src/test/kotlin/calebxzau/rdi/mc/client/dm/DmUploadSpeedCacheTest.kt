@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DmUploadSpeedCacheTest {
@@ -36,11 +37,13 @@ class DmUploadSpeedCacheTest {
             speed.record(512 * 1024, 99_999_999L)
             assertEquals(123L, sample(speed))
             speed.record(512 * 1024, 100_000_000L)
+            assertEquals(5_242_880L, speed.cached())
             val anotherRoom = DmWorldCache(root, newCycle(), config, account)
             now += 86_399_999L
             assertEquals(5_242_880L, sample(DmUploadSpeedCache(anotherRoom, { "wifi" }, { now })))
             assertEquals(1, probes)
             now++
+            assertNull(speed.cached())
             assertEquals(123L, sample(speed))
             assertEquals(2, probes)
 
@@ -69,7 +72,15 @@ class DmUploadSpeedCacheTest {
             }
             assertTrue(speed.resolve({ false }) { Result.failure(IllegalStateException("failure")) }.isFailure)
             val unavailable = DmUploadSpeedCache(cache, { null })
+            assertNull(unavailable.cached())
             assertEquals(2L, unavailable.resolve({ false }) { Result.success(2L) }.getOrThrow())
+            var network = "wifi"
+            val switched = DmUploadSpeedCache(cache, { network })
+            assertTrue(switched.resolve({ false }) {
+                network = "wired"
+                Result.success(9L)
+            }.isFailure)
+            assertNull(switched.cached())
             assertEquals(3L, speed.resolve({ false }) { Result.success(3L) }.getOrThrow())
             assertEquals(3L, speed.resolve({ false }) { error("unexpected probe") }.getOrThrow())
         } finally {

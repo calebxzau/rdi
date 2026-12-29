@@ -47,6 +47,8 @@ enum State {
 #[serde(rename_all = "camelCase")]
 struct Metrics {
     candidate_id: Uuid,
+    #[serde(default)]
+    manual: bool,
     startup_ms: Option<u64>,
     max_memory_bytes: u64,
     cpu_cores: u32,
@@ -149,9 +151,13 @@ impl Takeover {
         {
             reporter.observe_download(bps);
         }
-        let report = reporter.report(&mut Election::new(identity.clone(), host)?, &|| {
-            stop.check()
-        })?;
+        let mut http = Election::new(identity.clone(), host)?;
+        let check = || stop.check();
+        let report = if metrics.manual {
+            reporter.report_cached(&mut http, &check)?
+        } else {
+            reporter.report(&mut http, &check)?
+        };
         for warning in report.warnings {
             tracing::warn!(%warning, "本机房间候选人测速失败");
         }

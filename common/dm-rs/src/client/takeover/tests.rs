@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 struct Script {
     environment: Option<String>,
     requests: VecDeque<(Method, String, Value, Value)>,
+    rtt: Option<Duration>,
+    put_rtt: Option<Duration>,
 }
 
 impl Script {
@@ -15,6 +17,8 @@ impl Script {
         Self {
             environment: Some("environment".into()),
             requests: VecDeque::new(),
+            rtt: None,
+            put_rtt: None,
         }
     }
 
@@ -22,10 +26,13 @@ impl Script {
         self.requests.push_back((method, path.into(), body, result));
     }
 
-    fn report(&mut self, candidate: Candidate, metrics: Value) {
-        for _ in 0..3 {
-            self.expect(Method::Get, "/info", Value::Null, json!({"code":0}));
-        }
+    fn report(&mut self, candidate: Candidate, mut metrics: Value) {
+        self.expect(Method::Get, "/info", Value::Null, json!({"code":0}));
+        metrics["rttMs"] = json!(40);
+        self.candidate_put(candidate, metrics);
+    }
+
+    fn candidate_put(&mut self, candidate: Candidate, metrics: Value) {
         self.expect(
             Method::Put,
             format!("/hosts/{}/candidates/{}", candidate.host, candidate.id),
@@ -43,11 +50,14 @@ impl Transport for Script {
         assert_eq!(request.method, method);
         assert_eq!(request.path, path);
         assert_eq!(request.authenticated, path != "/info");
+        self.rtt = match method {
+            Method::Get => Some(Duration::from_millis(40)),
+            Method::Put => self.put_rtt,
+            _ => None,
+        };
         match request.body {
             Body::Json(json) if path.contains("/candidates/") => {
                 let mut metrics = json.clone();
-                assert!(metrics["rttMs"].is_u64());
-                metrics.as_object_mut().unwrap().remove("rttMs");
                 if body["uploadBps"] == "measured" {
                     assert!(metrics["uploadBps"].as_u64().unwrap() > 0);
                     metrics["uploadBps"] = json!("measured");
@@ -66,6 +76,10 @@ impl Transport for Script {
 
     fn environment(&self) -> Option<String> {
         self.environment.clone()
+    }
+
+    fn last_rtt(&self, _: Duration) -> Option<Duration> {
+        self.rtt
     }
 }
 
@@ -268,6 +282,15 @@ fn losing_candidate_rejoins_only_after_the_winner_has_a_game_port() -> Result<()
     Ok(())
 }
 
+fn game_metrics() -> GameMetrics {
+    GameMetrics {
+        startup_ms: Some(7400),
+        max_memory_bytes: 8 << 30,
+        cpu_cores: 8,
+        registry_fingerprint: "a".repeat(40),
+    }
+}
+
 #[test]
 fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -276,12 +299,7 @@ fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     // The game reports its candidacy before the first visitor prefetch.
     assert!(!paths.dm().exists());
     let candidate = Candidate::new(host, true)?;
-    let game = GameMetrics {
-        startup_ms: Some(7400),
-        max_memory_bytes: 8 << 30,
-        cpu_cores: 8,
-        registry_fingerprint: "a".repeat(40),
-    };
+    let game = game_metrics();
     let mut reporter = Reporter::new(candidate, paths.clone(), game.clone())?;
     let mut script = Script::new();
     let mut metrics = serde_json::to_value(&game)?;
@@ -352,6 +370,88 @@ fn reports_use_one_probe_and_only_real_download_samples() -> Result<()> {
     metrics["uploadBps"] = json!(512 * 1024 * 10);
     script.report(other, metrics);
     reporter.report(&mut script, &|| Ok(()))?;
+    assert!(script.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn manual_registration_uses_only_valid_cached_uploads() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = Uuid::now_v7();
+    let paths = CachePaths::new(dir.path(), "http://127.0.0.1:15566/", Uuid::now_v7(), host)?;
+    let candidate = Candidate::new(host, true)?;
+    let game = game_metrics();
+    let mut reporter = Reporter::new(candidate, paths.clone(), game.clone())?;
+    let mut script = Script::new();
+    let check = || Ok(());
+    let mut metrics = serde_json::to_value(&game)?;
+    script.candidate_put(candidate, metrics.clone());
+    reporter.report_cached(&mut script, &check)?;
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024,
+        Duration::from_secs(1),
+        &check,
+    )?;
+    metrics["uploadBps"] = json!(512 * 1024);
+    script.candidate_put(candidate, metrics.clone());
+    reporter.report_cached(&mut script, &check)?;
+    script.environment = Some("changed".into());
+    script.candidate_put(candidate, serde_json::to_value(&game)?);
+    reporter.report_cached(&mut script, &check)?;
+    assert!(script.requests.is_empty());
+    Ok(())
+}
+
+#[test]
+fn online_reports_reuse_a_fast_put_but_remeasure_after_delays_or_route_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = Uuid::now_v7();
+    let paths = CachePaths::new(dir.path(), "http://127.0.0.1:15566/", Uuid::now_v7(), host)?;
+    let candidate = Candidate::new(host, true)?;
+    let game = game_metrics();
+    let mut reporter = Reporter::new(candidate, paths.clone(), game.clone())?;
+    let mut script = Script::new();
+    let check = || Ok(());
+    let mut metrics = serde_json::to_value(&game)?;
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024,
+        Duration::from_secs(1),
+        &check,
+    )?;
+    metrics["uploadBps"] = json!(512 * 1024);
+    script.put_rtt = Some(Duration::from_millis(35));
+    script.report(candidate, metrics.clone());
+    reporter.report(&mut script, &check)?;
+    record_upload(
+        &paths,
+        "environment",
+        512 * 1024,
+        Duration::from_millis(500),
+        &check,
+    )?;
+    metrics["uploadBps"] = json!(1024 * 1024);
+    let mut reused = metrics.clone();
+    reused["rttMs"] = json!(35);
+    script.put_rtt = Some(Duration::from_millis(300));
+    script.candidate_put(candidate, reused);
+    reporter.report(&mut script, &check)?;
+    script.put_rtt = Some(Duration::from_millis(20));
+    script.report(candidate, metrics.clone());
+    reporter.report(&mut script, &check)?;
+    script.environment = Some("changed".into());
+    record_upload(
+        &paths,
+        "changed",
+        512 * 1024,
+        Duration::from_millis(500),
+        &check,
+    )?;
+    script.report(candidate, metrics);
+    reporter.report(&mut script, &check)?;
     assert!(script.requests.is_empty());
     Ok(())
 }

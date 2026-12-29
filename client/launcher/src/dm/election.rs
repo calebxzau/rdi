@@ -11,9 +11,10 @@ use rdi_dm::{
 };
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
+use std::cell::Cell;
 #[cfg(test)]
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_REPLY: usize = 64 * 1024;
@@ -22,6 +23,7 @@ pub(crate) struct Election {
     identity: Identity,
     host: Uuid,
     route: Route,
+    last_rtt: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -54,6 +56,7 @@ impl Election {
             identity,
             host,
             route,
+            last_rtt: None,
         })
     }
 
@@ -162,7 +165,7 @@ impl Election {
         &self,
         request: Request<'_>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<Duration>)> {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -178,7 +181,10 @@ impl Election {
             } else {
                 None
             };
+            let started = Instant::now();
+            let attempts = Cell::new(0);
             let build = |url| {
+                attempts.set(attempts.get() + 1);
                 let builder = self
                     .identity
                     .server
@@ -234,17 +240,26 @@ impl Election {
                 envelope["code"].is_i64() && (status == StatusCode::OK || envelope["code"] != 0),
                 "DM接管响应状态无效"
             );
-            return Ok(envelope);
+            let lightweight = request.path == "/info" || request.path.contains("/candidates/");
+            let rtt = (lightweight && !refreshed && attempts.get() == 1 && envelope["code"] == 0)
+                .then(|| started.elapsed());
+            return Ok((envelope, rtt));
         }
     }
 }
 
 impl Transport for Election {
     fn send(&mut self, request: Request<'_>, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+        self.last_rtt = None;
         self.validate(&request)?;
-        let reply = prefetch::wait(check, self.exchange(request, check))?;
+        let (reply, rtt) = prefetch::wait(check, self.exchange(request, check))?;
         check()?;
+        self.last_rtt = rtt;
         Ok(reply)
+    }
+
+    fn last_rtt(&self, _: Duration) -> Option<Duration> {
+        self.last_rtt
     }
 
     fn environment(&self) -> Option<String> {

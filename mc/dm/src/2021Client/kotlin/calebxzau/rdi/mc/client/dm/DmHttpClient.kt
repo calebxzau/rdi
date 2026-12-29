@@ -40,13 +40,16 @@ class DmHttpClient internal constructor(
         if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("DM请求已取消")
     }
 
-    fun info(): Result<DmGatewayInfo> = getJson(request("info").timeout(Duration.ofSeconds(5))).mapCatching { json ->
-        DmGatewayInfo(
-            json.stringOrNull("publicHost"),
-            json.get("tunnelPort").asInt,
-            json.get("worldCheckpointApiVersion")?.takeUnless { it.isJsonNull }?.asInt,
-            json.get("serverTimeSeconds")?.takeUnless { it.isJsonNull }?.asLong,
-        )
+    fun info(): Result<DmGatewayInfo> = runCatching {
+        config.httpRoute.timed(5_000) {
+            val json = getJson(request("info").timeout(Duration.ofSeconds(5))).getOrThrow()
+            DmGatewayInfo(
+                json.stringOrNull("publicHost"),
+                json.get("tunnelPort").asInt,
+                json.get("worldCheckpointApiVersion")?.takeUnless { it.isJsonNull }?.asInt,
+                json.get("serverTimeSeconds")?.takeUnless { it.isJsonNull }?.asLong,
+            )
+        }
     }
 
     fun getHost(id: UUID): Result<DmHostInfo> = runCatching {
@@ -156,9 +159,13 @@ class DmHttpClient internal constructor(
             metrics.uploadBps?.let { addProperty("uploadBps", it) }
             metrics.registryFingerprint?.let { addProperty("registryFingerprint", it) }
         }
-        sendCheckpointJson(playerRequest("hosts/$hostId/candidates/$candidateId").timeout(Duration.ofSeconds(10))
+        val request = playerRequest("hosts/$hostId/candidates/$candidateId").timeout(Duration.ofSeconds(10))
             .header("Content-Type", "application/json")
-            .PUT(HttpRequest.BodyPublishers.ofString(body.toString())))
+            .PUT(HttpRequest.BodyPublishers.ofString(body.toString()))
+        // A busy master can hold the PUT behind a host lock. Reuse it only
+        // when it is at least as fast as the sample being reported.
+        config.httpRoute.timed(metrics.rttMs ?: 0) { sendCheckpointJson(request) }
+        Unit
     }
 
     /** Errors other than "the host is still online" arrive as [SyncChunkRequestError] with the master's reason. */
@@ -202,15 +209,13 @@ class DmHttpClient internal constructor(
         parseResponse(response.body(), response.statusCode())
     }
 
-    /** Best of three round trips to the selected DM master endpoint. */
+    /** Reuse the join or candidate request, otherwise take one fresh sample. */
     fun measureRttMillis(): Result<Int> = runCatching {
-        (1..3).minOf {
-            checkActive()
-            val started = System.nanoTime()
-            getJson(request("info").timeout(Duration.ofSeconds(5))).getOrThrow()
-            checkActive()
-            ((System.nanoTime() - started) / 1_000_000L).toInt()
-        }
+        checkActive()
+        config.httpRoute.takeRttMillis()?.let { return@runCatching it }
+        info().getOrThrow()
+        checkActive()
+        requireNotNull(config.httpRoute.takeRttMillis()) { "DM测速期间线路发生变化或响应超时" }
     }
 
     fun measureUploadBps(bytes: Int = SPEED_TEST_UPLOAD_BYTES): Result<Long> = runCatching {

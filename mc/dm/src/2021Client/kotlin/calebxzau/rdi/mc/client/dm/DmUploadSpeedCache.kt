@@ -19,6 +19,9 @@ internal class DmUploadSpeedCache(
 ) {
     private val path = cache.dm.resolve("upload-speed-${cache.account}.json")
 
+    /** A later confirmed upload can replace the initial probe while the guest is online. */
+    fun cached(): Long? = environmentKey()?.let(::read)
+
     fun resolve(cancelled: () -> Boolean, probe: () -> Result<Long>): Result<Long> = runCatching {
         fun active() {
             if (cancelled() || Thread.currentThread().isInterrupted) throw CancellationException("DM测速已取消")
@@ -32,7 +35,8 @@ internal class DmUploadSpeedCache(
         val speed = probe().getOrThrow()
         require(speed > 0) { "DM测速结果无效" }
         active()
-        if (environment != null && environment == environmentKey()) {
+        require(environment == environmentKey()) { "DM测速期间网络环境发生变化" }
+        if (environment != null) {
             synchronized(lock) {
                 active()
                 // A real upload may have completed while the probe was in flight.

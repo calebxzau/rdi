@@ -15,6 +15,7 @@ use std::{
 const TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const UPLOAD_BYTES: usize = 512 * 1024;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const RTT_TTL: Duration = Duration::from_secs(6 * 60);
 static SPEED_CACHE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,8 +64,8 @@ pub struct Reporter {
     paths: CachePaths,
     game: GameMetrics,
     download_bps: Option<u64>,
-    // None until the first report; thereafter a failed probe is also remembered.
-    upload_bps: Option<Option<u64>>,
+    probed: bool,
+    previous_rtt: Option<(String, Instant, Duration)>,
 }
 
 impl Reporter {
@@ -79,7 +80,8 @@ impl Reporter {
             paths,
             game,
             download_bps: None,
-            upload_bps: None,
+            probed: false,
+            previous_rtt: None,
         })
     }
 
@@ -106,42 +108,81 @@ impl Reporter {
         transport: &mut impl Transport,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Report> {
+        self.report_with_probes(transport, check, true)
+    }
+
+    /// Manual opens still register the game fingerprint, even on a cold cache.
+    pub fn report_cached(
+        &mut self,
+        transport: &mut impl Transport,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Report> {
+        self.report_with_probes(transport, check, false)
+    }
+
+    fn report_with_probes(
+        &mut self,
+        transport: &mut impl Transport,
+        check: &dyn Fn() -> Result<()>,
+        allow_probes: bool,
+    ) -> Result<Report> {
         check()?;
         let mut warnings = Vec::new();
-        if self.upload_bps.is_none() {
-            let speed = match upload_speed(&self.paths, transport, check, &mut warnings) {
-                Ok(speed) => Some(speed),
-                Err(error) => {
-                    check()?;
-                    warnings.push(error);
-                    None
-                }
-            };
-            self.upload_bps = Some(speed);
-        }
         let mut metrics = serde_json::to_value(&self.game)?;
-        if let Some(speed) = self.upload_bps.flatten() {
-            metrics["uploadBps"] = speed.into();
-        }
-        if let Some(speed) = self.download_bps {
-            metrics["downloadBps"] = speed.into();
-        }
-        match measure_rtt(transport, check) {
-            Ok(ms) => metrics["rttMs"] = ms.into(),
+        match upload_speed(
+            &self.paths,
+            transport,
+            check,
+            &mut warnings,
+            allow_probes,
+            &mut self.probed,
+        ) {
+            Ok(Some(speed)) => metrics["uploadBps"] = speed.into(),
+            Ok(None) => {}
             Err(error) => {
                 check()?;
                 warnings.push(error);
             }
         }
+        if let Some(speed) = self.download_bps {
+            metrics["downloadBps"] = speed.into();
+        }
+        let environment = transport.environment().filter(|value| !value.is_empty());
+        let mut rtt = self.previous_rtt.take().and_then(|(route, time, elapsed)| {
+            (environment.as_ref() == Some(&route) && time.elapsed() < RTT_TTL).then_some(elapsed)
+        });
+        if rtt.is_none() && allow_probes {
+            match measure_rtt(transport, check) {
+                Ok(elapsed) if environment == transport.environment() => rtt = Some(elapsed),
+                Ok(_) => {}
+                Err(error) => {
+                    check()?;
+                    warnings.push(error);
+                }
+            }
+        }
+        if let Some(elapsed) = rtt {
+            metrics["rttMs"] = (elapsed.as_millis() as u64).into();
+        }
         let path = format!(
             "/hosts/{}/candidates/{}",
             self.candidate.host, self.candidate.id
         );
+        let started = Instant::now();
         send(
             transport,
             Request::new(Method::Put, path, Body::Json(&metrics)),
             check,
         )?;
+        // A busy master can hold the PUT behind a host lock. Do not rank the
+        // player by that delay, or by a request on a different route.
+        if let (Some(route), Some(previous), Some(elapsed)) =
+            (environment, rtt, transport.last_rtt(started.elapsed()))
+            && elapsed <= previous
+            && Some(&route) == transport.environment().as_ref()
+        {
+            self.previous_rtt = Some((route, Instant::now(), elapsed));
+        }
         Ok(Report {
             metrics,
             next_after: REPORT_INTERVAL,
@@ -150,25 +191,24 @@ impl Reporter {
     }
 }
 
-fn measure_rtt(transport: &mut impl Transport, check: &dyn Fn() -> Result<()>) -> Result<u64> {
-    let mut shortest = Duration::MAX;
-    for _ in 0..3 {
-        let request = Request {
-            method: Method::Get,
-            path: "/info".into(),
-            body: Body::Empty,
-            timeout: Duration::from_secs(5),
-            authenticated: false,
-        };
-        let start = Instant::now();
-        send(transport, request, check)?;
-        shortest = shortest.min(start.elapsed());
-    }
+fn measure_rtt(transport: &mut impl Transport, check: &dyn Fn() -> Result<()>) -> Result<Duration> {
+    let request = Request {
+        method: Method::Get,
+        path: "/info".into(),
+        body: Body::Empty,
+        timeout: Duration::from_secs(5),
+        authenticated: false,
+    };
+    let started = Instant::now();
+    send(transport, request, check)?;
+    let elapsed = transport
+        .last_rtt(started.elapsed())
+        .context("DM latency sample unavailable after retry")?;
     ensure!(
-        shortest <= Duration::from_secs(60),
+        elapsed <= Duration::from_secs(5),
         "invalid DM round trip time"
     );
-    Ok(shortest.as_millis() as u64)
+    Ok(elapsed)
 }
 
 fn upload_speed(
@@ -176,7 +216,9 @@ fn upload_speed(
     transport: &mut impl Transport,
     check: &dyn Fn() -> Result<()>,
     warnings: &mut Vec<anyhow::Error>,
-) -> Result<u64> {
+    allow_probes: bool,
+    probed: &mut bool,
+) -> Result<Option<u64>> {
     let environment = transport.environment().filter(|value| !value.is_empty());
     let path = environment
         .as_ref()
@@ -184,12 +226,16 @@ fn upload_speed(
         .transpose()?;
     if let (Some(environment), Some(path)) = (&environment, &path) {
         match read_speed(path, environment, now()?) {
-            Ok(Some(speed)) => return Ok(speed),
+            Ok(Some(speed)) => return Ok(Some(speed)),
             Ok(None) => {}
             Err(error) => warnings.push(error),
         }
     }
+    if !allow_probes || *probed {
+        return Ok(None);
+    }
 
+    *probed = true;
     let request = Request {
         timeout: Duration::from_secs(60),
         ..Request::new(
@@ -206,23 +252,25 @@ fn upload_speed(
         "DM upload probe size mismatch"
     );
     let speed = bytes_per_second(UPLOAD_BYTES as u64, elapsed)?;
-    if let (Some(environment), Some(path)) = (environment, path)
-        && Some(&environment) == transport.environment().as_ref()
-    {
+    ensure!(
+        environment == transport.environment(),
+        "DM upload route changed during probe"
+    );
+    if let (Some(environment), Some(path)) = (environment, path) {
         let _guard = SPEED_CACHE
             .lock()
             .map_err(|_| anyhow::anyhow!("DM speed cache lock failed"))?;
         check()?;
         // A real upload can publish while the probe is in flight.
         if let Ok(Some(existing)) = read_speed(&path, &environment, now()?) {
-            return Ok(existing);
+            return Ok(Some(existing));
         }
         if let Err(error) = write_speed(&path, &environment, speed, check) {
             check()?;
             warnings.push(error);
         }
     }
-    Ok(speed)
+    Ok(Some(speed))
 }
 
 fn bytes_per_second(bytes: u64, elapsed: Duration) -> Result<u64> {

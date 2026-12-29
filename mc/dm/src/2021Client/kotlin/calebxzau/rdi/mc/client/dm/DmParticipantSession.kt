@@ -115,9 +115,10 @@ object DmParticipantSession {
             .onFailure { error -> logger.error("Cannot read the registry fingerprint", error) }
     }
 
-    internal fun candidateMetrics(candidate: UUID, downloadBps: Long? = null) = buildJsonObject {
+    internal fun candidateMetrics(candidate: UUID, downloadBps: Long? = null, manual: Boolean = false) = buildJsonObject {
         val runtime = Runtime.getRuntime()
         put("candidateId", candidate.toString())
+        if (manual) put("manual", true)
         startupMillis?.let { put("startupMs", it) }
         put("maxMemoryBytes", runtime.maxMemory())
         put("cpuCores", runtime.availableProcessors())
@@ -351,12 +352,17 @@ object DmParticipantSession {
 
         private fun reportLoop(initial: Long?) {
             var downloadBps = initial
-            val uploadBps = DmUploadSpeedCache(cache).resolve(::stopped) { client.measureUploadBps() }.getOrElse { error ->
-                checkFailure(error)
-                logger.warn("DM upload speed test failed", error)
-                null
-            }
+            val speed = DmUploadSpeedCache(cache)
+            var firstReport = true
             while (!stopped()) {
+                val uploadBps = if (firstReport) {
+                    firstReport = false
+                    speed.resolve(::stopped) { client.measureUploadBps() }.getOrElse { error ->
+                        checkFailure(error)
+                        logger.warn("DM upload speed test failed", error)
+                        null
+                    }
+                } else speed.cached()
                 val rttMs = client.measureRttMillis().getOrElse { error ->
                     checkFailure(error)
                     logger.warn("DM latency measurement failed", error)

@@ -57,6 +57,11 @@ pub trait Transport {
     /// SHA-256 of the current normalized transport URI, newline and sorted
     /// network addresses. None when the local network cannot be identified.
     fn environment(&self) -> Option<String>;
+    /// A transport that retries or obtains tickets can refine the wall time
+    /// or discard the sample. Simple one-shot clients use the elapsed time.
+    fn last_rtt(&self, elapsed: Duration) -> Option<Duration> {
+        Some(elapsed)
+    }
 }
 
 fn send(

@@ -17,6 +17,33 @@ internal class DmHttpRoute(
     private var generation = Any()
     private var retryAt: Long? = null
     private var probing = false
+    private var rtt: Rtt? = null
+
+    private data class Rtt(val millis: Int, val measuredAt: Long)
+
+    /** A lightweight request is usable once, while the selected route is still healthy. */
+    fun <T> timed(maxMillis: Int, request: () -> T): T {
+        val selected = synchronized(this) { generation to transport }
+        val started = now()
+        val result = request()
+        val finished = now()
+        val elapsed = finished - started
+        synchronized(this) {
+            if (selected.first === generation && selected.second == transport &&
+                elapsed in 0..TimeUnit.MILLISECONDS.toNanos(maxMillis.toLong())
+            ) {
+                rtt = Rtt(TimeUnit.NANOSECONDS.toMillis(elapsed).toInt(), finished)
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun takeRttMillis(): Int? {
+        val sample = rtt ?: return null
+        rtt = null
+        return sample.millis.takeIf { now() - sample.measuredAt in 0 until TimeUnit.MINUTES.toNanos(6) }
+    }
 
     val transport: URI
         @Synchronized get() = if (retryAt == null) accelerated ?: origin else origin
@@ -37,6 +64,7 @@ internal class DmHttpRoute(
         if (attempt.generation !== generation || (!failed && !attempt.probe)) return
         retryAt = if (failed) now() + TimeUnit.MINUTES.toNanos(if (attempt.probe) 15 else 5) else null
         probing = false
+        rtt = null
         // A successful probe owns its stream until a later failure changes the generation.
         if (failed) generation = Any()
     }

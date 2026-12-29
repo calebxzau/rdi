@@ -221,7 +221,7 @@ object DmTakeoverService {
             guestStopped?.get()
             if (!isCurrent(current)) return
             if (current.parent != null) {
-                val metrics = DmParticipantSession.candidateMetrics(participant.candidateId)
+                val metrics = DmParticipantSession.candidateMetrics(participant.candidateId, manual = true)
                 DmIpc.operation(current.ipc, "dm.candidate", host, metrics)
             }
             var manual = current.parent != null

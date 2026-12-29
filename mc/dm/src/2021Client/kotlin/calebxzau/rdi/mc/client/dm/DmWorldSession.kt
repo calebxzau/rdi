@@ -155,12 +155,13 @@ internal class DmWorldSession(private val cache: DmWorldCache) {
         }
         pool.active()
         val uploadBytes = Files.size(file)
+        val transport = cache.config.transport
         val started = System.nanoTime()
         val receipt = client.worldUpload(cache.hostId, session, file, sha).getOrThrow()
         val elapsedNanos = System.nanoTime() - started
         require(receipt == upload.target) { "房间存档回执不匹配" }
         pool.active()
-        DmUploadSpeedCache.recordUpload(cache, uploadBytes, elapsedNanos)
+        if (cache.config.transport == transport) DmUploadSpeedCache.recordUpload(cache, uploadBytes, elapsedNanos)
         pool.active()
         confirm(pool, meta, clean)
     }

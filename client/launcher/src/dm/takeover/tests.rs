@@ -60,6 +60,12 @@ async fn dm_takeover_recovery_prompt_releases_locks_and_cancel_releases_claim() 
             json!({"code":0,"data":token}).to_string().as_bytes(),
         )
         .await?;
+        let (mut socket, _) = listener.accept().await?;
+        let headers = read_request(&mut socket).await;
+        assert!(headers.starts_with(&format!(
+            "PUT /hosts/{host}/candidates/{candidate} HTTP/1.1"
+        )));
+        reply(socket, "200 OK", br#"{"code":0}"#).await?;
         let (socket, body) = receive(&listener, &format!("/hosts/{host}/takeover"), &token).await?;
         assert_eq!(
             serde_json::from_slice::<Value>(&body)?["candidateId"],
@@ -118,6 +124,24 @@ async fn dm_takeover_recovery_prompt_releases_locks_and_cancel_releases_claim() 
         std::fs::write(paths.hosting().join("evidence"), b"keep")?;
         let mut takeover = Takeover::new(WorldLayout::Anvil1201);
         let stop = Cancellation::default();
+        let report = takeover.run(
+            &identity,
+            &root,
+            host,
+            "dm.candidate",
+            &json!({
+                "candidateId":candidate,
+                "manual":true,
+                "maxMemoryBytes":8u64 << 30,
+                "cpuCores":4,
+                "registryFingerprint":"a".repeat(40),
+            }),
+            &stop,
+        )?;
+        assert_eq!(
+            report["metrics"],
+            json!({"maxMemoryBytes":8u64 << 30,"cpuCores":4,"registryFingerprint":"a".repeat(40)})
+        );
         let result = takeover.run(
             &identity,
             &root,
