@@ -416,7 +416,7 @@ component MailRow inherits HorizontalLayout {
 }
 
 component MailGuide inherits DialogCard {
-    width: 600px; height: 472px; background: #fffdf9;
+    width: 600px; height: 544px; background: #fffdf9;
     drop-shadow-blur: 30px; drop-shadow-offset-y: 16px; drop-shadow-color: #211b1726;
     VerticalLayout { padding: 32px; spacing: 18px;
         HorizontalLayout { spacing: 12px; height: 44px;
@@ -435,17 +435,31 @@ component MailGuide inherits DialogCard {
                     stroke: #49564e; stroke-width: 1.5px; stroke-line-cap: round; commands: "M6 6 L18 18 M6 18 L18 6"; }
             }
         }
-        Rectangle { height: 48px; background: #fcf6e8; border-color: #ebd29c; border-width: 1px; border-radius: 12px;
-            HorizontalLayout { padding-left: 14px; padding-right: 14px; spacing: 6px; alignment: start;
-                Path { width: 16px; height: 16px; cross-axis-self-alignment: center; viewbox-width: 24; viewbox-height: 24;
-                    stroke: #b97c15; stroke-width: 1.4px; stroke-line-cap: round;
-                    commands: "M2 12 A10 10 0 1 1 22 12 A10 10 0 1 1 2 12 Z M12 7 V12 M12 16 V16.5"; }
-                Text { text: "发件人须为"; font-size: 13px; color: #895b11; vertical-alignment: center; }
-                Rectangle { width: address.preferred-width + 16px; height: 24px; cross-axis-self-alignment: center;
-                    background: #f5e8ca; border-color: #e8ce9a; border-width: 1px; border-radius: 6px;
-                    address := Text { text: Account.guide-qq + "@qq.com"; font-size: 13px; font-weight: 700; color: #65420d; }
+        Rectangle { height: 160px; background: #fcf6e8; border-color: #ebd29c; border-width: 1px; border-radius: 12px;
+            HorizontalLayout { padding-left: 18px; padding-right: 12px; spacing: 12px;
+                VerticalLayout { alignment: center; spacing: 8px; horizontal-stretch: 1;
+                    HorizontalLayout { alignment: start; spacing: 6px;
+                        Path { width: 17px; height: 17px; cross-axis-self-alignment: center; viewbox-width: 24; viewbox-height: 24;
+                            stroke: #b97c15; stroke-width: 1.5px; stroke-line-cap: round;
+                            commands: "M2 12 A10 10 0 1 1 22 12 A10 10 0 1 1 2 12 Z M12 7 V12 M12 16 V16.5"; }
+                        Text { text: "请检查发件地址"; font-size: 16px; font-weight: 650; color: #75490d; }
+                    }
+                    Text { text: "发件人必须选择"; font-size: 13px; color: #895b11; }
+                    Rectangle { width: address.preferred-width + 20px; height: 34px; cross-axis-self-alignment: start;
+                        background: #f7e5be; border-color: #e8c788; border-width: 1px; border-radius: 7px;
+                        address := Text { text: Account.guide-qq + "@qq.com"; font-size: 18px; font-weight: 700; color: #904508; }
+                    }
+                    Text { text: "仅支持纯数字QQ号，勿用英文或Foxmail别名"; font-size: 12px; color: #895b11; }
                 }
-                Text { text: "· 仅限纯数字QQ号，勿用英文或Foxmail别名"; font-size: 12px; color: #895b11; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout { width: 224px; alignment: center; spacing: 5px;
+                    Text { text: "发件人选择示例"; height: 17px; font-size: 12px; font-weight: 600; color: #75490d;
+                        horizontal-alignment: center; vertical-alignment: center; }
+                    Rectangle { height: 124px; background: white; border-radius: 9px; border-width: 1px; border-color: #e8ce9a;
+                        Image { width: parent.width - 4px; height: parent.height - 4px; image-fit: contain;
+                            source: @image-url("../assets/qq-sender.webp"); accessible-role: image; accessible-label: "选择纯数字QQ邮箱作为发件人"; }
+                    }
+                }
             }
         }
         Rectangle { height: 176px; background: #f6f3eb; border-color: #e5dfd3; border-width: 1px; border-radius: 16px;
@@ -455,16 +469,6 @@ component MailGuide inherits DialogCard {
                 MailRow { label: "标题"; value: Account.guide-title; }
                 Rectangle { height: 1px; background: #e5dfd3; }
                 MailRow { label: "正文"; value: Account.guide-code; body: true; }
-            }
-        }
-        HorizontalLayout { height: 22px; alignment: center; spacing: 6px;
-            for step[i] in ["打开邮箱写信", "依次复制上面3项并发送", "回来点“我已发送”"]: HorizontalLayout {
-                spacing: 6px;
-                if i > 0: Text { text: " → "; color: #bdb8ab; vertical-alignment: center; }
-                Rectangle { width: 18px; height: 18px; cross-axis-self-alignment: center; border-radius: 9px; background: #ebe7dd;
-                    Text { text: i + 1; font-size: 11px; font-weight: 600; color: #49564e; }
-                }
-                Text { text: step; font-size: 12px; color: #737d76; vertical-alignment: center; }
             }
         }
         HorizontalLayout { spacing: 12px; height: 46px;
