@@ -1,4 +1,4 @@
-//! NeoForge discovers JarJar libraries in mods/. RDI already supplies
+//! Forge and NeoForge discover JarJar libraries in mods/. RDI already supplies
 //! zstd-jni on the game classpath. Never write through a link to a cached original.
 mod session;
 use crate::tasks::Cancellation;

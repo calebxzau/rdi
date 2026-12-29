@@ -67,6 +67,56 @@ fn mr(slug: &str, n: u8, side: Side) -> Mod {
     }
 }
 
+fn check_v1_zstd_jni(original: &[u8]) -> anyhow::Result<()> {
+    use super::{tester, testrun};
+    use crate::play::runtime::{GameRuntime, Selection};
+    use std::fs;
+
+    let root = TestDir::new("v1-join-jarjar");
+    let source = root.join("source");
+    let client = root.join("client");
+    let server = root.join("server");
+    let cache = root.join("dlc-original");
+    let mods = [mr("krypton-hybrid", 1, Side::Both)];
+    let name = mods[0].file_name();
+    fs::create_dir_all(&source)?;
+    fs::write(&cache, original)?;
+    for dir in [&client, &server] {
+        let files = dir.join(testrun::MOD_SOURCES);
+        fs::create_dir_all(&files)?;
+        fs::hard_link(&cache, files.join(&name))?;
+    }
+    testrun::prepare_server_content(&server, &source, &mods)?;
+    testrun::prepare_client_content(&client, &source, &mods, "V201")?;
+    let jar = client.join("mods").join(&name);
+    let cancel = crate::tasks::Cancellation::default();
+    let mut runtime = GameRuntime { zstd: vec![], media_native: Default::default(), media_platform: String::new() };
+    let forge = Selection::for_room("1.20.1", "forge");
+    let prepare = |runtime: &GameRuntime, selection| tester::prepare_test_mods(runtime, selection, &client, &cancel, &|_| {});
+    assert_eq!(prepare(&runtime, forge)?, 0);
+    runtime.zstd.push("zstd-jni.jar".into());
+    assert_eq!(prepare(&runtime, Selection::for_room("1.20.1", "Fabric"))?, 0);
+    assert_eq!(fs::read(&jar)?, original);
+    assert_eq!(prepare(&runtime, forge)?, 1);
+    assert_ne!(fs::read(&jar)?, original);
+    assert_eq!(prepare(&runtime, forge)?, 0);
+    assert_eq!(fs::read(client.join(testrun::MOD_SOURCES).join(&name))?, original);
+    assert_eq!(fs::read(server.join("mods").join(&name))?, original);
+    assert_eq!(fs::read(&cache)?, original);
+    Ok(())
+}
+
+#[test]
+fn v1_zstd_jni_only_changes_the_forge_test_client() -> anyhow::Result<()> {
+    check_v1_zstd_jni(&crate::zstd_jni::test_jar()?)
+}
+
+#[test]
+#[ignore = "RDI_ZSTD_TEST_JAR points to a real Mod with an embedded zstd-jni dependency"]
+fn v1_zstd_jni_real_mod() -> anyhow::Result<()> {
+    check_v1_zstd_jni(&std::fs::read(std::env::var("RDI_ZSTD_TEST_JAR")?)?)
+}
+
 #[test]
 fn done_passes_a_server_run_and_stops_it() {
     let tests = Tests::default();

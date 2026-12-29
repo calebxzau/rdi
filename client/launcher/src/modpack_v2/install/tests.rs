@@ -43,7 +43,7 @@ pub(super) fn put(root: &Path, path: &str, data: &[u8]) -> Result<()> {
 
 #[test]
 fn v2_zstd_jni_keeps_pinned_dm_and_export_originals() -> Result<()> {
-    use crate::modpack_v2::zstd_jni;
+    use crate::zstd_jni;
     let root = TestDir::new("v2-jni-pin");
     let stage = root.join("stage");
     let rev = revision();

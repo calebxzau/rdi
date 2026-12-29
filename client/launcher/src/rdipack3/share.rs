@@ -41,7 +41,7 @@ fn installed(versions: &Path, id: &str) -> Result<(PathBuf, InstallManifest)> {
     let path = versions.join(id);
     content_store::no_symlink_under(versions, &path)?;
     let manifest = modpack_v2::install::installed(&path)?.context("仅支持已安装的V2整合包")?;
-    modpack_v2::zstd_jni::recover(&path)?;
+    crate::zstd_jni::recover(&path)?;
     Ok((path, manifest))
 }
 

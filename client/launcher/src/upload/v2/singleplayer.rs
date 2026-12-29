@@ -143,15 +143,6 @@ fn run_test(
         let work = crate::modpack_v2::platform_files(api, items, &game, cancel, &batch);
         deps.runtime.block_on(batch.watch_files(ctx, work))?;
     }
-    // Platform files may be hard links to dlc. Only replace files in this test instance.
-    let stripped = crate::modpack_v2::zstd_jni::prepare_test(&game, cancel, &|line| {
-        ctx.report_progress(line, None)
-    })?;
-    if stripped > 0 {
-        ctx.event(format!(
-            "已移除{stripped}个测试Mod中重复的zstd-jni，使用RDI运行库"
-        ));
-    }
     let core = Batch::new(0);
     core.phase("检查RDI核心版本");
     let progress = |p: crate::download::Progress| {

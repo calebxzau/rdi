@@ -4,7 +4,7 @@ use super::{
     stage::Prepared,
     *,
 };
-use crate::{modpack_v2::zstd_jni, tasks::Cancellation, test_dir::TestDir};
+use crate::{zstd_jni, tasks::Cancellation, test_dir::TestDir};
 use std::fs;
 use std::io::Write;
 use std::path::Path;

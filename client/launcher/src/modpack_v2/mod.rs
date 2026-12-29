@@ -15,7 +15,6 @@ pub(crate) mod catalog;
 pub(crate) mod install;
 mod platforms;
 mod staging;
-pub(crate) mod zstd_jni;
 pub(crate) use platforms::platform_files;
 pub(crate) use staging::{install_new_staged, install_online, stage_with_source};
 

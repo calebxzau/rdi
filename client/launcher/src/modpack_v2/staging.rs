@@ -3,6 +3,7 @@ use crate::{
     content_store::no_symlink_under,
     digests::{Algorithm, hash},
     pack_install::Deps,
+    zstd_jni,
     tasks::{self, mods::Batch},
 };
 use anyhow::bail;

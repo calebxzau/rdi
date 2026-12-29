@@ -696,8 +696,14 @@ async fn prepare_solo(deps: &RoomDeps, request: SoloStart, pack: Brief, dm_host:
                 let root = versions.join(&request.version_id);
                 let source = dm_cache::source(&server)?;
                 let (id, version) = (pack_id.clone(), version_name.clone());
+                let sessions = deps.play.sessions.clone();
+                let version_id = request.version_id.clone();
                 let cached = tokio::task::spawn_blocking(move || -> Result<_> {
                     let (_, installed) = dm_cache::lookup(&versions, &source, &id, &version)?;
+                    if crate::zstd_jni::pending(&root)? {
+                        let _lease = sessions.reserve_pack_mutation(&[&version_id], super::MutationKind::Repair)?;
+                        crate::zstd_jni::recover(&root)?;
+                    }
                     dm_cache::verify_mods(&root, &installed)?;
                     Ok(installed.launch_mods)
                 }).await?;
@@ -1060,18 +1066,19 @@ async fn run(deps: &RoomDeps, session: &str, p: &Prepared, window: (u32, u32)) -
     if let Some(identity) = dm_identity {
         sessions.bind_dm(session, identity)?;
     }
-    if p.pinned.is_some() {
-        ensure!(selection.zstd && !runtime.zstd.is_empty(), "V2缺少zstd-jni游戏运行库");
-        prepare_v2_mods(sessions, session, &p.version_dir, &cancel).await?;
+    let deduplicate = runtime.deduplicate_zstd(selection);
+    ensure!(p.pinned.is_none() || deduplicate, "V2缺少zstd-jni游戏运行库");
+    if deduplicate {
+        prepare_zstd_mods(sessions, session, &p.version_dir, &cancel).await?;
     }
     let room_port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
     super::spawn_and_watch(sessions, session, &command, &p.version_dir, &p.version_id, room_port, ipc)
 }
 
-async fn prepare_v2_mods(sessions: &super::Sessions, session: &str, game: &Path, cancel: &crate::tasks::Cancellation) -> Result<()> {
+async fn prepare_zstd_mods(sessions: &super::Sessions, session: &str, game: &Path, cancel: &crate::tasks::Cancellation) -> Result<()> {
     let (dir, lines, id, check) = (game.to_owned(), sessions.clone(), session.to_owned(), cancel.clone());
     let run = tokio::task::spawn_blocking(move || {
-        modpack_v2::zstd_jni::Run::start(&dir, &check, &|line| lines.append(&id, format!("[RDI] {line}")))
+        crate::zstd_jni::Run::start(&dir, &check, &|line| lines.append(&id, format!("[RDI] {line}")))
     }).await??;
     let mut inner = sessions.0.lock().unwrap();
     let state = inner.list.iter_mut().find(|s| s.id == session && s.preparing && !s.stop_requested).context("启动已取消")?;
@@ -1084,8 +1091,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn v2_zstd_jni_is_restored_only_after_the_last_session_exits() -> Result<()> {
-        use crate::{modpack_v2::zstd_jni, tasks::Cancellation, test_dir::TestDir};
+    async fn zstd_jni_is_restored_only_after_the_last_session_exits() -> Result<()> {
+        use crate::{tasks::Cancellation, test_dir::TestDir, zstd_jni};
         use std::fs;
         let game = TestDir::new("v2-jni-multi");
         fs::create_dir_all(game.join("mods"))?;
@@ -1098,11 +1105,11 @@ mod tests {
         let solo = sessions.admit_room("singleplayer", "v2-test", false)?.unwrap();
         let dm = sessions.admit_room("dm", "v2-test", true)?.unwrap();
         let cancel = Cancellation::default();
-        prepare_v2_mods(&sessions, &solo, &game, &cancel).await?;
+        prepare_zstd_mods(&sessions, &solo, &game, &cancel).await?;
         let stripped = fs::read(&path)?;
         assert_ne!(stripped, original);
         assert_eq!(fs::read(&cache)?, original);
-        prepare_v2_mods(&sessions, &dm, &game, &cancel).await?;
+        prepare_zstd_mods(&sessions, &dm, &game, &cancel).await?;
         sessions.mark_exited(&solo, None);
         assert!(zstd_jni::recover(&game).is_err());
         assert_eq!(fs::read(&path)?, stripped);

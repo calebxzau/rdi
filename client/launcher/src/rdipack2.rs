@@ -103,6 +103,7 @@ fn managed(path: &str) -> bool {
         Some("rdi-save-import-staging") => true,
         Some(".rdi") => parts.next().is_some_and(|p| {
             p.starts_with("repair-")
+                || matches!(p, "v2-zstd.json" | "v2-zstd.lock" | "v2-zstd-users.lock" | "v2-backups")
                 || matches!(
                     p,
                     "installed-manifest.json" | "update-backups" | "installing" | "tx-commit.marker" | "retired.json"
@@ -412,6 +413,7 @@ pub fn export(ctx: &Context, pack: &Path, version_id: &str, output: &Path) -> Re
     let root_meta = std::fs::symlink_metadata(pack).context("整合包目录不存在")?;
     ensure!(root_meta.is_dir() && !root_meta.file_type().is_symlink(), "整合包目录不能是符号链接");
     ensure!(!output.starts_with(pack), "导出文件不能位于整合包目录内");
+    crate::zstd_jni::recover(pack)?;
     ctx.progress("正在扫描整合包文件…", None);
     let mut entries: Vec<(String, PathBuf, bool, u64, u64)> = Vec::new();
     let mut stack = vec![pack.to_path_buf()];
@@ -594,6 +596,9 @@ mod tests {
         std::fs::create_dir_all(pack.join(".rdi/update-backups")).unwrap();
         std::fs::write(pack.join(".rdi/installed-manifest.json"), b"fake").unwrap();
         std::fs::write(pack.join(".rdi/update-backups/data"), b"private").unwrap();
+        std::fs::write(pack.join(".rdi/v2-zstd-users.lock"), b"").unwrap();
+        std::fs::create_dir_all(pack.join(".rdi/v2-backups")).unwrap();
+        std::fs::write(pack.join(".rdi/v2-backups/original.jar"), b"private").unwrap();
         let output = base.join("out.rdipack2");
         export(&ctx, &pack, version_id, &output).unwrap();
         let identity = read_identity(&output).unwrap();
@@ -609,6 +614,8 @@ mod tests {
         assert!(!target.join("logs").exists(), "logs stay behind");
         assert!(!target.join(".rdi/installed-manifest.json").exists());
         assert!(!target.join(".rdi/update-backups").exists());
+        assert!(!target.join(".rdi/v2-zstd-users.lock").exists());
+        assert!(!target.join(".rdi/v2-backups").exists());
         assert!(cache.join(format!("{murmur}.murmur2")).is_file());
         assert_eq!(std::fs::read_dir(&cache).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 2, "murmur2 and sha1 of the good jar only");
         assert!(target.join("mods/bad_cf_1.jar").is_file(), "a mismatched jar stays in the pack");

@@ -1215,6 +1215,20 @@ fn client_command(input: &Input, needs: &Needs, install: &crate::mc_install::Dep
     game_command(needs, install, dir, cancel, say, jvm_args, &input.mc_version, &input.loader, &args, None)
 }
 
+/// Only test clients have the RDI runtime. The server keeps its own dependencies.
+pub(super) fn prepare_test_mods(
+    runtime: &crate::play::runtime::GameRuntime,
+    selection: crate::play::runtime::Selection,
+    dir: &Path,
+    cancel: &Cancellation,
+    say: &dyn Fn(String),
+) -> Result<usize> {
+    if !runtime.deduplicate_zstd(selection) {
+        return Ok(0);
+    }
+    crate::zstd_jni::prepare_test(dir, cancel, say)
+}
+
 pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir: &Path,
     cancel: &Cancellation, say: &(dyn Fn(String) + Sync), jvm_args: &[String], mc_version: &str,
     loader: &str, args: &[String], task: Option<&Context>) -> Result<Vec<String>> {
@@ -1237,6 +1251,15 @@ pub(super) fn game_command(needs: &Needs, install: &crate::mc_install::Deps, dir
     }
     let runtime = crate::play::runtime::GameRuntime::load(&deps.runtime_dir)?;
     let selection = crate::play::runtime::Selection::for_room(mc_version, loader);
+    let stripped = prepare_test_mods(&runtime, selection, dir, cancel, say)?;
+    if stripped > 0 {
+        let line = format!("已移除{stripped}个测试Mod中重复的zstd-jni，使用RDI运行库");
+        if let Some(ctx) = task {
+            ctx.event(line);
+        } else {
+            say(line);
+        }
+    }
     say("准备游戏媒体运行库".into());
     let natives = if selection.media {
         Some(runtime.prepare_media_natives(&deps.tools).map_err(|e| {

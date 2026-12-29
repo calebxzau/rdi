@@ -1,4 +1,4 @@
-//! NeoForge opens mods/*.jar by name. Keep the original until the last game using
+//! Forge and NeoForge open mods/*.jar by name. Keep the original until the last game using
 //! the instance exits. The journal also covers a launcher crash during replacement.
 use crate::{
     content_store::no_symlink_under,
@@ -15,6 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
+// Keep the original journal and lock names for recovery across launcher updates.
 const RECORD: &str = ".rdi/v2-zstd.json";
 
 #[derive(Serialize, Deserialize)]
@@ -257,7 +258,7 @@ impl Drop for Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{modpack_v2::zstd_jni, test_dir::TestDir};
+    use crate::{zstd_jni, test_dir::TestDir};
 
     #[test]
     fn interrupted_run_preserves_manual_changes_and_recovers_other_jars() -> Result<()> {

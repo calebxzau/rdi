@@ -32,12 +32,15 @@ pub struct GameRuntime {
 pub struct Selection {
     pub zstd: bool,
     pub media: bool,
+    /// Forge and NeoForge discover nested JarJar modules alongside the runtime.
+    pub jarjar: bool,
 }
 
 impl Selection {
-    pub fn for_room(mc_version: &str, _loader: &str) -> Self {
+    pub fn for_room(mc_version: &str, loader: &str) -> Self {
         let modern = mc_version == "1.20.1" || mc_version == "1.21.1";
-        Self { zstd: modern || mc_version == "1.7.10", media: modern }
+        let jarjar = matches!(crate::mc_install::meta::runtime(mc_version, loader), Ok(crate::mc_install::meta::Runtime::Installer(_)));
+        Self { zstd: modern || mc_version == "1.7.10", media: modern, jarjar }
     }
 }
 
@@ -76,6 +79,10 @@ impl GameRuntime {
             media_native: file(&manifest.media_native)?,
             media_platform: manifest.media_platform,
         })
+    }
+
+    pub fn deduplicate_zstd(&self, selection: Selection) -> bool {
+        selection.jarjar && selection.zstd && !self.zstd.is_empty()
     }
 
     /// The selected runtimes in `buildLaunchClasspath` order.
@@ -151,11 +158,11 @@ mod selection_tests {
 
     #[test]
     fn runtimes_follow_mc_version() {
-        let all = Selection { zstd: true, media: true };
+        let all = Selection { zstd: true, media: true, jarjar: true };
         assert_eq!(Selection::for_room("1.20.1", "forge"), all);
         assert_eq!(Selection::for_room("1.21.1", "neoforge"), all);
-        assert_eq!(Selection::for_room("1.20.1", "Fabric"), all);
-        assert_eq!(Selection::for_room("1.7.10", "forge"), Selection { zstd: true, media: false });
+        assert_eq!(Selection::for_room("1.20.1", "Fabric"), Selection { jarjar: false, ..all });
+        assert_eq!(Selection::for_room("1.7.10", "forge"), Selection { zstd: true, media: false, jarjar: false });
     }
 }
 
@@ -193,7 +200,7 @@ mod tests {
     fn manifest_gives_the_class_path_in_order() {
         let dir = folder(&NAMES);
         let runtime = GameRuntime::load(dir.path()).unwrap();
-        let names: Vec<String> = runtime.classpath_for(Selection { zstd: true, media: true }).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = runtime.classpath_for(Selection::for_room("1.20.1", "forge")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, NAMES[..1]);
     }
 

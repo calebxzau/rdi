@@ -39,7 +39,7 @@ struct Session {
     room: bool,
     /// What `running_games.json` keeps while the process lives.
     record: Option<recovery::Entry>,
-    zstd_run: Option<crate::modpack_v2::zstd_jni::Run>,
+    zstd_run: Option<crate::zstd_jni::Run>,
     lifecycle: lifecycle::Lifecycle,
     ai: GameAi,
     /// How to start it again; `None` for save import marking launches.

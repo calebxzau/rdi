@@ -386,6 +386,8 @@ pub(super) fn decide_content(deps: &Deps, plan: &Plan, cancel: &Cancellation) ->
     };
     let root = safe(&deps.versions, &version_id(id, version))?;
     ensure!(safe(&root, "mods")?.is_dir(), "旧版本未安装");
+    // A previous launch may have stopped before restoring the installed JARs.
+    crate::zstd_jni::recover(&root)?;
     d.old = Some(root.clone());
     if !update.migrate_user_data && !update.repair {
         return Ok(d);
