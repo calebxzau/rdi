@@ -19,8 +19,8 @@ cd client/launcher
 # 仅准备Unix单平台或双平台
 ./release.sh prepare linux-x64 macos-arm64
 
-# 显式使用本机编译和生成差分
-./release.sh prepare --builder local
+# 仅在本机编译Windows版并生成差分
+./release.sh prepare windows-x64 --builder local
 
 # 单独授权后才上传安装器或便携包到GitHub运行原生测试
 ./release.sh test --confirm
@@ -47,7 +47,9 @@ cd client/launcher
 
 三平台的已审核媒体JAR可放在本机`common/media-rs/build/`。首次同步后位于`~/cache/<平台>/media/<源码指纹>/`。媒体输入变化时更新`tools/release/media.py`内的源码指纹及三份平台摘要，见下节。Zstd由Rust工具核对固定摘要并在缺失时下载。
 
-### 1.2 Unix本机编译和媒体缓存
+### 1.2 Unix媒体缓存与本机交叉编译旧流程
+
+Linux和macOS的编译及检查均在rdi6执行。本机保留已审核的媒体JAR。以下交叉编译环境说明仅供查阅旧流程。
 
 在Windows上安装Zig、cargo-zigbuild和Rust目标。已使用Zig 0.14.1和cargo-zigbuild 0.24.0。macOS需要本机有可用的macOS SDK，默认路径为`Documents/rdi-release/build-cache/macos-arm64/MacOSX.sdk`。也可以在WSL设置`RDI_MACOS_SDK`指向SDK目录。SDK需保留`usr/lib`和`System/Library/Frameworks`下的链接文件及`Versions`子目录。Zig编译原生依赖，Rust自带的`rust-lld`链接Mach-O。SDK仅供本机链接，勿加入发行包。
 
