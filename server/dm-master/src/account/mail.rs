@@ -139,7 +139,7 @@ async fn collect<T: AsyncRead + AsyncWrite + Debug + Unpin + Send>(
         let op = if message.size == Some(raw.len() as u32) && raw.len() <= 65536 {
             operation(&mail)
         } else {
-            Err("邮件内容过长或不完整")
+            Err("邮件内容过长或不完整".into())
         };
         if service
             .process_mail(&id, mailbox, validity, uid, op, &progress)
@@ -167,26 +167,40 @@ fn receipt_id(mail: &Message<'_>) -> Option<String> {
     valid_oid(&id).then_some(id)
 }
 
-fn sender(mail: &Message<'_>) -> Option<String> {
-    if mail.header_values("From").count() != 1 || mail.header_values("Return-Path").count() > 1 {
-        return None;
-    }
-    let [from] = mail.from()?.as_list()? else {
-        return None;
+const INVALID_SENDER: &str = "QQ邮箱发件地址无效或与回信路径不一致";
+
+fn check_sender(mail: &Message<'_>, op: &Operation) -> std::result::Result<(), String> {
+    let target = match op {
+        Operation::Register(req) => &req.qq,
+        Operation::Reset { qq, .. } => qq,
     };
-    let address = from.address()?.to_ascii_lowercase();
-    let qq = address.strip_suffix("@qq.com")?;
-    validate_qq(qq).ok()?;
-    if let Some(path) = mail.header("Return-Path") {
-        if !path
-            .as_text()?
-            .trim_matches(['<', '>'])
-            .eq_ignore_ascii_case(&address)
-        {
-            return None;
-        }
+    if mail.header_values("From").count() != 1 || mail.header_values("Return-Path").count() > 1 {
+        return Err(INVALID_SENDER.into());
     }
-    Some(qq.to_owned())
+    let Some([from]) = mail.from().and_then(|from| from.as_list()) else {
+        return Err(INVALID_SENDER.into());
+    };
+    let address = from.address().ok_or(INVALID_SENDER)?;
+    if validate_qq(target).is_err() {
+        return Err("QQ号格式不正确".into());
+    }
+    if !address.eq_ignore_ascii_case(&format!("{target}@qq.com")) {
+        // Only echo a single printable address in the receipt.
+        if address.len() > 254 || !address.bytes().all(|c| c.is_ascii_graphic()) {
+            return Err(INVALID_SENDER.into());
+        }
+        return Err(format!("没有在发件地址{address}中找到用户qq号{target}"));
+    }
+    if let Some(path) = mail.header("Return-Path")
+        && !path
+            .as_text()
+            .ok_or(INVALID_SENDER)?
+            .trim_matches(['<', '>'])
+            .eq_ignore_ascii_case(address)
+    {
+        return Err(INVALID_SENDER.into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -216,12 +230,11 @@ fn decode(encoded: &str) -> Option<Operation> {
     serde_json::from_slice(plain).ok()
 }
 
-fn operation(mail: &Message<'_>) -> std::result::Result<Operation, &'static str> {
-    let qq = sender(mail).ok_or("QQ邮箱发件地址无效或与回信路径不一致")?;
+fn operation(mail: &Message<'_>) -> std::result::Result<Operation, String> {
     let mut code = None;
     for part in mail.text_bodies().chain(mail.html_bodies()) {
         if part.is_encoding_problem {
-            return Err("邮件编码错误");
+            return Err("邮件编码错误".into());
         }
         let text = match &part.body {
             PartType::Text(text) => text.to_string(),
@@ -248,18 +261,12 @@ fn operation(mail: &Message<'_>) -> std::result::Result<Operation, &'static str>
             continue;
         }
         if code.as_ref().is_some_and(|prev| prev != &candidate) {
-            return Err("邮件包含多个操作码");
+            return Err("邮件包含多个操作码".into());
         }
         code = Some(candidate);
     }
     let op = code.as_deref().and_then(decode).ok_or("无效的操作内容")?;
-    let target = match &op {
-        Operation::Register(req) => &req.qq,
-        Operation::Reset { qq, .. } => qq,
-    };
-    if target != &qq {
-        return Err("邮件发件人QQ与目标QQ不一致");
-    }
+    check_sender(mail, &op)?;
     Ok(op)
 }
 
@@ -270,7 +277,7 @@ impl Service {
         mailbox: &str,
         validity: u32,
         uid: u32,
-        op: std::result::Result<Operation, &'static str>,
+        op: std::result::Result<Operation, String>,
         progress: &super::receipts::Subscription,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
@@ -297,30 +304,36 @@ impl Service {
             tx.commit().await?;
             return Ok(());
         }
-        let (operation, result) = match op {
+        let outcome = |result: Result<()>, success: &str| -> anyhow::Result<_> {
+            match result {
+                Ok(()) => Ok(("success", String::from(success))),
+                Err(Error::Invalid(message) | Error::Missing(message)) => {
+                    Ok(("failed", message.to_owned()))
+                }
+                Err(_) => anyhow::bail!("temporary account failure"),
+            }
+        };
+        let (operation, (status, msg)) = match op {
             Ok(Operation::Register(req)) => (
                 "register",
-                self.register(&mut tx, &req, None, &Cloth::default())
-                    .await
-                    .map(|_| "注册完成"),
+                outcome(
+                    self.register(&mut tx, &req, None, &Cloth::default()).await,
+                    "注册完成",
+                )?,
             ),
             Ok(Operation::Reset { qq, pwd }) => (
                 "resetPwd",
-                self.reset(&mut tx, Some(&qq), None, &pwd)
-                    .await
-                    .map(|_| "密码重置完成"),
+                outcome(
+                    self.reset(&mut tx, Some(&qq), None, &pwd).await,
+                    "密码重置完成",
+                )?,
             ),
-            Err(msg) => ("invalid", Err(Error::Invalid(msg))),
-        };
-        let (status, msg) = match result {
-            Ok(message) => ("success", message),
-            Err(Error::Invalid(message) | Error::Missing(message)) => ("failed", message),
-            Err(_) => anyhow::bail!("temporary account failure"),
+            Err(msg) => ("invalid", ("failed", msg)),
         };
         sqlx::query("UPDATE public.receipt SET operation=$1,status=$2,msg=$3,finished_at=now(),expires_at=now()+interval '30 days' WHERE receipt_id=$4")
-            .bind(operation).bind(status).bind(msg).bind(id).execute(&mut *tx).await?;
+            .bind(operation).bind(status).bind(&msg).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
-        progress.finish(status, msg);
+        progress.finish(status, &msg);
         Ok(())
     }
 }
@@ -399,6 +412,35 @@ mod tests {
             let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
             assert!(operation(&parsed).is_err());
         }
+    }
+
+    #[test]
+    fn sender_errors_identify_the_address_and_requested_qq() {
+        let raw = mail(
+            "abc@qq.com",
+            &format!("Return-Path: <12345@qq.com>\r\n\r\n{CODE}"),
+        );
+        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        assert_eq!(
+            operation(&parsed).err().unwrap(),
+            "没有在发件地址abc@qq.com中找到用户qq号12345"
+        );
+
+        let reset = Operation::Reset {
+            qq: "67890".into(),
+            pwd: "secret".into(),
+        };
+        for address in ["alias@foxmail.com", "12345@qq.com", "abc67890@qq.com"] {
+            let raw = mail(address, "\r\n");
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            assert_eq!(
+                check_sender(&parsed, &reset).unwrap_err(),
+                format!("没有在发件地址{address}中找到用户qq号67890")
+            );
+        }
+        let raw = mail("67890@qq.com", "Return-Path: <other@qq.com>\r\n\r\n");
+        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        assert_eq!(check_sender(&parsed, &reset).unwrap_err(), INVALID_SENDER);
     }
 
     fn test_imap() -> Imap {
@@ -542,7 +584,14 @@ mod tests {
         work.processing();
         assert!(frame(&mut body).await.contains("event: processing"));
         service
-            .process_mail(ID, "mock/INBOX", 20, 34, Err("无效的操作内容"), &work)
+            .process_mail(
+                ID,
+                "mock/INBOX",
+                20,
+                34,
+                Err("无效的操作内容".into()),
+                &work,
+            )
             .await
             .unwrap();
         drop(work);
