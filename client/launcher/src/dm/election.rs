@@ -194,8 +194,8 @@ impl Election {
             let mut response = if request.method == Method::Get {
                 self.route.read(&request.path, check, build).await?
             } else {
-                let url = self.route.url(&request.path)?;
-                let builder = build(url.clone());
+                let target = self.route.write(&request.path)?;
+                let builder = build(target.url.clone());
                 let builder = match request.body {
                     Body::Empty => builder,
                     Body::Json(body) => builder.json(body),
@@ -211,7 +211,8 @@ impl Election {
                 };
                 check()?;
                 self.route
-                    .finish_write(&url, builder.send().await.map_err(Into::into))?
+                    .finish_write(target, builder.send().await.map_err(Into::into))
+                    .await?
             };
             if response.status() == StatusCode::UNAUTHORIZED {
                 if let Some(ticket) = ticket {

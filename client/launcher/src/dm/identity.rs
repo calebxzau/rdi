@@ -26,7 +26,7 @@ pub(crate) struct Identity {
     pub(crate) launcher_tunnel: bool,
     pub(super) master_route: Option<String>,
     pub(super) production: bool,
-    pub(super) master_failed: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) master_failed: Arc<super::transport::MasterHealth>,
     pub(super) tunnel_gateway: Option<String>,
     pub(super) managed_root: Option<PathBuf>,
     tickets: Arc<Tickets>,

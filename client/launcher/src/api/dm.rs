@@ -1,10 +1,12 @@
 mod owner_chunks;
 
 use super::Client;
+use super::dm_route::{self, DmResponse};
 use super::server::ServerApi;
 pub(super) use crate::dm::identity::Tickets;
 use anyhow::{Context, Result, bail};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use hyper::body::Bytes;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -201,7 +203,7 @@ impl Client {
                 }
             }
         }
-        let response = response.error_for_status()?.json::<Envelope<T>>().await?;
+        let response = response.json::<Envelope<T>>().await?;
         if response.code != 0 {
             bail!("{}", response.msg);
         }
@@ -210,7 +212,7 @@ impl Client {
 
     /// All pack URLs are relative to the selected DM master. Only replay on an
     /// explicit authentication or rate rejection, never on a write with unknown status.
-    pub(crate) async fn pack_transfer(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<Response> {
+    pub(crate) async fn pack_transfer(&self, method: Method, path: &str, data: Option<&[u8]>) -> Result<Transfer<'_>> {
         anyhow::ensure!(path.starts_with("/modpacks/") || path == "/modpacks" || path.starts_with("/modpacks?"), "整合包接口无效");
         let (direct, selected) = self.dm_endpoints().await?;
         let mut base = selected.as_deref().unwrap_or(&direct);
@@ -236,7 +238,10 @@ impl Client {
                 base = used;
                 continue;
             }
-            if response.status() != StatusCode::UNAUTHORIZED { return Ok(response.error_for_status()?); }
+            if response.status() != StatusCode::UNAUTHORIZED {
+                response.error_for_status_ref()?;
+                return Ok(response);
+            }
             self.dm_tickets.invalidate(&ticket).await;
             if refreshed { bail!("登录已失效，请重新登录"); }
             refreshed = true;
@@ -322,26 +327,71 @@ impl Client {
     }
 }
 
-async fn send<'a>(
-    server: &ServerApi,
+pub(crate) struct Transfer<'a> {
+    server: &'a ServerApi,
+    accelerated: Option<String>,
+    body: DmResponse,
+}
+
+impl std::ops::Deref for Transfer<'_> {
+    type Target = Response;
+
+    fn deref(&self) -> &Response {
+        &self.body.response
+    }
+}
+
+impl Transfer<'_> {
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        let result = self.body.chunk().await;
+        if result.is_err() && let Some(base) = self.accelerated.as_deref() {
+            self.server.dm_master_failed(base).await;
+        }
+        Ok(result?)
+    }
+
+    async fn json<T: DeserializeOwned>(mut self) -> Result<T> {
+        self.error_for_status_ref()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+async fn send<'a, 's>(
+    server: &'s ServerApi,
     method: &Method,
     base: &'a str,
     direct: &'a str,
     build: impl Fn(&str) -> RequestBuilder,
-) -> Result<(&'a str, Response)> {
-    let response = build(base).send().await;
-    let unavailable = match &response {
-        Ok(response) => matches!(response.status(), StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT),
-        Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+) -> Result<(&'a str, Transfer<'s>)> {
+    let request = |base: &str| {
+        let builder = build(base);
+        async move {
+            let response = builder.send().await?;
+            let binary = response.status().is_success()
+                && response.url().path().contains("/blobs/")
+                && response.headers().get(reqwest::header::CONTENT_TYPE)
+                    .is_some_and(|v| v == "application/octet-stream");
+            dm_route::inspect(response, binary).await
+        }
     };
-    if base != direct && unavailable {
+    let mut used = base;
+    let mut result = request(base).await;
+    if base != direct && result.is_err() {
         server.dm_master_failed(base).await;
-        // A write may already have reached the service unless the connection failed first.
-        if *method == Method::GET || response.as_ref().is_err_and(reqwest::Error::is_connect) {
-            return Ok((direct, build(direct).send().await?));
+        if *method == Method::GET {
+            used = direct;
+            result = request(direct).await;
         }
     }
-    Ok((base, response?))
+    Ok((used, Transfer {
+        server,
+        accelerated: (used != direct).then(|| used.to_owned()),
+        body: result?,
+    }))
 }
 
 #[cfg(test)]
@@ -447,22 +497,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dm_ui_retries_html_reads_and_preserves_binary_blob_bytes() {
+        let (accelerated, first) = mock("200 OK", None, "  <html>error", None).await;
+        let (direct, second) = mock("200 OK", Some("application/octet-stream"), "<html>legitimate file", None).await;
+        let (master, origin) = (accelerated.base(), direct.base());
+        let (used, mut response) = send(&accelerated, &Method::GET, &master, &origin, |base| {
+            accelerated.http.get(format!("{base}/modpacks/pack/blobs/hash"))
+        }).await.unwrap();
+        assert_eq!(used, origin);
+        assert!(first.await.unwrap().starts_with("GET /modpacks/pack/blobs/hash "));
+        assert!(second.await.unwrap().starts_with("GET /modpacks/pack/blobs/hash "));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, b"<html>legitimate file");
+    }
+
+    #[tokio::test]
+    async fn dm_ui_never_replays_a_write_after_an_html_response() {
+        let (accelerated, first) = mock("200 OK", Some("text/html"), "error", None).await;
+        let (direct, second) = mock("200 OK", None, "", None).await;
+        let (master, origin) = (accelerated.base(), direct.base());
+        let result = send(&accelerated, &Method::PUT, &master, &origin, |base| {
+            accelerated.http.put(format!("{base}/modpacks/pack"))
+        }).await;
+        assert!(result.is_err());
+        assert!(first.await.unwrap().starts_with("PUT /modpacks/pack "));
+        assert!(!second.is_finished());
+        second.abort();
+    }
+
+    #[tokio::test]
     async fn dm_master_failover_replays_reads_without_replaying_unknown_writes() {
         for method in [Method::GET, Method::POST] {
             let (accelerated, first) = mock("504 Gateway Timeout", None, "", None).await;
             let (direct, second) = mock("200 OK", None, "", None).await;
             let (accelerated_base, direct_base) = (accelerated.base(), direct.base());
-            let (base, response) = send(&accelerated, &method, &accelerated_base, &direct_base, |base| {
+            let result = send(&accelerated, &method, &accelerated_base, &direct_base, |base| {
                 accelerated.http.request(method.clone(), format!("{base}/hosts"))
-            }).await.unwrap();
+            }).await;
             assert!(first.await.unwrap().starts_with(&format!("{method} /hosts HTTP/")));
             if method == Method::GET {
+                let (base, response) = result.unwrap();
                 assert_eq!(base, direct_base);
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(second.await.unwrap().starts_with("GET /hosts HTTP/"));
             } else {
-                assert_eq!(base, accelerated_base);
-                assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+                assert!(result.is_err());
                 assert!(!second.is_finished());
                 second.abort();
             }

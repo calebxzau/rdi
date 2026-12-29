@@ -23,7 +23,11 @@ fn speed_cache_tracks_transport_and_network_without_changing_storage_identity() 
     let first = fingerprint(route.active(), network);
     assert_eq!(first, fingerprint(Route::new(&identity)?.active(), network));
     assert_ne!(first, fingerprint(route.active(), "10.0.0.5"));
-    identity.master_failed.store(true, Ordering::Relaxed);
+    route
+        .write("/info")?
+        .attempt
+        .unwrap()
+        .failed(Instant::now());
     assert_ne!(first, fingerprint(route.active(), network));
     assert_eq!(route.active().as_str(), identity.origin);
     Ok(())
@@ -43,12 +47,16 @@ fn canonical_origin_and_ticket_issuer_are_independent_of_acceleration() -> Resul
         "https://primary.example:15566/player/dm-ticket"
     );
     assert_eq!(
-        route.url("/info")?.as_str(),
+        route.write("/info")?.url.as_str(),
         "https://accelerator.example/info"
     );
-    identity.master_failed.store(true, Ordering::Relaxed);
+    route
+        .write("/info")?
+        .attempt
+        .unwrap()
+        .failed(Instant::now());
     assert_eq!(
-        route.url("/info")?.as_str(),
+        route.write("/info")?.url.as_str(),
         "https://primary.example:15566/info"
     );
     assert_eq!(identity.origin, "https://primary.example:15566/");
@@ -58,7 +66,7 @@ fn canonical_origin_and_ticket_issuer_are_independent_of_acceleration() -> Resul
         "/info?test",
         "/info#anchor",
     ] {
-        assert!(route.url(path).is_err());
+        assert!(route.write(path).is_err());
     }
     for value in [
         "http://accelerator.example",
@@ -110,7 +118,7 @@ async fn routes() -> Result<(Route, TcpListener, TcpListener)> {
             "http://{}/",
             accelerated.local_addr()?
         ))?),
-        failed: Arc::default(),
+        health: Arc::default(),
     };
     Ok((route, accelerated, direct))
 }
@@ -147,17 +155,18 @@ async fn read_retries_once_and_ambiguous_write_only_switches_the_next_request() 
         };
         let request = async {
             if write {
-                let url = route.url(path)?;
-                let result = http.post(url.clone()).send().await.map_err(Into::into);
-                assert_eq!(
-                    route.finish_write(&url, result)?.status(),
-                    StatusCode::GATEWAY_TIMEOUT
-                );
+                let target = route.write(path)?;
+                let result = http
+                    .post(target.url.clone())
+                    .send()
+                    .await
+                    .map_err(Into::into);
+                assert!(route.finish_write(target, result).await.is_err());
             } else {
                 let result = route.read(path, &|| Ok(()), |url| http.get(url)).await?;
                 assert_eq!(result.status(), StatusCode::OK);
             }
-            assert_eq!(route.url(path)?.origin(), route.direct.origin());
+            assert_eq!(route.write(path)?.url.origin(), route.direct.origin());
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(service, request)?;
@@ -169,24 +178,182 @@ async fn read_retries_once_and_ambiguous_write_only_switches_the_next_request() 
 async fn lost_body_switches_the_receipt_route_without_replaying_the_write() -> Result<()> {
     let (route, accelerated, direct) = routes().await?;
     let http = client(false).build()?;
-    let url = route.url("/hosts")?;
+    let target = route.write("/hosts")?;
     let (service, result) = tokio::join!(
         reply(
             &accelerated,
             "POST /hosts ",
             "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{"
         ),
-        http.post(url.clone()).send(),
+        http.post(target.url.clone()).send(),
     );
     service?;
-    let mut response = route.finish_write(&url, result.map_err(Into::into))?;
+    let mut response = route
+        .finish_write(target, result.map_err(Into::into))
+        .await?;
     assert!(route.bounded(&mut response, 64).await.is_err());
-    assert_eq!(route.url("/info")?.origin(), route.direct.origin());
+    assert_eq!(route.write("/info")?.url.origin(), route.direct.origin());
     assert!(
         timeout(Duration::from_millis(100), direct.accept())
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn shared_health_limits_probes_and_ignores_stale_failures() {
+    let health = Arc::new(MasterHealth::default());
+    let now = Instant::now();
+    let first = health.attempt(false, now).unwrap();
+    let stale = health.attempt(true, now).unwrap();
+    first.failed(now);
+    let due = now + COOLDOWN;
+    assert!(health.attempt(true, due - Duration::from_secs(1)).is_none());
+    assert!(health.attempt(false, due).is_none());
+    let probe = health.attempt(true, due).unwrap();
+    assert!(probe.probe);
+    assert!(health.attempt(true, due).is_none());
+    assert!(health.attempt(false, due).is_none());
+    stale.failed(due);
+    probe.failed(due);
+    let next = due + PROBE_COOLDOWN;
+    assert!(
+        health
+            .attempt(true, next - Duration::from_secs(1))
+            .is_none()
+    );
+    let recovered = health.attempt(true, next).unwrap();
+    probe.received();
+    assert!(health.using_direct());
+    recovered.received();
+    assert!(!health.using_direct());
+    stale.failed(next);
+    probe.failed(next);
+    assert!(!health.attempt(false, next).unwrap().probe);
+}
+
+#[test]
+fn cancelled_probe_releases_its_slot_and_backs_off() {
+    let health = Arc::new(MasterHealth::default());
+    let now = Instant::now();
+    health.attempt(false, now).unwrap().failed(now - COOLDOWN);
+    let probe = health.attempt(true, now).unwrap();
+    drop(probe);
+    assert!(health.attempt(true, now + COOLDOWN).is_none());
+    let state = health.0.lock().unwrap();
+    assert!(!state.probing);
+    assert!(state.retry_at.unwrap() >= now + PROBE_COOLDOWN);
+}
+
+#[tokio::test]
+async fn stalled_chunk_changes_only_the_next_request_route() -> Result<()> {
+    let (route, accelerated, direct) = routes().await?;
+    let http = client(false).build()?;
+    let service = async {
+        let (mut socket, _) = accelerated.accept().await?;
+        assert!(read_request(&mut socket).await.starts_with("GET /info "));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{")
+            .await?;
+        Ok::<_, anyhow::Error>(socket)
+    };
+    let (mut reply, socket) = timeout(Duration::from_secs(3), async {
+        tokio::try_join!(
+            route.read("/info", &|| Ok(()), |url| http.get(url)),
+            service
+        )
+    })
+    .await??;
+    assert_eq!(route.chunk(&mut reply).await?.unwrap(), &b"{"[..]);
+    assert!(
+        route
+            .chunk_with_timeout(&mut reply, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert_eq!(route.write("/info")?.url.origin(), route.direct.origin());
+    assert!(
+        timeout(Duration::from_millis(100), direct.accept())
+            .await
+            .is_err()
+    );
+    drop(socket);
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_redirect_and_gateway_errors_fail_over_before_delivering_a_body() -> Result<()> {
+    let http = client(false).build()?;
+    for (status, headers, body) in [
+        ("302 Found", "Location: /other\r\n", ""),
+        ("502 Bad Gateway", "", ""),
+        ("521 Origin Down", "", ""),
+        (
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "error",
+        ),
+        (
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            "\u{feff} \n<!DOCTYPE HTML>",
+        ),
+        ("413 Content Too Large", "", "<html>error"),
+        ("503 Service Unavailable", "", "<html>error"),
+    ] {
+        let (route, accelerated, direct) = routes().await?;
+        let raw = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let service = async {
+            reply(&accelerated, "GET /info ", &raw).await?;
+            reply(
+                &direct,
+                "GET /info ",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+        };
+        let (mut response, ()) = tokio::try_join!(
+            route.read("/info", &|| Ok(()), |url| http.get(url)),
+            service
+        )?;
+        assert_eq!(route.bounded(&mut response, 64).await?, b"{}");
+        assert!(route.health.using_direct());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dm_rejections_keep_their_status_and_body_on_the_selected_route() -> Result<()> {
+    let http = client(false).build()?;
+    for (status, reason) in [
+        ("401 Unauthorized", "Unauthorized"),
+        ("409 Conflict", "Conflict"),
+        ("429 Too Many Requests", "RateLimited"),
+        ("503 Service Unavailable", "Busy"),
+        ("503 Service Unavailable", "Recovering"),
+        ("413 Content Too Large", "UploadTooLarge"),
+    ] {
+        let (route, accelerated, _direct) = routes().await?;
+        let body = serde_json::json!({"code": -1, "reason": reason}).to_string();
+        let raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (mut response, ()) = timeout(Duration::from_secs(3), async {
+            tokio::try_join!(
+                route.read("/hosts", &|| Ok(()), |url| http.get(url)),
+                reply(&accelerated, "GET /hosts ", &raw)
+            )
+        })
+        .await??;
+        assert_eq!(response.status().as_str(), &status[..3]);
+        assert_eq!(route.bounded(&mut response, 1024).await?, body.as_bytes());
+        assert!(!route.health.using_direct());
+    }
     Ok(())
 }
 

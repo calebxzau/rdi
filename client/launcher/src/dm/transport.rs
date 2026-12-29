@@ -1,18 +1,17 @@
 //! DM Master requests share a route across the game's workers. The canonical
 //! origin remains the world identity even after a transport failure.
 use super::identity::Identity;
+use crate::api::dm_route::{self, DmResponse};
 use anyhow::{Context, Result, ensure};
 use hyper::body::Bytes;
 use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, UdpSocket},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct TemporaryFailure;
@@ -84,10 +83,103 @@ pub(super) fn configure(identity: &mut Identity) -> Result<()> {
     Ok(())
 }
 
+const COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const PROBE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct MasterHealth(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    retry_at: Option<Instant>,
+    probing: bool,
+}
+
+impl MasterHealth {
+    pub(super) fn using_direct(&self) -> bool {
+        self.0.lock().unwrap().retry_at.is_some()
+    }
+
+    fn attempt(self: &Arc<Self>, read: bool, now: Instant) -> Option<Attempt> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(retry_at) = state.retry_at {
+            if !read || state.probing || now < retry_at {
+                return None;
+            }
+            state.probing = true;
+        }
+        Some(Attempt {
+            health: self.clone(),
+            generation: state.generation,
+            probe: state.probing,
+        })
+    }
+}
+
+/// A delayed response from an earlier route cannot alter a newer decision.
+struct Attempt {
+    health: Arc<MasterHealth>,
+    generation: u64,
+    probe: bool,
+}
+
+impl Attempt {
+    fn failed(&self, now: Instant) {
+        let mut state = self.health.0.lock().unwrap();
+        if state.generation == self.generation {
+            state.generation += 1;
+            state.retry_at = Some(now + if self.probe { PROBE_COOLDOWN } else { COOLDOWN });
+            state.probing = false;
+            tracing::warn!("DM加速线路不可用，切换直连");
+        }
+    }
+
+    fn received(&self) {
+        if self.probe {
+            let mut state = self.health.0.lock().unwrap();
+            if state.generation == self.generation {
+                state.retry_at = None;
+                state.probing = false;
+                tracing::info!("DM加速线路已恢复");
+            }
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // Cancellation must release the exclusive probe, even during send.
+        let pending = self.probe && self.health.0.lock().unwrap().probing;
+        if pending {
+            self.failed(Instant::now());
+        }
+    }
+}
+
 pub(super) struct Route {
     direct: Url,
     accelerated: Option<Url>,
-    failed: Arc<AtomicBool>,
+    health: Arc<MasterHealth>,
+}
+
+pub(super) struct Target {
+    pub(super) url: Url,
+    attempt: Option<Attempt>,
+}
+
+pub(super) struct Reply {
+    body: DmResponse,
+    attempt: Option<Attempt>,
+}
+
+impl std::ops::Deref for Reply {
+    type Target = Response;
+
+    fn deref(&self) -> &Response {
+        &self.body.response
+    }
 }
 
 impl Route {
@@ -106,19 +198,27 @@ impl Route {
         Ok(Self {
             direct,
             accelerated,
-            failed: identity.master_failed.clone(),
+            health: identity.master_failed.clone(),
         })
     }
 
     fn active(&self) -> &Url {
         self.accelerated
             .as_ref()
-            .filter(|_| !self.failed.load(Ordering::Relaxed))
+            .filter(|_| !self.health.using_direct())
             .unwrap_or(&self.direct)
     }
 
-    pub(super) fn url(&self, path: &str) -> Result<Url> {
-        let base = self.active();
+    fn target(&self, path: &str, read: bool) -> Result<Target> {
+        let selected = self.accelerated.as_ref().and_then(|base| {
+            self.health
+                .attempt(read, Instant::now())
+                .map(|attempt| (base, attempt))
+        });
+        let (base, attempt) = match selected {
+            Some((base, attempt)) => (base, Some(attempt)),
+            None => (&self.direct, None),
+        };
         let url = base.join(path)?;
         ensure!(
             url.origin() == base.origin()
@@ -127,41 +227,37 @@ impl Route {
                 && url.fragment().is_none(),
             "DM请求路径无效"
         );
-        Ok(url)
+        Ok(Target { url, attempt })
     }
 
-    fn unavailable(&self, url: &Url, result: &Result<Response>) -> bool {
-        if url.origin() == self.direct.origin() {
-            return false;
-        }
-        let failed = match result {
-            Ok(response) => matches!(
-                response.status(),
-                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-            ),
-            Err(error) => error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                error.is_connect() || error.is_timeout() || error.is_request()
-            }),
+    pub(super) fn write(&self, path: &str) -> Result<Target> {
+        self.target(path, false)
+    }
+
+    async fn finish(target: Target, result: Result<Response>) -> Result<Reply> {
+        let result = match result {
+            Ok(response) => {
+                let inspected = async {
+                    ensure!(response.url() == &target.url, "DM服务返回重定向");
+                    tokio::time::timeout(CHUNK_TIMEOUT, dm_route::inspect(response, false))
+                        .await
+                        .context("DM下载超过30秒没有进展")?
+                };
+                inspected.await.context(TemporaryFailure)
+            }
+            Err(error) => Err(error),
         };
-        if failed {
-            self.use_direct();
+        if let Some(attempt) = &target.attempt {
+            match &result {
+                Ok(body) if !body.response.status().is_success() => attempt.received(),
+                Err(error) if transient(error) => attempt.failed(Instant::now()),
+                _ => {}
+            }
         }
-        failed
-    }
-
-    fn use_direct(&self) {
-        if !self.failed.swap(true, Ordering::Relaxed) {
-            tracing::warn!("DM加速线路不可用，切换直连");
-        }
-    }
-
-    fn verify(url: &Url, result: Result<Response>) -> Result<Response> {
-        let response = result?;
-        ensure!(
-            response.url() == url && !response.status().is_redirection(),
-            "DM服务返回重定向"
-        );
-        Ok(response)
+        Ok(Reply {
+            body: result?,
+            attempt: target.attempt,
+        })
     }
 
     /// Only GET and the two read-only binary download operations use this path.
@@ -170,43 +266,60 @@ impl Route {
         path: &str,
         check: &dyn Fn() -> Result<()>,
         build: impl Fn(Url) -> RequestBuilder,
-    ) -> Result<Response> {
-        let url = self.url(path)?;
+    ) -> Result<Reply> {
         check()?;
-        let result = build(url.clone()).send().await.map_err(anyhow::Error::from);
-        if !self.unavailable(&url, &result) {
-            return Self::verify(&url, result);
+        let target = self.target(path, true)?;
+        let accelerated = target.attempt.is_some();
+        let result = build(target.url.clone()).send().await.map_err(Into::into);
+        let result = Self::finish(target, result).await;
+        if !accelerated || result.is_ok() {
+            return result;
         }
-        drop(result);
         check()?;
-        let direct = self.url(path)?;
-        let result = build(direct.clone())
-            .send()
-            .await
-            .map_err(anyhow::Error::from);
-        Self::verify(&direct, result)
+        let target = Target {
+            url: self.direct.join(path)?,
+            attempt: None,
+        };
+        let result = build(target.url.clone()).send().await.map_err(Into::into);
+        Self::finish(target, result).await
     }
 
     /// A failed write changes the route for subsequent operations only. The
     /// caller owns the frozen packet and decides whether a receipt permits retry.
-    pub(super) fn finish_write(&self, url: &Url, result: Result<Response>) -> Result<Response> {
-        self.unavailable(url, &result);
-        Self::verify(url, result)
+    pub(super) async fn finish_write(
+        &self,
+        target: Target,
+        result: Result<Response>,
+    ) -> Result<Reply> {
+        Self::finish(target, result).await
     }
 
     /// Once the caller has received a response, only the transaction can
     /// restart a transfer using its verified objects or query a write receipt.
-    pub(super) async fn chunk(&self, response: &mut Response) -> Result<Option<Bytes>> {
-        let chunk = tokio::time::timeout(Duration::from_secs(30), response.chunk())
-            .await
-            .context("DM下载超过30秒没有进展")?;
-        if chunk.is_err() && response.url().origin() != self.direct.origin() {
-            self.use_direct();
-        }
-        Ok(chunk?)
+    pub(super) async fn chunk(&self, response: &mut Reply) -> Result<Option<Bytes>> {
+        self.chunk_with_timeout(response, CHUNK_TIMEOUT).await
     }
 
-    pub(super) async fn bounded(&self, response: &mut Response, limit: usize) -> Result<Vec<u8>> {
+    async fn chunk_with_timeout(
+        &self,
+        response: &mut Reply,
+        timeout: Duration,
+    ) -> Result<Option<Bytes>> {
+        let chunk = tokio::time::timeout(timeout, response.body.chunk())
+            .await
+            .context("DM下载超过30秒没有进展")
+            .and_then(|chunk| chunk.map_err(Into::into));
+        if let Some(attempt) = &response.attempt {
+            match &chunk {
+                Ok(None) => attempt.received(),
+                Err(_) => attempt.failed(Instant::now()),
+                _ => {}
+            }
+        }
+        chunk
+    }
+
+    pub(super) async fn bounded(&self, response: &mut Reply, limit: usize) -> Result<Vec<u8>> {
         ensure!(
             response.content_length().is_none_or(|n| n <= limit as u64),
             "DM响应过大"

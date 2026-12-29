@@ -142,15 +142,26 @@ impl Http {
         let mut response = if request.method == Method::Get {
             self.route.read(&request.path, check, build).await
         } else {
-            let url = self.route.url(&request.path).map_err(invalid)?;
-            let builder = build(url.clone());
+            let target = self.route.write(&request.path).map_err(invalid)?;
+            let builder = build(target.url.clone());
             check().map_err(invalid)?;
+            let mut early = false;
             let result = match request.body {
                 Body::Empty => builder.send().await.map_err(Into::into),
                 Body::Json(value) => builder.json(value).send().await.map_err(Into::into),
-                Body::Binary { stream, len } => send_stream(builder, stream, len, check).await,
+                Body::Binary { stream, len } => {
+                    send_stream(builder, stream, len, check, &mut early).await
+                }
             };
-            self.route.finish_write(&url, result)
+            let response = self
+                .route
+                .finish_write(target, result)
+                .await
+                .map_err(network_error)?;
+            if early && response.status().is_success() {
+                return Err(Failure::Unknown(anyhow::anyhow!("DM服务提前确认上传")));
+            }
+            Ok(response)
         }
         .map_err(network_error)?;
         let status = response.status();
@@ -296,6 +307,7 @@ async fn send_stream(
     stream: &mut dyn Read,
     mut remaining: u64,
     check: &dyn Fn() -> Result<()>,
+    early: &mut bool,
 ) -> Result<reqwest::Response> {
     let (tx, rx) = mpsc::channel(2);
     let response = builder.body(reqwest::Body::wrap(Frames(rx))).send();
@@ -303,18 +315,14 @@ async fn send_stream(
     while remaining > 0 {
         let slot = tokio::select! {
             result = &mut response => {
-                let early = result?;
-                if early.status().is_success() {
-                    anyhow::bail!("DM服务提前确认上传");
-                }
-                return Ok(early);
+                *early = true;
+                return Ok(result?);
             }
             permit = tx.reserve() => match permit {
                 Ok(slot) => slot,
                 Err(_) => {
-                    let early = response.await?;
-                    ensure!(!early.status().is_success(), "DM服务提前确认上传");
-                    return Ok(early);
+                    *early = true;
+                    return Ok(response.await?);
                 }
             },
         };

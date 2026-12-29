@@ -698,7 +698,7 @@ fn gateway_selection_accepts_service_dns_and_ipv6_only_on_service_routes() -> Re
 #[ignore = "requires isolated HTTPS endpoints and a packed Core"]
 async fn https_core_selection_and_failover() -> Result<()> {
     use crate::dm::launch;
-    use std::{env, sync::atomic::Ordering};
+    use std::env;
     let core = PathBuf::from(env::var("RDI_DM_TEST_CORE")?);
     let ca = std::fs::read(env::var("RDI_DM_TEST_CA")?)?;
     let api_port: NonZeroU16 = env::var("RDI_DM_TEST_PORT")?.parse()?;
@@ -725,11 +725,11 @@ async fn https_core_selection_and_failover() -> Result<()> {
     let mut election = Election::new(identity.clone(), host)?;
     election.tunnel_ticket().await?;
     tokio::task::spawn_blocking(move || election.host_info(&|| Ok(()))).await??;
-    assert!(!identity.master_failed.load(Ordering::Relaxed));
+    assert!(!identity.master_failed.using_direct());
     let direct = super::gateway(&identity).await?;
     assert_eq!(direct.host, "direct.example");
     assert_eq!(direct.port.get(), 15567);
-    assert!(identity.master_failed.load(Ordering::Relaxed));
+    assert!(identity.master_failed.using_direct());
     assert_eq!(identity.origin, "https://127.0.0.2:15566/");
     Ok(())
 }

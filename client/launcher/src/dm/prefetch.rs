@@ -11,7 +11,7 @@ use rdi_dm::{
     },
     wire::Mode,
 };
-use reqwest::{Response, StatusCode, header};
+use reqwest::{StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -233,7 +233,7 @@ impl Transport for Download {
                     })
                     .await
                     .map_err(|error| {
-                        if error.is::<reqwest::Error>() {
+                        if transport::transient(&error) {
                             error.context(Failure::Interrupted)
                         } else {
                             error
@@ -302,7 +302,7 @@ fn unauthorized(reason: &str) -> Failure {
 
 pub(super) struct Body {
     route: Route,
-    response: Response,
+    response: transport::Reply,
     stop: Cancellation,
     lost: Option<Cancellation>,
     pending: Bytes,

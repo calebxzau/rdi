@@ -1,7 +1,9 @@
 //! DM discovery always starts at the canonical origin, independently of the ordinary API route.
 use super::server::ServerApi;
 use anyhow::{Context, Result, ensure};
-use reqwest::{Client, StatusCode, Url};
+use hyper::body::Bytes;
+use reqwest::{Client, Response, StatusCode, Url, header};
+use std::collections::VecDeque;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -9,6 +11,58 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+
+/// Keep the inspected prefix available to streaming downloads and JSON decoders.
+pub(crate) struct DmResponse {
+    pub(crate) response: Response,
+    prefix: VecDeque<Bytes>,
+}
+
+impl DmResponse {
+    pub(crate) async fn chunk(&mut self) -> reqwest::Result<Option<Bytes>> {
+        match self.prefix.pop_front() {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.response.chunk().await,
+        }
+    }
+}
+
+/// Gateway failures and HTML error pages can also arrive with a successful HTTP
+/// status. Preserve explicit DM rejections, including JSON 413 and 503 replies.
+pub(crate) async fn inspect(mut response: Response, binary: bool) -> Result<DmResponse> {
+    let status = response.status();
+    ensure!(!status.is_redirection(), "DM服务返回重定向");
+    ensure!(!matches!(status.as_u16(), 502 | 504 | 520..=529), "DM网关返回HTTP{status}");
+    let mut prefix = VecDeque::new();
+    if !matches!(status.as_u16(), 401 | 409 | 429) {
+        let media = response.headers().get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';').next().unwrap_or_default().trim();
+        ensure!(
+            !media.eq_ignore_ascii_case("text/html") && !media.eq_ignore_ascii_case("application/xhtml+xml"),
+            "DM服务返回HTML页面"
+        );
+        // A modpack blob can legitimately contain arbitrary HTML bytes.
+        if !binary {
+            let mut sample = Vec::new();
+            while sample.len() < 512 {
+                let Some(chunk) = response.chunk().await? else { break };
+                let take = chunk.len().min(512 - sample.len());
+                sample.extend_from_slice(&chunk[..take]);
+                prefix.push_back(chunk);
+                let bytes = sample.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&sample);
+                if let Some(first) = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+                    ensure!(*first != b'<', "DM服务返回HTML页面");
+                    if *first != 0xef || sample.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(DmResponse { response, prefix })
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Route {
@@ -124,7 +178,7 @@ async fn discover(http: &Client, origin: &str) -> Result<Route> {
     }
     let url = format!("{origin}/server-entry");
     let response = http.get(&url).timeout(Duration::from_secs(3)).send().await?;
-    ensure!(response.url().as_str() == url, "DM选路地址被重定向");
+    ensure!(response.url().as_str() == url && !response.status().is_redirection(), "DM选路地址被重定向");
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(Route::default());
     }
